@@ -400,15 +400,23 @@ assert_not_installed "$bin_dir" "pinned mismatch"
 pass "release-pinned installer aborts on checksum mismatch"
 script_under_test=""
 
-# Under a restrictive umask (0077), install.sh must still install 0755 and leave
-# no sibling staging residue inside GOS_BIN_DIR.
+# Under a restrictive umask (0077), install.sh must still install 0755 on POSIX
+# filesystems and leave no sibling staging residue inside GOS_BIN_DIR.
 umask_mode=$(
   umask 0077
   run_installer "restrictive_umask" "existing"
   [ "$status" -eq 0 ] || exit 1
   stat -c '%a' "${bin_dir}/gos" 2>/dev/null || stat -f '%Lp' "${bin_dir}/gos"
 )
-[ "$umask_mode" = "755" ] || fail "install.sh must apply explicit 0755 mode under umask 0077, got ${umask_mode}"
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*)
+    [ -x "${test_root}/restrictive_umask/bin/gos" ] || fail "install.sh did not leave an executable gos under umask 0077"
+    skip_assertion "POSIX group/other 0755 mode bits are not modeled on Windows NTFS"
+    ;;
+  *)
+    [ "$umask_mode" = "755" ] || fail "install.sh must apply explicit 0755 mode under umask 0077, got ${umask_mode}"
+    ;;
+esac
 for leftover in "${test_root}/restrictive_umask/bin"/.gos.new.*; do
   [ ! -e "$leftover" ] || fail "install.sh left staging sibling behind: ${leftover}"
 done
