@@ -78,6 +78,8 @@ _GOS_PARTIAL_LOCK_DIR=""
 GOS_ACTIVATION_BACKUP=""
 GOS_REPLACEMENT_BACKUP=""
 GOS_REPLACEMENT_TARGET=""
+GOS_SUDO_TARGET=""
+_GOS_SUDO_ERR_FILE=""
 
 _gos_reclaim_stale_partial_lock() {
   local lock_dir="$1" reclaim_dir="${1}.reclaim"
@@ -130,6 +132,13 @@ _gos_discard_completed_partial() {
 
 # Temp staging is cleaned from a trap so interrupted installs (Ctrl-C, kill)
 # do not leak partially extracted archives.
+_gos_cleanup_sudo_err_file() {
+  if [ -n "$_GOS_SUDO_ERR_FILE" ] && [ -f "$_GOS_SUDO_ERR_FILE" ] && [ ! -L "$_GOS_SUDO_ERR_FILE" ]; then
+    rm -f "$_GOS_SUDO_ERR_FILE"
+  fi
+  _GOS_SUDO_ERR_FILE=""
+}
+
 _gos_cleanup_tmp() {
   local status=$?
   # Restore the backup only if the install slot is genuinely empty. -L catches a
@@ -164,6 +173,7 @@ _gos_cleanup_tmp() {
     rm -rf "$GOS_TMP_DIR"
   fi
   _gos_release_lock
+  _gos_cleanup_sudo_err_file
   _gos_finish_status "$status"
 }
 trap _gos_cleanup_tmp EXIT
@@ -189,9 +199,20 @@ _gos_finish_status() {
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Read-only in command substitutions: initialize once in the parent below.
+_GOS_OS_CACHE=""
+
+# Warm OS detection lazily in the parent shell so subshells inherit it without
+# paying for `uname -s` on commands that never inspect the host OS.
+_gos_init_os() {
+  [ -n "$_GOS_OS_CACHE" ] || _GOS_OS_CACHE=$(_gos_detect_os)
+}
+
 _gos_os() {
-  printf '%s\n' "$_GOS_OS_CACHE"
+  if [ -n "$_GOS_OS_CACHE" ]; then
+    printf '%s\n' "$_GOS_OS_CACHE"
+  else
+    _gos_detect_os
+  fi
 }
 
 _gos_detect_os() {
@@ -210,9 +231,6 @@ _gos_detect_os() {
     *) echo "unsupported" ;;
   esac
 }
-
-# Assign in the sourcing/entrypoint shell, not inside _gos_os's callers.
-_GOS_OS_CACHE=$(_gos_detect_os)
 
 _gos_arch() {
   case "$(uname -m)" in
@@ -271,7 +289,9 @@ _gos_json_escape() {
 }
 
 _gos_json_string() {
-  printf '"%s"' "$(_gos_json_escape "$1")"
+  printf '"'
+  _gos_json_escape "$1"
+  printf '"'
 }
 
 # Color is interactive-only: never under --json, NO_COLOR, GOS_NO_COLOR=1,
@@ -502,6 +522,7 @@ _gos_validate_install_dir() {
 # Validate the optional side-by-side versions directory.
 _gos_validate_versions_dir() {
   [ -z "$GOS_VERSIONS_DIR" ] && return 0
+  _gos_init_os
   # Git Bash's ln -s copies instead of linking, which would silently turn
   # "instant switching" into full copies with broken uninstall semantics.
   if [ "$(_gos_os)" = "windows" ]; then
@@ -1187,9 +1208,13 @@ _gos_check_go_version() {
 # output activation would reject yields no version.
 _gos_go_version_of() {
   _gos_check_go_version "$1" 2>/dev/null || return 1
-  printf '%s\n' "$_gos_checked_version" \
-    | grep -Eo 'go[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?' \
-    | head -1 | sed 's/^go//'
+  local LC_ALL=C
+  local pattern='go([0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?)'
+  if [[ "$_gos_checked_version" =~ $pattern ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
 }
 
 _gos_current() {
@@ -1287,18 +1312,29 @@ _gos_sudo_replay() {
 }
 
 _gos_sudo_for_target() {
-  local output status err err_file sudo_output sudo_status sudo_err
+  local output status err err_file sudo_output sudo_status sudo_err keep_err_file="false"
 
+  _gos_init_os
   if _gos_needs_sudo "$GOS_SUDO_TARGET"; then
     sudo "$@"
     return
   fi
 
-  err_file=$(mktemp -t gos.XXXXXX) || {
-    # No temp file for stderr capture; run the command directly.
-    LC_ALL=C "$@"
-    return
-  }
+  if [ "${BASH_SUBSHELL:-0}" -eq 0 ] \
+    && [ -n "$_GOS_SUDO_ERR_FILE" ] && [ -f "$_GOS_SUDO_ERR_FILE" ] && [ ! -L "$_GOS_SUDO_ERR_FILE" ]; then
+    err_file="$_GOS_SUDO_ERR_FILE"
+    keep_err_file="true"
+  else
+    err_file=$(mktemp -t gos.XXXXXX) || {
+      # No temp file for stderr capture; run the command directly.
+      LC_ALL=C "$@"
+      return
+    }
+    if [ "${BASH_SUBSHELL:-0}" -eq 0 ]; then
+      _GOS_SUDO_ERR_FILE="$err_file"
+      keep_err_file="true"
+    fi
+  fi
 
   # LC_ALL=C keeps failure messages in English so the permission-error
   # detection below works regardless of the user's locale.
@@ -1307,9 +1343,10 @@ _gos_sudo_for_target() {
   status=$?
   set -e
   err=$(<"$err_file")
+  : >"$err_file"
 
   if [ "$status" -eq 0 ]; then
-    rm -f "$err_file"
+    [ "$keep_err_file" = "true" ] || rm -f "$err_file"
     _gos_sudo_replay "$output" "$err"
     return 0
   fi
@@ -1325,7 +1362,8 @@ _gos_sudo_for_target() {
         sudo_status=$?
         set -e
         sudo_err=$(<"$err_file")
-        rm -f "$err_file"
+        : >"$err_file"
+        [ "$keep_err_file" = "true" ] || rm -f "$err_file"
         if [ "$sudo_status" -eq 0 ]; then
           _gos_sudo_replay "$sudo_output" "$sudo_err"
           return 0
@@ -1337,7 +1375,7 @@ _gos_sudo_for_target() {
     esac
   fi
 
-  rm -f "$err_file"
+  [ "$keep_err_file" = "true" ] || rm -f "$err_file"
   _gos_sudo_replay "$output" "$err"
   return "$status"
 }
@@ -1455,6 +1493,7 @@ _gos_acquire_lock() {
   # directory created by root (the sudo escalation under a protected parent
   # like /usr/local).
   if ! { printf '%s\n' "$$" >"$pid_file"; } 2>/dev/null; then
+    _gos_init_os
     if [ "$(_gos_os)" != "windows" ] && command -v sudo &>/dev/null; then
       printf '%s\n' "$$" | sudo tee "$pid_file" >/dev/null 2>&1 || true
     fi
@@ -1553,8 +1592,13 @@ _gos_orphaned_backups() {
 # Size of a regular file in bytes (0 on failure), portable across stat flavors.
 _gos_file_size_bytes() {
   local size
-  size=$(wc -c <"$1" | tr -d '[:space:]') || size=0
-  printf '%s\n' "${size:-0}"
+  size=$({ wc -c <"$1"; } 2>/dev/null) || size=0
+  size="${size#"${size%%[![:space:]]*}"}"
+  size="${size%"${size##*[![:space:]]}"}"
+  case "$size" in
+    '' | *[!0-9]*) size=0 ;;
+  esac
+  printf '%s\n' "$size"
 }
 
 _gos_rollback_dir() {
@@ -1802,6 +1846,7 @@ _gos_obtain_archive() {
   _gos_obtained_sha=""
   _gos_obtained_sha_source=""
 
+  _gos_init_os
   os=$(_gos_os)
   arch=$(_gos_arch)
   ext=$(_gos_ext)
@@ -1821,6 +1866,7 @@ _gos_obtain_archive() {
   # The feed cache is warmed here, in the parent shell, so the command
   # substitution below reuses it instead of re-downloading the feed.
   local expected_sha actual_sha cache_hit sha_source feed_json from_file
+  local feed_failed="false" default_feed_failed="false" feed_err="" feed_err_file="${tmp_dir}/http.err"
   expected_sha=""
   sha_source=""
   from_file="$GOS_ARCHIVE_FROM_FILE"
@@ -1835,14 +1881,23 @@ _gos_obtain_archive() {
     # only when the requested version is older than that. Each feed is warmed
     # in this parent shell so the command substitution reuses it. Net effect:
     # installing a recent version no longer downloads the full history.
-    if _gos_feed_json false >/dev/null; then
+    if _gos_feed_json false >/dev/null 2>"$feed_err_file"; then
       expected_sha=$(_gos_fetch_checksum "$pkg" false) || expected_sha=""
       [ -n "$expected_sha" ] && sha_source="feed"
-    fi
-    if [ -z "$expected_sha" ] && [ "$include_all_checksums" = "true" ] \
-      && _gos_feed_json true >/dev/null; then
-      expected_sha=$(_gos_fetch_checksum "$pkg" true) || expected_sha=""
-      [ -n "$expected_sha" ] && sha_source="feed"
+      if [ -z "$expected_sha" ] && [ "$include_all_checksums" = "true" ]; then
+        if _gos_feed_json true >/dev/null 2>"$feed_err_file"; then
+          expected_sha=$(_gos_fetch_checksum "$pkg" true) || expected_sha=""
+          [ -n "$expected_sha" ] && sha_source="feed"
+        else
+          # Only the full feed failed; go.dev is reachable so fall through to
+          # .sha256 / archive download while skipping redundant include=all retries.
+          feed_failed="true"
+        fi
+      fi
+    else
+      feed_failed="true"
+      default_feed_failed="true"
+      [ -f "$feed_err_file" ] && feed_err=$(<"$feed_err_file")
     fi
   fi
   # Fail fast when the requested version does not exist at all: if the feed
@@ -1853,7 +1908,7 @@ _gos_obtain_archive() {
   # falls through to the legacy attempt-and-report path, as does a missing
   # parser/feed.
   local feed_versions
-  if [ -z "$expected_sha" ] && _gos_has_checksum_parser \
+  if [ -z "$expected_sha" ] && [ "$feed_failed" != "true" ] && _gos_has_checksum_parser \
     && feed_json=$(_gos_feed_json "$include_all_checksums" 2>/dev/null); then
     feed_versions=$(_gos_feed_versions "$feed_json") || feed_versions=""
     if [ -n "$feed_versions" ] \
@@ -1868,6 +1923,34 @@ _gos_obtain_archive() {
     echo "Install jq or python3 so feed metadata can be parsed, or use GOS_REQUIRE_CHECKSUM=1 to accept the .sha256 fallback." >&2
     return 1
   fi
+
+  local archive_file cache_file partial=""
+  cache_file=$(_gos_cache_path "$pkg")
+
+  # When the small go.dev feed already failed (and a downloader exists) and the
+  # archive itself must come from go.dev, fail fast instead of issuing redundant
+  # .sha256 and archive requests.
+  if [ "$default_feed_failed" = "true" ] && [ -z "$expected_sha" ] \
+    && [ -z "$from_file" ] && [ -z "$GOS_DOWNLOAD_MIRROR" ] && [ ! -f "$cache_file" ]; then
+    if ! command -v curl &>/dev/null && ! command -v wget &>/dev/null; then
+      _gos_error "neither curl nor wget found. Install one and try again."
+      return 1
+    fi
+    _gos_fail network "download of ${pkg} failed."
+    if [ -n "$feed_err" ]; then
+      # Extract the last non-empty line with parameter expansion (no here-string
+      # temp file on Bash 3.2) so curl retry warnings do not hide the final error.
+      local trimmed_err="$feed_err" cause=""
+      while [ -n "$trimmed_err" ] && [ "${trimmed_err%$'\n'}" != "$trimmed_err" ]; do
+        trimmed_err="${trimmed_err%$'\n'}"
+      done
+      cause="${trimmed_err##*$'\n'}"
+      [ -n "$cause" ] && echo "Cause: ${cause}" >&2
+    fi
+    echo "The network may be down or go.dev may be temporarily unavailable; try again, or run 'gos list' to confirm the version exists." >&2
+    return 1
+  fi
+
   if [ -z "$expected_sha" ]; then
     expected_sha=$(_gos_fetch_checksum_file "$pkg") || expected_sha=""
     [ -n "$expected_sha" ] && sha_source="file"
@@ -1883,8 +1966,6 @@ _gos_obtain_archive() {
 
   # Always hash and extract private bytes. Install locks are scoped to the Go
   # root, so another root may share (and replace or prune) this cache.
-  local archive_file cache_file partial=""
-  cache_file=$(_gos_cache_path "$pkg")
   if [ -n "$from_file" ]; then
     # Hash and extract the same private snapshot, never the mutable input path.
     archive_file="$tmp_file"
@@ -2106,7 +2187,8 @@ _gos_read_go_version_file() {
   local file="$1" line
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line%%#*}
-    line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
     [ -z "$line" ] && continue
     line="${line#go}"
     printf '%s\n' "$line"
@@ -2319,15 +2401,41 @@ _gos_active_go_path() {
 }
 
 _gos_cache_archive_stats() {
-  local file count=0 bytes=0 size
+  local file count=0 bytes=0 wc_out last_line parsed parsed_ok="false"
+  local -a files=()
 
   if [ -d "$GOS_CACHE_DIR" ]; then
     for file in "$GOS_CACHE_DIR"/go*.tar.gz "$GOS_CACHE_DIR"/go*.zip; do
       [ -f "$file" ] || continue
+      files+=("$file")
       count=$((count + 1))
-      size=$(_gos_file_size_bytes "$file")
-      bytes=$((bytes + size))
     done
+  fi
+
+  if [ "$count" -eq 1 ]; then
+    bytes=$(_gos_file_size_bytes "${files[0]}")
+    case "$bytes" in
+      '' | *[!0-9]*) bytes=0 ;;
+    esac
+  elif [ "$count" -gt 1 ]; then
+    # Batch all archives into one wc invocation instead of forking per file.
+    if wc_out=$(LC_ALL=C wc -c -- "${files[@]}" 2>/dev/null); then
+      last_line="${wc_out##*$'\n'}"
+      last_line="${last_line#"${last_line%%[![:space:]]*}"}"
+      parsed="${last_line%%[[:space:]]*}"
+      case "$parsed" in
+        '' | *[!0-9]*) ;;
+        *)
+          bytes="$parsed"
+          parsed_ok="true"
+          ;;
+      esac
+    fi
+    if [ "$parsed_ok" != "true" ]; then
+      for file in "${files[@]}"; do
+        bytes=$((bytes + $(_gos_file_size_bytes "$file")))
+      done
+    fi
   fi
 
   printf '%s|%s\n' "$count" "$bytes"
@@ -2821,6 +2929,7 @@ cmd_run() {
   _gos_ensure_version_dir "$version" || return 1
 
   _gos_release_lock
+  _gos_cleanup_sudo_err_file
   _gos_exec_version_command "$_gos_ensured_dir" "$@"
 }
 
@@ -3027,23 +3136,25 @@ _gos_resolve_installed_version() {
 _gos_resolve_installed_bare_minor() {
   local version="$1" installed match_count=0 resolved=""
 
-  for installed in $(_gos_installed_versions); do
+  while IFS= read -r installed; do
+    [ -n "$installed" ] || continue
     case "$installed" in
       "$version" | "$version".*)
         resolved="$installed"
         match_count=$((match_count + 1))
         ;;
     esac
-  done
+  done < <(_gos_installed_versions)
   if [ "$match_count" -eq 1 ]; then
     printf '%s\n' "$resolved"
     return 0
   fi
   if [ "$match_count" -gt 1 ]; then
     _gos_error "'${version}' matches multiple installed Go versions; re-run with an exact version:"
-    for installed in $(_gos_installed_versions); do
+    while IFS= read -r installed; do
+      [ -n "$installed" ] || continue
       case "$installed" in "$version" | "$version".*) echo "  go${installed}" >&2 ;; esac
-    done
+    done < <(_gos_installed_versions)
     return 2
   fi
   return 1
@@ -4049,7 +4160,8 @@ _gos_uninstall_inactive() {
   removal_verb=$(_gos_action_verb "$dry_run" "Uninstalled" "Would uninstall")
 
   rollback_dir=$(_gos_rollback_dir)
-  for installed in $(_gos_installed_versions); do
+  while IFS= read -r installed <&3; do
+    [ -n "$installed" ] || continue
     version_dir=$(_gos_version_dir_for "$installed")
     [ -d "$version_dir" ] || continue
     if [ "$GOS_INSTALL_DIR" -ef "$version_dir" ]; then
@@ -4067,7 +4179,7 @@ _gos_uninstall_inactive() {
     removed=$((removed + 1))
     removed_kib=$((removed_kib + size))
     echo "${removal_verb} go${installed} from ${version_dir}."
-  done
+  done 3< <(_gos_installed_versions)
 
   if [ "$removed" -eq 0 ]; then
     echo "No inactive Go versions to remove under ${GOS_VERSIONS_DIR}."
@@ -4625,6 +4737,7 @@ cmd_self_update() {
   if [ "$mv_status" -ne 0 ]; then
     case "$mv_err" in
       *"Permission denied"* | *"permission denied"* | *"Operation not permitted"* | *"operation not permitted"*)
+        _gos_init_os
         if [ "$(_gos_os)" != "windows" ] && command -v sudo &>/dev/null; then
           if ! sudo mv -f "$new_script" "$script_path"; then
             _gos_error "failed to replace ${script_path} even with sudo."
@@ -4888,6 +5001,10 @@ _gos_doctor_apply_fixes() {
 # bytes are rejected instead of being echoed into the text or JSON report.
 _gos_go_version_output_is_valid() {
   local LC_ALL=C
+  local fast_pattern='^go version go[0-9]+(\.[0-9]+(\.[0-9]+)?((rc|beta)[0-9]+)?)? [a-z0-9]+/[a-z0-9]+$'
+  if [[ "$1" =~ $fast_pattern ]]; then
+    return 0
+  fi
   local pattern='^go version (go[0-9]+(\.[0-9]+(\.[0-9]+)?((rc|beta)[0-9]+)?)?(-[[:graph:]]+)?( [[:print:]]+)?|devel [[:print:]]+) [a-z0-9]+/[a-z0-9]+$'
   # Git Bash's C locale still classifies bytes above 0x7e as printable, so
   # reject anything outside printable ASCII byte-wise before the pattern.
@@ -4926,6 +5043,7 @@ cmd_doctor() {
     _gos_doctor_apply_fixes "$cache_dir_valid"
   fi
 
+  _gos_init_os
   os=$(_gos_os)
   arch=$(_gos_arch)
   raw_os=$(uname -s)
@@ -5643,7 +5761,7 @@ cmd_completions() {
   echo "Installed ${shell_name} completions to ${target}"
   case "$shell_name" in
     bash) echo "Ensure bash-completion is enabled, then restart your shell." ;;
-    zsh) echo "Ensure $(dirname "$target") is on your fpath (before compinit), then restart your shell." ;;
+    zsh) echo "Ensure ${target_dir} is on your fpath (before compinit), then restart your shell." ;;
     fish) echo "Restart fish or run: source ${target}" ;;
   esac
 }
@@ -5783,6 +5901,36 @@ _gos_command_help() {
   done
 }
 
+_gos_json_commands_help() {
+  local cmd line="  --json              Machine-readable output for"
+  local -a names=()
+  local i last_idx token
+  for cmd in $GOS_JSON_COMMANDS; do
+    case "$cmd" in
+      __*) continue ;;
+    esac
+    names+=("$cmd")
+  done
+  names+=("use --print")
+  last_idx=$((${#names[@]} - 1))
+  for ((i = 0; i <= last_idx; i++)); do
+    if [ "$last_idx" -eq 0 ]; then
+      token="${names[i]}"
+    elif [ "$i" -eq "$last_idx" ]; then
+      token="and ${names[i]}"
+    else
+      token="${names[i]},"
+    fi
+    if [ $((${#line} + 1 + ${#token})) -gt 78 ]; then
+      printf '%s\n' "$line"
+      line="                      ${token}"
+    else
+      line="${line} ${token}"
+    fi
+  done
+  printf '%s\n' "$line"
+}
+
 cmd_help() {
   local topic="${1:-}" entry entry_usage entry_description
 
@@ -5823,9 +5971,7 @@ COMMANDS:
 $(_gos_command_help)
 
 OPTIONS:
-  --json              Machine-readable output for check, current, list,
-                      platforms, status, which, env, doctor, prune, version,
-                      and use --print
+$(_gos_json_commands_help)
 
 EXIT CODES:
   0 success  1 failure  2 invalid arguments or configuration

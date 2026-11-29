@@ -12,6 +12,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Every subcommand now accepts `--help` and `-h` (printing its usage without taking locks or touching the network), and `gos -v` is accepted alongside `-V`/`--version`.
 - Bare `gos` highlights when the project manifest differs from the active Go and suggests `gos use`.
 
+### Changed
+
+- Reduced local command latency across `gos current`, `gos status`, `gos status --json`, `gos __project-version`, and side-by-side switches by making OS detection lazy and removing avoidable subprocesses in Go version parsing, JSON escaping, `.go-version` trimming, cache byte counting, and file-operation stderr capture.
+- When the initial `go.dev` feed request fails during a direct install, `gos` now fails fast with one summarized network error and cause instead of issuing redundant follow-up requests to `go.dev`.
+- Generated `gos help`'s `--json` command list dynamically (adding `verify` and `self-verify`) and aligned `README.md`, `docs/ARCHITECTURE.md`, and `SECURITY.md` with current behavior.
+
 ### Fixed
 
 - `gos env --auto` (Bash, Zsh, and Fish) no longer clobbers `PATH` additions made inside a project (`venv`, `nvm`, `direnv`, custom exports): it removes only the injected `GOS_AUTO_BIN` entry instead of restoring a stale full-`PATH` snapshot.

@@ -103,14 +103,20 @@ assert_contains "$output" '"name":"platform","status":"problem"' "unsupported pl
 assert_contains "$output" "unsupported platform detected: Plan9/mystery" "unsupported platform message"
 pass "unsupported uname pairs are reported as a doctor problem"
 
-# Warm OS detection in the parent once; repeated substitutions inherit it.
+# OS detection is lazy at source time, and once warmed in the parent shell
+# repeated command substitutions inherit the cached result without re-running uname.
 sed '$d' "$script" >"$test_root/functions.bash"
 cat >"$fake_bin/uname" <<'UNAME'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GOS_TEST_UNAME_LOG"
 printf 'Darwin\n'
 UNAME
+: >"$test_root/uname.log"
 GOS_TEST_UNAME_LOG="$test_root/uname.log" PATH="$fake_bin:$original_path" \
-  bash -c '. "$1"; for i in 1 2 3 4; do value=$(_gos_os); [ "$value" = darwin ] || exit 1; done' _ "$test_root/functions.bash"
+  bash -c '. "$1"' _ "$test_root/functions.bash"
+[ "$(wc -l <"$test_root/uname.log" | tr -d ' ')" -eq 0 ] || fail "sourcing gos should not run uname eagerly"
+: >"$test_root/uname.log"
+GOS_TEST_UNAME_LOG="$test_root/uname.log" PATH="$fake_bin:$original_path" \
+  bash -c '. "$1"; _gos_init_os; for i in 1 2 3 4; do value=$(_gos_os); [ "$value" = darwin ] || exit 1; done' _ "$test_root/functions.bash"
 [ "$(wc -l <"$test_root/uname.log" | tr -d ' ')" -eq 1 ] || fail "OS cache does not survive command substitutions"
-pass "OS detection calls uname once across repeated command substitutions"
+pass "OS detection is lazy and calls uname once across repeated command substitutions"

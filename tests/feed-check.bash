@@ -60,9 +60,14 @@ GOS_TEST_DOWNLOAD_MODE="fail-all" run_gos "$case_dir" bash "$script" list
 [ "$status" -ne 0 ] || fail "offline list should fail"
 assert_contains "$output" "could not fetch the Go version list" "offline list"
 GOS_TEST_DOWNLOAD_MODE="fail-all" run_gos "$case_dir" bash "$script" install 1.21.6
-[ "$status" -ne 0 ] || fail "offline install should fail"
+assert_status 3 "$status" "offline install exit code" "$output"
 assert_contains "$output" "download of go1.21.6.darwin-arm64.tar.gz failed" "offline install error"
 assert_contains "$output" "run 'gos list' to confirm the version exists" "offline install next step"
+offline_urls=$(wc -l <"${case_dir}/urls.log" | tr -d ' ')
+[ "$offline_urls" -eq 1 ] || fail "offline install should short-circuit after 1 failed request, got ${offline_urls}: $(cat "${case_dir}/urls.log")"
+GOS_TEST_DOWNLOADER=none run_gos "$case_dir" bash "$script" install 1.21.6
+assert_status 1 "$status" "missing downloader should not be classified as network exit 3" "$output"
+assert_contains "$output" "neither curl nor wget found" "missing downloader error"
 GOS_TEST_DOWNLOAD_MODE="fail-all" run_gos "$case_dir" bash "$script" platforms 1.21.6
 assert_status 3 "$status" "offline platforms exit code" "$output"
 assert_contains "$output" "could not fetch the Go downloads feed" "offline platforms"

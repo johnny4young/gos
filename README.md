@@ -39,7 +39,7 @@ gos current       # shows what you're running
 
 Compare that to the manual way: visit go.dev, find the right archive for your OS and arch, download it, remove the old install, extract, verify. **gos does all of that in one command.**
 
-Works on **macOS**, **Linux**, and **Windows** (via Git Bash or WSL). Auto-detects your OS and CPU architecture. Requires nothing but `curl` and `bash`.
+Works on **macOS**, **Linux**, **BSD**, and **Windows** (via Git Bash or WSL). Auto-detects your OS and CPU architecture. Requires nothing but `curl` and `bash`.
 
 ### gos and GOTOOLCHAIN
 
@@ -217,8 +217,7 @@ brew upgrade gos
 
 ### PowerShell (Windows)
 
-PowerShell is the primary Windows install path. Starting with the first release
-that ships `install.ps1`, use:
+PowerShell is the primary Windows install path:
 
 ```powershell
 irm https://github.com/johnny4young/gos/releases/latest/download/install.ps1 | iex
@@ -243,7 +242,7 @@ files, including a pre-existing `LICENSE`, are preserved. Re-running the
 installer also refreshes the current process's `PATH` when the user registry
 already contains the installation directory.
 
-For development testing before that release asset exists:
+For development testing from `main`:
 
 ```powershell
 irm https://raw.githubusercontent.com/johnny4young/gos/main/install.ps1 | iex
@@ -310,7 +309,13 @@ If you installed via git clone, keep the cloned command on `PATH` first:
 export PATH="$HOME/.gos:$PATH"
 ```
 
-Then add the completion setup for your shell.
+Then install the completion script for your shell:
+
+```bash
+gos completions bash --install   # or zsh, or fish
+```
+
+Or load the generated script directly from your shell config:
 
 **Bash** (`~/.bashrc`):
 
@@ -417,7 +422,7 @@ Install dir:  /usr/local/go
 Layout:       flat
 Project:      go1.24.1 (/path/to/project/.go-version, matches active)
 Rollback:     available
-Cache:        1 archive(s), 73400320 byte(s) in /Users/alice/.cache/gos
+Cache:        1 archive(s), 70.0 MiB in /Users/alice/.cache/gos
 gos:          v1.9.0
 
 $ gos which
@@ -478,16 +483,14 @@ gos use          # installs/switches to that version
 ## Shell Completions
 
 Shell completions are included for Bash, Zsh, and Fish. Homebrew installs
-completion files automatically; other install methods can load the embedded
-scripts from the single `gos` file:
+completion files automatically; other install methods can install them into
+your shell's standard user directory with one command:
 
 ```bash
-mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}/gos"
-gos completions bash > "${XDG_CACHE_HOME:-$HOME/.cache}/gos/gos.bash"
-source "${XDG_CACHE_HOME:-$HOME/.cache}/gos/gos.bash"
+gos completions bash --install   # or zsh, or fish
 ```
 
-For Zsh and Fish setup, see [Manual Shell Configuration](#manual-shell-configuration).
+For manual loading from your rc file, see [Manual Shell Configuration](#manual-shell-configuration).
 
 ---
 
