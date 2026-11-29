@@ -1,6 +1,6 @@
 # Maintainer: johnny4young <johnny.iv.young@gmail.com>
 pkgname=gos
-pkgver=1.11.1
+pkgver=1.12.0
 pkgrel=1
 pkgdesc='Install and switch Go versions in seconds. One script, zero dependencies.'
 arch=('any')
@@ -12,7 +12,7 @@ optdepends=(
   'coreutils: SHA-256 archive verification'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('7a66e8e79a81e40f076b150d4b0e2f7511b86e38cec11b6fc50fb9f9664890ca')
+sha256sums=('90493574097e1e0540ef6456ef461ed7593692e16d2b860139a8419fad927bb4')
 
 package() {
   cd "$srcdir/$pkgname-$pkgver"
