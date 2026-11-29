@@ -14,6 +14,14 @@
 #                      __commands / __versions / __project-version helpers,
 #                      the embedded completions, and the command manifest
 #   Entrypoint         _gos_preflight and main's dispatcher
+# Capture the caller's shell options before enabling strict mode so `run` and
+# `each` can restore them right before `exec` when SHELLOPTS was exported.
+_GOS_CALLER_SET_E=0
+_GOS_CALLER_SET_U=0
+_GOS_CALLER_PIPEFAIL=0
+case "$-" in *e*) _GOS_CALLER_SET_E=1 ;; esac
+case "$-" in *u*) _GOS_CALLER_SET_U=1 ;; esac
+case ":${SHELLOPTS:-}:" in *:pipefail:*) _GOS_CALLER_PIPEFAIL=1 ;; esac
 set -euo pipefail
 
 # Bash exports a local when it shadows an inherited exported name. Capture the
@@ -24,15 +32,52 @@ set -euo pipefail
 # exec, and re-importing caller-supplied paths could delete unrelated data.
 _GOS_CHILD_ENV_NAMES=()
 _GOS_CHILD_ENV_VALUES=()
-case "${1:-}" in
+_GOS_CHILD_ENV_CAPTURE_FAILED=0
+_GOS_ARG_CMD=""
+for _GOS_ARG_SCAN in "$@"; do
+  case "$_GOS_ARG_SCAN" in
+    --) break ;;
+    -*) continue ;;
+    *)
+      _GOS_ARG_CMD="$_GOS_ARG_SCAN"
+      break
+      ;;
+  esac
+done
+unset _GOS_ARG_SCAN
+case "$_GOS_ARG_CMD" in
   run | each)
-    while IFS= read -r _GOS_CHILD_ENV_NAME; do
-      case "$_GOS_CHILD_ENV_NAME" in PATH | GOROOT | GOS_* | _GOS_* | _gos_*) continue ;; esac
-      _GOS_CHILD_ENV_NAMES+=("$_GOS_CHILD_ENV_NAME")
-      _GOS_CHILD_ENV_VALUES+=("${!_GOS_CHILD_ENV_NAME}")
-    done < <(compgen -e)
+    if compgen -e >/dev/null 2>&1; then
+      while IFS= read -r _GOS_CHILD_ENV_NAME; do
+        case "$_GOS_CHILD_ENV_NAME" in PATH | GOROOT | SHELLOPTS | GOS_* | _GOS_* | _gos_*) continue ;; esac
+        _GOS_CHILD_ENV_NAMES+=("$_GOS_CHILD_ENV_NAME")
+        _GOS_CHILD_ENV_VALUES+=("${!_GOS_CHILD_ENV_NAME}")
+      done < <(compgen -e)
+    elif export -p >/dev/null 2>&1; then
+      while IFS= read -r _GOS_EXPORT_LINE; do
+        case "$_GOS_EXPORT_LINE" in
+          'declare -x '*) _GOS_CHILD_ENV_NAME="${_GOS_EXPORT_LINE#declare -x }" ;;
+          'export '*) _GOS_CHILD_ENV_NAME="${_GOS_EXPORT_LINE#export }" ;;
+          *) continue ;;
+        esac
+        _GOS_CHILD_ENV_NAME="${_GOS_CHILD_ENV_NAME%%=*}"
+        case "$_GOS_CHILD_ENV_NAME" in
+          '' | *[!A-Za-z0-9_]* | [0-9]* | PATH | GOROOT | SHELLOPTS | GOS_* | _GOS_* | _gos_*) continue ;;
+        esac
+        case "$(declare -p "$_GOS_CHILD_ENV_NAME" 2>/dev/null || true)" in
+          'declare -'*x*' '*)
+            _GOS_CHILD_ENV_NAMES+=("$_GOS_CHILD_ENV_NAME")
+            _GOS_CHILD_ENV_VALUES+=("${!_GOS_CHILD_ENV_NAME}")
+            ;;
+        esac
+      done < <(export -p)
+      unset _GOS_EXPORT_LINE
+    else
+      _GOS_CHILD_ENV_CAPTURE_FAILED=1
+    fi
     ;;
 esac
+unset _GOS_ARG_CMD
 
 GOS_VERSION="1.11.1"
 GOS_INSTALL_DIR="${GOS_INSTALL_DIR:-/usr/local/go}"
@@ -80,6 +125,8 @@ GOS_REPLACEMENT_BACKUP=""
 GOS_REPLACEMENT_TARGET=""
 GOS_SUDO_TARGET=""
 _GOS_SUDO_ERR_FILE=""
+_GOS_SELF_UPDATE_STAGED=""
+_GOS_SELF_UPDATE_SUDO="false"
 
 _gos_reclaim_stale_partial_lock() {
   local lock_dir="$1" reclaim_dir="${1}.reclaim"
@@ -169,6 +216,15 @@ _gos_cleanup_tmp() {
   fi
   _gos_discard_completed_partial
   _gos_release_partial_lock
+  if [ -n "$_GOS_SELF_UPDATE_STAGED" ] && [ -e "$_GOS_SELF_UPDATE_STAGED" ]; then
+    if [ "$_GOS_SELF_UPDATE_SUDO" = "true" ]; then
+      sudo rm -f "$_GOS_SELF_UPDATE_STAGED" 2>/dev/null || true
+    else
+      rm -f "$_GOS_SELF_UPDATE_STAGED" 2>/dev/null || true
+    fi
+  fi
+  _GOS_SELF_UPDATE_STAGED=""
+  _GOS_SELF_UPDATE_SUDO="false"
   if [ -n "$GOS_TMP_DIR" ] && [ -d "$GOS_TMP_DIR" ]; then
     rm -rf "$GOS_TMP_DIR"
   fi
@@ -679,6 +735,24 @@ _gos_download_progress_enabled() {
 #
 # Usage: _gos_http_get <url> [<output-file> [resume]]
 # Without an output file the body goes to stdout.
+_GOS_WGET_STRICT_TLS=""
+
+_gos_wget_supports_strict_tls() {
+  if [ -z "$_GOS_WGET_STRICT_TLS" ]; then
+    local help_out=""
+    help_out=$(wget --help 2>&1) || true
+    case "$help_out" in
+      *--https-only*--secure-protocol* | *--secure-protocol*--https-only*)
+        _GOS_WGET_STRICT_TLS="yes"
+        ;;
+      *)
+        _GOS_WGET_STRICT_TLS="no"
+        ;;
+    esac
+  fi
+  [ "$_GOS_WGET_STRICT_TLS" = "yes" ]
+}
+
 _gos_http_get() {
   local url="$1" output="${2:-}" resume="${3:-}"
   if command -v curl &>/dev/null; then
@@ -697,6 +771,10 @@ _gos_http_get() {
       curl "${args[@]}" --max-time 60 --retry 2 --compressed -fsSL "$url"
     fi
   elif command -v wget &>/dev/null; then
+    if ! _gos_wget_supports_strict_tls; then
+      _gos_error "wget on PATH lacks --https-only/--secure-protocol (BusyBox wget?). Install curl or GNU wget."
+      return 1
+    fi
     if [ -n "$output" ]; then
       if _gos_download_progress_enabled; then
         wget --https-only --secure-protocol=TLSv1_2 --timeout=15 --tries=3 -q --show-progress -O "$output" "$url"
@@ -1017,19 +1095,37 @@ _gos_resolve_bare_minor() {
   fi
 }
 
-# Compute SHA256 checksum (cross-platform: Linux has sha256sum, macOS has shasum).
+# Resolve the first working SHA256 command across Linux (sha256sum), macOS
+# (shasum), FreeBSD/OpenBSD/DragonFly (sha256 -q), and NetBSD (cksum -a sha256 -q).
+_gos_sha256_tool() {
+  local empty_sha="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  if command -v sha256sum &>/dev/null; then
+    printf '%s\n' "sha256sum"
+  elif command -v shasum &>/dev/null; then
+    printf '%s\n' "shasum -a 256"
+  elif command -v sha256 &>/dev/null \
+    && [ "$(printf '' | sha256 -q 2>/dev/null || true)" = "$empty_sha" ]; then
+    printf '%s\n' "sha256 -q"
+  elif command -v cksum &>/dev/null \
+    && [ "$(printf '' | cksum -a sha256 -q 2>/dev/null || true)" = "$empty_sha" ]; then
+    printf '%s\n' "cksum -a sha256 -q"
+  else
+    return 1
+  fi
+}
+
+# Compute SHA256 checksum across Linux, macOS, and BSD toolchains.
 # Callers must guard the substitution (|| actual_sha=""): under pipefail a
 # present-but-broken tool makes it fail, and set -e would otherwise abort the
 # install silently instead of reaching the "no hash output" handling.
 _gos_sha256() {
-  local file="$1"
-  if command -v sha256sum &>/dev/null; then
-    sha256sum "$file" | cut -d' ' -f1
-  elif command -v shasum &>/dev/null; then
-    shasum -a 256 "$file" | cut -d' ' -f1
-  else
+  local file="$1" tool
+  tool=$(_gos_sha256_tool) || {
     echo ""
-  fi
+    return 0
+  }
+  # shellcheck disable=SC2086
+  $tool "$file" | cut -d' ' -f1
 }
 
 _gos_cache_path() {
@@ -1104,18 +1200,31 @@ _gos_has_checksum_parser() {
 
 _gos_validate_checksum_policy() {
   case "${GOS_REQUIRE_CHECKSUM:-}" in
-    '' | 1 | feed) return 0 ;;
+    '' | 1 | feed) ;;
     *)
       _gos_fail usage "GOS_REQUIRE_CHECKSUM='${GOS_REQUIRE_CHECKSUM}' must be unset, '1', or 'feed'."
       return 1
       ;;
   esac
+  case "${GOS_ALLOW_UNVERIFIED:-}" in
+    '' | 1) ;;
+    *)
+      _gos_fail usage "GOS_ALLOW_UNVERIFIED='${GOS_ALLOW_UNVERIFIED}' must be unset or '1'."
+      return 1
+      ;;
+  esac
+  if [ "${GOS_ALLOW_UNVERIFIED:-}" = "1" ] && _gos_require_checksum; then
+    _gos_fail usage "GOS_ALLOW_UNVERIFIED=1 cannot be combined with GOS_REQUIRE_CHECKSUM='${GOS_REQUIRE_CHECKSUM}'."
+    return 1
+  fi
 }
 
-# GOS_REQUIRE_CHECKSUM=1    -> fail closed when no checksum can be verified.
+# Checksum verification is fail-closed by default.
+# GOS_REQUIRE_CHECKSUM=1    -> explicit fail-closed enforcement (disallows GOS_ALLOW_UNVERIFIED=1).
 # GOS_REQUIRE_CHECKSUM=feed -> additionally require the digest to come from
 #   the go.dev downloads feed (cross-origin from the archive host), rejecting
 #   the same-origin .sha256 companion-file fallback.
+# GOS_ALLOW_UNVERIFIED=1    -> explicit opt-out when metadata or a local hasher is unavailable.
 _gos_require_checksum() {
   [ "${GOS_REQUIRE_CHECKSUM:-}" = "1" ] || [ "${GOS_REQUIRE_CHECKSUM:-}" = "feed" ]
 }
@@ -1127,12 +1236,18 @@ _gos_require_feed_checksum() {
 _gos_checksum_unavailable() {
   local reason="$1"
 
-  if _gos_require_checksum; then
-    _gos_fail verification "checksum verification required but ${reason}."
-    return 1
+  if [ "${GOS_ALLOW_UNVERIFIED:-}" = "1" ] && ! _gos_require_checksum; then
+    _gos_warning "skipping integrity verification (${reason}; GOS_ALLOW_UNVERIFIED=1)."
+    return 0
   fi
 
-  _gos_warning "skipping integrity verification (${reason})."
+  if _gos_require_checksum; then
+    _gos_fail verification "checksum verification required but ${reason}."
+  else
+    _gos_fail verification "refusing unverified install (${reason})."
+    echo "To override checksum verification explicitly, re-run with GOS_ALLOW_UNVERIFIED=1." >&2
+  fi
+  return 1
 }
 
 _gos_fetch_checksum() {
@@ -1520,16 +1635,176 @@ _gos_prepare_install_parent() {
   fi
 }
 
+_gos_validate_archive_entry() {
+  local entry="${1%$'\r'}" normalized
+  [ -n "$entry" ] || return 0
+  case "$entry" in
+    [A-Za-z]:* | /* | \\*) return 1 ;;
+  esac
+  normalized="${entry//\\//}"
+  while [ "${normalized#./}" != "$normalized" ]; do
+    normalized="${normalized#./}"
+  done
+  [ -n "$normalized" ] || return 0
+  case "/${normalized}/" in
+    *"/../"*) return 1 ;;
+  esac
+  case "$normalized" in
+    go | go/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_gos_inspect_archive_entries_file() {
+  local archive_label="$1" entries_file="$2" entry count=0
+  while IFS= read -r entry || [ -n "$entry" ]; do
+    entry="${entry%$'\r'}"
+    [ -n "$entry" ] || continue
+    count=$((count + 1))
+    if ! _gos_validate_archive_entry "$entry"; then
+      _gos_fail verification "archive ${archive_label} contains unsafe or unexpected path: ${entry}."
+      return 1
+    fi
+  done <"$entries_file"
+  if [ "$count" -eq 0 ]; then
+    _gos_fail verification "archive ${archive_label} contains no entries."
+    return 1
+  fi
+}
+
+# Pre-validate tar entry types and link targets from `tar -tv*` output before
+# extraction so hardlinks, device nodes, FIFOs, and symlink-dir-before-file
+# chains are blocked before tar touches stage_dir.
+_gos_inspect_tar_verbose_file() {
+  local archive_label="$1" verbose_file="$2" line mode target
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    [ -n "$line" ] || continue
+    mode="${line%%[[:space:]]*}"
+    case "$mode" in
+      -* | d*)
+        case "$line" in
+          *' link to '*)
+            _gos_fail verification "archive ${archive_label} contains a hardlink entry."
+            return 1
+            ;;
+        esac
+        ;;
+      l*)
+        # Reject symlinks with absolute targets, drive letters, or '..' traversal
+        # before extraction; stage verification checks resolved paths afterwards.
+        case "$line" in
+          *' -> '*)
+            target="${line##* -> }"
+            case "$target" in
+              /* | [A-Za-z]:* | \\*)
+                _gos_fail verification "archive ${archive_label} contains symlink with absolute target: ${target}."
+                return 1
+                ;;
+            esac
+            case "/${target//\\//}/" in
+              *"/../"*)
+                _gos_fail verification "archive ${archive_label} contains symlink with parent traversal: ${target}."
+                return 1
+                ;;
+            esac
+            ;;
+          *)
+            _gos_fail verification "archive ${archive_label} contains unreadable symlink entry."
+            return 1
+            ;;
+        esac
+        ;;
+      *)
+        _gos_fail verification "archive ${archive_label} contains disallowed non-regular entry (${mode})."
+        return 1
+        ;;
+    esac
+  done <"$verbose_file"
+}
+
+# Reject symlinks inside the extracted tree that point outside stage_dir/go,
+# and refuse a top-level go symlink outright.
+_gos_verify_staged_symlinks() {
+  local stage_dir="$1" links_file link target resolved_go resolved_target link_dir
+  if [ -L "${stage_dir}/go" ]; then
+    _gos_fail verification "archive root go/ must not be a symlink."
+    return 1
+  fi
+  [ -d "${stage_dir}/go" ] || return 0
+  resolved_go=$(cd -- "${stage_dir}/go" && pwd -P) || return 1
+  links_file="$(_gos_dirname "$stage_dir")/staged-links"
+  if ! find "${stage_dir}/go" -type l -print0 >"$links_file" 2>/dev/null; then
+    _gos_fail verification "could not scan extracted archive for symlinks."
+    return 1
+  fi
+  while IFS= read -r -d '' link; do
+    if ! target=$(readlink "$link" 2>/dev/null); then
+      _gos_fail verification "could not read symlink target in extracted archive: ${link#"${stage_dir}/"}."
+      return 1
+    fi
+    case "$target" in
+      /* | [A-Za-z]:* | \\*)
+        _gos_fail verification "archive contains symlink with absolute target: ${link#"${stage_dir}/"} -> ${target}."
+        return 1
+        ;;
+    esac
+    link_dir=$(_gos_dirname "$link")
+    if [ -e "$link" ]; then
+      if [ -d "$link" ]; then
+        resolved_target=$(cd -- "$link" 2>/dev/null && pwd -P) || resolved_target=""
+      else
+        resolved_target=$(cd -- "$(_gos_dirname "${link_dir}/${target}")" 2>/dev/null && pwd -P) || resolved_target=""
+      fi
+      if [ -z "$resolved_target" ] || ! _gos_path_is_under "$resolved_target" "$resolved_go"; then
+        _gos_fail verification "archive symlink escapes go/ root: ${link#"${stage_dir}/"} -> ${target}."
+        return 1
+      fi
+    else
+      case "/${target//\\//}/" in
+        *"/../"*)
+          _gos_fail verification "archive contains escaping dangling symlink: ${link#"${stage_dir}/"} -> ${target}."
+          return 1
+          ;;
+      esac
+    fi
+  done <"$links_file"
+}
+
 _gos_extract_archive() {
   local ext="$1" tmp_file="$2" stage_dir="$3"
-  local ps_archive ps_stage
+  local ps_archive ps_stage work_dir entries_file verbose_file archive_label="${tmp_file##*/}"
+  work_dir=$(_gos_dirname "$stage_dir")
+  entries_file="${work_dir}/archive-entries"
+  verbose_file="${work_dir}/archive-verbose"
 
   if [ "$ext" = "zip" ]; then
     if command -v unzip &>/dev/null; then
-      unzip -q "$tmp_file" -d "$stage_dir"
+      if ! unzip -Z1 "$tmp_file" >"$entries_file" 2>/dev/null; then
+        _gos_error "failed to list zip archive entries: ${archive_label}."
+        return 1
+      fi
+      _gos_inspect_archive_entries_file "$archive_label" "$entries_file" || return 1
+      if unzip -Z "$tmp_file" >"$verbose_file" 2>/dev/null; then
+        if grep -qE '^l' "$verbose_file"; then
+          _gos_fail verification "archive ${archive_label} contains a symlink entry."
+          return 1
+        fi
+      fi
+      unzip -q "$tmp_file" -d "$stage_dir" || return 1
     elif command -v tar &>/dev/null; then
       # Windows 10+ ships with tar that can handle zip.
-      tar -xf "$tmp_file" -C "$stage_dir"
+      if ! tar -tf "$tmp_file" >"$entries_file" 2>/dev/null; then
+        _gos_error "failed to list zip archive entries: ${archive_label}."
+        return 1
+      fi
+      _gos_inspect_archive_entries_file "$archive_label" "$entries_file" || return 1
+      if ! tar -tvf "$tmp_file" >"$verbose_file" 2>/dev/null; then
+        _gos_error "failed to inspect zip archive metadata: ${archive_label}."
+        return 1
+      fi
+      _gos_inspect_tar_verbose_file "$archive_label" "$verbose_file" || return 1
+      tar -xf "$tmp_file" -C "$stage_dir" || return 1
     elif command -v powershell.exe &>/dev/null && command -v cygpath &>/dev/null; then
       ps_archive=$(cygpath -w "$tmp_file") || {
         _gos_error "failed to convert archive path for PowerShell."
@@ -1539,19 +1814,38 @@ _gos_extract_archive() {
         _gos_error "failed to convert stage path for PowerShell."
         return 1
       }
+      # Validate archive entries against ZipSlip before Expand-Archive runs.
       # The PowerShell command intentionally receives literal $env: lookups.
+      local ps_rc=0
       # shellcheck disable=SC2016
       GOS_PS_ARCHIVE="$ps_archive" \
         GOS_PS_DESTINATION="$ps_stage" \
         powershell.exe -NoProfile -NonInteractive -Command \
-        'Expand-Archive -LiteralPath $env:GOS_PS_ARCHIVE -DestinationPath $env:GOS_PS_DESTINATION -Force'
+        '$ErrorActionPreference = "Stop"; Add-Type -AssemblyName System.IO.Compression.FileSystem; $z = [IO.Compression.ZipFile]::OpenRead($env:GOS_PS_ARCHIVE); try { if ($z.Entries.Count -eq 0) { exit 44 }; foreach ($e in $z.Entries) { $p = ($e.FullName -replace "\\","/") -replace "^(\./)+",""; if ($p -match "^([A-Za-z]:|/)" -or ("/$p/" -match "/\.\./") -or ($p -notmatch "^go(/|$)")) { [Console]::Error.WriteLine("Unsafe archive entry: $($e.FullName)"); exit 44 } } } finally { $z.Dispose() }; Expand-Archive -LiteralPath $env:GOS_PS_ARCHIVE -DestinationPath $env:GOS_PS_DESTINATION -Force' || ps_rc=$?
+      if [ "$ps_rc" -eq 44 ]; then
+        _gos_fail verification "archive ${archive_label} contains unsafe or empty zip entries."
+        return 1
+      elif [ "$ps_rc" -ne 0 ]; then
+        return 1
+      fi
     else
       _gos_error "no extraction tool found (unzip, tar, or powershell with cygpath)."
       return 1
     fi
   else
-    tar -C "$stage_dir" -xzf "$tmp_file"
+    if ! tar -tzf "$tmp_file" >"$entries_file" 2>/dev/null; then
+      _gos_error "failed to list archive entries: ${archive_label}."
+      return 1
+    fi
+    _gos_inspect_archive_entries_file "$archive_label" "$entries_file" || return 1
+    if ! tar -tvzf "$tmp_file" >"$verbose_file" 2>/dev/null; then
+      _gos_error "failed to inspect archive metadata: ${archive_label}."
+      return 1
+    fi
+    _gos_inspect_tar_verbose_file "$archive_label" "$verbose_file" || return 1
+    tar -C "$stage_dir" -xzf "$tmp_file" || return 1
   fi
+  _gos_verify_staged_symlinks "$stage_dir"
 }
 
 _gos_validate_staged_install() {
@@ -1932,9 +2226,14 @@ _gos_obtain_archive() {
   # .sha256 and archive requests.
   if [ "$default_feed_failed" = "true" ] && [ -z "$expected_sha" ] \
     && [ -z "$from_file" ] && [ -z "$GOS_DOWNLOAD_MIRROR" ] && [ ! -f "$cache_file" ]; then
-    if ! command -v curl &>/dev/null && ! command -v wget &>/dev/null; then
-      _gos_error "neither curl nor wget found. Install one and try again."
-      return 1
+    if ! command -v curl &>/dev/null; then
+      if ! command -v wget &>/dev/null; then
+        _gos_error "neither curl nor wget found. Install one and try again."
+        return 1
+      elif ! _gos_wget_supports_strict_tls; then
+        _gos_error "wget on PATH lacks --https-only/--secure-protocol (BusyBox wget?). Install curl or GNU wget."
+        return 1
+      fi
     fi
     _gos_fail network "download of ${pkg} failed."
     if [ -n "$feed_err" ]; then
@@ -1955,12 +2254,31 @@ _gos_obtain_archive() {
     expected_sha=$(_gos_fetch_checksum_file "$pkg") || expected_sha=""
     [ -n "$expected_sha" ] && sha_source="file"
   fi
-  # Mirror downloads are only trusted when they can be verified against the
-  # official go.dev checksum metadata; never fall back to unverified bytes.
+  # Mirror downloads and read-only verification always require an official
+  # checksum; never download unverifiable bytes or honor GOS_ALLOW_UNVERIFIED.
+  if [ "$private" = "true" ] && [ -z "$expected_sha" ]; then
+    _gos_fail verification "no official checksum is available for ${pkg}, so go${version} cannot be verified."
+    echo "Install jq or python3 so the go.dev downloads feed can be parsed." >&2
+    return 1
+  fi
   if [ -n "$GOS_DOWNLOAD_MIRROR" ] && [ -z "$expected_sha" ]; then
     _gos_fail verification "GOS_DOWNLOAD_MIRROR is set but no official checksum is available for ${pkg}."
     echo "Refusing to download unverifiable bytes from a mirror. Install jq or python3, or unset GOS_DOWNLOAD_MIRROR." >&2
     return 1
+  fi
+  # Fail closed before copying or downloading ~75 MB when no checksum metadata
+  # is available and the caller did not opt out via GOS_ALLOW_UNVERIFIED=1.
+  if [ -z "$expected_sha" ] && { [ "${GOS_ALLOW_UNVERIFIED:-}" != "1" ] || _gos_require_checksum; }; then
+    local missing_reason
+    if _gos_has_checksum_parser; then
+      missing_reason="checksum metadata was not found for ${pkg}"
+    else
+      missing_reason="no checksum source was available (jq/python3 missing and the ${pkg}.sha256 lookup failed)"
+    fi
+    if [ -n "$from_file" ]; then
+      missing_reason="${missing_reason}; pass --sha256 <hex> to verify a local archive offline"
+    fi
+    _gos_checksum_unavailable "$missing_reason" || return 1
   fi
   cache_hit="false"
 
@@ -2023,6 +2341,10 @@ _gos_obtain_archive() {
     actual_sha=$(_gos_sha256 "$archive_file") || actual_sha=""
     if [ -z "$actual_sha" ]; then
       _gos_discard_completed_partial
+      if [ "$private" = "true" ]; then
+        _gos_fail verification "no SHA256 tool output was available, so go${version} cannot be verified."
+        return 1
+      fi
       if [ -n "$GOS_DOWNLOAD_MIRROR" ]; then
         _gos_fail verification "GOS_DOWNLOAD_MIRROR is set but no SHA256 tool is available to verify ${pkg}."
         echo "Install sha256sum or shasum, or unset GOS_DOWNLOAD_MIRROR." >&2
@@ -2115,7 +2437,7 @@ _gos_install_version() {
   _gos_progress "Extracting..."
   if ! mkdir -p "$stage_dir" || ! _gos_extract_archive "$ext" "$archive_file" "$stage_dir"; then
     _gos_discard_completed_partial
-    _gos_error "extraction failed."
+    [ -n "$GOS_EXIT_CODE" ] || _gos_error "extraction failed."
     return 1
   fi
   _gos_discard_completed_partial
@@ -2863,6 +3185,10 @@ _gos_ensure_version_dir() {
 # helper declares no locals: bash exports a local that shadows a variable the
 # caller exported, so a named local would rewrite that variable for the child.
 _gos_exec_version_command() {
+  if [ "${_GOS_CHILD_ENV_CAPTURE_FAILED:-0}" -eq 1 ]; then
+    _gos_error "could not snapshot caller environment before running child command."
+    return 1
+  fi
   # Recreate every snapshotted name as an exported scalar without forking per
   # variable (this runs before each child). unset drops the innermost shadowing
   # local, array or not; it fails only for readonly shell metadata, which is
@@ -2873,6 +3199,9 @@ _gos_exec_version_command() {
     export "${_GOS_CHILD_ENV_NAME}=${_GOS_CHILD_ENV_VALUES[$_GOS_CHILD_ENV_INDEX]}"
   done
   unset GOROOT
+  [ "${_GOS_CALLER_SET_E:-0}" -eq 1 ] || set +e
+  [ "${_GOS_CALLER_SET_U:-0}" -eq 1 ] || set +u
+  [ "${_GOS_CALLER_PIPEFAIL:-0}" -eq 1 ] || set +o pipefail
   PATH="${1}/bin:${PATH}" exec "${@:2}"
 }
 
@@ -3501,7 +3830,7 @@ cmd_verify() {
   _gos_progress "Extracting..."
   if ! mkdir -p "$stage_dir" || ! _gos_extract_archive "$_gos_obtained_ext" "$_gos_obtained_archive" "$stage_dir"; then
     _gos_discard_completed_partial
-    _gos_error "extraction failed."
+    [ -n "$GOS_EXIT_CODE" ] || _gos_error "extraction failed."
     return 1
   fi
   _gos_discard_completed_partial
@@ -3520,10 +3849,9 @@ cmd_verify() {
   # trees in bulk (one hasher process per xargs batch) instead of one cmp per
   # file, which is what keeps 15k files under a minute on Git Bash for Windows.
   local hash_tool existing_count=0 stage_hash target_hash hash_pattern
-  if command -v sha256sum &>/dev/null; then
-    hash_tool="sha256sum"
-  else
-    hash_tool="shasum -a 256"
+  if ! hash_tool=$(_gos_sha256_tool); then
+    _gos_fail verification "no SHA256 tool is available to compare files."
+    return 1
   fi
   exec 4>"${tmp_dir}/existing"
   while IFS= read -r -d '' rel; do
@@ -3689,6 +4017,10 @@ cmd_self_verify() {
   checksums="${tmp_dir}/checksums.txt"
   release_url=$(_gos_release_asset_url "v${GOS_VERSION}" checksums.txt)
   _gos_json_enabled || echo "Fetching the checksums of gos v${GOS_VERSION}..."
+  if ! command -v curl &>/dev/null && command -v wget &>/dev/null && ! _gos_wget_supports_strict_tls; then
+    _gos_error "wget on PATH lacks --https-only/--secure-protocol (BusyBox wget?). Install curl or GNU wget."
+    return 1
+  fi
   if ! _gos_download "$release_url" "$checksums" 2>/dev/null; then
     _gos_fail network "could not download the checksums of gos v${GOS_VERSION} from ${release_url}."
     echo "A git checkout or an unreleased build has no release to compare against." >&2
@@ -4723,26 +5055,67 @@ cmd_self_update() {
     return 1
   fi
 
-  chmod +x "$new_script"
-  # Renaming over the running script is safe: bash keeps reading the original
-  # inode. Escalate to sudo only for a genuine permission error against the
-  # target directory; for anything else (cross-device rename, read-only FS)
-  # sudo would not help, so surface the real error instead of hiding it behind
-  # a generic message. LC_ALL=C keeps the error text matchable across locales.
-  local mv_err mv_status
+  chmod 0755 "$new_script"
+  # Create an O_EXCL sibling in the target directory so the final mv is an
+  # atomic same-FS rename even when TMPDIR is on a separate filesystem (tmpfs),
+  # without risking predictable-name symlink attacks in shared directories.
+  local script_dir staged_sibling="" mv_err="" mv_status=0
+  script_dir=$(_gos_dirname "$script_path")
   set +e
-  mv_err=$(LC_ALL=C mv -f "$new_script" "$script_path" 2>&1)
+  staged_sibling=$(LC_ALL=C mktemp "${script_dir}/.gos.self-update.XXXXXX" 2>&1)
   mv_status=$?
   set -e
+  if [ "$mv_status" -eq 0 ]; then
+    _GOS_SELF_UPDATE_STAGED="$staged_sibling"
+    _GOS_SELF_UPDATE_SUDO="false"
+    set +e
+    mv_err=$(LC_ALL=C cp "$new_script" "$staged_sibling" 2>&1)
+    mv_status=$?
+    if [ "$mv_status" -eq 0 ]; then
+      mv_err=$(LC_ALL=C chmod 0755 "$staged_sibling" 2>&1)
+      mv_status=$?
+    fi
+    if [ "$mv_status" -eq 0 ] && [ -f "$staged_sibling" ] && [ ! -L "$staged_sibling" ]; then
+      mv_err=$(LC_ALL=C mv -f "$staged_sibling" "$script_path" 2>&1)
+      mv_status=$?
+    elif [ "$mv_status" -eq 0 ]; then
+      mv_err="staged sibling is not a regular file"
+      mv_status=1
+    fi
+    set -e
+    if [ "$mv_status" -eq 0 ]; then
+      _GOS_SELF_UPDATE_STAGED=""
+    else
+      rm -f "$staged_sibling" 2>/dev/null || true
+      _GOS_SELF_UPDATE_STAGED=""
+    fi
+  else
+    mv_err="$staged_sibling"
+    staged_sibling=""
+  fi
   if [ "$mv_status" -ne 0 ]; then
     case "$mv_err" in
       *"Permission denied"* | *"permission denied"* | *"Operation not permitted"* | *"operation not permitted"*)
         _gos_init_os
         if [ "$(_gos_os)" != "windows" ] && command -v sudo &>/dev/null; then
-          if ! sudo mv -f "$new_script" "$script_path"; then
+          staged_sibling=$(sudo mktemp "${script_dir}/.gos.self-update.XXXXXX") || {
+            _gos_error "failed to replace ${script_path} even with sudo."
+            return 1
+          }
+          _GOS_SELF_UPDATE_STAGED="$staged_sibling"
+          _GOS_SELF_UPDATE_SUDO="true"
+          if ! sudo cp "$new_script" "$staged_sibling" \
+            || ! sudo chmod 0755 "$staged_sibling" \
+            || [ ! -f "$staged_sibling" ] || [ -L "$staged_sibling" ] \
+            || ! sudo mv -f "$staged_sibling" "$script_path"; then
+            sudo rm -f "$staged_sibling" 2>/dev/null || true
+            _GOS_SELF_UPDATE_STAGED=""
+            _GOS_SELF_UPDATE_SUDO="false"
             _gos_error "failed to replace ${script_path} even with sudo."
             return 1
           fi
+          _GOS_SELF_UPDATE_STAGED=""
+          _GOS_SELF_UPDATE_SUDO="false"
         else
           _gos_error "failed to replace ${script_path}: ${mv_err}"
           echo "Re-run the installer instead (see the README installation section)." >&2
@@ -5110,8 +5483,14 @@ cmd_doctor() {
     _gos_doctor_check "ok" "gotoolchain" "GOTOOLCHAIN does not override the managed go"
   fi
 
-  if command -v curl &>/dev/null || command -v wget &>/dev/null; then
-    _gos_doctor_check "ok" "download" "curl or wget is available"
+  if command -v curl &>/dev/null; then
+    _gos_doctor_check "ok" "download" "curl is available"
+  elif command -v wget &>/dev/null; then
+    if _gos_wget_supports_strict_tls; then
+      _gos_doctor_check "ok" "download" "wget is available"
+    else
+      _gos_doctor_check "problem" "download" "wget on PATH lacks --https-only/--secure-protocol (BusyBox wget?)" "Install curl or GNU wget."
+    fi
   else
     _gos_doctor_check "problem" "download" "neither curl nor wget is available" "Install curl or wget."
   fi
@@ -5199,28 +5578,32 @@ cmd_doctor() {
 
   local checksum_policy_error
   if checksum_policy_error=$(_gos_validate_checksum_policy 2>&1); then
-    _gos_doctor_check "ok" "checksum-policy" "GOS_REQUIRE_CHECKSUM is valid"
+    if [ "${GOS_ALLOW_UNVERIFIED:-}" = "1" ]; then
+      _gos_doctor_check "warn" "checksum-policy" "GOS_ALLOW_UNVERIFIED=1 is set; installs may skip checksum verification" "Unset GOS_ALLOW_UNVERIFIED to restore fail-closed checksum verification."
+    else
+      _gos_doctor_check "ok" "checksum-policy" "GOS_REQUIRE_CHECKSUM is valid"
+    fi
   else
-    _gos_doctor_check "problem" "checksum-policy" "$checksum_policy_error" "Unset GOS_REQUIRE_CHECKSUM or set it to 1 or feed."
+    _gos_doctor_check "problem" "checksum-policy" "$checksum_policy_error" "Unset GOS_REQUIRE_CHECKSUM or set it to 1 or feed (and do not combine it with GOS_ALLOW_UNVERIFIED=1)."
   fi
 
   # Actually hash a throwaway file (not "$0", which is "bash" under curl | bash),
   # so a present-but-broken tool — a shasum missing a Perl module, a wrong-arch
   # binary — is caught here instead of only when an install later fails.
-  local hash_probe hash_out
+  local hash_probe hash_out hash_hex_pattern='^[0-9a-fA-F]{64}$'
   hash_probe=$(mktemp -t gos.XXXXXX 2>/dev/null) || hash_probe=""
   hash_out=""
   if [ -n "$hash_probe" ]; then
     printf 'gos' >"$hash_probe"
-    hash_out=$(_gos_sha256 "$hash_probe")
+    hash_out=$(_gos_sha256 "$hash_probe" 2>/dev/null) || hash_out=""
     rm -f "$hash_probe"
   fi
-  if [ "${#hash_out}" -eq 64 ]; then
+  if [[ "$hash_out" =~ $hash_hex_pattern ]]; then
     _gos_doctor_check "ok" "checksum-hash" "SHA256 hash tool is available"
-  elif _gos_require_checksum; then
-    _gos_doctor_check "problem" "checksum-hash" "GOS_REQUIRE_CHECKSUM=1 but no working SHA256 tool is available" "Install sha256sum or shasum."
-  else
+  elif [ "${GOS_ALLOW_UNVERIFIED:-}" = "1" ] && ! _gos_require_checksum; then
     _gos_doctor_check "warn" "checksum-hash" "no working SHA256 tool found; downloads cannot be locally hashed"
+  else
+    _gos_doctor_check "problem" "checksum-hash" "no working SHA256 tool is available; installs fail closed without one" "Install sha256sum, shasum, or BSD sha256."
   fi
 
   if [ "$os" = "windows" ]; then
@@ -5832,7 +6215,8 @@ GOS_INSTALL_DIR|gos|/usr/local/go|Where Go gets installed. Override to install w
 GOS_VERSIONS_DIR|gos|unset|Opt-in side-by-side layout (e.g. $HOME/.gos/versions). Each version installs to $GOS_VERSIONS_DIR/go<version> and GOS_INSTALL_DIR becomes a symlink to the active one, so switching is instant. The versions root must not be /, equal to, or inside GOS_INSTALL_DIR. Requires symlink support (macOS, Linux, WSL).
 GOS_CACHE_DIR|gos|$XDG_CACHE_HOME/gos or $HOME/.cache/gos|Where verified Go archives, resumable partial downloads, and discovery-only feed metadata are cached. Must be an absolute path. Clear it with gos prune.
 GOS_DOWNLOAD_MIRROR|gos|unset|HTTPS base URL to download Go archives from (e.g. https://golang.google.cn/dl behind restrictive networks). Checksums are still resolved from go.dev, and mirror downloads fail closed when they cannot be verified.
-GOS_REQUIRE_CHECKSUM|gos,install.sh,install.ps1|unset|Set to 1 to abort installs when checksum metadata or local SHA256 calculation is unavailable. Set to feed to additionally require the digest to come from the go.dev downloads feed (cross-origin), rejecting the same-origin .sha256 fallback. Honored by gos, install.sh, and install.ps1. Both installers treat feed like 1; install.ps1 rejects unverified main installs under either strict policy.
+GOS_REQUIRE_CHECKSUM|gos,install.sh,install.ps1|unset|Checksum verification is fail-closed by default in gos. Set to 1 to enforce strict verification explicitly (disallowing GOS_ALLOW_UNVERIFIED=1) and to make unpinned install.sh/install.ps1 runs fail closed. Set to feed to additionally require the digest to come from the go.dev downloads feed (cross-origin), rejecting the same-origin .sha256 fallback.
+GOS_ALLOW_UNVERIFIED|gos|unset|Set to 1 to allow installing an archive when checksum metadata or a local SHA256 tool is unavailable. Cannot be combined with GOS_REQUIRE_CHECKSUM; never applies to GOS_DOWNLOAD_MIRROR, gos verify, or gos self-update.
 GOS_FEED_TTL|gos|600|Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata.
 GOS_NO_COLOR|gos|unset|Set to 1 to disable interactive color and symbol styling.
 NO_COLOR|gos|unset|The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS_NO_COLOR=1).

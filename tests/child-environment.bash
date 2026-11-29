@@ -37,3 +37,24 @@ for subcommand in run each; do
   assert_contains "$output" PRESERVED "$subcommand child ran with exact environment and arguments"
 done
 pass "run and each preserve exported collisions, empty/newline values, argv and intentional PATH/GOROOT policy"
+
+# Exported SHELLOPTS must not leak gos's own errexit/nounset/pipefail into child Bash.
+cat >"$test_root/check-shellopts" <<'CHILD_SHELLOPTS'
+#!/usr/bin/env bash
+case "$-" in *e* | *u*) printf 'LEAKED_FLAGS=%s\n' "$-"; exit 41 ;; esac
+case ":${SHELLOPTS:-}:" in *:pipefail:*) printf 'LEAKED_PIPEFAIL=%s\n' "$SHELLOPTS"; exit 42 ;; esac
+printf 'SHELLOPTS_CLEAN\n'
+CHILD_SHELLOPTS
+chmod +x "$test_root/check-shellopts"
+for subcommand in run each; do
+  status=0
+  output=$(bash -c '
+    set +e +u +o pipefail
+    export SHELLOPTS
+    GOS_INSTALL_DIR="$1/go" GOS_VERSIONS_DIR="$1/versions" GOS_CACHE_DIR="$1/cache" \
+      bash "$2" "$3" 1.24.0 -- "$1/check-shellopts" 2>&1
+  ' _ "$test_root" "$repo_root/gos.sh" "$subcommand") || status=$?
+  assert_status 0 "$status" "$subcommand does not leak gos SHELLOPTS" "$output"
+  assert_contains "$output" SHELLOPTS_CLEAN "$subcommand restored caller SHELLOPTS"
+done
+pass "run and each restore caller SHELLOPTS before exec instead of leaking set -euo pipefail"

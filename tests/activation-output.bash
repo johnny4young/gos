@@ -29,6 +29,7 @@ stage=""
 while [ "\$#" -gt 0 ]; do
   case "\$1" in -C) stage="\$2"; shift 2 ;; *) shift ;; esac
 done
+[ -n "\$stage" ] || exit 0
 cp "$probe" "\$stage/go/bin/go"
 TAR
 chmod +x "${fake_bin}/tar"

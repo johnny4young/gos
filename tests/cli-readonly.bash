@@ -159,12 +159,17 @@ for parsers in jq python3 none; do
   GOS_TEST_PARSERS="$parsers" run_gos "$case_dir" bash "$script" list --json
   [ "$status" -eq 0 ] || fail "list --json with parsers=${parsers} failed: ${output}"
   assert_contains "$output" '"versions":["go1.20.0","go1.21rc1","go1.21.6","go1.22rc1"]' "list json (parsers=${parsers})"
-  GOS_TEST_PARSERS="$parsers" run_gos "$case_dir" bash "$script" install 1.21.6
-  [ "$status" -eq 0 ] || fail "install with parsers=${parsers} failed: ${output}"
   if [ "$parsers" = "none" ]; then
-    assert_contains "$output" "skipping integrity verification" "install without a feed parser warns (parsers=none)"
+    GOS_TEST_PARSERS="$parsers" run_gos "$case_dir" bash "$script" install 1.21.6
+    assert_status 4 "$status" "install without checksum source fails closed (parsers=none)" "$output"
+    assert_contains "$output" "refusing unverified install" "install without a feed parser fails closed (parsers=none)"
+    GOS_TEST_PARSERS="$parsers" GOS_TEST_ALLOW_UNVERIFIED=1 run_gos "$case_dir" bash "$script" install 1.21.6
+    [ "$status" -eq 0 ] || fail "install with parsers=none and GOS_ALLOW_UNVERIFIED=1 failed: ${output}"
+    assert_contains "$output" "skipping integrity verification" "install without a feed parser warns with opt-out (parsers=none)"
     assert_not_contains "$output" "Checksum verified." "install without a feed parser cannot verify (parsers=none)"
   else
+    GOS_TEST_PARSERS="$parsers" run_gos "$case_dir" bash "$script" install 1.21.6
+    [ "$status" -eq 0 ] || fail "install with parsers=${parsers} failed: ${output}"
     assert_contains "$output" "Checksum verified." "install verifies via feed metadata (parsers=${parsers})"
   fi
   [ -x "${case_dir}/go/bin/go" ] || fail "install with parsers=${parsers} left no go binary"

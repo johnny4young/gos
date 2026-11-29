@@ -15,17 +15,6 @@ The GitHub open-issue and open-PR lists were empty at this inspection.
 - Extend fault injection around cleanup failures and termination after validation;
   distinguish preserved recovery residue from success and verify retry behavior.
 
-## Child environment follow-ups
-
-- A caller-exported `SHELLOPTS` is readonly and is not restored, so a child Bash
-  inherits gos's own `errexit`/`nounset`/`pipefail`. Decide whether `run`/`each`
-  should capture caller shell options before `set -euo pipefail` and reset them
-  before exec.
-- The exported-value snapshot is keyed on a literal `run`/`each` first argument and
-  relies on `compgen -e`. A new alias, a global flag before the command, or a Bash
-  built without programmable completion silently skips restoration; move the
-  snapshot behind the dispatcher or fail closed when it cannot be taken.
-
 ## Keep, do not duplicate
 
 Keep the single Bash distribution, command/env manifests and generated surfaces,

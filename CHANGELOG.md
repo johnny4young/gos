@@ -14,6 +14,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- **Security:** Archive checksum verification is now fail-closed by default (exit `4`) when checksum metadata or a local SHA-256 tool is unavailable, including offline `gos install --from-file` without `--sha256`. Set `GOS_ALLOW_UNVERIFIED=1` to explicitly override (cannot be combined with `GOS_REQUIRE_CHECKSUM` and never applies to mirrors, `gos verify`, or `gos self-update`).
+- Added BSD SHA-256 support (`sha256 -q` on FreeBSD/OpenBSD/DragonFly and `cksum -a sha256 -q` on NetBSD) across `gos`, `gos verify`, and `install.sh`, and detected BusyBox/minimal `wget` lacking strict TLS flags with an actionable error.
+- Hardened archive extraction and self-replacement: pre-inspect `.tar.gz` and `.zip` entries (including PowerShell `Expand-Archive`) against path traversal, absolute paths, and escaping symlinks; stage `install.sh` and `gos self-update` replacements in the destination directory for atomic same-filesystem renames with explicit `0755` permissions.
+- `gos run` and `gos each` now restore caller shell options (`errexit`, `nounset`, `pipefail`) before `exec` when `SHELLOPTS` was exported, scan past leading flags for environment snapshotting, and fall back to `export -p` when `compgen -e` is unavailable.
 - Reduced local command latency across `gos current`, `gos status`, `gos status --json`, `gos __project-version`, and side-by-side switches by making OS detection lazy and removing avoidable subprocesses in Go version parsing, JSON escaping, `.go-version` trimming, cache byte counting, and file-operation stderr capture.
 - When the initial `go.dev` feed request fails during a direct install, `gos` now fails fast with one summarized network error and cause instead of issuing redundant follow-up requests to `go.dev`.
 - Generated `gos help`'s `--json` command list dynamically (adding `verify` and `self-verify`) and aligned `README.md`, `docs/ARCHITECTURE.md`, and `SECURITY.md` with current behavior.

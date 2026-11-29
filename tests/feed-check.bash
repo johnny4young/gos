@@ -171,9 +171,13 @@ pass "install uses the feed cache for discovery only and never for checksums"
 
 case_dir="${test_root}/sha256-tool-failure"
 GOS_TEST_SHA256_FAIL=1 run_gos "$case_dir" bash "$script" install 1.21.6
-[ "$status" -eq 0 ] || fail "install with a failing sha256 tool should warn and continue by default: ${output}"
-assert_contains "$output" "skipping integrity verification (no SHA256 tool output was available)" "failing sha256 tool warns"
-[ -x "${case_dir}/go/bin/go" ] || fail "install with a failing sha256 tool left no go binary"
+assert_status 4 "$status" "install with a failing sha256 tool fails closed by default" "$output"
+assert_contains "$output" "refusing unverified install (no SHA256 tool output was available)" "failing sha256 tool fails closed"
+[ ! -e "${case_dir}/go" ] || fail "install with a failing sha256 tool must not install by default"
+GOS_TEST_SHA256_FAIL=1 GOS_TEST_ALLOW_UNVERIFIED=1 run_gos "$case_dir" bash "$script" install 1.21.6
+assert_status 0 "$status" "install with a failing sha256 tool proceeds with GOS_ALLOW_UNVERIFIED=1" "$output"
+assert_contains "$output" "skipping integrity verification (no SHA256 tool output was available" "failing sha256 tool warns with opt-out"
+[ -x "${case_dir}/go/bin/go" ] || fail "install with GOS_ALLOW_UNVERIFIED=1 left no go binary"
 GOS_TEST_SHA256_FAIL=1 GOS_TEST_REQUIRE_CHECKSUM=1 run_gos "$case_dir" bash "$script" install 1.20.0
 [ "$status" -ne 0 ] || fail "install with a failing sha256 tool must fail under GOS_REQUIRE_CHECKSUM=1: ${output}"
 assert_contains "$output" "checksum verification required but no SHA256 tool output was available" "failing sha256 tool fails closed when required"

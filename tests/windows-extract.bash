@@ -146,6 +146,14 @@ write_unzip_fake() {
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [ "${1:-}" = "-Z1" ]; then
+  printf 'go/\ngo/bin/go.exe\n'
+  exit 0
+elif [ "${1:-}" = "-Z" ]; then
+  printf -- '-rwxr-xr-x  2.0 unx        2 b- stor 26-Nov-29 00:51 go/bin/go.exe\n'
+  exit 0
+fi
+
 dest=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -169,6 +177,17 @@ write_tar_fake() {
   cat >"${case_bin}/tar" <<'FAKE_TAR'
 #!/usr/bin/env bash
 set -euo pipefail
+
+case "${1:-}" in
+  -tv*)
+    printf 'drwxr-xr-x 0 0 0 0 Jan 1 2025 go/\n-rwxr-xr-x 0 0 0 0 Jan 1 2025 go/bin/go.exe\n'
+    exit 0
+    ;;
+  -t*)
+    printf 'go/\ngo/bin/go.exe\n'
+    exit 0
+    ;;
+esac
 
 dest=""
 while [ "$#" -gt 0 ]; do

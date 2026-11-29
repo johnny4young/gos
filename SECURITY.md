@@ -91,8 +91,15 @@ For Go toolchain installs:
   cache entry changes. Cache publication uses a temporary sibling and atomic
   rename, so a failed copy preserves the previous entry and publication does
   not write through a file symlink. Non-regular resumable paths are bypassed.
-- `GOS_REQUIRE_CHECKSUM=1` makes checksum metadata and local hash calculation
-  mandatory, causing installs to fail closed when verification cannot run.
+- Checksum verification is **fail-closed by default**: when checksum metadata
+  or a local SHA256 tool (`sha256sum`, `shasum`, BSD `sha256 -q`, or NetBSD
+  `cksum -a sha256 -q`) is unavailable — including `--from-file` without
+  `--sha256` offline — `gos` aborts with exit `4` instead of installing
+  unverified bytes. Operators can opt out explicitly for exceptional cases with
+  `GOS_ALLOW_UNVERIFIED=1` (disallowed alongside `GOS_REQUIRE_CHECKSUM`, and
+  never honored by `GOS_DOWNLOAD_MIRROR`, `gos verify`, or `gos self-update`).
+- `GOS_REQUIRE_CHECKSUM=1` remains supported as explicit strict enforcement
+  (including making unpinned `install.sh`/`install.ps1` runs fail closed).
   `GOS_REQUIRE_CHECKSUM=feed` is stricter: the digest must come from the
   go.dev downloads feed (cross-origin from the archive host), and the
   same-origin `.sha256` fallback is rejected.

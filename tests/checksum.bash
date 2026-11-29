@@ -154,6 +154,17 @@ cat >"${fake_bin}/tar" <<'FAKE_TAR'
 #!/usr/bin/env bash
 set -euo pipefail
 
+case "${1:-}" in
+  -tv*)
+    printf 'drwxr-xr-x 0 0 0 0 Jan 1 2025 go/\n-rwxr-xr-x 0 0 0 0 Jan 1 2025 go/bin/go\n'
+    exit 0
+    ;;
+  -t*)
+    printf 'go/\ngo/bin/go\n'
+    exit 0
+    ;;
+esac
+
 install_parent=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -250,13 +261,19 @@ run_install() {
 
   case "$strict" in
     strict)
-      env_vars+=("GOS_REQUIRE_CHECKSUM=1")
+      env_vars+=("GOS_REQUIRE_CHECKSUM=1" "GOS_ALLOW_UNVERIFIED=")
       ;;
     feed)
-      env_vars+=("GOS_REQUIRE_CHECKSUM=feed")
+      env_vars+=("GOS_REQUIRE_CHECKSUM=feed" "GOS_ALLOW_UNVERIFIED=")
+      ;;
+    allow_unverified)
+      env_vars+=("GOS_REQUIRE_CHECKSUM=" "GOS_ALLOW_UNVERIFIED=1")
+      ;;
+    conflict)
+      env_vars+=("GOS_REQUIRE_CHECKSUM=1" "GOS_ALLOW_UNVERIFIED=1")
       ;;
     *)
-      env_vars+=("GOS_REQUIRE_CHECKSUM=")
+      env_vars+=("GOS_REQUIRE_CHECKSUM=" "GOS_ALLOW_UNVERIFIED=")
       ;;
   esac
 
@@ -297,29 +314,48 @@ assert_tar_not_called "$tar_log" "mismatch"
 pass "checksum mismatch aborts before extraction"
 
 run_install "missing_hash_default" "present" "empty" "default"
-assert_status 0 "$status" "missing hash default" "$output"
-assert_contains "$output" "Warning: skipping integrity verification" "missing hash default"
-assert_not_contains "$output" "Checksum verified." "missing hash default"
-assert_tar_called "$tar_log" "missing hash default"
-pass "missing hash output warns by default"
+assert_status 4 "$status" "missing hash default fails closed" "$output"
+assert_contains "$output" "refusing unverified install" "missing hash default"
+assert_contains "$output" "GOS_ALLOW_UNVERIFIED=1" "missing hash default opt-out hint"
+assert_tar_not_called "$tar_log" "missing hash default"
+pass "missing hash output fails closed by default"
+
+run_install "missing_hash_allow_unverified" "present" "empty" "allow_unverified"
+assert_status 0 "$status" "missing hash opt-out" "$output"
+assert_contains "$output" "Warning: skipping integrity verification" "missing hash opt-out"
+assert_not_contains "$output" "Checksum verified." "missing hash opt-out"
+assert_tar_called "$tar_log" "missing hash opt-out"
+pass "missing hash output proceeds with GOS_ALLOW_UNVERIFIED=1"
 
 run_install "missing_hash_strict" "present" "empty" "strict"
-assert_nonzero_status "$status" "missing hash strict" "$output"
+assert_status 4 "$status" "missing hash strict" "$output"
 assert_contains "$output" "checksum verification required" "missing hash strict"
 assert_tar_not_called "$tar_log" "missing hash strict"
 pass "missing hash output fails in strict mode"
 
 run_install "missing_metadata_default" "missing" "ok" "default"
-assert_status 0 "$status" "missing metadata default" "$output"
+assert_status 4 "$status" "missing metadata default fails closed" "$output"
 assert_contains "$output" "checksum metadata was not found" "missing metadata default"
-assert_tar_called "$tar_log" "missing metadata default"
-pass "missing metadata warns by default"
+assert_tar_not_called "$tar_log" "missing metadata default"
+pass "missing metadata fails closed by default"
+
+run_install "missing_metadata_allow_unverified" "missing" "ok" "allow_unverified"
+assert_status 0 "$status" "missing metadata opt-out" "$output"
+assert_contains "$output" "Warning: skipping integrity verification" "missing metadata opt-out"
+assert_tar_called "$tar_log" "missing metadata opt-out"
+pass "missing metadata proceeds with GOS_ALLOW_UNVERIFIED=1"
 
 run_install "missing_metadata_strict" "missing" "ok" "strict"
-assert_nonzero_status "$status" "missing metadata strict" "$output"
+assert_status 4 "$status" "missing metadata strict" "$output"
 assert_contains "$output" "checksum verification required" "missing metadata strict"
 assert_tar_not_called "$tar_log" "missing metadata strict"
 pass "missing metadata fails in strict mode"
+
+run_install "policy_conflict" "present" "ok" "conflict"
+assert_status 2 "$status" "conflicting checksum policy" "$output"
+assert_contains "$output" "GOS_ALLOW_UNVERIFIED=1 cannot be combined" "conflicting checksum policy"
+assert_tar_not_called "$tar_log" "policy conflict"
+pass "GOS_ALLOW_UNVERIFIED=1 combined with GOS_REQUIRE_CHECKSUM fails with exit 2"
 
 run_install "sha_file_fallback" "missing" "ok" "default" "valid"
 assert_status 0 "$status" "sha file fallback" "$output"
@@ -342,10 +378,16 @@ assert_tar_not_called "$tar_log" "sha file fallback mismatch"
 pass "a mismatched .sha256 companion checksum aborts before extraction"
 
 run_install "sha_file_garbage" "missing" "ok" "default" "garbage"
-assert_status 0 "$status" "sha file garbage" "$output"
-assert_contains "$output" "Warning: skipping integrity verification" "sha file garbage"
-assert_tar_called "$tar_log" "sha file garbage"
-pass "non-checksum .sha256 content is rejected and treated as unavailable"
+assert_status 4 "$status" "sha file garbage fails closed" "$output"
+assert_contains "$output" "refusing unverified install" "sha file garbage"
+assert_tar_not_called "$tar_log" "sha file garbage"
+pass "non-checksum .sha256 content is rejected and fails closed by default"
+
+run_install "sha_file_garbage_allow_unverified" "missing" "ok" "allow_unverified" "garbage"
+assert_status 0 "$status" "sha file garbage opt-out" "$output"
+assert_contains "$output" "Warning: skipping integrity verification" "sha file garbage opt-out"
+assert_tar_called "$tar_log" "sha file garbage opt-out"
+pass "non-checksum .sha256 content warns and installs with GOS_ALLOW_UNVERIFIED=1"
 
 run_install "sha_file_garbage_strict" "missing" "ok" "strict" "garbage"
 assert_nonzero_status "$status" "sha file garbage strict" "$output"

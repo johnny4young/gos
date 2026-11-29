@@ -175,3 +175,56 @@ assert_status 0 "$status" "prune publication residue" "$output"
 assert_contains "$output" '"removed_archives":2' "prune counts publication and resumable files"
 [ "$(ls -A "${case_dir}/cache")" = unrelated ] || fail "prune must remove publication residue and preserve unrelated files"
 pass "prune reclaims abandoned publication files and preserves unrelated files"
+
+# Pre-extraction archive inspection rejects path traversal, outside-go/ paths,
+# and escaping symlinks before activating anything.
+python3 - "$test_root" <<'PYTAR'
+import io, os, tarfile, sys
+root = sys.argv[1]
+
+def make_tar(path, entries):
+    with tarfile.open(path, "w:gz") as tf:
+        for name, kind, data in entries:
+            ti = tarfile.TarInfo(name)
+            if kind == "file":
+                ti.size = len(data)
+                ti.mode = 0o755
+                tf.addfile(ti, io.BytesIO(data))
+            elif kind == "symlink":
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = data
+                tf.addfile(ti)
+            elif kind == "hardlink":
+                ti.type = tarfile.LNKTYPE
+                ti.linkname = data
+                tf.addfile(ti)
+
+make_tar(os.path.join(root, "evil-traversal.tar.gz"), [
+    ("go/bin/go", "file", b"#!/bin/sh\necho go version go1.21.6 darwin/arm64\n"),
+    ("../escape.txt", "file", b"evil"),
+])
+make_tar(os.path.join(root, "evil-outside.tar.gz"), [
+    ("other/bin/go", "file", b"#!/bin/sh\necho hi\n"),
+])
+make_tar(os.path.join(root, "evil-symlink.tar.gz"), [
+    ("go/bin/go", "file", b"#!/bin/sh\necho go version go1.21.6 darwin/arm64\n"),
+    ("go/escape-link", "symlink", "../../outside"),
+])
+make_tar(os.path.join(root, "evil-hardlink.tar.gz"), [
+    ("go/bin/go", "file", b"#!/bin/sh\necho go version go1.21.6 darwin/arm64\n"),
+    ("go/hard-leak", "hardlink", "../../outside/secret"),
+])
+make_tar(os.path.join(root, "evil-root-symlink.tar.gz"), [
+    ("go", "symlink", ".."),
+])
+make_tar(os.path.join(root, "evil-empty.tar.gz"), [])
+PYTAR
+for evil_kind in evil-traversal evil-outside evil-symlink evil-hardlink evil-root-symlink evil-empty; do
+  evil_tar="${test_root}/${evil_kind}.tar.gz"
+  evil_sha=$(sha256_file "$evil_tar")
+  case_dir="${test_root}/${evil_kind}"
+  GOS_TEST_SHA256_VALUE="$evil_sha" run_gos "$case_dir" bash "$script" install 1.21.6 --from-file "$evil_tar" --sha256 "$evil_sha"
+  assert_status 4 "$status" "${evil_kind} rejected with exit 4" "$output"
+  [ ! -e "${case_dir}/go" ] || fail "${evil_kind} must not activate an install"
+done
+pass "archive pre-inspection rejects traversal, outside-go/ entries, hardlinks, root/escaping symlinks, and empty archives"

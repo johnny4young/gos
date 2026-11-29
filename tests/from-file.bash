@@ -59,10 +59,18 @@ assert_contains "$output" "checksum mismatch" "from-file mismatch message"
 [ -f "$archive" ] || fail "a mismatch must not delete the operator's archive"
 pass "install --from-file --sha256 refuses a mismatching digest with exit 4"
 
-# Offline without a digest: same policy as an unverifiable download, plus a hint.
+# Offline without a digest: fail closed by default with a --sha256 hint,
+# allowing explicit GOS_ALLOW_UNVERIFIED=1 opt-out when GOS_REQUIRE_CHECKSUM is unset.
 case_dir="${test_root}/from-file-nosha"
 GOS_TEST_DOWNLOAD_MODE=fail-all run_gos "$case_dir" bash "$script" install 1.21.6 --from-file "$archive"
-[ "$status" -eq 0 ] || fail "offline --from-file without digest should warn and install by default: ${output}"
+assert_status 4 "$status" "offline --from-file without digest fails closed by default" "$output"
+assert_contains "$output" "refusing unverified install" "from-file fail-closed default"
+assert_contains "$output" "pass --sha256 <hex>" "from-file hint"
+[ ! -e "${case_dir}/go" ] || fail "unverified local archive must not be installed by default"
+case_dir="${test_root}/from-file-nosha-allow"
+GOS_TEST_DOWNLOAD_MODE=fail-all GOS_TEST_ALLOW_UNVERIFIED=1 \
+  run_gos "$case_dir" bash "$script" install 1.21.6 --from-file "$archive"
+assert_status 0 "$status" "offline --from-file with GOS_ALLOW_UNVERIFIED=1" "$output"
 assert_contains "$output" "skipping integrity verification" "from-file unverified warning"
 assert_contains "$output" "pass --sha256 <hex>" "from-file hint"
 case_dir="${test_root}/from-file-nosha-strict"
@@ -71,7 +79,7 @@ GOS_TEST_DOWNLOAD_MODE=fail-all GOS_TEST_REQUIRE_CHECKSUM=1 \
 assert_status 4 "$status" "from-file unverified strict" "$output"
 assert_contains "$output" "checksum verification required" "from-file strict message"
 [ ! -e "${case_dir}/go" ] || fail "strict policy must not install an unverified local archive"
-pass "install --from-file without a digest follows GOS_REQUIRE_CHECKSUM"
+pass "install --from-file without a digest fails closed by default and honors GOS_ALLOW_UNVERIFIED=1"
 
 # Argument validation is exit 2 and never touches the archive or the network.
 usage_case() {

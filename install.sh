@@ -76,26 +76,41 @@ _validate_inputs() {
   done
 }
 
-# Cross-platform SHA256 helper
+# Cross-platform SHA256 helper (Linux, macOS, FreeBSD/OpenBSD/DragonFly, NetBSD)
 _sha256() {
+  local empty_sha="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
   if command -v sha256sum &>/dev/null; then
     sha256sum "$1" | cut -d' ' -f1
   elif command -v shasum &>/dev/null; then
     shasum -a 256 "$1" | cut -d' ' -f1
+  elif command -v sha256 &>/dev/null \
+    && [ "$(printf '' | sha256 -q 2>/dev/null || true)" = "$empty_sha" ]; then
+    sha256 -q "$1" | cut -d' ' -f1
+  elif command -v cksum &>/dev/null \
+    && [ "$(printf '' | cksum -a sha256 -q 2>/dev/null || true)" = "$empty_sha" ]; then
+    cksum -a sha256 -q "$1" | cut -d' ' -f1
   else
     echo ""
   fi
 }
 
 # Download a URL to a file. HTTPS only, even across redirects.
-# Supports curl and wget so the installer matches gos.sh's download tooling.
+# Supports curl and GNU wget so the installer matches gos.sh's download tooling.
 _download() {
-  local url="$1" output="$2"
+  local url="$1" output="$2" help_out=""
   if command -v curl &>/dev/null; then
     # --max-time bounds the whole transfer: --connect-timeout only covers the
     # handshake, so a server that accepts and then stalls would hang forever.
     curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 --retry 2 -fsSL -o "$output" "$url"
   elif command -v wget &>/dev/null; then
+    help_out=$(wget --help 2>&1) || true
+    case "$help_out" in
+      *--https-only*--secure-protocol* | *--secure-protocol*--https-only*) ;;
+      *)
+        echo "Error: wget on PATH lacks --https-only/--secure-protocol (BusyBox wget?). Install curl or GNU wget." >&2
+        return 1
+        ;;
+    esac
     wget --https-only --secure-protocol=TLSv1_2 --timeout=15 --tries=3 -qO "$output" "$url"
   else
     echo "Error: neither curl nor wget found. Install one and try again." >&2
@@ -183,10 +198,11 @@ _prepare_bin_dir() {
 }
 
 GOS_TMP_DIR=""
+GOS_STAGED_FILE=""
 
 # Refuse anything that is not a parseable gos script. The unpinned (main)
 # install path has no checksum at all, so a captive portal or proxy answering
-# 200 with HTML would otherwise be chmod +x'd into GOS_BIN_DIR. gos self-update
+# 200 with HTML would otherwise be chmod 0755'd into GOS_BIN_DIR. gos self-update
 # applies the same syntax check before activating a download.
 _verify_script() {
   local file="$1"
@@ -201,13 +217,16 @@ _verify_script() {
 }
 
 _cleanup_tmp() {
+  if [ -n "$GOS_STAGED_FILE" ] && [ -e "$GOS_STAGED_FILE" ]; then
+    _maybe_sudo rm -f "$GOS_STAGED_FILE" 2>/dev/null || rm -f "$GOS_STAGED_FILE" 2>/dev/null || true
+  fi
   if [ -n "$GOS_TMP_DIR" ] && [ -d "$GOS_TMP_DIR" ]; then
     rm -rf "$GOS_TMP_DIR"
   fi
 }
 
 main() {
-  local tmp_dir tmp_file
+  local tmp_dir tmp_file staged_file
 
   _validate_inputs "$@" || return "$?"
 
@@ -232,13 +251,27 @@ main() {
 
   _verify_checksum "$tmp_file"
   _verify_script "$tmp_file"
-  if ! chmod +x "$tmp_file"; then
+  if ! chmod 0755 "$tmp_file"; then
     echo "Error: failed to make the downloaded gos executable before installation." >&2
     return 1
   fi
 
   _prepare_bin_dir
-  _maybe_sudo mv "$tmp_file" "$GOS_BIN_DIR/gos"
+  # Create an O_EXCL sibling in GOS_BIN_DIR first so the final mv is an atomic
+  # same-FS rename even when TMPDIR is on a separate filesystem (e.g. tmpfs).
+  staged_file=$(_maybe_sudo mktemp "${GOS_BIN_DIR}/.gos.new.XXXXXX") || {
+    echo "Error: failed to stage replacement in ${GOS_BIN_DIR}." >&2
+    return 1
+  }
+  GOS_STAGED_FILE="$staged_file"
+  _maybe_sudo cp "$tmp_file" "$staged_file"
+  _maybe_sudo chmod 0755 "$staged_file"
+  if [ ! -f "$staged_file" ] || [ -L "$staged_file" ]; then
+    echo "Error: staged replacement is not a regular file: ${staged_file}." >&2
+    return 1
+  fi
+  _maybe_sudo mv -f "$staged_file" "$GOS_BIN_DIR/gos"
+  GOS_STAGED_FILE=""
   _next_steps
 }
 
