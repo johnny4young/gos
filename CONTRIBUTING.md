@@ -30,9 +30,9 @@ For install bugs, include:
 - OS and architecture (`uname -s`, `uname -m`, or Windows version)
 - shell (`bash --version`, Git Bash, WSL, PowerShell, etc.)
 - install method (`curl | bash`, Homebrew, PowerShell, git clone)
-- `GOS_INSTALL_DIR`, `GOS_CACHE_DIR`, and relevant PATH entries if customized
+- `GOS_HOME`, `GOS_INSTALL_DIR`, `GOS_CACHE_DIR`, and relevant PATH entries if customized
 - exact command, expected behavior, and observed output
-- whether `GOS_REQUIRE_CHECKSUM=1` was set
+- whether `GOS_REQUIRE_CHECKSUM` or `GOS_ALLOW_UNVERIFIED` was set
 
 Do not paste secrets, private paths, or sensitive vulnerability details into a
 public issue. Use the process in [SECURITY.md](SECURITY.md) for security

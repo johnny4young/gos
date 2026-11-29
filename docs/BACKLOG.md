@@ -1,15 +1,17 @@
 # Active maintenance backlog
 
-Reviewed 2026-10-09 against main `dc3c7865da4d752f1db413c03e3586d1f06b064c`.
+Reviewed 2026-11-29 against main `d82443c`.
 This file is the one active repository backlog. Move completed items to the changelog
 or a linked merged PR; do not keep a second checklist in architecture or audit docs.
 The GitHub open-issue and open-PR lists were empty at this inspection.
 
 ## Evidence-driven resilience work
 
-- Add failure-injection coverage for shared versions/cache roots used by different
-  activation roots. Current mutation locks are scoped to the activation path;
-  record supported sharing/concurrency semantics before changing lock ownership.
+- Add failure-injection coverage for shared versions roots used by different
+  activation roots. Shared cache `.partial` downloads are guarded by per-archive
+  `.partial.lock` directories; mutation locks remain scoped to the activation
+  path, so record supported versions-tree sharing semantics before changing lock
+  ownership.
 - Broaden activation failure tests to repeated/interrupted repair, without
   weakening checksum or rollback protection.
 - Extend fault injection around cleanup failures and termination after validation;
