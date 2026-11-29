@@ -50,3 +50,63 @@ GOS_TEST_DOWNLOADER=none run_gos "$case_dir" bash "$script" doctor --json
 assert_json "$output" "doctor --json without a downloader"
 assert_contains "$output" '"name":"download","status":"problem"' "doctor reports the missing downloader"
 pass "a host without curl or wget gets a clear error and a doctor problem"
+
+case_dir="${test_root}/busybox-wget"
+GOS_TEST_DOWNLOADER=wget GOS_TEST_WGET_BUSYBOX=1 run_gos "$case_dir" bash "$script" install 1.21.6
+assert_status 1 "$status" "BusyBox wget rejected with exit 1 (not network exit 3)" "$output"
+assert_contains "$output" "BusyBox wget" "BusyBox wget actionable error"
+assert_contains "$output" "Install curl or GNU wget" "BusyBox wget guidance"
+GOS_TEST_DOWNLOADER=wget GOS_TEST_WGET_BUSYBOX=1 run_gos "$case_dir" bash "$script" doctor --json
+assert_json "$output" "doctor --json with BusyBox wget"
+assert_contains "$output" '"name":"download","status":"problem"' "doctor reports BusyBox wget as problem"
+pass "BusyBox wget lacking strict TLS flags is rejected with an actionable error and reported by doctor"
+
+# BSD sha256 -q (FreeBSD/OpenBSD/DragonFly) and NetBSD cksum -a sha256 -q.
+for bsd_tool in sha256 cksum; do
+  case_dir="${test_root}/bsd-hash-${bsd_tool}"
+  bsd_bin="${case_dir}/bsd-bin"
+  mkdir -p "$bsd_bin"
+  # Copy minimal tools excluding sha256sum and shasum so _gos_sha256_tool hits BSD paths.
+  for t in bash uname tr cut awk sed grep head tail cat rm mv cp mkdir chmod ln mktemp find xargs sort uniq wc dirname basename readlink tar curl jq; do
+    if tp=$(PATH="$original_path" command -v "$t" 2>/dev/null); then
+      ln -sf "$tp" "${bsd_bin}/${t}"
+    fi
+  done
+  empty_sha="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  if [ "$bsd_tool" = "sha256" ]; then
+    cat >"${bsd_bin}/sha256" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-q" ]; then
+  shift
+  if [ "\$#" -eq 0 ]; then
+    printf '%s\n' "${empty_sha}"
+  else
+    printf 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n'
+  fi
+  exit 0
+fi
+exit 1
+EOF
+    chmod +x "${bsd_bin}/sha256"
+  else
+    cat >"${bsd_bin}/cksum" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-a" ] && [ "\${2:-}" = "sha256" ] && [ "\${3:-}" = "-q" ]; then
+  shift 3
+  if [ "\$#" -eq 0 ]; then
+    printf '%s\n' "${empty_sha}"
+  else
+    printf 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n'
+  fi
+  exit 0
+fi
+exit 1
+EOF
+    chmod +x "${bsd_bin}/cksum"
+  fi
+  printf 'payload' >"${case_dir}/sample"
+  bsd_out=$(PATH="$bsd_bin" bash -c 'eval "$(sed "\$d" "$1")"; _gos_sha256 "$2"' _ "$script" "${case_dir}/sample")
+  [ "$bsd_out" = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef" ] \
+    || fail "BSD ${bsd_tool} fallback failed: got '${bsd_out}'"
+done
+pass "BSD sha256 -q and NetBSD cksum -a sha256 -q work when sha256sum/shasum are absent"

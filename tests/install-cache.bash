@@ -122,7 +122,7 @@ printf '%s\\n' "\$*" >>"${cp_log}"
 exec "${test_root}/fake-cp" "\$@"
 FAKE_CP
 chmod +x "${fake_bin}/cp"
-GOS_TEST_PARSERS=none GOS_TEST_DOWNLOAD_MODE="fail-checksums" run_gos "$case_dir" bash "$script" install 1.21.6
+GOS_TEST_PARSERS=none GOS_TEST_DOWNLOAD_MODE="fail-checksums" GOS_TEST_ALLOW_UNVERIFIED=1 run_gos "$case_dir" bash "$script" install 1.21.6
 mv "${test_root}/fake-cp" "${fake_bin}/cp"
 assert_status 0 "$status" "install without checksum metadata" "$output"
 assert_contains "$output" "was not reused because checksum metadata is unavailable" "unverifiable cache warning"

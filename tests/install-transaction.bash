@@ -90,6 +90,17 @@ cat >"${fake_bin}/tar" <<'FAKE_TAR'
 #!/usr/bin/env bash
 set -euo pipefail
 
+case "${1:-}" in
+  -tv*)
+    printf 'drwxr-xr-x 0 0 0 0 Jan 1 2025 go/\n-rwxr-xr-x 0 0 0 0 Jan 1 2025 go/bin/go\n'
+    exit 0
+    ;;
+  -t*)
+    printf 'go/\ngo/bin/go\n'
+    exit 0
+    ;;
+esac
+
 stage_dir=""
 while [ "$#" -gt 0 ]; do
   case "$1" in

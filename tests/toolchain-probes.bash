@@ -43,6 +43,7 @@ stage=""
 while [ "\$#" -gt 0 ]; do
   case "\$1" in -C) stage="\$2"; shift 2 ;; *) shift ;; esac
 done
+[ -n "\$stage" ] || exit 0
 {
   head -1 "\$stage/go/bin/go"
   printf '%s\\n' '[ "\${GOTOOLCHAIN:-}" = local ] || { echo "unexpected toolchain selection" >&2; exit 90; }'

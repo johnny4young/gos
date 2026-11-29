@@ -280,6 +280,17 @@ cat >"${fake_bin}/tar" <<'FAKE_TAR'
 #!/usr/bin/env bash
 set -euo pipefail
 
+case "${1:-}" in
+  -tv*)
+    printf 'drwxr-xr-x 0 0 0 0 Jan 1 2025 go/\n-rwxr-xr-x 0 0 0 0 Jan 1 2025 go/bin/go\n'
+    exit 0
+    ;;
+  -t*)
+    printf 'go/\ngo/bin/go\n'
+    exit 0
+    ;;
+esac
+
 archive=""
 stage_dir=""
 while [ "$#" -gt 0 ]; do
@@ -402,6 +413,15 @@ cat >"${wget_bin}/wget" <<'FAKE_WGET'
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [ "${1:-}" = "--help" ]; then
+  if [ "${GOS_TEST_WGET_BUSYBOX:-0}" = "1" ]; then
+    printf 'BusyBox v1.36.1 multi-call binary.\nUsage: wget [-c|--continue] [-q|--quiet] [-O FILE] URL\n'
+  else
+    printf 'GNU Wget 1.21\n  --https-only\n  --secure-protocol=PR\n'
+  fi
+  exit 0
+fi
+
 printf '%s\n' "$*" >>"$GOS_TEST_WGET_ARGS_LOG"
 output=""
 url=""
@@ -498,6 +518,7 @@ run_gos() {
       GOS_TEST_REAL_CP="$real_cp" \
       GOS_TEST_CP_FAIL_DEST="${GOS_TEST_CP_FAIL_DEST:-}" \
       GOS_REQUIRE_CHECKSUM="${GOS_TEST_REQUIRE_CHECKSUM:-}" \
+      GOS_ALLOW_UNVERIFIED="${GOS_TEST_ALLOW_UNVERIFIED:-}" \
       GOS_FEED_TTL="${GOS_TEST_FEED_TTL:-}" \
       "$@" 2>&3
   )"

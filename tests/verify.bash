@@ -229,6 +229,7 @@ pass "verify refuses success when checksum metadata exists but hashing failed"
 
 cat >"${fake_bin}/find" <<'FIND'
 #!/usr/bin/env bash
+case "$*" in *"-type l"*) exit 0 ;; esac
 printf './bin/go\0'
 exit 23
 FIND
@@ -249,6 +250,7 @@ cat >"${fake_bin}/tar" <<TAR
 #!/usr/bin/env bash
 set -euo pipefail
 "$real_fake_tar" "\$@"
+case "\${1:-}" in -t*) exit 0 ;; esac
 printf official >"\$2/go/line
 break"
 TAR
@@ -289,6 +291,7 @@ mv "${fake_bin}/tar" "${test_root}/snapshot-tar"
 cat >"${fake_bin}/tar" <<TAR
 #!/usr/bin/env bash
 set -euo pipefail
+case "\${1:-}" in -t*) exec "${test_root}/snapshot-tar" "\$@" ;; esac
 [ "\$4" = "\$(cat "${case_dir}/hash-path")" ] || exit 1
 [ "\$4" != "${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz" ] || exit 1
 if grep -q replaced "\$4"; then exit 1; fi
@@ -307,6 +310,7 @@ cat >"${fake_bin}/tar" <<TAR
 #!/usr/bin/env bash
 set -euo pipefail
 "${test_root}/bulk-tar" "\$@"
+case "\${1:-}" in -t*) exit 0 ;; esac
 for ((i=0; i<100; i++)); do printf original >"\$2/go/file-\$i"; done
 for name in '--help' 'space name' 'back\slash' \$'line\\nbreak'; do
   printf original >"\$2/go/\$name"

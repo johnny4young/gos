@@ -916,4 +916,19 @@ major_tag_step = release_jobs.fetch("release").fetch("steps").find { |step| step
 assert(major_tag_step, "release job must move the major version tag for uses: johnny4young/gos@v1")
 assert(major_tag_step["if"].to_s.include?("is_prerelease != 'true'"), "the major tag must only follow stable releases")
 assert(major_tag_step["run"].include?('git push -f origin "refs/tags/${major}"'), "the major tag step must push the tag explicitly")
+
+# Shared Windows PowerShell helpers duplicated between install.ps1 and
+# packaging/windows/uninstall.ps1 must stay identical so receipt/registry logic never drifts.
+install_ps1 = file_text("install.ps1")
+uninstall_ps1 = file_text("packaging/windows/uninstall.ps1")
+%w[Send-EnvironmentChange Open-UserEnvironmentKey Get-GosOwnedFiles].each do |fn|
+  pattern = /^function #{Regexp.escape(fn)} \{.*?^\}/m
+  in_install = install_ps1[pattern]
+  in_uninstall = uninstall_ps1[pattern]
+  assert(!in_install.nil?, "install.ps1 missing PowerShell helper #{fn}")
+  assert(!in_uninstall.nil?, "packaging/windows/uninstall.ps1 missing PowerShell helper #{fn}")
+  norm_install = in_install.gsub(/'Gos(Installer|Uninstaller)'/, "'GosNamespace'")
+  norm_uninstall = in_uninstall.gsub(/'Gos(Installer|Uninstaller)'/, "'GosNamespace'")
+  assert(norm_install == norm_uninstall, "PowerShell helper #{fn} drifted between install.ps1 and packaging/windows/uninstall.ps1")
+end
 RUBY
