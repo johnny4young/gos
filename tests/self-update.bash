@@ -111,3 +111,48 @@ GOS_TEST_SELFUPDATE_SCRIPT="${case_dir}/repo/gos" run_gos "$case_dir" bash "${ca
 [ "$status" -ne 0 ] || fail "self-update inside a git checkout should fail"
 assert_contains "$output" "runs from a git checkout" "self-update git guard"
 pass "self-update refuses to overwrite a git checkout"
+
+# gos self-uninstall previews with --dry-run, cleans cache/completions/script,
+# preserves unrelated files and git checkouts, and removes Go toolchains with --all.
+case_dir="${test_root}/self-uninstall"
+mkdir -p "${case_dir}/bin" "${case_dir}/cache" "${case_dir}/xdg-data/bash-completion/completions" "${case_dir}/go/bin"
+cp "$script" "${case_dir}/bin/gos"
+chmod +x "${case_dir}/bin/gos"
+printf 'archive' >"${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz"
+printf 'keep-me' >"${case_dir}/cache/unrelated.txt"
+printf '# _gos_completions\n' >"${case_dir}/xdg-data/bash-completion/completions/gos"
+printf '#!/bin/sh\necho "go version go1.21.6 darwin/arm64"\n' >"${case_dir}/go/bin/go"
+chmod +x "${case_dir}/go/bin/go"
+
+XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" \
+  run_gos "$case_dir" bash "${case_dir}/bin/gos" self-uninstall --dry-run
+assert_status 0 "$status" "self-uninstall --dry-run" "$output"
+assert_contains "$output" "Would remove cache file:" "dry-run previews cache removal"
+assert_contains "$output" "Would remove bash completions:" "dry-run previews completion removal"
+assert_contains "$output" "Would remove gos script:" "dry-run previews script removal"
+[ -f "${case_dir}/bin/gos" ] && [ -f "${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz" ] || fail "self-uninstall --dry-run deleted files"
+
+XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" \
+  run_gos "$case_dir" bash "${case_dir}/bin/gos" self-uninstall
+assert_status 0 "$status" "self-uninstall default" "$output"
+[ ! -e "${case_dir}/bin/gos" ] || fail "self-uninstall did not remove the gos script"
+[ ! -e "${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz" ] || fail "self-uninstall did not remove cached archive"
+[ -f "${case_dir}/cache/unrelated.txt" ] || fail "self-uninstall deleted unrelated file in cache dir"
+[ ! -e "${case_dir}/xdg-data/bash-completion/completions/gos" ] || fail "self-uninstall did not remove gos completion"
+[ -x "${case_dir}/go/bin/go" ] || fail "self-uninstall without --all must preserve Go installation"
+
+cp "$script" "${case_dir}/bin/gos"
+chmod +x "${case_dir}/bin/gos"
+XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" \
+  run_gos "$case_dir" bash "${case_dir}/bin/gos" self-uninstall --all
+assert_status 0 "$status" "self-uninstall --all" "$output"
+[ ! -e "${case_dir}/go" ] || fail "self-uninstall --all did not remove managed Go"
+[ ! -e "${case_dir}/bin/gos" ] || fail "self-uninstall --all did not remove gos script"
+
+mkdir -p "${case_dir}/git-repo/.git"
+cp "$script" "${case_dir}/git-repo/gos"
+run_gos "$case_dir" bash "${case_dir}/git-repo/gos" self-uninstall
+assert_status 0 "$status" "self-uninstall skips git checkout script" "$output"
+assert_contains "$output" "Skipped removing gos script: runs from a git checkout" "self-uninstall git guard"
+[ -f "${case_dir}/git-repo/gos" ] || fail "self-uninstall deleted a git checkout script"
+pass "self-uninstall safely previews and removes gos artifacts while respecting git checkouts and unrelated files"

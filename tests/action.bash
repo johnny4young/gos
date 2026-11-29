@@ -14,13 +14,31 @@ cat >"$test_root/action/gos.sh" <<'GOS'
 set -euo pipefail
 case "$1" in
   use) printf 'go1.25\n' ;;
-  list) printf '{"versions":["go1.24.9","go1.25.7","go1.26.2"]}\n' ;;
+  list) printf 'Fetching available Go versions...\ngo1.24.9\ngo1.25.7\ngo1.26.2\n' ;;
   install)
     case "$GOS_INSTALL_DIR" in /*) ;; *) exit 23 ;; esac
     [ "$GOS_CACHE_DIR" = "$HOME/.cache/gos" ] || exit 24
     [ -z "$GOS_VERSIONS_DIR" ] || exit 25
     mkdir -p "$GOS_INSTALL_DIR/bin"
-    printf '#!/usr/bin/env bash\n[ "${GOTOOLCHAIN:-}" = local ] || exit 42\nprintf "go version go%s test/amd64\\n"\n' "$2" >"$GOS_INSTALL_DIR/bin/go"
+    cat >"$GOS_INSTALL_DIR/bin/go" <<GO_BIN
+#!/usr/bin/env bash
+[ "\${GOTOOLCHAIN:-}" = local ] || exit 42
+case "\${1:-}" in
+  env)
+    case "\${2:-}" in
+      GOMODCACHE) printf '%s/pkg/mod%s\n' "\$HOME" "\${GOS_TEST_CRLF:-}" ;;
+      GOCACHE)
+        if [ -n "\${GOS_TEST_GOCACHE_OFF:-}" ]; then
+          printf 'off%s\n' "\${GOS_TEST_CRLF:-}"
+        else
+          printf '%s/.cache/go-build%s\n' "\$HOME" "\${GOS_TEST_CRLF:-}"
+        fi
+        ;;
+    esac
+    ;;
+  *) printf 'go version go${2} test/amd64\n' ;;
+esac
+GO_BIN
     chmod +x "$GOS_INSTALL_DIR/bin/go"
     ;;
 esac
@@ -78,4 +96,12 @@ done
 grep -Fxq 'GOROOT=D:\native\go' "$GITHUB_ENV" || fail "action did not export native GOROOT"
 grep -Fxq "GOS_INSTALL_DIR=$GOS_INSTALL_DIR" "$GITHUB_ENV" || fail "action did not preserve Bash install root"
 grep -Fxq "GOS_CACHE_DIR=$HOME/.cache/gos" "$GITHUB_ENV" || fail "action cache disagrees with actions/cache path"
+: >"$GITHUB_OUTPUT"
+bash "$test_root/go-cache-paths.bash" >"$test_root/log" 2>&1 || fail "action go-cache-paths: $(cat "$test_root/log")"
+grep -Fxq "gomodcache=$HOME/pkg/mod" "$GITHUB_OUTPUT" || fail "action did not emit gomodcache output"
+grep -Fxq "gocache=$HOME/.cache/go-build" "$GITHUB_OUTPUT" || fail "action did not emit gocache output"
+: >"$GITHUB_OUTPUT"
+GOS_TEST_CRLF=$'\r' GOS_TEST_GOCACHE_OFF=1 bash "$test_root/go-cache-paths.bash" >"$test_root/log" 2>&1 || fail "action go-cache-paths CRLF: $(cat "$test_root/log")"
+grep -Fxq "gomodcache=$HOME/pkg/mod" "$GITHUB_OUTPUT" || fail "action did not strip CRLF from gomodcache output"
+grep -Fxq "gocache=" "$GITHUB_OUTPUT" || fail "action did not normalize GOCACHE=off to empty output"
 pass "action normalizes Windows paths, installs Bash and native launchers, and exports matching roots"

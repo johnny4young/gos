@@ -432,3 +432,19 @@ else
   skip_assertion "env --auto --fish syntax check skipped: fish unavailable"
 fi
 pass "env --auto emits offline per-shell auto-switch hooks"
+
+# GOS_HOME alone (with GOS_VERSIONS_DIR unset) must also drive env --auto.
+gos_home_auto="${case_dir}/gos-home-auto"
+mkdir -p "${gos_home_auto}/go/bin" "${gos_home_auto}/versions/go1.21.6/bin" "${case_dir}/gos-home-proj"
+printf '#!/usr/bin/env bash\necho "go version go1.20.0 darwin/arm64"\n' >"${gos_home_auto}/go/bin/go"
+printf '#!/usr/bin/env bash\necho "go version go1.21.6 darwin/arm64"\n' >"${gos_home_auto}/versions/go1.21.6/bin/go"
+chmod +x "${gos_home_auto}/go/bin/go" "${gos_home_auto}/versions/go1.21.6/bin/go"
+printf '1.21.6\n' >"${case_dir}/gos-home-proj/.go-version"
+gos_home_auto_out=$(
+  # shellcheck disable=SC2016 # Evaluated inside the child shell.
+  env -u GOS_INSTALL_DIR -u GOS_VERSIONS_DIR -u GOS_CACHE_DIR \
+    GOS_HOME="$gos_home_auto" PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+    bash -c 'set -euo pipefail; eval "$(gos env --auto)"; cd "$1"; __gos_auto_switch; go version' bash "${case_dir}/gos-home-proj" 2>&1
+) || fail "env --auto with GOS_HOME failed: ${gos_home_auto_out}"
+assert_contains "$gos_home_auto_out" "go version go1.21.6" "env --auto resolves versions under GOS_HOME"
+pass "env --auto derives GOS_VERSIONS_DIR from GOS_HOME when unset"

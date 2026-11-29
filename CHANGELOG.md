@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `GOS_HOME` single-knob side-by-side configuration on Unix (e.g. `export GOS_HOME="$HOME/.gos"` derives `GOS_INSTALL_DIR`, `GOS_VERSIONS_DIR`, and `GOS_CACHE_DIR` unless individually overridden).
+- `gos self-uninstall [--dry-run] [--all]` to safely preview and remove gos cache, completions, and script (plus managed Go installations with `--all`) without touching unrelated files, Homebrew formulas, or git checkouts.
+- `gos latest --pre` (and `gos install --pre latest`) to install the newest Go release including pre-releases (`rc`/`beta`).
+- `gos bisect --good <v1> --bad <v2> [--pre] [--] <command...>` to binary-search Go releases in side-by-side mode and pinpoint the first version where a command fails (supporting exit `125` skips).
+- GitHub Action opt-in `cache-go` and `cache-dependency-path` inputs to cache `GOMODCACHE` and `GOCACHE`, and replaced JSON scraping in `action.yml` version resolution with plain `gos list --minor`.
+- Reproducible isolated benchmark script (`scripts/bench.bash`) and a `Performance` section in `README.md`.
 - `gos use [version or path]` now accepts explicit versions (such as `gos use 1.25.0` or `gos use latest`) in addition to project directories, and `gos install latest` delegates to the latest stable Go release.
 - Every subcommand now accepts `--help` and `-h` (printing its usage without taking locks or touching the network), and `gos -v` is accepted alongside `-V`/`--version`.
 - Bare `gos` highlights when the project manifest differs from the active Go and suggests `gos use`.

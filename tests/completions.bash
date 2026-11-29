@@ -226,6 +226,7 @@ use
 pin
 run
 each
+bisect
 check
 current
 list
@@ -239,6 +240,7 @@ env
 completions
 self-update
 self-verify
+self-uninstall
 version
 help
 COMMANDS
@@ -248,16 +250,16 @@ assert_not_contains "$commands_output" "__commands" "__commands public list"
 
 commands_json="$(bash "$script" __commands --json)"
 assert_json "$commands_json" "__commands --json"
-assert_contains "$commands_json" '"commands":["latest","install","rollback","uninstall","use","pin","run","each","check","current","list","platforms","status","which","verify","prune","doctor","env","completions","self-update","self-verify","version","help"]' "__commands json"
+assert_contains "$commands_json" '"commands":["latest","install","rollback","uninstall","use","pin","run","each","bisect","check","current","list","platforms","status","which","verify","prune","doctor","env","completions","self-update","self-verify","self-uninstall","version","help"]' "__commands json"
 commands_details="$(bash "$script" __commands --details)"
 printf '%s\n' "$commands_details" | awk -F'|' 'NF != 3 { exit 1 }' \
   || fail "__commands --details must retain exactly three fields for existing consumers"
-assert_contains "$commands_details" "latest|latest|Install the latest stable Go version" "__commands details latest"
+assert_contains "$commands_details" "latest|latest [--pre]|Install the latest stable Go version (or newest pre-release with --pre)" "__commands details latest"
 assert_contains "$commands_details" "self-update|self-update|Update gos itself to the latest verified release" "__commands details self-update"
 
 commands_details_json="$(bash "$script" __commands --details --json)"
 assert_json "$commands_details_json" "__commands --details --json"
-assert_contains "$commands_details_json" '"name":"latest","usage":"latest","description":"Install the latest stable Go version","group":"Install & switch"' "__commands details json latest"
+assert_contains "$commands_details_json" '"name":"latest","usage":"latest [--pre]","description":"Install the latest stable Go version (or newest pre-release with --pre)","group":"Install & switch"' "__commands details json latest"
 assert_contains "$commands_details_json" '"name":"self-update","usage":"self-update","description":"Update gos itself to the latest verified release"' "__commands details json self-update"
 
 help_output="$(bash "$script" help)"

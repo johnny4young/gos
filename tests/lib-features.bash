@@ -173,7 +173,9 @@ JSON
 [
   {
     "version": "go1.22rc1",
-    "files": []
+    "files": [
+      {"filename": "go1.22rc1.darwin-arm64.tar.gz", "os": "darwin", "arch": "arm64", "kind": "archive", "sha256": "expectedsha"}
+    ]
   },
   {
     "version": "go1.21.6",
@@ -313,6 +315,7 @@ version="1.21.6"
 case "$archive" in
   *go1.20.0*) version="1.20.0" ;;
   *go1.21.6*) version="1.21.6" ;;
+  *go1.22rc1*) version="1.22rc1" ;;
 esac
 
 case "${GOS_TEST_EXTRACT_MODE:-ok}" in

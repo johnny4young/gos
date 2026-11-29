@@ -12,8 +12,8 @@ SHA256 checksum, installs it transactionally, and can roll back. It needs
 nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .SH COMMANDS
 .TP
-.B gos latest
-\&Install the latest stable Go version
+.B gos latest [\-\-pre]
+\&Install the latest stable Go version (or newest pre-release with \-\-pre)
 .TP
 .B gos install <version> [\-\-from-file <archive> [\-\-sha256 <hex>]]
 \&Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest
@@ -35,6 +35,9 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .TP
 .B gos each <v1,v2,...> [\-\-] <command> [args...]
 \&Run a command against several side-by-side Go versions and report a pass/fail summary
+.TP
+.B gos bisect \-\-good <v1> \-\-bad <v2> [\-\-pre] [\-\-] <command> [args...]
+\&Binary search Go versions in side-by-side mode to find the first release where a command fails
 .TP
 .B gos check [\-\-json]
 \&Check whether newer stable Go or gos releases are available (no install)
@@ -74,6 +77,9 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .TP
 .B gos self-verify [\-\-json]
 \&Verify the running gos script against its release checksums and build attestation
+.TP
+.B gos self-uninstall [\-\-dry-run] [\-\-all]
+\&Remove gos cache, completions, and script safely (add \-\-all to also remove managed Go toolchains)
 .TP
 .B gos version [\-\-json]
 \&Show gos version
@@ -123,6 +129,9 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .TP
 .B XDG_CONFIG_HOME
 \&Where gos completions fish \-\-install writes fish/completions/gos.fish. Default: $HOME/.config.
+.TP
+.B GOS_HOME
+\&On Unix (when set, e.g. $HOME/.gos), derives GOS_INSTALL_DIR=$GOS_HOME/go, GOS_VERSIONS_DIR=$GOS_HOME/versions (side-by-side mode), and GOS_CACHE_DIR=$GOS_HOME/cache unless individually overridden. On Windows, sets where install.ps1 puts gos and what uninstall.ps1 removes. Default: %LOCALAPPDATA%\ePrograms\egos.
 .SH EXIT STATUS
 0 on success, 1 on a generic failure, 2 for invalid arguments or configuration, 3 when a download or feed fetch failed, 4 when a checksum or release could not be verified, and 5 when another gos holds the mutation lock. With \fB\-\-json\fR a failed command prints one {"error":{"code":...,"message":...}} document on standard output. The doctor command keeps its diagnostic report and exits 1 when it reports problems; invalid doctor arguments still produce a usage error document.
 .SH SEE ALSO

@@ -365,6 +365,68 @@ if ln -s "$script" "$coverage_probe" 2>/dev/null && [ -L "$coverage_probe" ]; th
   assert_status 2 "$status" "each without a version list is a usage error" "$output"
   assert_contains "$output" "gos each needs a comma-separated version list before --." "each requires the version list"
   pass "ambiguous uninstalls remove nothing and run/each keep their own argument errors"
+
+  # GOS_HOME derives install, versions, and cache directories in one knob.
+  case_dir="${test_root}/gos-home"
+  home_root="${case_dir}/gos-home"
+  status=0
+  output=$(env -u GOS_INSTALL_DIR -u GOS_VERSIONS_DIR -u GOS_CACHE_DIR \
+    GOS_HOME="$home_root" PATH="${fake_bin}:${original_path}" \
+    bash "$script" status --json 2>&1) || status=$?
+  assert_status 0 "$status" "GOS_HOME status --json" "$output"
+  assert_json "$output" "GOS_HOME status --json"
+  assert_contains "$output" "\"install_dir\":\"${home_root}/go\"" "GOS_HOME derives GOS_INSTALL_DIR"
+  assert_contains "$output" "\"dir\":\"${home_root}/cache\"" "GOS_HOME derives GOS_CACHE_DIR"
+  assert_contains "$output" "\"layout\":\"side-by-side\"" "GOS_HOME enables side-by-side layout on Unix"
+  status=0
+  output=$(env -u GOS_INSTALL_DIR -u GOS_CACHE_DIR \
+    GOS_HOME="$home_root" GOS_VERSIONS_DIR="" PATH="${fake_bin}:${original_path}" \
+    bash "$script" status --json 2>&1) || status=$?
+  assert_status 0 "$status" "GOS_HOME respects explicit empty GOS_VERSIONS_DIR" "$output"
+  assert_contains "$output" "\"layout\":\"flat\"" "explicit empty GOS_VERSIONS_DIR keeps flat layout"
+  pass "GOS_HOME provides single-knob side-by-side configuration while honoring explicit overrides"
+
+  # gos bisect binary-searches ordered Go versions (supporting exit 125 skips).
+  case_dir="${test_root}/bisect-range"
+  bisect_versions="${case_dir}/versions"
+  for v in 1.20.0 1.21rc1 1.21.6 1.22rc1; do
+    mkdir -p "${bisect_versions}/go${v}/bin"
+    printf '#!/usr/bin/env bash\necho "go version go%s darwin/arm64"\n' "$v" >"${bisect_versions}/go${v}/bin/go"
+    chmod +x "${bisect_versions}/go${v}/bin/go"
+  done
+  cat >"${case_dir}/probe.sh" <<'PROBE'
+#!/usr/bin/env bash
+v=$(go version)
+case "$v" in
+  *go1.20.0* | *go1.21rc1*) exit 0 ;;
+  *) exit 1 ;;
+esac
+PROBE
+  chmod +x "${case_dir}/probe.sh"
+  GOS_TEST_VERSIONS_DIR="$bisect_versions" run_gos "$case_dir" bash "$script" bisect --good 1.20.0 --bad 1.22rc1 --pre -- "${case_dir}/probe.sh"
+  assert_status 0 "$status" "gos bisect finds first bad version" "$output"
+  assert_contains "$output" "First bad Go version: go1.21.6 (last good: go1.21rc1)" "bisect pinpoints regression"
+  GOS_TEST_VERSIONS_DIR="$bisect_versions" run_gos "$case_dir" bash "$script" bisect --good 1.21.6 --bad 1.20.0 -- "${case_dir}/probe.sh"
+  assert_status 2 "$status" "bisect rejects inverted good/bad range" "$output"
+  assert_contains "$output" "must be older than --bad" "bisect inverted range error"
+  # When every candidate between --good and --bad exits 125, bisect must fail
+  # rather than claiming a definitive first-bad version.
+  cat >"${case_dir}/probe-all-skip.sh" <<'PROBE_SKIP'
+#!/usr/bin/env bash
+v=$(go version)
+case "$v" in
+  *go1.20.0*) exit 0 ;;
+  *go1.22rc1*) exit 1 ;;
+  *) exit 125 ;;
+esac
+PROBE_SKIP
+  chmod +x "${case_dir}/probe-all-skip.sh"
+  GOS_TEST_VERSIONS_DIR="$bisect_versions" run_gos "$case_dir" bash "$script" bisect --good 1.20.0 --bad 1.22rc1 --pre -- "${case_dir}/probe-all-skip.sh"
+  assert_status 1 "$status" "bisect fails when all remaining candidates are skipped" "$output"
+  assert_contains "$output" "[bisect] go1.21rc1 -> skip (exit 125)" "bisect skips exit 125"
+  assert_contains "$output" "Could not isolate a single first bad version; remaining candidates were skipped:" "bisect all-skipped summary"
+  assert_contains "$output" "go1.21.6" "bisect all-skipped lists remaining candidate"
+  pass "gos bisect pinpoints the first failing Go release and supports exit 125 skips"
 else
   rm -f "$coverage_probe"
   skip_assertion "side-by-side coverage cases skipped (filesystem lacks symlink support)"

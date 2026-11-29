@@ -577,3 +577,17 @@ run_gos "$case_dir" bash "$script" install 1.21
 assert_contains "$output" "Resolved Go 1.21 to go1.21.6." "bare minor resolution"
 [ "$(<"${case_dir}/go/VERSION_MARKER")" = "new-1.21.6" ] || fail "bare minor install did not install the newest patch"
 pass "bare X.Y versions resolve to the newest patch release"
+
+case_dir="${test_root}/latest-pre"
+run_gos "$case_dir" bash "$script" latest --pre
+assert_status 0 "$status" "gos latest --pre" "$output"
+assert_contains "$output" "Latest: go1.22rc1" "latest --pre selects newest pre-release"
+[ "$(<"${case_dir}/go/VERSION_MARKER")" = "new-1.22rc1" ] || fail "latest --pre did not install 1.22rc1"
+rm -rf "${case_dir}/go"
+run_gos "$case_dir" bash "$script" install --pre latest
+assert_status 0 "$status" "gos install --pre latest" "$output"
+assert_contains "$output" "Latest: go1.22rc1" "install --pre latest delegates to latest --pre"
+run_gos "$case_dir" bash "$script" install --pre 1.21.6
+assert_status 2 "$status" "install --pre rejects explicit version" "$output"
+assert_contains "$output" "--pre only applies" "install --pre explicit version error"
+pass "gos latest --pre and gos install --pre latest install the newest pre-release"
