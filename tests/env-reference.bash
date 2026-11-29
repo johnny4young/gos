@@ -39,7 +39,7 @@ text_rows = run!("bash", "gos.sh", "__env").lines.map { |line| line.chomp.split(
 assert(text_rows == variables.map { |r| [r["name"], r["readers"].join(","), r["default"], r["description"]] }, "text/JSON environment parity")
 assert(by_name.fetch("GOS_HOME").fetch("default") == '%LOCALAPPDATA%\Programs\gos', "Windows default must preserve literal backslashes")
 assert(by_name.fetch("GOS_REQUIRE_CHECKSUM").fetch("readers") == %w[gos install.sh install.ps1], "checksum readers")
-assert(by_name.fetch("GOS_HOME").fetch("readers") == %w[install.ps1 packaging/windows/uninstall.ps1], "Windows install/uninstall readers")
+assert(by_name.fetch("GOS_HOME").fetch("readers") == %w[gos install.ps1 packaging/windows/uninstall.ps1], "GOS_HOME readers")
 assert(by_name.fetch("NO_COLOR").fetch("description").include?("non-empty"), "NO_COLOR documentation must match implementation")
 %w[--bogus positional].each do |arg|
   out, _err, status = Open3.capture3("bash", "gos.sh", "__env", arg, "--json")

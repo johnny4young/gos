@@ -290,6 +290,8 @@ steps:
 | `project-dir` | `.` | Where `.go-version`, `.tool-versions`, or `go.mod` is read when `go-version` is empty. |
 | `install-dir` | `~/.gos/go` | Installation directory (GOROOT); its basename must contain `go`. |
 | `cache` | `true` | Cache the verified archive in `~/.cache/gos` with `actions/cache`, keyed by version, OS, and architecture. |
+| `cache-go` | `false` | Also cache Go's `GOMODCACHE` and `GOCACHE` with `actions/cache`, keyed by `cache-dependency-path`. |
+| `cache-dependency-path` | `**/go.sum` | Glob path(s) hashed for the `cache-go` key. |
 | `verify` | `false` | Run `gos verify` after installing: every file the official archive ships is compared with the installed copy. |
 | `require-checksum` | `feed` | `GOS_REQUIRE_CHECKSUM` policy; `feed` refuses to install anything the go.dev feed cannot vouch for. |
 
@@ -356,7 +358,7 @@ Bare `gos` prints a three-line status (active Go, project version or no manifest
 <!-- gos-commands:begin -->
 | Command | Description |
 |---|---|
-| `gos latest` | Install the latest stable Go version |
+| `gos latest [--pre]` | Install the latest stable Go version (or newest pre-release with `--pre`) |
 | `gos install <version> [--from-file <archive> [--sha256 <hex>]]` | Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest |
 | `gos rollback [--dry-run]` | Restore the previous Go installation, if available; `--dry-run` only previews the swap |
 | `gos uninstall <version or --inactive> [--dry-run]` | Remove an installed version (side-by-side mode); `--inactive` removes all but the active and rollback |
@@ -364,6 +366,7 @@ Bare `gos` prints a three-line status (active Go, project version or no manifest
 | `gos pin [version]` | Write `.go-version` in the current directory (active version by default) |
 | `gos run [version] [--] <command> [args...]` | Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version |
 | `gos each <v1,v2,...> [--] <command> [args...]` | Run a command against several side-by-side Go versions and report a pass/fail summary |
+| `gos bisect --good <v1> --bad <v2> [--pre] [--] <command> [args...]` | Binary search Go versions in side-by-side mode to find the first release where a command fails |
 | `gos check [--json]` | Check whether newer stable Go or gos releases are available (no install) |
 | `gos current [--json]` | Show the currently active Go version |
 | `gos list [--installed] [--minor] [--json]` | List available Go versions (or locally installed ones); `--minor` keeps the newest per minor |
@@ -377,6 +380,7 @@ Bare `gos` prints a three-line status (active Go, project version or no manifest
 | `gos completions <shell> [--install]` | Print a Bash, Zsh, or Fish completion script (or install it with `--install`) |
 | `gos self-update` | Update gos itself to the latest verified release |
 | `gos self-verify [--json]` | Verify the running gos script against its release checksums and build attestation |
+| `gos self-uninstall [--dry-run] [--all]` | Remove gos cache, completions, and script safely (add `--all` to also remove managed Go toolchains) |
 | `gos version [--json]` | Show gos version |
 | `gos help [command]` | Show this help message, or usage for one command |
 <!-- gos-commands:end -->
@@ -529,7 +533,7 @@ With `--json`, a failed command prints one `{"error":{"code":"usage|network|veri
 | `XDG_DATA_HOME` | `gos` | `$HOME/.local/share` | Where gos completions bash --install and zsh --install write their files (bash-completion/completions/gos, zsh/site-functions/\_gos). |
 | `XDG_CONFIG_HOME` | `gos` | `$HOME/.config` | Where gos completions fish --install writes fish/completions/gos.fish. |
 | `GOS_BIN_DIR` | `install.sh` | `/usr/local/bin` | Where the gos command is installed by install.sh. Missing custom directories are created when possible. |
-| `GOS_HOME` | `install.ps1`, `packaging/windows/uninstall.ps1` | `%LOCALAPPDATA%\Programs\gos` | Where install.ps1 puts gos on Windows, and what uninstall.ps1 removes. The only way to choose the directory with the irm ... iex one-liner, which cannot pass parameters. |
+| `GOS_HOME` | `gos`, `install.ps1`, `packaging/windows/uninstall.ps1` | `%LOCALAPPDATA%\Programs\gos` | On Unix (when set, e.g. $HOME/.gos), derives GOS\_INSTALL\_DIR=$GOS\_HOME/go, GOS\_VERSIONS\_DIR=$GOS\_HOME/versions (side-by-side mode), and GOS\_CACHE\_DIR=$GOS\_HOME/cache unless individually overridden. On Windows, sets where install.ps1 puts gos and what uninstall.ps1 removes. |
 | `GOS_WINDOWS_PACKAGE_PATH` | `install.ps1` | unset | Install from a local gos-windows.zip instead of downloading it (same as -PackagePath). |
 | `GOS_WINDOWS_PACKAGE_SHA256` | `install.ps1` | unset | Expected SHA256 of a local package given with GOS\_WINDOWS\_PACKAGE\_PATH (same as -ExpectedSha256); without it the local package is installed unverified with a warning. |
 <!-- gos-env:end -->
@@ -637,6 +641,16 @@ activation symlink. Neither mode uses shims.
 
 ## Uninstallation
 
+Preview and remove `gos` (cache, installed completions, and the script itself) in one command:
+
+```bash
+gos self-uninstall --dry-run   # preview what will be removed
+gos self-uninstall             # remove gos cache, completions, and script (keeps Go toolchains)
+gos self-uninstall --all       # also remove managed Go installations, rollback, and versions
+```
+
+`gos self-uninstall` never blindly deletes shared directories and refuses to delete Homebrew-managed or git-checkout scripts (printing the exact command instead). For manual step-by-step removal, follow the checklist below.
+
 ### Optional: remove managed Go data first
 
 Removing the `gos` command does **not** remove Go or its cache. If you want
@@ -729,6 +743,26 @@ Do not remove that directory wholesale if you keep unrelated files there.
 
 Finally, remove the gos-related `PATH`, `source`, and auto-switch hook lines
 from your shell config and open a new terminal.
+
+---
+
+## Performance
+
+Local commands avoid unnecessary subprocesses and network calls. Reproduce these numbers in an isolated temporary directory without touching your Go installation with `bash scripts/bench.bash`:
+
+*Measured 2026-11-29 on macOS (arm64, `/bin/bash` 3.2.57, 15 runs per command):*
+
+| Operation | Median |
+|---|---:|
+| `gos version` | 21.6 ms |
+| `gos __project-version` | 32.1 ms |
+| `gos current` | 40.0 ms |
+| `gos status` | 87.5 ms |
+| `gos status --json` | 85.5 ms |
+| `gos install <installed>` (side-by-side switch) | 212.3 ms |
+| Warm `gos env --auto` prompt (`go.mod` 10 lines) | 0.8 ms |
+| Warm `gos env --auto` prompt (`go.mod` 500 lines) | 12.4 ms |
+| Warm `gos env --auto` prompt (`go.mod` 1,000 lines) | 23.4 ms |
 
 ---
 

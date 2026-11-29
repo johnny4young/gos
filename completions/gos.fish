@@ -49,7 +49,7 @@ function __gos_complete_command
 end
 
 # gos-commands:fish:begin
-complete -c gos -n '__gos_needs_command' -a 'latest' -d 'Install the latest stable Go version'
+complete -c gos -n '__gos_needs_command' -a 'latest' -d 'Install the latest stable Go version (or newest pre-release with --pre)'
 complete -c gos -n '__gos_needs_command' -a 'install' -d 'Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest'
 complete -c gos -n '__gos_needs_command' -a 'rollback' -d 'Restore the previous Go installation, if available; --dry-run only previews the swap'
 complete -c gos -n '__gos_needs_command' -a 'uninstall' -d 'Remove an installed version (side-by-side mode); --inactive removes all but the active and rollback'
@@ -57,6 +57,7 @@ complete -c gos -n '__gos_needs_command' -a 'use' -d 'Switch to a version or ins
 complete -c gos -n '__gos_needs_command' -a 'pin' -d 'Write .go-version in the current directory (active version by default)'
 complete -c gos -n '__gos_needs_command' -a 'run' -d 'Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version'
 complete -c gos -n '__gos_needs_command' -a 'each' -d 'Run a command against several side-by-side Go versions and report a pass/fail summary'
+complete -c gos -n '__gos_needs_command' -a 'bisect' -d 'Binary search Go versions in side-by-side mode to find the first release where a command fails'
 complete -c gos -n '__gos_needs_command' -a 'check' -d 'Check whether newer stable Go or gos releases are available (no install)'
 complete -c gos -n '__gos_needs_command' -a 'current' -d 'Show the currently active Go version'
 complete -c gos -n '__gos_needs_command' -a 'list' -d 'List available Go versions (or locally installed ones); --minor keeps the newest per minor'
@@ -70,12 +71,19 @@ complete -c gos -n '__gos_needs_command' -a 'env' -d 'Print the PATH setup line 
 complete -c gos -n '__gos_needs_command' -a 'completions' -d 'Print a Bash, Zsh, or Fish completion script (or install it with --install)'
 complete -c gos -n '__gos_needs_command' -a 'self-update' -d 'Update gos itself to the latest verified release'
 complete -c gos -n '__gos_needs_command' -a 'self-verify' -d 'Verify the running gos script against its release checksums and build attestation'
+complete -c gos -n '__gos_needs_command' -a 'self-uninstall' -d 'Remove gos cache, completions, and script safely (add --all to also remove managed Go toolchains)'
 complete -c gos -n '__gos_needs_command' -a 'version' -d 'Show gos version'
 complete -c gos -n '__gos_needs_command' -a 'help' -d 'Show this help message, or usage for one command'
 # gos-commands:fish:end
 # --json only where gos actually supports it (leading flag or per command).
 complete -c gos -n '__gos_needs_command' -l json -d 'Output machine-readable JSON where supported'
 complete -c gos -n '__gos_using_command check current list platforms status which verify self-verify doctor prune env version use' -l json -d 'Output machine-readable JSON'
+complete -c gos -n '__gos_using_command latest' -l pre -d 'Include pre-release (rc/beta) versions'
+complete -c gos -n '__gos_using_command self-uninstall' -l dry-run -d 'Preview removals without deleting'
+complete -c gos -n '__gos_using_command self-uninstall' -l all -d 'Also remove managed Go installations and versions'
+complete -c gos -n '__gos_using_command bisect' -l good -r -a '(gos __versions --remote-cached 2>/dev/null)' -d 'Known-good older Go version'
+complete -c gos -n '__gos_using_command bisect' -l bad -r -a '(gos __versions --remote-cached 2>/dev/null)' -d 'Known-bad newer Go version'
+complete -c gos -n '__gos_using_command bisect' -l pre -d 'Include pre-release versions in the range'
 complete -c gos -n '__gos_using_command prune' -l rollback -d 'Also remove the rollback installation'
 complete -c gos -n '__gos_using_command prune' -l dry-run -d 'Preview removals without deleting'
 complete -c gos -n '__gos_using_command rollback' -l dry-run -d 'Preview the rollback without switching'
@@ -89,6 +97,7 @@ complete -c gos -n '__gos_using_command install use' -a 'latest' -d 'Latest stab
 complete -c gos -n '__gos_using_command use' -a '(gos __versions --remote-cached 2>/dev/null)' -d 'Go version'
 complete -c gos -n '__gos_using_command install' -l from-file -r -F -d 'Install from a local Go archive instead of downloading'
 complete -c gos -n '__gos_using_command install' -l sha256 -r -d 'Expected SHA256 digest of the local archive'
+complete -c gos -n '__gos_using_command install' -l pre -d 'With latest, include pre-release (rc/beta) versions'
 complete -c gos -n '__gos_using_command run each; and __gos_wants_version' -a '(gos __versions --remote-cached 2>/dev/null)' -d 'Go version'
 complete -c gos -n '__gos_using_command run; and __gos_wants_version' -a -- -d 'Use the project Go version'
 complete -c gos -n '__gos_using_command run each; and not __gos_wants_version' -a '(__gos_complete_command)'

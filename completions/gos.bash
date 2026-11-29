@@ -4,7 +4,7 @@
 _gos_completions() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   # gos-commands:bash:begin
-  local fallback_commands="latest install rollback uninstall use pin run each check current list platforms status which verify prune doctor env completions self-update self-verify version help"
+  local fallback_commands="latest install rollback uninstall use pin run each bisect check current list platforms status which verify prune doctor env completions self-update self-verify self-uninstall version help"
   # gos-commands:bash:end
   local commands="$fallback_commands"
   local cmd_index=1 cmd words="" line slot
@@ -28,14 +28,30 @@ _gos_completions() {
   else
     cmd="${COMP_WORDS[$cmd_index]:-}"
     case "$cmd" in
+      latest)
+        words="--pre"
+        ;;
       prune)
         words="--rollback --dry-run --json"
+        ;;
+      self-uninstall)
+        words="--dry-run --all"
+        ;;
+      bisect)
+        if [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "--good" ] || [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "--bad" ]; then
+          if command -v gos >/dev/null 2>&1; then
+            versions=$(gos __versions --remote-cached 2>/dev/null || true)
+          fi
+          words="$versions"
+        else
+          words="--good --bad --pre --"
+        fi
         ;;
       install | platforms)
         if command -v gos >/dev/null 2>&1; then
           versions=$(gos __versions --remote-cached 2>/dev/null || true)
         fi
-        words="--from-file --sha256 latest $versions"
+        words="--from-file --sha256 --pre latest $versions"
         [ "$cmd" = "platforms" ] && words="--json $versions"
         ;;
       run | each)

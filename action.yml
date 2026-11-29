@@ -22,6 +22,14 @@ inputs:
     description: 'Cache the verified Go archive between runs with actions/cache (keyed by version, OS, and architecture).'
     required: false
     default: 'true'
+  cache-go:
+    description: 'Also cache Go build and module caches (GOCACHE and GOMODCACHE) with actions/cache, keyed by cache-dependency-path.'
+    required: false
+    default: 'false'
+  cache-dependency-path:
+    description: 'Glob path(s) hashed for the cache-go key (for example **/go.sum).'
+    required: false
+    default: '**/go.sum'
   verify:
     description: 'Run gos verify after installing: every file the official archive ships is compared with the installed copy.'
     required: false
@@ -78,12 +86,12 @@ runs:
         # Pin the cache key to an exact version so a bare minor or latest
         # picks up new patch releases instead of reusing a stale archive.
         stable_versions() {
-          bash "$gos" list --minor --json | tr ',[]' '\n\n\n' | tr -d '"' | grep -E '^go[0-9]+\.[0-9]+(\.[0-9]+)?$'
+          bash "$gos" list --minor | grep -E '^go[0-9]+\.[0-9]+(\.[0-9]+)?$'
         }
         case "$requested" in
-          latest) exact=$(stable_versions | tail -1) ;;
+          latest) exact=$(stable_versions | tail -1 || true) ;;
           *.*.* | *rc* | *beta*) exact="go${requested}" ;;
-          *) exact=$(stable_versions | grep -E "^go${requested//./\\.}(\.[0-9]+)?$" | tail -1) ;;
+          *) exact=$(stable_versions | grep -E "^go${requested//./\\.}(\.[0-9]+)?$" | tail -1 || true) ;;
         esac
         if [ -z "${exact:-}" ]; then
           echo "::error::could not resolve Go '${requested}' against the go.dev downloads feed"
@@ -155,3 +163,45 @@ runs:
         set -euo pipefail
         export GOS_CACHE_DIR="${HOME}/.cache/gos" GOS_VERSIONS_DIR=""
         bash "${GITHUB_ACTION_PATH}/gos.sh" verify
+
+    - name: Resolve Go build and module cache paths
+      id: go-cache-paths
+      if: ${{ inputs.cache-go == 'true' }}
+      shell: bash
+      env:
+        GOS_INSTALL_DIR: ${{ steps.resolve.outputs.install-dir }}
+      run: |
+        set -euo pipefail
+        go_bin="${GOS_INSTALL_DIR}/bin/go"
+        gomodcache=$(GOTOOLCHAIN=local "$go_bin" env GOMODCACHE)
+        gocache=$(GOTOOLCHAIN=local "$go_bin" env GOCACHE)
+        gomodcache="${gomodcache%$'\r'}"
+        gocache="${gocache%$'\r'}"
+        for value in "$gomodcache" "$gocache"; do
+          case "$value" in
+            '' | *$'\n'* | *$'\r'*)
+              echo '::error::go env cache paths must be single-line and non-empty'
+              exit 1
+              ;;
+          esac
+        done
+        {
+          printf 'gomodcache=%s\n' "$gomodcache"
+          if [ "$gocache" != "off" ]; then
+            printf 'gocache=%s\n' "$gocache"
+          else
+            printf 'gocache=\n'
+          fi
+        } >>"$GITHUB_OUTPUT"
+
+    - name: Restore Go build and module caches
+      if: ${{ inputs.cache-go == 'true' }}
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ steps.go-cache-paths.outputs.gomodcache }}
+          ${{ steps.go-cache-paths.outputs.gocache }}
+        key: gos-go-cache-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.go-version }}-${{ hashFiles(inputs.cache-dependency-path) || 'no-sum' }}
+        restore-keys: |
+          gos-go-cache-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.go-version }}-
+          gos-go-cache-${{ runner.os }}-${{ runner.arch }}-

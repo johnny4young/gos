@@ -8,7 +8,7 @@ _gos() {
   local cmd slot
   # gos-commands:zsh:begin
   commands=(
-    'latest:Install the latest stable Go version'
+    'latest:Install the latest stable Go version (or newest pre-release with --pre)'
     'install:Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest'
     'rollback:Restore the previous Go installation, if available; --dry-run only previews the swap'
     'uninstall:Remove an installed version (side-by-side mode); --inactive removes all but the active and rollback'
@@ -16,6 +16,7 @@ _gos() {
     'pin:Write .go-version in the current directory (active version by default)'
     'run:Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version'
     'each:Run a command against several side-by-side Go versions and report a pass/fail summary'
+    'bisect:Binary search Go versions in side-by-side mode to find the first release where a command fails'
     'check:Check whether newer stable Go or gos releases are available (no install)'
     'current:Show the currently active Go version'
     'list:List available Go versions (or locally installed ones); --minor keeps the newest per minor'
@@ -29,6 +30,7 @@ _gos() {
     'completions:Print a Bash, Zsh, or Fish completion script (or install it with --install)'
     'self-update:Update gos itself to the latest verified release'
     'self-verify:Verify the running gos script against its release checksums and build attestation'
+    'self-uninstall:Remove gos cache, completions, and script safely (add --all to also remove managed Go toolchains)'
     'version:Show gos version'
     'help:Show this help message, or usage for one command'
   )
@@ -42,8 +44,23 @@ _gos() {
       ;;
     args)
       case "${line[1]}" in
+        latest)
+          _arguments '--pre[Include pre-release (rc/beta) versions]'
+          ;;
         prune)
           _arguments '--rollback[Also remove the rollback installation]' '--dry-run[Preview removals without deleting]' '--json[Output machine-readable JSON]'
+          ;;
+        self-uninstall)
+          _arguments '--dry-run[Preview removals without deleting]' '--all[Also remove managed Go installations and versions]'
+          ;;
+        bisect)
+          versions=()
+          if command -v gos >/dev/null 2>&1; then
+            versions=(${(f)"$(gos __versions --remote-cached 2>/dev/null)"})
+          fi
+          _arguments "--good[Known-good older Go version]:version:(${versions[*]})" \
+            "--bad[Known-bad newer Go version]:version:(${versions[*]})" \
+            '--pre[Include pre-release versions in the range]'
           ;;
         install)
           versions=(latest)
@@ -52,6 +69,7 @@ _gos() {
           fi
           _arguments '--from-file[Install from a local Go archive instead of downloading]:archive:_files' \
             '--sha256[Expected SHA256 digest of the local archive]:digest:' \
+            '--pre[With latest, include pre-release (rc/beta) versions]' \
             "1:Go version:(${versions[*]})"
           ;;
         run | each)
