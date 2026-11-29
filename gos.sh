@@ -79,7 +79,7 @@ case "$_GOS_ARG_CMD" in
 esac
 unset _GOS_ARG_CMD
 
-GOS_VERSION="1.11.1"
+GOS_VERSION="1.12.0"
 # Single-knob side-by-side root on Unix (e.g. GOS_HOME="$HOME/.gos").
 # Derives GOS_INSTALL_DIR, GOS_CACHE_DIR, and (on non-Windows when unset)
 # GOS_VERSIONS_DIR unless individually overridden. Ignore Windows drive paths

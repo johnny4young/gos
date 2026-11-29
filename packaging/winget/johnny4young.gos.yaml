@@ -2,7 +2,7 @@
 # Draft only. Submit after a release publishes the referenced gos-windows.zip
 # asset and the manifest is validated with winget tooling.
 PackageIdentifier: johnny4young.gos
-PackageVersion: 1.11.1
+PackageVersion: 1.12.0
 PackageLocale: en-US
 PackageName: gos
 Publisher: johnny4young
@@ -27,7 +27,7 @@ Installers:
     NestedInstallerFiles:
       - RelativeFilePath: gos\gos.cmd
         PortableCommandAlias: gos
-    InstallerUrl: https://github.com/johnny4young/gos/releases/download/v1.11.1/gos-windows.zip
-    InstallerSha256: ea8f0ac55aa3c93ea49ebb0ab6c3ab5241576cde48e8a674de83acef81daca45
+    InstallerUrl: https://github.com/johnny4young/gos/releases/download/v1.12.0/gos-windows.zip
+    InstallerSha256: 92596f1c37156a91f740e30d7dd850e9fa6b637b2d939a50f41e4947b384a0bf
 ManifestType: singleton
 ManifestVersion: 1.6.0

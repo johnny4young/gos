@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-11-29
+
 ### Added
 
 - `GOS_HOME` single-knob side-by-side configuration on Unix (e.g. `export GOS_HOME="$HOME/.gos"` derives `GOS_INSTALL_DIR`, `GOS_VERSIONS_DIR`, and `GOS_CACHE_DIR` unless individually overridden).
@@ -452,7 +454,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Homebrew formula
 
 
-[Unreleased]: https://github.com/johnny4young/gos/compare/v1.11.1...HEAD
+[Unreleased]: https://github.com/johnny4young/gos/compare/v1.12.0...HEAD
+[1.12.0]: https://github.com/johnny4young/gos/compare/v1.11.1...v1.12.0
 [1.11.1]: https://github.com/johnny4young/gos/compare/v1.11.0...v1.11.1
 [1.11.0]: https://github.com/johnny4young/gos/compare/v1.10.0...v1.11.0
 [1.10.0]: https://github.com/johnny4young/gos/compare/v1.9.0...v1.10.0
