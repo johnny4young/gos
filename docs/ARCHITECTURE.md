@@ -27,10 +27,10 @@ Sections, in file order, with the functions that matter:
 
 | Section | What lives there |
 |---|---|
-| Configuration | `GOS_*` defaults from the environment; trailing-slash normalization. Every user-facing knob is an env var (see README "Configuration"). |
-| Helpers | `_gos_cleanup_tmp` (the EXIT trap), `_gos_os`/`_gos_arch`, JSON escaping, color gating (`_gos_color_enabled` is TTY-only and off under `--json`/`NO_COLOR`), `_gos_error`/`_gos_warning`/`_gos_progress`, path validation (`_gos_reject_unsafe_path`, `_gos_validate_install_dir`, `_gos_validate_versions_dir`, `_gos_validate_cache_dir`), download helpers (`_gos_download`, `_gos_download_stdout`). |
+| Configuration | `GOS_*` defaults from the environment (including Unix `GOS_HOME` single-knob derivation); trailing-slash normalization. Every user-facing knob is an env var (see README "Configuration"). |
+| Helpers | `_gos_cleanup_tmp` (the EXIT trap), lazy `_gos_os`/`_gos_arch`, JSON escaping, color gating (`_gos_color_enabled` is TTY-only and off under `--json`/`NO_COLOR`), `_gos_error`/`_gos_warning`/`_gos_progress`, path validation (`_gos_reject_unsafe_path`, `_gos_validate_install_dir`, `_gos_validate_versions_dir`, `_gos_validate_cache_dir`), download helpers (`_gos_download`, `_gos_download_stdout`, BusyBox `wget` detection). |
 | Go downloads feed | `_gos_feed_json` (memoized per run, optional on-disk TTL cache), the jq → python3 → grep parser cascade (`_gos_feed_versions`, `_gos_fetch_checksum`, `_gos_platforms_for_version`), `_gos_resolve_bare_minor`. |
-| Checksums and cache | `_gos_sha256`, `_gos_try_cache`, `_gos_store_cache`, checksum policy (`GOS_REQUIRE_CHECKSUM`), the `.sha256` companion fallback. |
+| Checksums and cache | `_gos_sha256` (`sha256sum`, `shasum`, BSD `sha256 -q`, NetBSD `cksum -a sha256 -q`), `_gos_try_cache`, `_gos_store_cache`, per-archive `.partial.lock` concurrency guard, fail-closed checksum policy (`GOS_REQUIRE_CHECKSUM` / `GOS_ALLOW_UNVERIFIED`), the `.sha256` companion fallback. |
 | Privilege and locking | `_gos_needs_sudo` / `_gos_sudo` / `_gos_sudo_for` (escalation decided per target path), `_gos_acquire_lock` / `_gos_release_lock` / `_gos_lock_state`. |
 | Activation | `_gos_activate_install` (move or link), `_gos_activate_rollback`, `_gos_restore_backup`, `_gos_rollback_state`, `_gos_obtain_archive` (package name, checksum, cache/download/local file, verification; shared with `gos verify`), `_gos_install_version` (the whole install pipeline). |
 | Project resolution | `.go-version` / `.tool-versions` / `go.mod` readers, `_gos_resolve_project_version`, `_gos_resolve_installed_version`. |
@@ -85,18 +85,26 @@ one:
    access on bad configuration.
 2. Resolve the expected checksum: default feed first (small, fresh), then the
    `include=all` feed for older versions, then the `.sha256` companion file next
-   to the archive. `GOS_REQUIRE_CHECKSUM=1` refuses to continue without one;
-   `=feed` additionally refuses the same-origin companion file.
+   to the archive. Verification is **fail-closed by default** (exit `4`) when
+   checksum metadata or a local SHA-256 tool is missing unless
+   `GOS_ALLOW_UNVERIFIED=1` is explicitly set; `GOS_REQUIRE_CHECKSUM=1`
+   disallows `GOS_ALLOW_UNVERIFIED=1`, and `=feed` additionally refuses the
+   same-origin companion file.
 3. Snapshot a cached archive into private staging and reuse it if its hash
-   matches; otherwise download to a resumable `.partial` in the cache
-   (curl `-C -`), snapshot the completed transfer, and verify the snapshot.
-   Hashing and extraction always use the same private file. Publish verified
-   bytes through a temporary sibling and atomic rename; a cache write failure
-   only warns and never prevents installing the verified snapshot.
-4. Extract into a temp staging directory (`mktemp -d`, removed by the EXIT
-   trap) and check that `go/bin/go` exists.
+   matches; otherwise acquire a per-archive `.partial.lock` in `GOS_CACHE_DIR`
+   (falling back to private staging when another process holds the lock) to
+   download to a resumable `.partial` (curl `-C -`), snapshot the completed
+   transfer, and verify the snapshot. Hashing and extraction always use the same
+   private file. Publish verified bytes through a temporary sibling and atomic
+   rename; a cache write failure only warns and never prevents installing the
+   verified snapshot.
+4. Pre-inspect archive entries (`tar -tzf`/`-tvzf`, `unzip -Z1`/`-Z`, or
+   PowerShell `ZipFile`) to reject path traversal, absolute paths, entries
+   outside `go/`, device/FIFO/hardlink entries, and symlinks; extract into a
+   temp staging directory (`mktemp -d`, removed by the EXIT trap), verify no
+   escaping symlinks were created, and check that `go/bin/go` exists.
 5. Activate. Flat layout: rename the staged tree into `GOS_INSTALL_DIR`.
-   Side-by-side layout (`GOS_VERSIONS_DIR` set): move it to
+   Side-by-side layout (`GOS_VERSIONS_DIR` or Unix `GOS_HOME` set): move it to
    `GOS_VERSIONS_DIR/go<version>` and point the `GOS_INSTALL_DIR` symlink at it.
 
 Activation (`_gos_activate_install`) is the same saga in both layouts:
@@ -174,13 +182,22 @@ into a `sudo sh -c`.
 - `gos self-update` always fails closed: the release `checksums.txt` must
   contain exactly one digest for `gos.sh`, the download must hash to it, parse
   with `bash -n`, carry exactly one `GOS_VERSION`, and be newer than the running
-  script.
+  script. Both `install.sh` and `gos self-update` stage the replacement via
+  `O_EXCL` `mktemp` in the destination directory with explicit `0755` permissions
+  before atomic `mv`.
+- `gos self-uninstall` never removes files inside a git checkout (walking upward
+  for `.git`), symlinks, Homebrew-managed paths, or system/package-managed
+  directories, scopes cache cleanup to `go[0-9]*.*` while respecting active
+  `.partial.lock` directories, and leaves managed Go toolchains untouched unless
+  `--all` is passed.
 - `gos install --from-file <archive>` skips the download but not the rules:
   an explicit `--sha256` is verified offline and counts as a trusted source for
-  every `GOS_REQUIRE_CHECKSUM` policy; otherwise the feed is consulted as usual.
-  Local bytes are copied to private staging before hashing, and the staged
-  binary must report the requested version/platform before cache promotion.
-  An explicit local archive bypasses already-installed shortcuts to allow repair.
+  every checksum policy; otherwise the feed is consulted as usual and missing
+  verification fails closed (exit `4`) unless `GOS_ALLOW_UNVERIFIED=1` is set.
+  Local bytes are copied to private staging before hashing, pre-inspected for
+  archive entry safety, and the staged binary must report the requested
+  version/platform before cache promotion. An explicit local archive bypasses
+  already-installed shortcuts to allow repair.
 - `gos verify` re-runs `_gos_obtain_archive` for the installed version and
   compares every file the archive ships with the installed tree using bulk
   SHA-256 hashing; it refuses to report success without an actually verified
@@ -211,12 +228,13 @@ caller's toolchain policy for the user command.
 
 ## User-command execution
 
-`_gos_exec_version_command` is the shared execution boundary for `gos run` and
-`gos each`. It takes an already resolved version directory and the command's
-original arguments, unsets `GOROOT`, prepends that directory's `bin` to `PATH`,
-and uses `exec`. It leaves `GOTOOLCHAIN` and other caller settings alone. It
-does not resolve versions, install Go, parse child arguments, print progress,
-or own locks.
+`_gos_exec_version_command` is the shared execution boundary for `gos run`,
+`gos each`, and `gos bisect`. It takes an already resolved version directory and
+the command's original arguments, unsets `GOROOT`, prepends that directory's
+`bin` to `PATH`, restores exported caller `SHELLOPTS` (`errexit`, `nounset`,
+`pipefail`) before `exec` when `SHELLOPTS` was exported, and uses `exec`. It
+leaves `GOTOOLCHAIN` and other caller settings alone. It does not resolve
+versions, install Go, parse child arguments, print progress, or own locks.
 
 Process ownership stays with the callers:
 
@@ -227,12 +245,16 @@ Process ownership stays with the callers:
   version. Its parent retains the original environment, collects the child's
   real exit status, continues after failures, and prints the summary. Any
   failed version makes the aggregate exit status `1`.
+- `cmd_bisect` calls the same helper inside a separate subshell for each probed
+  version across an ordered range, interpreting exit `0` as good, `125` as
+  skip, `>= 126` as abort, and other non-zero codes as bad.
 
 Keep the helper a normal function, rather than a subshell function: moving
 the process boundary into it would change `run`'s replacement semantics. Bash
 exports locals that shadow inherited exported names, including locals in callers.
-For `run`/`each` only, entrypoint arrays snapshot the Bash-imported exported values
-before any command locals exist. Before exec the helper unsets and re-exports each
+For `run`/`each`/`bisect` only, entrypoint arrays scan past leading flags and
+snapshot the Bash-imported exported values (via `compgen -e`, falling back to
+`export -p` when unavailable) before any command locals exist. Before exec the helper unsets and re-exports each
 snapshotted name as a scalar (dropping shadowing locals, arrays included) without
 forking per variable, except readonly shell metadata and the intentional
 PATH/GOROOT policy. GOS-owned configuration/state namespaces (`GOS_*`,
@@ -259,7 +281,7 @@ gos has no database; its state is the filesystem:
 | `$GOS_INSTALL_DIR.gos-lock/pid` | The mutation lock. |
 | `<resolved gos script>.gos-lock/pid` | The path-scoped self-update lock. |
 | `$GOS_VERSIONS_DIR/go<version>/` | Installed versions in side-by-side mode. |
-| `$GOS_CACHE_DIR/go*.tar.gz`, `go*.zip`, `*.partial`, `*.partial.*` | Verified archive cache, resumable partial downloads, and temporary cache publication files (also reclaimed by prune). |
+| `$GOS_CACHE_DIR/go*.tar.gz`, `go*.zip`, `*.partial`, `*.partial.*`, `*.partial.lock` | Verified archive cache, resumable partial downloads, per-archive partial locks, and temporary cache publication files (also reclaimed by prune). |
 | `$GOS_CACHE_DIR/feed-default.json`, `feed-all.json` | Discovery feed cache. |
 | `./.go-version` | Written by `gos pin`, read (with `.tool-versions` and `go.mod`) by `gos use`, `gos run --`, `gos status`, and the auto-switch hook. |
 

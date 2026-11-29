@@ -101,6 +101,7 @@ empty entries and malformed versions are usage errors before any child runs.
 - [Configuration](#configuration)
 - [How It Works](#how-it-works)
 - [Uninstallation](#uninstallation)
+- [Performance](#performance)
 - [Troubleshooting](#troubleshooting)
 - [Security](#security)
 - [Contributing](#contributing)
@@ -125,29 +126,29 @@ Done. That's the whole setup.
 
 ## Features
 
-- **One command to latest Go** — `gos latest` fetches and installs the newest stable release
-- **Pin any version** — `gos install 1.21.6` gets exactly what you need; `gos install 1.21` resolves to the newest patch release
+- **One command to latest Go** — `gos latest` fetches and installs the newest stable release (add `--pre` for betas and RCs)
+- **Pin any version** — `gos install 1.21.6` gets exactly what you need; `gos install 1.21` resolves to the newest patch release; `gos install latest` delegates to `gos latest`
 - **Run without switching** — `gos run 1.21 go test ./...` runs a command with a side-by-side Go version without changing the active one; `gos run -- go test ./...` uses the project's pinned version
-- **Project-aware switching** — `gos use` reads `.go-version`, `.tool-versions`, `toolchain`, or `go` directives; `gos use --print` resolves without installing and `gos pin` records the active version
+- **Project-aware switching** — `gos use` reads `.go-version`, `.tool-versions`, `toolchain`, or `go` directives (or switches directly with `gos use 1.24.1` / `gos use latest`); `gos use --print` resolves without installing and `gos pin` records the active version
 - **Update checks** — `gos check` reports whether newer stable Go or `gos` releases are available without installing anything
 - **Doctor diagnostics** — `gos doctor` checks Go, PATH, permissions, checksum tools, and extraction tools; `gos doctor --fix` applies only safe, non-destructive fixes
 - **Offline status dashboard** — `gos status` summarizes the active Go, project manifest, rollback (and its version), cache size, crash residue, and lock state without network access
 - **Cache and rollback** — verified archives are cached, `gos rollback` restores the previous install, and `gos prune` reclaims the disk space; `--dry-run` previews every removal first
-- **Concurrent-operation guard** — mutating commands take a portable `.gos-lock` so overlapping installs fail fast instead of racing
-- **Side-by-side versions (opt-in)** — set `GOS_VERSIONS_DIR` and every version stays installed; switching becomes an instant symlink flip, with `gos list --installed`, `gos uninstall`, and `gos uninstall --inactive` bulk cleanup
+- **Concurrent-operation guard** — mutating commands take a portable `.gos-lock` so overlapping installs fail fast instead of racing, and shared-cache downloads coordinate per archive
+- **Side-by-side versions (opt-in)** — set `GOS_HOME="$HOME/.gos"` (or `GOS_VERSIONS_DIR`) and every version stays installed without `sudo`; switching becomes an instant symlink flip, with `gos list --installed`, `gos uninstall`, and `gos uninstall --inactive` bulk cleanup
 - **One-screen version overview** — `gos list --minor` keeps only the newest release per minor instead of the full 300-line history
 - **Shell setup in one line** — `eval "$(gos env)"` puts the managed Go on PATH
-- **Opt-in auto-switching** — `eval "$(gos env --auto)"` switches this shell to installed project versions as you `cd`, without changing global symlinks
-- **Self-updating** — `gos self-update` upgrades gos itself from the latest verified release
+- **Opt-in auto-switching** — `eval "$(gos env --auto)"` switches this shell to installed project versions as you `cd`, without changing global symlinks or clobbering `PATH` additions
+- **Self-updating and clean removal** — `gos self-update` upgrades gos from the latest verified release, and `gos self-uninstall [--dry-run] [--all]` removes gos artifacts safely
 - **Mirror support** — `GOS_DOWNLOAD_MIRROR` downloads archives from an HTTPS mirror while still verifying official go.dev checksums
 - **TTY download progress** — interactive installs show archive progress while pipes, CI, and JSON stay quiet
 - **Resumable downloads** — an interrupted archive download resumes from where it stopped instead of restarting the whole transfer
-- **Test across versions** — `gos each 1.22,1.23,1.24 -- go test ./...` runs a command against several side-by-side versions and prints a pass/fail summary
+- **Test and bisect across versions** — `gos each 1.22,1.23,1.24 -- go test ./...` runs a command across side-by-side versions, and `gos bisect --good 1.22 --bad 1.24 -- go test ./...` binary-searches for the first failing Go release
 - **TTY diagnostics styling** — interactive `gos doctor` plus stderr `Error:`/`Warning:` lines use color and symbols; pipes, `NO_COLOR`, `GOS_NO_COLOR=1`, and JSON stay plain
 - **Machine-readable output** — `--json` is available for `check`, `current`, `list`, `platforms`, `status`, `which`, `verify`, `self-verify`, `env`, `doctor`, `prune`, `version`, and `use --print`; every document has a [JSON Schema](docs/schema/README.md)
-- **Helpful when you mistype** — unknown commands suggest close matches (`gos isntall` → `install`), and `gos help <command>` shows a single command's usage
+- **Helpful when you mistype** — unknown commands suggest close matches (`gos isntall` → `install`), and `<command> --help` or `gos help <command>` shows one command's usage
 - **Auto-detects everything** — OS (`darwin`, `linux`, `windows`, plus FreeBSD/OpenBSD/NetBSD/DragonFly) and architecture (`amd64`, `arm64`, `armv6l`, `386`, `riscv64`, `loong64`, `ppc64le`, `ppc64`, `s390x`)
-- **Cross-platform** — macOS, Linux, and Windows (Git Bash / WSL)
+- **Cross-platform** — macOS, Linux, BSD, and Windows (Git Bash / WSL)
 - **Zero dependencies** — just `curl` and `bash`, both pre-installed on most systems
 - **Shell completions** — tab-completion for Bash, Zsh, and Fish, including dynamic installed/cached version suggestions; `gos completions <shell>` prints them and `gos completions <shell> --install` writes them to the standard per-user directory
 - **Man page** — a `gos.1` man page ships with the Homebrew install, so `man gos` documents every command
@@ -162,8 +163,8 @@ Done. That's the whole setup.
 | `bash` | Pre-installed on macOS and Linux. Use [Git Bash](https://gitforwindows.org/) on Windows. |
 | `curl` or `wget` | `curl` is pre-installed on most systems. `wget` is used as fallback. |
 | `tar` / `unzip` | `tar` for macOS/Linux, `unzip` for Windows. |
-| `sudo` | Required for the default install path (`/usr/local/go`). Not needed if you override `GOS_INSTALL_DIR`. |
-| `sha256sum` or `shasum` | Computes the SHA256 of downloads (coreutils on Linux, Perl `shasum` on macOS). Without one gos warns, or fails under `GOS_REQUIRE_CHECKSUM`. |
+| `sudo` | Required for the default install path (`/usr/local/go`). Not needed if you set `GOS_HOME` or override `GOS_INSTALL_DIR`. |
+| `sha256sum`, `shasum`, `sha256`, or `cksum` | Computes the SHA256 of downloads (coreutils on Linux, Perl `shasum` on macOS, `sha256 -q` on FreeBSD/OpenBSD/DragonFly, `cksum -a sha256 -q` on NetBSD). Missing verification fails closed (exit `4`) by default unless `GOS_ALLOW_UNVERIFIED=1` is set. |
 | `jq` or `python3` (optional) | Parses the go.dev feed for checksums and platform lists; without them gos scrapes the feed and verifies through the `.sha256` companion file. `python3` is pre-installed on macOS. |
 
 > **Windows users:** install with PowerShell or Git Bash. The installed `gos`
@@ -416,6 +417,10 @@ $ gos use
 Using Go 1.21.6 from /path/to/project/.go-version
 Already on Go 1.21.6, nothing to do.
 
+$ gos use 1.24.1          # switch directly to a version (installs if missing)
+$ gos latest --pre        # install the newest release, including betas and RCs
+$ gos bisect --good 1.23.0 --bad 1.24.1 -- go test ./...
+
 $ gos current
 go1.24.1
 
@@ -508,7 +513,7 @@ Every failure exits non-zero; the code tells scripts what kind:
 | `1` | Generic failure (installation, activation, or an unexpected state) |
 | `2` | Invalid arguments or configuration (unknown option, bad version, unsafe `GOS_*` value) |
 | `3` | A download or feed fetch failed (network, go.dev, or the mirror unavailable) |
-| `4` | A checksum or release could not be verified (mismatch, missing metadata under `GOS_REQUIRE_CHECKSUM`, unverifiable self-update) |
+| `4` | A checksum or release could not be verified (mismatch, missing checksum metadata or SHA256 tool without `GOS_ALLOW_UNVERIFIED=1`, unverifiable self-update) |
 | `5` | Another gos holds the mutation lock |
 
 With `--json`, a failed command prints one `{"error":{"code":"usage|network|verification|lock|failure","message":"..."}}` document on stdout (the human message still goes to stderr), so a parser never sees an empty stdout. `gos doctor --json` keeps printing its own report and exits `1` when it finds problems; invalid doctor arguments still produce a usage error document. JSON flags on supported commands are recognized before argument/configuration validation regardless of flag order. `gos run` passes through its child command's exit status and arguments (including the child's `--json`); `gos each` keeps exit `1` when any version fails.
@@ -538,7 +543,14 @@ With `--json`, a failed command prints one `{"error":{"code":"usage|network|veri
 | `GOS_WINDOWS_PACKAGE_SHA256` | `install.ps1` | unset | Expected SHA256 of a local package given with GOS\_WINDOWS\_PACKAGE\_PATH (same as -ExpectedSha256); without it the local package is installed unverified with a warning. |
 <!-- gos-env:end -->
 
-Example — install Go in your home directory (no sudo needed):
+Example — install Go in your home directory with side-by-side versions (no sudo needed):
+
+```bash
+export GOS_HOME="$HOME/.gos"
+gos latest
+```
+
+Or override only `GOS_INSTALL_DIR` for a single-version user install:
 
 ```bash
 export GOS_INSTALL_DIR="$HOME/.go"
@@ -554,7 +566,7 @@ gos env --fish | source    # fish
 ```
 
 For per-shell project auto-switching, enable the hook explicitly after setting
-`GOS_VERSIONS_DIR`:
+`GOS_HOME` or `GOS_VERSIONS_DIR`:
 
 ```bash
 eval "$(gos env --auto)"        # bash / zsh
@@ -562,7 +574,8 @@ gos env --auto --fish | source  # fish
 ```
 
 The hook is offline and only changes the current shell's `PATH` when the
-project version is already installed under `GOS_VERSIONS_DIR`. A bare minor
+project version is already installed under `GOS_VERSIONS_DIR` (or
+`$GOS_HOME/versions`). A bare minor
 such as `go 1.24` in `go.mod` is satisfied by the installed `go1.24.x` (when
 exactly one is installed). If the version is missing, it prints a one-line
 hint to run `gos use`; it never edits shell startup files or repoints the
@@ -573,26 +586,27 @@ global `GOS_INSTALL_DIR` symlink.
 ### Side-by-side versions
 
 By default gos keeps exactly one Go under `GOS_INSTALL_DIR` and swaps it in
-place. Set `GOS_VERSIONS_DIR` to keep every installed version and switch
-instantly:
+place. Set `GOS_HOME` (or `GOS_VERSIONS_DIR` directly) to keep every installed
+version and switch instantly:
 
 ```bash
-export GOS_INSTALL_DIR="$HOME/.gos/go"
-export GOS_VERSIONS_DIR="$HOME/.gos/versions"
+export GOS_HOME="$HOME/.gos"   # sets GOS_INSTALL_DIR, GOS_VERSIONS_DIR, and GOS_CACHE_DIR
 
 gos install 1.24.0    # installs to ~/.gos/versions/go1.24.0, links ~/.gos/go
 gos latest            # installs the newest release side by side and re-links
-gos install 1.24.0    # instant: just repoints the symlink, no download
+gos use 1.24.0        # instant: just repoints the symlink, no download
 gos list --installed  # go1.24.0, go1.25.1, ...
 gos uninstall 1.24.0  # removes an inactive version
 ```
 
+If you prefer separate paths instead of `GOS_HOME`, set `GOS_INSTALL_DIR` and
+`GOS_VERSIONS_DIR` as siblings (e.g. `$HOME/.gos/go` and `$HOME/.gos/versions`).
 `GOS_INSTALL_DIR` becomes a symlink to the active version, so your PATH entry
 (`$GOS_INSTALL_DIR/bin`) never changes. `gos use` gains the same instant
 switching for project versions that are already installed. Requires a
-filesystem with symlinks (macOS, Linux, WSL — not Git Bash).
+filesystem with symlinks (macOS, Linux, BSD, WSL — not Git Bash).
 
-Keep `GOS_INSTALL_DIR` and `GOS_VERSIONS_DIR` as siblings, as in the example.
+Keep `GOS_INSTALL_DIR` and `GOS_VERSIONS_DIR` as siblings.
 gos rejects root-level version directories and any versions root equal to or
 inside the active install slot, because activation moves that slot atomically.
 
@@ -614,7 +628,7 @@ gos install 1.26.1 --from-file ./go1.26.1.linux-amd64.tar.gz --sha256 <digest>
 ```
 
 - `--sha256` is the digest gos verifies the file against; with it, nothing is fetched from the network.
-- Without `--sha256`, gos looks the digest up in the go.dev feed like a normal install. If that fails, the install follows `GOS_REQUIRE_CHECKSUM`: a warning by default, a refusal (exit `4`) under `GOS_REQUIRE_CHECKSUM=1`.
+- Without `--sha256`, gos looks the digest up in the go.dev feed like a normal install. If checksum metadata or a SHA256 tool is unavailable, the install fails closed (exit `4`) by default unless `GOS_ALLOW_UNVERIFIED=1` is explicitly set (disallowed alongside `GOS_REQUIRE_CHECKSUM`).
 - The exact version must be given (`1.26.1`, not `1.26`), the archive must match the running OS and architecture, and a verified archive is copied into `GOS_CACHE_DIR` for later reuse.
 
 ### Proxies
@@ -626,9 +640,9 @@ gos delegates downloads to `curl`, or `wget` when curl is absent. Set `https_pro
 1. Queries the [official Go downloads API](https://go.dev/dl/?mode=json) for available versions
 2. Detects your OS via `uname -s` and architecture via `uname -m`
 3. Downloads the matching archive from `https://go.dev/dl/`, resuming an interrupted transfer instead of restarting it
-4. Verifies the SHA256 checksum against the Go downloads feed (uses `jq` or `python3`) — checking the small default feed first and only fetching the full history for older versions — with the archive's published `.sha256` companion file as a fallback when the feed cannot be parsed
+4. Verifies the SHA256 checksum fail-closed against the Go downloads feed (uses `jq` or `python3`) — checking the small default feed first and only fetching the full history for older versions — with the archive's published `.sha256` companion file as a fallback when the feed cannot be parsed
 5. Snapshots a cached archive into private staging and verifies it before reuse, without re-downloading
-6. Extracts the new version into a temporary staging directory
+6. Pre-inspects archive entries against path traversal, absolute paths, and escaping symlinks, then extracts into a temporary staging directory
 7. Validates the staged `go/bin/go` before touching `$GOS_INSTALL_DIR`
 8. Backs up the previous Go installation, activates the staged version, and rolls back automatically if activation fails
 9. Keeps the previous install available for `gos rollback`
@@ -780,7 +794,7 @@ the Windows launcher. Use the symptom-specific checks below for those cases.
 | `Residue:` or `Orphaned backup found` in `gos status` | An install was interrupted between renames | `gos prune --rollback` removes residue only after the active binary successfully reports its local Go version; repair a broken active install first (`gos prune --rollback` also discards the rollback copy, so use `gos rollback` before pruning if that copy is your working Go) |
 | `Rollback: broken link` | The side-by-side version the rollback pointed at was uninstalled | `gos prune --rollback`; the next install creates a new rollback |
 | Password prompt on every install | `GOS_INSTALL_DIR` is root-owned (`/usr/local/go`) | Set `GOS_INSTALL_DIR` under your home directory; gos only escalates for the directory it writes |
-| `checksum verification required but ...` (exit 4) | `GOS_REQUIRE_CHECKSUM` is set and `jq`/`python3` or a SHA256 tool is missing | Install `jq` or `python3` plus `sha256sum`/`shasum`, then retry; check feed availability and the diagnostic before changing verification policy |
+| `checksum verification required ...` / `refusing to install unverified archive` (exit 4) | Checksum metadata or a local SHA256 tool is missing (fail-closed by default), or `GOS_REQUIRE_CHECKSUM` is enforced | Install `jq` or `python3` plus `sha256sum`/`shasum`/`sha256`/`cksum`, pass `--sha256` for offline `--from-file`, or explicitly set `GOS_ALLOW_UNVERIFIED=1` when `GOS_REQUIRE_CHECKSUM` is unset |
 | `could not fetch ...` (exit 3) | go.dev, the mirror, or a proxy is unreachable | Check `HTTPS_PROXY`; `GOS_DOWNLOAD_MIRROR` moves only archive downloads, metadata always comes from go.dev |
 | No network at all | Air-gapped host | Copy the archive over and run `gos install <version> --from-file <archive> --sha256 <digest>` (see [Air-gapped installs](#air-gapped-installs)) |
 | `gos requires Git Bash` on Windows | Only the WSL launcher `bash.exe` is installed | Install Git for Windows, or run gos inside WSL |
