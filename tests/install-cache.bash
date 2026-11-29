@@ -128,3 +128,81 @@ assert_status 0 "$status" "install without checksum metadata" "$output"
 assert_contains "$output" "was not reused because checksum metadata is unavailable" "unverifiable cache warning"
 ! grep -Fq "${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz " "$cp_log" 2>/dev/null || fail "an unverifiable cache entry must not be copied: $(cat "$cp_log")"
 pass "an unverifiable cache entry is rejected before it is copied"
+
+# Two concurrent installs with different GOS_INSTALL_DIR sharing GOS_CACHE_DIR
+# must not race on the same .partial file: the second falls back to private
+# staging and both succeed.
+case_dir="${test_root}/concurrent-shared-cache"
+mkdir -p "${case_dir}/cache" "${case_dir}/r1" "${case_dir}/r2" "${case_dir}/cbin"
+cat >"${case_dir}/cbin/curl" <<CONC_CURL
+#!/usr/bin/env bash
+set -euo pipefail
+out="" url=""
+while [ "\$#" -gt 0 ]; do
+  case "\$1" in
+    -o) out="\$2"; shift 2 ;;
+    --proto|--proto-redir|--connect-timeout|--max-time|--speed-limit|--speed-time|--retry|-C) shift 2 ;;
+    --tlsv1.2|-fsSL|-fSL|--progress-bar|--compressed) shift ;;
+    *) url="\$1"; shift ;;
+  esac
+done
+case "\$url" in
+  *.tar.gz)
+    if [ "\$out" = "${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial" ]; then
+      printf 'part1-' >>"\$out"
+      : >"${case_dir}/dl.ready"
+      for ((i = 0; i < 100; i++)); do
+        [ -f "${case_dir}/dl.release" ] && break
+        sleep 0.05
+      done
+      printf 'part2\n' >>"\$out"
+    else
+      : >"${case_dir}/private.used"
+      printf 'private-archive\n' >"\$out"
+    fi
+    ;;
+  *)
+    exec "${fake_bin}/curl" "\$url"
+    ;;
+esac
+CONC_CURL
+chmod +x "${case_dir}/cbin/curl"
+(
+  GOS_TEST_INSTALL_DIR="${case_dir}/r1/go" GOS_TEST_CACHE_DIR="${case_dir}/cache" \
+    run_gos "$case_dir/r1" env PATH="${case_dir}/cbin:${fake_bin}:${original_path}" \
+    bash "$script" install 1.21.6
+  printf '%s\n' "$output" >"${case_dir}/r1.out"
+  exit "$status"
+) &
+p1=$!
+for ((i = 0; i < 100; i++)); do
+  [ -f "${case_dir}/dl.ready" ] && break
+  sleep 0.05
+done
+[ -f "${case_dir}/dl.ready" ] || fail "first concurrent download never reached shared partial: $(cat "${case_dir}/r1.out" 2>/dev/null || true)"
+GOS_TEST_INSTALL_DIR="${case_dir}/r2/go" GOS_TEST_CACHE_DIR="${case_dir}/cache" \
+  run_gos "$case_dir/r2" env PATH="${case_dir}/cbin:${fake_bin}:${original_path}" \
+  bash "$script" install 1.21.6
+[ "$status" -eq 0 ] || fail "second concurrent install failed: ${output}"
+[ -f "${case_dir}/private.used" ] || fail "second concurrent install did not fall back to private staging"
+: >"${case_dir}/dl.release"
+wait "$p1" || fail "first concurrent install failed: $(cat "${case_dir}/r1.out")"
+[ ! -e "${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial.lock" ] || fail "concurrent download left .partial.lock behind"
+[ -x "${case_dir}/r1/go/bin/go" ] && [ -x "${case_dir}/r2/go/bin/go" ] || fail "concurrent shared-cache installs missed a Go tree"
+pass "concurrent installs sharing GOS_CACHE_DIR do not race on .partial"
+
+# Prune cleans stale .partial.lock directories while leaving live held ones and
+# their active .partial file untouched.
+case_dir="${test_root}/prune-partial-lock"
+mkdir -p "${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial.lock" \
+  "${case_dir}/cache/go1.22.0.darwin-arm64.tar.gz.partial.lock"
+printf '99999999\n' >"${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial.lock/pid"
+printf '%s\n' "$$" >"${case_dir}/cache/go1.22.0.darwin-arm64.tar.gz.partial.lock/pid"
+printf 'in-progress\n' >"${case_dir}/cache/go1.22.0.darwin-arm64.tar.gz.partial"
+run_gos "$case_dir" bash "$script" prune
+assert_status 0 "$status" "prune partial lock cleanup" "$output"
+[ ! -d "${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial.lock" ] || fail "prune left stale .partial.lock behind"
+[ -d "${case_dir}/cache/go1.22.0.darwin-arm64.tar.gz.partial.lock" ] || fail "prune removed a live held .partial.lock"
+[ -f "${case_dir}/cache/go1.22.0.darwin-arm64.tar.gz.partial" ] || fail "prune removed an active .partial held by a live download"
+rm -rf "${case_dir}/cache/go1.22.0.darwin-arm64.tar.gz.partial.lock"
+pass "prune reclaims stale .partial.lock directories and preserves active partials"

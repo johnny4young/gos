@@ -387,3 +387,20 @@ popd >/dev/null
 [ "$status" -eq 0 ] || fail "use go.mod failed: ${output}"
 assert_contains "$output" "Using Go 1.21.6 from ${case_dir}/project/go.mod" "use go.mod"
 pass "use prefers go.mod toolchain over go directive"
+
+case_dir="${test_root}/use-version-and-install-latest"
+run_gos "$case_dir" bash "$script" use 1.21.6
+assert_status 0 "$status" "use explicit version" "$output"
+[ "$(<"${case_dir}/go/VERSION_MARKER")" = "new-1.21.6" ] || fail "gos use 1.21.6 did not install 1.21.6"
+rm -rf "${case_dir}/go"
+run_gos "$case_dir" bash "$script" install latest
+assert_status 0 "$status" "install latest" "$output"
+assert_contains "$output" "Fetching latest stable Go version..." "install latest delegates to latest"
+rm -rf "${case_dir}/go"
+run_gos "$case_dir" bash "$script" use latest
+assert_status 0 "$status" "use latest" "$output"
+assert_contains "$output" "Fetching latest stable Go version..." "use latest delegates to latest"
+run_gos "$case_dir" bash "$script" use --print 1.21.6
+assert_status 2 "$status" "use --print rejects explicit version" "$output"
+assert_contains "$output" "resolves a project directory" "use --print explicit version error"
+pass "gos use accepts explicit versions and latest, and gos install accepts latest"

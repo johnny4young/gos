@@ -12,7 +12,7 @@ _gos() {
     'install:Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest'
     'rollback:Restore the previous Go installation, if available; --dry-run only previews the swap'
     'uninstall:Remove an installed version (side-by-side mode); --inactive removes all but the active and rollback'
-    'use:Install the Go version requested by .go-version, .tool-versions, or go.mod; --print only resolves it'
+    'use:Switch to a version or install the Go version from .go-version, .tool-versions, or go.mod; --print only resolves it'
     'pin:Write .go-version in the current directory (active version by default)'
     'run:Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version'
     'each:Run a command against several side-by-side Go versions and report a pass/fail summary'
@@ -46,9 +46,9 @@ _gos() {
           _arguments '--rollback[Also remove the rollback installation]' '--dry-run[Preview removals without deleting]' '--json[Output machine-readable JSON]'
           ;;
         install)
-          versions=()
+          versions=(latest)
           if command -v gos >/dev/null 2>&1; then
-            versions=(${(f)"$(gos __versions --remote-cached 2>/dev/null)"})
+            versions+=(${(f)"$(gos __versions --remote-cached 2>/dev/null)"})
           fi
           _arguments '--from-file[Install from a local Go archive instead of downloading]:archive:_files' \
             '--sha256[Expected SHA256 digest of the local archive]:digest:' \
@@ -126,7 +126,12 @@ _gos() {
           _arguments '--json[Output machine-readable JSON]'
           ;;
         use)
-          _arguments '--print[Only resolve the project version]' '--json[Output machine-readable JSON]' '*:directory:_files -/'
+          versions=(latest)
+          if command -v gos >/dev/null 2>&1; then
+            versions+=(${(f)"$(gos __versions --remote-cached 2>/dev/null)"})
+          fi
+          _arguments '--print[Only resolve the project version]' '--json[Output machine-readable JSON]' \
+            "*:version or directory:_alternative 'versions:Go version:(${versions[*]})' 'directories:Project directory:_files -/'"
           ;;
       esac
       ;;
