@@ -404,3 +404,28 @@ run_gos "$case_dir" bash "$script" use --print 1.21.6
 assert_status 2 "$status" "use --print rejects explicit version" "$output"
 assert_contains "$output" "resolves a project directory" "use --print explicit version error"
 pass "gos use accepts explicit versions and latest, and gos install accepts latest"
+
+case_dir="${test_root}/help-json-options"
+run_gos "$case_dir" bash "$script" help
+assert_status 0 "$status" "gos help" "$output"
+help_options=$(printf '%s\n' "$output" | awk '/^OPTIONS:/{flag=1;next}/^EXIT CODES:/{flag=0}flag')
+help_json_cmds=$(sed -n 's/^GOS_JSON_COMMANDS="\(.*\)"$/\1/p' "$script")
+[ -n "$help_json_cmds" ] || fail "could not read GOS_JSON_COMMANDS from ${script}"
+for cmd in $help_json_cmds; do
+  case "$cmd" in __*) continue ;; esac
+  printf '%s\n' "$help_options" | grep -Eq "(^|[[:space:]])${cmd}(,|$|[[:space:]])" \
+    || fail "gos help OPTIONS --json missing token '${cmd}': ${help_options}"
+done
+assert_contains "$help_options" "use --print" "gos help OPTIONS --json lists use --print"
+pass "gos help OPTIONS --json lists every public JSON command"
+
+case_dir="${test_root}/multi-archive-cache-stats"
+mkdir -p "${case_dir}/cache"
+printf '12345' >"${case_dir}/cache/go1.21.5.darwin-arm64.tar.gz"
+printf '1234567' >"${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz"
+printf '123' >"${case_dir}/cache/go1.21.7.windows-amd64.zip"
+run_gos "$case_dir" bash "$script" status --json
+assert_status 0 "$status" "multi-archive cache status --json" "$output"
+assert_json "$output" "multi-archive cache status --json"
+assert_contains "$output" '"archives":3,"bytes":15' "multi-archive batched byte total"
+pass "batched cache archive stats sum multiple archives accurately"

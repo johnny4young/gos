@@ -182,8 +182,9 @@ into a `sudo sh -c`.
   binary must report the requested version/platform before cache promotion.
   An explicit local archive bypasses already-installed shortcuts to allow repair.
 - `gos verify` re-runs `_gos_obtain_archive` for the installed version and
-  compares every file the archive ships with the installed tree (`cmp`); it
-  refuses to report success without an actually verified official checksum.
+  compares every file the archive ships with the installed tree using bulk
+  SHA-256 hashing; it refuses to report success without an actually verified
+  official checksum.
   Like installs, it snapshots cached archives before hashing; it downloads
   privately without writing shared cache entries or resumable partials
   (verification takes no mutation lock). `gos self-verify`

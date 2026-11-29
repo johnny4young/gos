@@ -66,6 +66,10 @@ case "$url" in
     fi
     ;;
   'https://go.dev/dl/?mode=json&include=all')
+    if [ "${GOS_TEST_FAIL_ALL_FEED:-0}" = "1" ]; then
+      echo "curl: (28) Operation timed out" >&2
+      exit 28
+    fi
     cat "$GOS_TEST_JSON_FILE"
     ;;
   https://dl.google.com/go/go*.sha256)
@@ -241,6 +245,7 @@ run_install() {
     "GOS_TEST_EXPECTED_PKG=go1.21.6.darwin-arm64.tar.gz"
     "GOS_TEST_EXPECTED_SHA=${expected_sha}"
     "GOS_TEST_DEFAULT_HAS_PKG=${GOS_TEST_DEFAULT_HAS_PKG:-0}"
+    "GOS_TEST_FAIL_ALL_FEED=${GOS_TEST_FAIL_ALL_FEED:-0}"
   )
 
   case "$strict" in
@@ -347,3 +352,11 @@ assert_nonzero_status "$status" "sha file garbage strict" "$output"
 assert_contains "$output" "checksum verification required" "sha file garbage strict"
 assert_tar_not_called "$tar_log" "sha file garbage strict"
 pass "non-checksum .sha256 content fails closed in strict mode"
+
+GOS_TEST_FAIL_ALL_FEED=1 run_install "all_feed_timeout_fallback" "missing" "ok" "default" "valid"
+assert_status 0 "$status" "all-feed timeout falls back to .sha256" "$output"
+assert_contains "$output" "Checksum verified." "all-feed timeout still verifies via .sha256"
+assert_tar_called "$tar_log" "all-feed timeout fallback"
+all_feed_calls=$(grep -c 'include=all' "$url_log" || true)
+[ "$all_feed_calls" -eq 1 ] || fail "all-feed timeout should not retry include=all, got ${all_feed_calls}"
+pass "a failed include=all feed still falls back to .sha256 without retrying include=all"

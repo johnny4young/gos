@@ -65,8 +65,9 @@ build Go from source and does not mirror Go archives.
 For Go toolchain installs:
 
 - `gos latest` reads the default Go downloads feed.
-- `gos install <version>` reads the full Go downloads feed with `include=all`
-  so older pinned versions can still resolve published SHA256 metadata.
+- `gos install <version>` checks the small default Go downloads feed first and
+  escalates to the full feed (`include=all`) when an older pinned version is not
+  present there, so older versions still resolve published SHA256 metadata.
 - When checksum metadata and a local SHA256 tool are available, `gos` verifies
   the downloaded archive before replacing the active Go installation.
 - When feed metadata cannot be parsed (no `jq`/`python3`) or the feed lookup
