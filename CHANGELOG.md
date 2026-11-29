@@ -6,8 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- `gos use [version or path]` now accepts explicit versions (such as `gos use 1.25.0` or `gos use latest`) in addition to project directories, and `gos install latest` delegates to the latest stable Go release.
+- Every subcommand now accepts `--help` and `-h` (printing its usage without taking locks or touching the network), and `gos -v` is accepted alongside `-V`/`--version`.
+- Bare `gos` highlights when the project manifest differs from the active Go and suggests `gos use`.
+
 ### Fixed
 
+- `gos env --auto` (Bash, Zsh, and Fish) no longer clobbers `PATH` additions made inside a project (`venv`, `nvm`, `direnv`, custom exports): it removes only the injected `GOS_AUTO_BIN` entry instead of restoring a stale full-`PATH` snapshot.
+- `gos env --auto` no longer exports `PROMPT_COMMAND` into child Bash shells, preserves Bash 5.1+ array `PROMPT_COMMAND` entries, avoids touching `PROMPT_COMMAND` in Zsh, filters `go.mod` snapshots to `go`/`toolchain` lines to eliminate quadratic prompt lag in large modules, and detects in-directory manifest edits in Fish via `fish_prompt`.
+- Concurrent `gos install` runs targeting different `GOS_INSTALL_DIR` roots while sharing `GOS_CACHE_DIR` now guard the shared `.partial` file with a per-archive lock and fall back to private staging when contested, preventing cross-process checksum corruption; `gos prune` reclaims stale `.partial.lock` directories.
+- `gos install` and `gos latest` now validate arguments before taking the mutation lock, so invalid flags or missing arguments return exit `2` without blocking on a lock or prompting for `sudo`.
 - `gos doctor` clears inherited `GOROOT` and closes stdin for its Go version probe, matching other identity checks. A stale Go root no longer misdiagnoses a healthy runtime, and diagnostic probes leave caller input untouched.
 - Install, switching to an installed version, and rollback reject empty or malformed `go version` output even when the binary exits successfully, restoring the previous installation instead of reporting success. Valid prerelease, vendor, development, and Windows CRLF output remain supported.
 - `gos current`, the already-installed check, `gos prune --rollback` and other version probes apply the same check, so a managed Go with malformed output is reinstalled instead of skipped, and its crash-recovery copies are kept.

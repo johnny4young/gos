@@ -35,7 +35,7 @@ _gos_completions() {
         if command -v gos >/dev/null 2>&1; then
           versions=$(gos __versions --remote-cached 2>/dev/null || true)
         fi
-        words="--from-file --sha256 $versions"
+        words="--from-file --sha256 latest $versions"
         [ "$cmd" = "platforms" ] && words="--json $versions"
         ;;
       run | each)
@@ -107,12 +107,15 @@ _gos_completions() {
         words="--json"
         ;;
       use)
+        if command -v gos >/dev/null 2>&1; then
+          versions=$(gos __versions --remote-cached 2>/dev/null || true)
+        fi
         while IFS= read -r line; do
           COMPREPLY+=("$line")
         done < <(compgen -d -- "$cur")
         while IFS= read -r line; do
           COMPREPLY+=("$line")
-        done < <(compgen -W "--print --json" -- "$cur")
+        done < <(compgen -W "--print --json latest $versions" -- "$cur")
         return
         ;;
       *)

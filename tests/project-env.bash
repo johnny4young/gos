@@ -231,7 +231,8 @@ run_gos "$case_dir" bash "$script" env --auto
 [ "$status" -eq 0 ] || fail "env --auto failed: ${output}"
 assert_contains "$output" "__gos_auto_switch" "env auto hook function"
 assert_contains "$output" "PROMPT_COMMAND" "env auto bash prompt hook"
-assert_contains "$output" "GOS_AUTO_PREV" "env auto tracks previous path"
+assert_contains "$output" "GOS_AUTO_BIN" "env auto tracks injected bin path"
+assert_not_contains "$output" "export PROMPT_COMMAND" "env auto must not export PROMPT_COMMAND"
 printf '%s\n' "$output" >"${case_dir}/hook.sh"
 PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
   GOS_INSTALL_DIR="${case_dir}/go" \
@@ -241,6 +242,30 @@ PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
   >"${case_dir}/auto.out" \
   || fail "env --auto hook did not switch and restore PATH"
 assert_contains "$(<"${case_dir}/auto.out")" "go version go1.21.6" "env auto go version"
+# PATH additions made while inside a project (venv, nvm, direnv) must survive
+# switching versions and leaving the project directory.
+PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_INSTALL_DIR="${case_dir}/go" \
+  GOS_VERSIONS_DIR="${case_dir}/versions" \
+  bash -c 'set -euo pipefail; source "$1"; cd "$2"; __gos_auto_switch; export PATH="/custom/venv/bin:$PATH"; cd "$3"; __gos_auto_switch; case ":$PATH:" in *":/custom/venv/bin:"*) ;; *) exit 21 ;; esac; case ":$PATH:" in *":$4:"*) exit 22 ;; esac' \
+  bash "${case_dir}/hook.sh" "${case_dir}/project" "$case_dir" "${case_dir}/versions/go1.21.6/bin" \
+  || fail "env --auto clobbered user PATH additions on leaving project"
+# PROMPT_COMMAND must stay shell-local (never exported to child shells) and
+# preserve existing array entries when PROMPT_COMMAND is an array.
+PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_INSTALL_DIR="${case_dir}/go" \
+  GOS_VERSIONS_DIR="${case_dir}/versions" \
+  bash -c 'set -euo pipefail; PROMPT_COMMAND=(existing_hook); source "$1"; [ "${PROMPT_COMMAND[0]}" = "__gos_auto_switch" ]; [ "${PROMPT_COMMAND[1]}" = "existing_hook" ]; child_pc=$(bash -c "printf \"%s\" \"\${PROMPT_COMMAND:-}\""); [ -z "$child_pc" ]' \
+  bash "${case_dir}/hook.sh" \
+  || fail "env --auto broke array PROMPT_COMMAND or leaked it to child shells"
+if command -v zsh >/dev/null 2>&1; then
+  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="${case_dir}/go" \
+    GOS_VERSIONS_DIR="${case_dir}/versions" \
+    zsh -fc 'set -eu; unset PROMPT_COMMAND; source "$1"; [ -z "${PROMPT_COMMAND:-}" ]; cd "$2"; __gos_auto_switch; export PATH="/custom/venv/bin:$PATH"; cd "$3"; __gos_auto_switch; case ":$PATH:" in *":/custom/venv/bin:"*) ;; *) exit 23 ;; esac' \
+    zsh "${case_dir}/hook.sh" "${case_dir}/project" "$case_dir" \
+    || fail "zsh env --auto touched PROMPT_COMMAND or clobbered PATH"
+fi
 # Editing the selected manifest in place must invalidate the fast path even
 # though PWD did not change (the same happens after gos pin or git checkout).
 manifest_edit_output=$(
@@ -372,12 +397,37 @@ hint_count=$(printf '%s\n' "$hint_output" | grep -c 'gos: go1.99.0 is not instal
 run_gos "$case_dir" bash "$script" env --auto --fish
 [ "$status" -eq 0 ] || fail "env --auto --fish failed: ${output}"
 assert_contains "$output" "--on-variable PWD" "env auto fish on PWD"
+assert_contains "$output" "--on-event fish_prompt" "env auto fish on prompt"
 assert_contains "$output" "gos __project-version" "env auto fish project lookup"
 if command -v fish >/dev/null 2>&1; then
   fish_check="${test_root}/env-auto-fish-check.fish"
   printf '%s\n' "$output" >"$fish_check"
   fish --no-config --no-execute "$fish_check" \
     || fail "env --auto --fish output is not valid fish syntax"
+  mkdir -p "${case_dir}/fish-proj"
+  printf '1.21.6\n' >"${case_dir}/fish-proj/.go-version"
+  # shellcheck disable=SC2016 # Fish expands $argv/$PATH/$GOS_AUTO_BIN, not Bash.
+  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="${case_dir}/go" \
+    GOS_VERSIONS_DIR="${case_dir}/versions" \
+    fish --no-config -c '
+      source "$argv[1]"
+      cd "$argv[2]"
+      __gos_auto_switch
+      test "$GOS_AUTO_BIN" = "$argv[4]"; or exit 31
+      set -gx PATH /custom/venv/bin $PATH
+      printf "1.20.0\n" >.go-version
+      __gos_auto_switch
+      test "$GOS_AUTO_BIN" = "$argv[5]"; or exit 32
+      contains -- /custom/venv/bin $PATH; or exit 33
+      cd "$argv[3]"
+      __gos_auto_switch
+      not set -q GOS_AUTO_BIN; or exit 34
+      contains -- /custom/venv/bin $PATH; or exit 35
+      not contains -- "$argv[5]" $PATH; or exit 36
+    ' "$fish_check" "${case_dir}/fish-proj" "$case_dir" \
+    "${case_dir}/versions/go1.21.6/bin" "${case_dir}/versions/go1.20.0/bin" \
+    || fail "fish env --auto failed in-dir invalidation or PATH preservation"
 else
   skip_assertion "env --auto --fish syntax check skipped: fish unavailable"
 fi

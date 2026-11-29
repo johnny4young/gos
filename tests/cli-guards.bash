@@ -27,6 +27,13 @@ if [ -s "${case_dir}/urls.log" ]; then
 fi
 run_gos "$case_dir" bash "$script" help
 assert_contains "$output" "COMMANDS:" "gos help still lists commands"
+mkdir -p "${case_dir}/mismatch"
+printf '1.21.6\n' >"${case_dir}/mismatch/.go-version"
+pushd "${case_dir}/mismatch" >/dev/null
+run_gos "$case_dir" bash "$script"
+popd >/dev/null
+assert_status 0 "$status" "bare gos mismatch" "$output"
+assert_contains "$output" "run 'gos use' to switch" "bare gos mismatch hint"
 pass "bare gos prints a brief status instead of the full help"
 
 case_dir="${test_root}/version-flags"
@@ -35,7 +42,10 @@ run_gos "$case_dir" bash "$script" --version
 [ "$output" = "gos v${gos_version}" ] || fail "gos --version output changed: ${output}"
 run_gos "$case_dir" bash "$script" -V
 [ "$output" = "gos v${gos_version}" ] || fail "gos -V output changed: ${output}"
-pass "--version and -V print the gos version"
+run_gos "$case_dir" bash "$script" -v
+[ "$status" -eq 0 ] || fail "gos -v failed: ${output}"
+[ "$output" = "gos v${gos_version}" ] || fail "gos -v output changed: ${output}"
+pass "--version, -V, and -v print the gos version"
 
 case_dir="${test_root}/cache-dir-validation"
 GOS_TEST_CACHE_DIR="relative/cache" run_gos "$case_dir" bash "$script" install 1.21.6
@@ -291,8 +301,25 @@ while IFS='|' read -r command_name command_usage _description; do
     || fail "error usage ${command_name} diverged from help: ${output}"
 done <<<"$(bash "$script" __commands --details)"
 run_gos "$case_dir" bash "$script" help use
-assert_contains "$output" 'use [--print [--json]] [path]' "conditional use JSON usage"
-pass "help shows a single command's usage from the manifest"
+assert_contains "$output" 'use [--print [--json]] [version or path]' "conditional use JSON usage"
+# Every subcommand accepts --help/-h without taking locks or touching network.
+mkdir -p "${case_dir}/go.gos-lock"
+printf '%s\n' "$$" >"${case_dir}/go.gos-lock/pid"
+for help_cmd in install list use latest run each; do
+  run_gos "$case_dir" bash "$script" "$help_cmd" --help
+  assert_status 0 "$status" "${help_cmd} --help" "$output"
+  assert_contains "$output" "Usage: gos ${help_cmd}" "${help_cmd} --help usage"
+  run_gos "$case_dir" bash "$script" "$help_cmd" -h
+  assert_status 0 "$status" "${help_cmd} -h" "$output"
+  assert_contains "$output" "Usage: gos ${help_cmd}" "${help_cmd} -h usage"
+done
+# Invalid args fail with usage (exit 2), not lock (exit 5), even when locked.
+run_gos "$case_dir" bash "$script" install --bogus
+assert_status 2 "$status" "locked install --bogus returns usage error" "$output"
+run_gos "$case_dir" bash "$script" latest extra
+assert_status 2 "$status" "locked latest extra returns usage error" "$output"
+rm -rf "${case_dir}/go.gos-lock"
+pass "help shows a single command's usage from the manifest and subcommand --help works"
 
 case_dir="${test_root}/cli-extra-args"
 run_gos "$case_dir" bash "$script" latest extra

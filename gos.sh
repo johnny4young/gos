@@ -68,6 +68,7 @@ GOS_COMPLETED_PARTIAL=""
 GOS_ARCHIVE_FROM_FILE=""
 GOS_ARCHIVE_SHA256=""
 GOS_LOCK_DIR=""
+_GOS_PARTIAL_LOCK_DIR=""
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -78,11 +79,53 @@ GOS_ACTIVATION_BACKUP=""
 GOS_REPLACEMENT_BACKUP=""
 GOS_REPLACEMENT_TARGET=""
 
+_gos_reclaim_stale_partial_lock() {
+  local lock_dir="$1" reclaim_dir="${1}.reclaim"
+  [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || return 1
+  mkdir "$reclaim_dir" 2>/dev/null || return 1
+  case "$(_gos_lock_state "$lock_dir")" in
+    stale\|*)
+      rm -f "${lock_dir}/pid" 2>/dev/null || true
+      rmdir "$lock_dir" 2>/dev/null || {
+        rmdir "$reclaim_dir" 2>/dev/null || true
+        return 1
+      }
+      rmdir "$reclaim_dir" 2>/dev/null || true
+      return 0
+      ;;
+  esac
+  rmdir "$reclaim_dir" 2>/dev/null || true
+  return 1
+}
+
+_gos_acquire_partial_lock() {
+  local lock_dir="$1"
+  if ! mkdir "$lock_dir" 2>/dev/null; then
+    _gos_reclaim_stale_partial_lock "$lock_dir" || return 1
+    mkdir "$lock_dir" 2>/dev/null || return 1
+  fi
+  _GOS_PARTIAL_LOCK_DIR="$lock_dir"
+  { printf '%s\n' "$$" >"${lock_dir}/pid"; } 2>/dev/null || true
+}
+
+_gos_release_partial_lock() {
+  local owner=""
+  if [ -n "$_GOS_PARTIAL_LOCK_DIR" ] && [ -d "$_GOS_PARTIAL_LOCK_DIR" ] && [ ! -L "$_GOS_PARTIAL_LOCK_DIR" ]; then
+    [ -f "${_GOS_PARTIAL_LOCK_DIR}/pid" ] && owner=$(sed -n '1p' "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true)
+    if [ -z "$owner" ] || [ "$owner" = "$$" ]; then
+      rm -f "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true
+      rmdir "$_GOS_PARTIAL_LOCK_DIR" 2>/dev/null || true
+    fi
+  fi
+  _GOS_PARTIAL_LOCK_DIR=""
+}
+
 _gos_discard_completed_partial() {
   if [ -n "$GOS_COMPLETED_PARTIAL" ]; then
     rm -f "$GOS_COMPLETED_PARTIAL" || _gos_warning "could not remove completed partial at ${GOS_COMPLETED_PARTIAL}."
     GOS_COMPLETED_PARTIAL=""
   fi
+  _gos_release_partial_lock
 }
 
 # Temp staging is cleaned from a trap so interrupted installs (Ctrl-C, kill)
@@ -116,6 +159,7 @@ _gos_cleanup_tmp() {
     fi
   fi
   _gos_discard_completed_partial
+  _gos_release_partial_lock
   if [ -n "$GOS_TMP_DIR" ] && [ -d "$GOS_TMP_DIR" ]; then
     rm -rf "$GOS_TMP_DIR"
   fi
@@ -349,14 +393,18 @@ _gos_set_json_from_args() {
   done
 }
 
+# Silent syntax check shared by validation and `gos use <version|path>`.
+_gos_version_syntax_is_valid() {
+  local version="$1" LC_ALL=C
+  local pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
+  [[ "$version" =~ $pattern ]]
+}
+
 # Validate version string to prevent path traversal and URL injection.
 # Accepts: 1.22, 1.22.0, 1.23rc1, 1.23beta2
 _gos_validate_version() {
-  local version="$1" LC_ALL=C
-  # Bash's own matcher: this runs on every prompt from the auto-switch hook
-  # and on every command that takes a version, so it must not fork grep.
-  local pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
-  if ! [[ "$version" =~ $pattern ]]; then
+  local version="$1"
+  if ! _gos_version_syntax_is_valid "$version"; then
     _gos_fail usage "invalid version format '${version}'."
     echo "Expected format: X.Y[.Z][rcN|betaN]  e.g. 1.22.0, 1.23rc1" >&2
     return 1
@@ -1851,11 +1899,10 @@ _gos_obtain_archive() {
   elif [ "$private" != "true" ] && [ -n "$expected_sha" ] \
     && mkdir -p "$GOS_CACHE_DIR" 2>/dev/null && [ -w "$GOS_CACHE_DIR" ] \
     && [ ! -L "${cache_file}.partial" ] \
-    && { [ ! -e "${cache_file}.partial" ] || [ -f "${cache_file}.partial" ]; }; then
-    # With a checksum to validate the result and a writable cache, download to a
-    # persistent .partial so an interrupted ~70 MB transfer resumes instead of
-    # restarting. Snapshot the completed transfer before hashing and publishing.
-    # Non-regular partial paths above are bypassed without writing through them.
+    && { [ ! -e "${cache_file}.partial" ] || [ -f "${cache_file}.partial" ]; } \
+    && _gos_acquire_partial_lock "${cache_file}.partial.lock"; then
+    # Per-archive lock keeps concurrent installs sharing GOS_CACHE_DIR from
+    # corrupting the same .partial; contested installs fall through to tmp_file.
     partial="${cache_file}.partial"
     archive_file="$tmp_file"
     # Only curl resumes (wget -O restarts the file), so only promise it there.
@@ -1865,15 +1912,17 @@ _gos_obtain_archive() {
       _gos_progress "Downloading ${pkg}..."
     fi
     _gos_download "$url" "$partial" resume || {
+      _gos_release_partial_lock
       _gos_fail network "download of ${pkg} failed."
       echo "The network may be down or go.dev/the mirror may be temporarily unavailable; the partial was kept, so 'gos install ${version}' resumes it." >&2
       return 1
     }
-    GOS_COMPLETED_PARTIAL="$partial"
     if ! cp "$partial" "$archive_file"; then
+      _gos_release_partial_lock
       _gos_error "could not snapshot downloaded archive: ${partial}."
       return 1
     fi
+    GOS_COMPLETED_PARTIAL="$partial"
   else
     archive_file="$tmp_file"
     _gos_progress "Downloading ${pkg}..."
@@ -1892,6 +1941,7 @@ _gos_obtain_archive() {
   elif [ -n "$expected_sha" ]; then
     actual_sha=$(_gos_sha256 "$archive_file") || actual_sha=""
     if [ -z "$actual_sha" ]; then
+      _gos_discard_completed_partial
       if [ -n "$GOS_DOWNLOAD_MIRROR" ]; then
         _gos_fail verification "GOS_DOWNLOAD_MIRROR is set but no SHA256 tool is available to verify ${pkg}."
         echo "Install sha256sum or shasum, or unset GOS_DOWNLOAD_MIRROR." >&2
@@ -1906,8 +1956,8 @@ _gos_obtain_archive() {
       sha_source=""
     elif [ "$actual_sha" != "$expected_sha" ]; then
       # A resumed partial that fails is corrupt beyond repair (resume never
-      # rewrites earlier bytes), so discard it to force a clean re-download.
-      [ -n "$partial" ] && rm -f "$partial"
+      # rewrites earlier bytes), so discard it while still holding its lock.
+      _gos_discard_completed_partial
       _gos_fail verification "checksum mismatch! Expected ${expected_sha}, got ${actual_sha}."
       echo "The download may be corrupted. Aborting." >&2
       return 1
@@ -2419,6 +2469,8 @@ cmd_latest() {
     return 1
   fi
 
+  _gos_acquire_lock || return 1
+
   echo "Fetching latest stable Go version..."
   local latest current
 
@@ -2591,9 +2643,7 @@ cmd_install() {
       _gos_fail usage "--from-file: ${from_file} is not a file."
       return 1
     fi
-    # Air-gapped installs: the archive is already on disk, so a bare X.Y
-    # cannot be resolved against the feed; the exact version must be named.
-    if _gos_version_is_bare_minor "${version#go}"; then
+    if [ "$version" = "latest" ] || _gos_version_is_bare_minor "${version#go}"; then
       _gos_fail usage "--from-file needs the exact version of the archive (e.g. 1.26.1, not 1.26)."
       return 1
     fi
@@ -2601,10 +2651,16 @@ cmd_install() {
     GOS_ARCHIVE_SHA256="$sha256"
   fi
 
+  if [ "$version" = "latest" ]; then
+    cmd_latest
+    return
+  fi
+
   # Strip leading 'go' prefix if provided e.g. go1.26.1 -> 1.26.1
   version="${version#go}"
 
   _gos_validate_version "$version" || return 1
+  _gos_acquire_lock || return 1
 
   # Only a bare X.Y needs resolution to the newest patch release. The warm and
   # the resolver are gated on that case for two reasons: warming the feed for an
@@ -3806,7 +3862,7 @@ cmd_status() {
 }
 
 cmd_use() {
-  local start_dir="" print_only="false" resolved version source arg
+  local target="" start_dir="" print_only="false" resolved version source arg
 
   for arg in "$@"; do
     case "$arg" in
@@ -3818,22 +3874,57 @@ cmd_use() {
         return 1
         ;;
       *)
-        if [ -n "$start_dir" ]; then
+        if [ -n "$target" ]; then
           _gos_fail usage "unexpected argument for gos use: ${arg}"
           _gos_usage use
           return 1
         fi
-        start_dir="$arg"
+        target="$arg"
         ;;
     esac
   done
-  [ -n "$start_dir" ] || start_dir="$PWD"
 
   # Installing prints human progress; JSON only describes the resolution.
   if _gos_json_enabled && [ "$print_only" != "true" ]; then
     _gos_fail usage "gos use supports --json only together with --print."
     return 1
   fi
+
+  # A non-directory argument matching a Go version or "latest" switches
+  # directly; --print only resolves project manifests and rejects versions.
+  if [ -n "$target" ] && [ ! -d "$target" ]; then
+    if [ "$target" = "latest" ] || _gos_version_syntax_is_valid "${target#go}"; then
+      if [ "$print_only" = "true" ]; then
+        _gos_fail usage "gos use --print resolves a project directory, not an explicit version."
+        _gos_usage use
+        return 1
+      fi
+      if [ "$target" = "latest" ]; then
+        cmd_latest
+        return
+      fi
+      local requested_ver="${target#go}" resolved_local=""
+      if _gos_versions_mode && _gos_version_is_bare_minor "$requested_ver"; then
+        set +e
+        resolved_local=$(_gos_resolve_installed_bare_minor "$requested_ver")
+        case "$?" in
+          0)
+            set -e
+            requested_ver="$resolved_local"
+            ;;
+          1) set -e ;;
+          *)
+            set -e
+            return 1
+            ;;
+        esac
+      fi
+      cmd_install "$requested_ver"
+      return
+    fi
+  fi
+
+  start_dir="${target:-$PWD}"
   # --print only resolves; a read-only query must not take (or be blocked
   # by) the mutation lock, so the lock is taken here, after parsing.
   if [ "$print_only" != "true" ]; then
@@ -4108,41 +4199,48 @@ __gos_auto_switch() {
     setopt local_options nonomatch
   fi
 
-  # PROMPT_COMMAND runs this on every prompt. Build a cheap, pure-shell
-  # snapshot of the nearest manifest so an unchanged prompt avoids spawning
-  # gos, while `gos pin`, an editor save, or a Git branch switch in the same
-  # directory still invalidates the cached PATH decision.
-  local gos_version gos_bin gos_key gos_manifest="" gos_manifest_line
+  # Pure-shell snapshot of the nearest manifest so an unchanged prompt avoids
+  # spawning gos, while `gos pin`, an editor save, or a Git branch switch in
+  # the same directory still invalidates the cached PATH decision.
+  local gos_version gos_bin gos_key gos_manifest="" gos_manifest_line gos_trimmed
   local gos_dir="$PWD" gos_candidate gos_installed="$GOS_VERSIONS_DIR"
-  local gos_has_pin
+  local gos_has_pin gos_is_mod gos_p
   while :; do
     for gos_candidate in "${gos_dir%/}/.go-version" "${gos_dir%/}/.tool-versions" "${gos_dir%/}/go.mod"; do
       if [ -f "$gos_candidate" ]; then
-        gos_manifest="${gos_manifest}${gos_candidate}"$'\n'
+        gos_manifest+="${gos_candidate}"$'\n'
         gos_has_pin=true
-        [ "${gos_candidate##*/}" != ".tool-versions" ] || gos_has_pin=false
-        # The group owns the 2>/dev/null: a redirection listed after the
-        # failing <"$gos_candidate" would not silence its error, which would
-        # then print on every prompt for an unreadable manifest.
+        gos_is_mod=false
+        case "${gos_candidate##*/}" in
+          .tool-versions) gos_has_pin=false ;;
+          go.mod) gos_is_mod=true ;;
+        esac
         if {
           while IFS= read -r gos_manifest_line || [ -n "$gos_manifest_line" ]; do
-            gos_manifest="${gos_manifest}${gos_manifest_line}"$'\n'
-            # Only an unrelated-so-far .tool-versions needs the Go-entry scan.
-            # A case pattern, not [[ =~ ]]: this runs in the user's interactive
-            # shell on every prompt and must not clobber BASH_REMATCH or zsh's
-            # MATCH/match (or depend on zsh's RE_MATCH_PCRE module).
-            if [ "$gos_has_pin" = false ]; then
-              case "${gos_manifest_line#"${gos_manifest_line%%[![:space:]]*}"}" in
-                go | golang | go[[:space:]]* | golang[[:space:]]*) gos_has_pin=true ;;
+            if [ "$gos_is_mod" = true ]; then
+              # Only go/toolchain directives affect the selected version; skip
+              # large require blocks so prompts stay fast in big modules.
+              case "$gos_manifest_line" in
+                go[[:space:]]* | toolchain[[:space:]]* | [[:space:]]*go[[:space:]]* | [[:space:]]*toolchain[[:space:]]*)
+                  gos_trimmed="${gos_manifest_line#"${gos_manifest_line%%[![:space:]]*}"}"
+                  case "$gos_trimmed" in
+                    go[[:space:]]* | toolchain[[:space:]]*) gos_manifest+="${gos_trimmed}"$'\n' ;;
+                  esac
+                  ;;
               esac
+            else
+              gos_manifest+="${gos_manifest_line}"$'\n'
+              if [ "$gos_has_pin" = false ]; then
+                case "${gos_manifest_line#"${gos_manifest_line%%[![:space:]]*}"}" in
+                  go | golang | go[[:space:]]* | golang[[:space:]]*) gos_has_pin=true ;;
+                esac
+              fi
             fi
           done <"$gos_candidate"
         } 2>/dev/null; then
-          # Include unrelated .tool-versions files in the snapshot, but keep
-          # following the resolver to the actual Go pin. Either can change.
           [ "$gos_has_pin" = false ] || break 2
         else
-          gos_manifest="${gos_manifest}unreadable:${gos_candidate}"
+          gos_manifest+="unreadable:${gos_candidate}"
           break 2
         fi
       fi
@@ -4152,11 +4250,9 @@ __gos_auto_switch() {
     [ -n "$gos_dir" ] || gos_dir="/"
   done
 
-  # Bare minors also depend on the installed set, not just manifest bytes.
-  # Globbing and executable checks keep this invalidation subprocess-free.
   for gos_candidate in "${GOS_VERSIONS_DIR%/}"/go*/bin/go; do
     if [ -x "$gos_candidate" ]; then
-      gos_installed="${gos_installed}"$'\n'"${gos_candidate}"
+      gos_installed+=$'\n'"${gos_candidate}"
     fi
   done
 
@@ -4172,15 +4268,26 @@ __gos_auto_switch() {
   GOS_AUTO_STATE="none"
   export GOS_AUTO_PWD GOS_AUTO_STATE
 
+  # Strip only the leftmost (hook-injected) GOS_AUTO_BIN entry so PATH edits
+  # made inside a project (venv, nvm, direnv, custom exports) are preserved.
+  if [ -n "${GOS_AUTO_BIN:-}" ]; then
+    gos_p=":${PATH}:"
+    case "$gos_p" in
+      *":${GOS_AUTO_BIN}:"*)
+        gos_p="${gos_p%%":${GOS_AUTO_BIN}:"*}:${gos_p#*":${GOS_AUTO_BIN}:"}"
+        ;;
+    esac
+    gos_p="${gos_p#:}"
+    PATH="${gos_p%:}"
+    export PATH
+    unset GOS_AUTO_BIN
+  fi
+
   gos_version=$(gos __project-version 2>/dev/null || true)
   if [ -n "$gos_version" ]; then
     gos_bin="${GOS_VERSIONS_DIR%/}/go${gos_version}/bin"
     if [ -x "${gos_bin}/go" ]; then
-      if [ -z "${GOS_AUTO_PREV+x}" ]; then
-        GOS_AUTO_PREV="$PATH"
-        export GOS_AUTO_PREV
-      fi
-      PATH="${gos_bin}:${GOS_AUTO_PREV}"
+      PATH="${gos_bin}${PATH:+:${PATH}}"
       GOS_AUTO_BIN="$gos_bin"
       GOS_AUTO_STATE="switched"
       export PATH GOS_AUTO_BIN GOS_AUTO_STATE
@@ -4196,20 +4303,7 @@ __gos_auto_switch() {
       export GOS_AUTO_HINTED
     fi
   fi
-
-  if [ -n "${GOS_AUTO_PREV+x}" ]; then
-    PATH="$GOS_AUTO_PREV"
-    export PATH
-    unset GOS_AUTO_PREV GOS_AUTO_BIN
-  fi
 }
-
-case "${PROMPT_COMMAND:-}" in
-  *__gos_auto_switch*) ;;
-  "") PROMPT_COMMAND="__gos_auto_switch" ;;
-  *) PROMPT_COMMAND="__gos_auto_switch; ${PROMPT_COMMAND}" ;;
-esac
-export PROMPT_COMMAND
 
 if [ -n "${ZSH_VERSION:-}" ]; then
   autoload -Uz add-zsh-hook 2>/dev/null || true
@@ -4217,6 +4311,24 @@ if [ -n "${ZSH_VERSION:-}" ]; then
     add-zsh-hook chpwd __gos_auto_switch 2>/dev/null || true
     add-zsh-hook precmd __gos_auto_switch 2>/dev/null || true
   fi
+else
+  # Keep PROMPT_COMMAND shell-local so subshells do not inherit __gos_auto_switch.
+  export -n PROMPT_COMMAND 2>/dev/null || true
+  case "$(declare -p PROMPT_COMMAND 2>/dev/null || true)" in
+    *"declare -"*a*" PROMPT_COMMAND"*)
+      case "${PROMPT_COMMAND[*]:-}" in
+        *__gos_auto_switch*) ;;
+        *) PROMPT_COMMAND=(__gos_auto_switch ${PROMPT_COMMAND[@]:+"${PROMPT_COMMAND[@]}"}) ;;
+      esac
+      ;;
+    *)
+      case "${PROMPT_COMMAND:-}" in
+        *__gos_auto_switch*) ;;
+        "") PROMPT_COMMAND="__gos_auto_switch" ;;
+        *) PROMPT_COMMAND="__gos_auto_switch; ${PROMPT_COMMAND}" ;;
+      esac
+      ;;
+  esac
 fi
 
 __gos_auto_switch
@@ -4225,31 +4337,90 @@ GOS_ENV_AUTO_POSIX
 
 _gos_env_auto_fish() {
   cat <<'GOS_ENV_AUTO_FISH'
-function __gos_auto_switch --on-variable PWD
+function __gos_auto_switch --on-variable PWD --on-event fish_prompt
   test -n "$GOS_VERSIONS_DIR"; or return 0
+
+  set -l gos_manifest ""
+  set -l gos_dir "$PWD"
+  set -l gos_found 0
+  while true
+    for gos_name in .go-version .tool-versions go.mod
+      set -l gos_candidate (string trim -r -c / -- "$gos_dir")"/$gos_name"
+      if test -f "$gos_candidate"
+        set gos_manifest "$gos_manifest$gos_candidate"\n
+        set -l gos_has_pin 1
+        test "$gos_name" = .tool-versions; and set gos_has_pin 0
+        if test -r "$gos_candidate"
+          while read -l gos_line
+            if test "$gos_name" = go.mod
+              set -l gos_trim (string trim -l -- "$gos_line")
+              if string match -qr '^(go|toolchain)[[:space:]]' -- "$gos_trim"
+                set gos_manifest "$gos_manifest$gos_trim"\n
+              end
+            else
+              set gos_manifest "$gos_manifest$gos_line"\n
+              if test "$gos_has_pin" -eq 0
+                if string match -qr '^[[:space:]]*(go|golang)([[:space:]]|$)' -- "$gos_line"
+                  set gos_has_pin 1
+                end
+              end
+            end
+          end <"$gos_candidate"
+          if test "$gos_has_pin" -eq 1
+            set gos_found 1
+            break
+          end
+        else
+          set gos_manifest "$gos_manifest""unreadable:$gos_candidate"
+          set gos_found 1
+          break
+        end
+      end
+    end
+    test "$gos_found" -eq 1; and break
+    test "$gos_dir" = /; and break
+    set gos_dir (string replace -r '/[^/]*$' '' -- "$gos_dir")
+    test -n "$gos_dir"; or set gos_dir /
+  end
+
+  set -l gos_installed "$GOS_VERSIONS_DIR"
+  for gos_candidate in (string trim -r -c / -- "$GOS_VERSIONS_DIR")/go*/bin/go
+    if test -x "$gos_candidate"
+      set gos_installed "$gos_installed"\n"$gos_candidate"
+    end
+  end
+
+  if test "$PWD" = "$GOS_AUTO_PWD"; and test "$gos_manifest" = "$GOS_AUTO_MANIFEST"; and test "$gos_installed" = "$GOS_AUTO_INSTALLED"; and test "$GOS_AUTO_STATE" != missing
+    return 0
+  end
+  set -gx GOS_AUTO_PWD "$PWD"
+  set -g GOS_AUTO_MANIFEST "$gos_manifest"
+  set -g GOS_AUTO_INSTALLED "$gos_installed"
+  set -gx GOS_AUTO_STATE none
+
+  if set -q GOS_AUTO_BIN
+    if set -l idx (contains -i -- "$GOS_AUTO_BIN" $PATH)
+      set -e PATH[$idx]
+    end
+    set -e GOS_AUTO_BIN
+  end
 
   set -l gos_version (gos __project-version 2>/dev/null)
   if test -n "$gos_version"
-    set -l gos_bin "$GOS_VERSIONS_DIR/go$gos_version/bin"
+    set -l gos_bin (string trim -r -c / -- "$GOS_VERSIONS_DIR")"/go$gos_version/bin"
     if test -x "$gos_bin/go"
-      if not set -q GOS_AUTO_PREV
-        set -gx GOS_AUTO_PREV (string join : $PATH)
-      end
-      set -gx PATH "$gos_bin" (string split : "$GOS_AUTO_PREV")
+      set -gx PATH "$gos_bin" $PATH
       set -gx GOS_AUTO_BIN "$gos_bin"
+      set -gx GOS_AUTO_STATE switched
       return 0
     end
 
+    set -gx GOS_AUTO_STATE missing
     set -l gos_key "$PWD:$gos_version"
     if test "$GOS_AUTO_HINTED" != "$gos_key"
       echo "gos: go$gos_version is not installed; run: gos use" >&2
       set -gx GOS_AUTO_HINTED "$gos_key"
     end
-  end
-
-  if set -q GOS_AUTO_PREV
-    set -gx PATH (string split : "$GOS_AUTO_PREV")
-    set -e GOS_AUTO_PREV GOS_AUTO_BIN
   end
 end
 
@@ -4508,7 +4679,30 @@ cmd_prune() {
   # user-controlled, so prune never runs rm -rf against it.
   if [ -d "$GOS_CACHE_DIR" ]; then
     for file in "$GOS_CACHE_DIR"/go*.tar.gz "$GOS_CACHE_DIR"/go*.zip "$GOS_CACHE_DIR"/go*.partial "$GOS_CACHE_DIR"/go*.partial.*; do
+      if [ -L "$file" ] && [ -d "$file" ]; then
+        continue
+      fi
+      if [ -d "$file" ]; then
+        case "$file" in
+          *.partial.lock)
+            [ "$dry_run" = "true" ] || _gos_reclaim_stale_partial_lock "$file" || true
+            ;;
+          *.partial.lock.reclaim)
+            [ "$dry_run" = "true" ] || rmdir "$file" 2>/dev/null || true
+            ;;
+        esac
+        continue
+      fi
       [ -f "$file" ] || continue
+      case "$file" in
+        *.partial)
+          if [ -d "${file}.lock" ] && [ ! -L "${file}.lock" ]; then
+            case "$(_gos_lock_state "${file}.lock")" in
+              held\|*) continue ;;
+            esac
+          fi
+          ;;
+      esac
       size=$(_gos_file_size_bytes "$file")
       [ "$dry_run" = "true" ] || rm -f "$file"
       removed=$((removed + 1))
@@ -5018,7 +5212,7 @@ _gos_completions() {
         if command -v gos >/dev/null 2>&1; then
           versions=$(gos __versions --remote-cached 2>/dev/null || true)
         fi
-        words="--from-file --sha256 $versions"
+        words="--from-file --sha256 latest $versions"
         [ "$cmd" = "platforms" ] && words="--json $versions"
         ;;
       run | each)
@@ -5090,12 +5284,15 @@ _gos_completions() {
         words="--json"
         ;;
       use)
+        if command -v gos >/dev/null 2>&1; then
+          versions=$(gos __versions --remote-cached 2>/dev/null || true)
+        fi
         while IFS= read -r line; do
           COMPREPLY+=("$line")
         done < <(compgen -d -- "$cur")
         while IFS= read -r line; do
           COMPREPLY+=("$line")
-        done < <(compgen -W "--print --json" -- "$cur")
+        done < <(compgen -W "--print --json latest $versions" -- "$cur")
         return
         ;;
       *)
@@ -5131,7 +5328,7 @@ _gos() {
     'install:Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest'
     'rollback:Restore the previous Go installation, if available; --dry-run only previews the swap'
     'uninstall:Remove an installed version (side-by-side mode); --inactive removes all but the active and rollback'
-    'use:Install the Go version requested by .go-version, .tool-versions, or go.mod; --print only resolves it'
+    'use:Switch to a version or install the Go version from .go-version, .tool-versions, or go.mod; --print only resolves it'
     'pin:Write .go-version in the current directory (active version by default)'
     'run:Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version'
     'each:Run a command against several side-by-side Go versions and report a pass/fail summary'
@@ -5165,9 +5362,9 @@ _gos() {
           _arguments '--rollback[Also remove the rollback installation]' '--dry-run[Preview removals without deleting]' '--json[Output machine-readable JSON]'
           ;;
         install)
-          versions=()
+          versions=(latest)
           if command -v gos >/dev/null 2>&1; then
-            versions=(${(f)"$(gos __versions --remote-cached 2>/dev/null)"})
+            versions+=(${(f)"$(gos __versions --remote-cached 2>/dev/null)"})
           fi
           _arguments '--from-file[Install from a local Go archive instead of downloading]:archive:_files' \
             '--sha256[Expected SHA256 digest of the local archive]:digest:' \
@@ -5245,7 +5442,12 @@ _gos() {
           _arguments '--json[Output machine-readable JSON]'
           ;;
         use)
-          _arguments '--print[Only resolve the project version]' '--json[Output machine-readable JSON]' '*:directory:_files -/'
+          versions=(latest)
+          if command -v gos >/dev/null 2>&1; then
+            versions+=(${(f)"$(gos __versions --remote-cached 2>/dev/null)"})
+          fi
+          _arguments '--print[Only resolve the project version]' '--json[Output machine-readable JSON]' \
+            "*:version or directory:_alternative 'versions:Go version:(${versions[*]})' 'directories:Project directory:_files -/'"
           ;;
       esac
       ;;
@@ -5315,7 +5517,7 @@ complete -c gos -n '__gos_needs_command' -a 'latest' -d 'Install the latest stab
 complete -c gos -n '__gos_needs_command' -a 'install' -d 'Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest'
 complete -c gos -n '__gos_needs_command' -a 'rollback' -d 'Restore the previous Go installation, if available; --dry-run only previews the swap'
 complete -c gos -n '__gos_needs_command' -a 'uninstall' -d 'Remove an installed version (side-by-side mode); --inactive removes all but the active and rollback'
-complete -c gos -n '__gos_needs_command' -a 'use' -d 'Install the Go version requested by .go-version, .tool-versions, or go.mod; --print only resolves it'
+complete -c gos -n '__gos_needs_command' -a 'use' -d 'Switch to a version or install the Go version from .go-version, .tool-versions, or go.mod; --print only resolves it'
 complete -c gos -n '__gos_needs_command' -a 'pin' -d 'Write .go-version in the current directory (active version by default)'
 complete -c gos -n '__gos_needs_command' -a 'run' -d 'Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version'
 complete -c gos -n '__gos_needs_command' -a 'each' -d 'Run a command against several side-by-side Go versions and report a pass/fail summary'
@@ -5347,6 +5549,8 @@ complete -c gos -n '__gos_using_command help' -a '(gos __commands 2>/dev/null)' 
 complete -c gos -n '__gos_using_command list' -l installed -d 'List locally installed versions'
 complete -c gos -n '__gos_using_command list' -l minor -d 'Keep only the newest version per minor'
 complete -c gos -n '__gos_using_command install platforms' -a '(gos __versions --remote-cached 2>/dev/null)' -d 'Go version'
+complete -c gos -n '__gos_using_command install use' -a 'latest' -d 'Latest stable Go version'
+complete -c gos -n '__gos_using_command use' -a '(gos __versions --remote-cached 2>/dev/null)' -d 'Go version'
 complete -c gos -n '__gos_using_command install' -l from-file -r -F -d 'Install from a local Go archive instead of downloading'
 complete -c gos -n '__gos_using_command install' -l sha256 -r -d 'Expected SHA256 digest of the local archive'
 complete -c gos -n '__gos_using_command run each; and __gos_wants_version' -a '(gos __versions --remote-cached 2>/dev/null)' -d 'Go version'
@@ -5456,7 +5660,7 @@ latest|latest|Install the latest stable Go version|Install & switch
 install|install <version> [--from-file <archive> [--sha256 <hex>]]|Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest|Install & switch
 rollback|rollback [--dry-run]|Restore the previous Go installation, if available; --dry-run only previews the swap|Install & switch
 uninstall|uninstall <version or --inactive> [--dry-run]|Remove an installed version (side-by-side mode); --inactive removes all but the active and rollback|Install & switch
-use|use [--print [--json]] [path]|Install the Go version requested by .go-version, .tool-versions, or go.mod; --print only resolves it|Project
+use|use [--print [--json]] [version or path]|Switch to a version or install the Go version from .go-version, .tool-versions, or go.mod; --print only resolves it|Project
 pin|pin [version]|Write .go-version in the current directory (active version by default)|Project
 run|run [version] [--] <command> [args...]|Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version|Project
 each|each <v1,v2,...> [--] <command> [args...]|Run a command against several side-by-side Go versions and report a pass/fail summary|Project
@@ -5829,7 +6033,7 @@ _gos_preflight() {
 }
 
 _gos_brief_status() {
-  local active go_path resolved version source
+  local active go_path resolved version source project_resolved
   active=$(_gos_current)
   if [ "$active" = "none" ]; then
     _gos_print_styled_value 33 'Active:  ' 'none' ' (install one with: gos latest)'
@@ -5841,7 +6045,20 @@ _gos_brief_status() {
     version="${resolved%%|*}"
     version="${version#go}"
     source="${resolved#*|}"
-    printf 'Project: go%s (%s)\n' "$version" "$source"
+    project_resolved=$(_gos_resolve_installed_version "$version")
+    local brief_matches="false"
+    if [ "$active" = "$version" ] || [ "$active" = "$project_resolved" ]; then
+      brief_matches="true"
+    elif [ "$active" != "none" ] && _gos_version_is_bare_minor "$version"; then
+      case "$active" in
+        "$version" | "$version".*) brief_matches="true" ;;
+      esac
+    fi
+    if [ "$brief_matches" != "true" ]; then
+      printf "Project: go%s (%s — run 'gos use' to switch)\n" "$version" "$source"
+    else
+      printf 'Project: go%s (%s)\n' "$version" "$source"
+    fi
   else
     printf 'Project: none found from %s upward\n' "$PWD"
   fi
@@ -5871,11 +6088,43 @@ main() {
   local cmd="${1:-help}"
   shift || true
 
+  # Support `<command> --help` / `-h` before preflight/locks; never scan
+  # child-command arguments after `run` or `each`'s first slot.
+  case "$cmd" in
+    run | each)
+      if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+        GOS_OUTPUT_JSON=0
+        cmd_help "$cmd"
+        return 0
+      fi
+      ;;
+    latest | install | rollback | uninstall | use | pin | check | current | list | platforms | status | which | verify | prune | doctor | env | completions | self-update | selfupdate | self-verify | selfverify | version | help)
+      local help_arg help_skip="false" help_topic="$cmd"
+      [ "$help_topic" = "selfupdate" ] && help_topic="self-update"
+      [ "$help_topic" = "selfverify" ] && help_topic="self-verify"
+      for help_arg in "$@"; do
+        if [ "$help_skip" = "true" ]; then
+          help_skip="false"
+          continue
+        fi
+        case "$help_arg" in
+          --) break ;;
+          --from-file | --sha256) help_skip="true" ;;
+          --help | -h)
+            GOS_OUTPUT_JSON=0
+            cmd_help "$help_topic"
+            return 0
+            ;;
+        esac
+      done
+      ;;
+  esac
+
   # Detect JSON for supported commands before preflight or an earlier invalid
   # argument can fail. Never scan run/each: their remaining arguments belong
   # to the child command, whose --json must pass through unchanged.
   case "$cmd" in
-    use | --version | -V) _gos_detect_json_args "$@" ;;
+    use | --version | -V | -v) _gos_detect_json_args "$@" ;;
     *)
       case "$GOS_JSON_COMMANDS" in
         *" ${cmd} "*) _gos_detect_json_args "$@" ;;
@@ -5906,11 +6155,11 @@ main() {
 
   case "$cmd" in
     latest)
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir lock || return 1
+      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
       cmd_latest "$@"
       ;;
     install)
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir lock || return 1
+      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
       cmd_install "$@"
       ;;
     run)
@@ -5977,7 +6226,7 @@ main() {
     self-verify | selfverify) cmd_self_verify "$@" ;;
     __versions) cmd___versions "$@" ;;
     doctor) cmd_doctor "$@" ;;
-    version | --version | -V) cmd_version "$@" ;;
+    version | --version | -V | -v) cmd_version "$@" ;;
     help | --help | -h) cmd_help "$@" ;;
     *)
       _gos_report_unknown_command "$cmd"

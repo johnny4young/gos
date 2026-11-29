@@ -24,8 +24,8 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .B gos uninstall <version or \-\-inactive> [\-\-dry-run]
 \&Remove an installed version (side-by-side mode); \-\-inactive removes all but the active and rollback
 .TP
-.B gos use [\-\-print [\-\-json]] [path]
-\&Install the Go version requested by .go-version, .tool-versions, or go.mod; \-\-print only resolves it
+.B gos use [\-\-print [\-\-json]] [version or path]
+\&Switch to a version or install the Go version from .go-version, .tool-versions, or go.mod; \-\-print only resolves it
 .TP
 .B gos pin [version]
 \&Write .go-version in the current directory (active version by default)
