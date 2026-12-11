@@ -1821,67 +1821,139 @@ _gos_verify_staged_symlinks() {
   done <"$links_file"
 }
 
+# Zip extractors return 0 on success, 1 on a hard failure (unsafe entries or a
+# failed extraction), and 3 when the tool cannot read the archive, so the caller
+# can fall back to the next tool. _gos_zip_list_error keeps the first line of the
+# listing error for the final message.
+_gos_zip_list_failed() {
+  local tool="$1" err_file="$2" line=""
+  [ -f "$err_file" ] && IFS= read -r line <"$err_file" || true
+  line="${line%$'\r'}"
+  _gos_zip_list_error="${tool}: ${line:-could not list entries}"
+}
+
+_gos_extract_zip_unzip() {
+  local tmp_file="$1" stage_dir="$2" entries_file="$3" verbose_file="$4" archive_label="$5" err_file="$6"
+  if ! unzip -Z1 "$tmp_file" >"$entries_file" 2>"$err_file"; then
+    _gos_zip_list_failed unzip "$err_file"
+    return 3
+  fi
+  _gos_inspect_archive_entries_file "$archive_label" "$entries_file" || return 1
+  if unzip -Z "$tmp_file" >"$verbose_file" 2>/dev/null; then
+    if grep -qE '^l' "$verbose_file"; then
+      _gos_fail verification "archive ${archive_label} contains a symlink entry."
+      return 1
+    fi
+  fi
+  unzip -q "$tmp_file" -d "$stage_dir" || return 1
+}
+
+_gos_extract_zip_tar() {
+  local tar_cmd="$1" tmp_file="$2" stage_dir="$3" entries_file="$4" verbose_file="$5" archive_label="$6" err_file="$7"
+  # GNU tar (the one Git for Windows puts first on PATH) cannot read zip, so a
+  # listing failure here means "try the next tool", not a broken archive.
+  if ! "$tar_cmd" -tf "$tmp_file" >"$entries_file" 2>"$err_file"; then
+    _gos_zip_list_failed "$tar_cmd" "$err_file"
+    return 3
+  fi
+  _gos_inspect_archive_entries_file "$archive_label" "$entries_file" || return 1
+  if ! "$tar_cmd" -tvf "$tmp_file" >"$verbose_file" 2>/dev/null; then
+    _gos_error "failed to inspect zip archive metadata: ${archive_label}."
+    return 1
+  fi
+  _gos_inspect_tar_verbose_file "$archive_label" "$verbose_file" || return 1
+  "$tar_cmd" -xf "$tmp_file" -C "$stage_dir" || return 1
+}
+
+# Windows 10+ ships bsdtar as System32\tar.exe, which reads zip. In Git Bash it
+# sits behind Git's own GNU tar on PATH, so name it explicitly as a candidate.
+_gos_windows_system_tar() {
+  local root="${SYSTEMROOT:-${WINDIR:-}}" unix_root candidate
+  [ -n "$root" ] || return 1
+  command -v cygpath &>/dev/null || return 1
+  unix_root=$(cygpath -u "$root" 2>/dev/null) || return 1
+  candidate="${unix_root%/}/System32/tar.exe"
+  [ -f "$candidate" ] || return 1
+  printf '%s\n' "$candidate"
+}
+
+_gos_extract_zip_powershell() {
+  local tmp_file="$1" stage_dir="$2" archive_label="$3"
+  local ps_archive ps_stage
+  ps_archive=$(cygpath -w "$tmp_file") || {
+    _gos_error "failed to convert archive path for PowerShell."
+    return 1
+  }
+  ps_stage=$(cygpath -w "$stage_dir") || {
+    _gos_error "failed to convert stage path for PowerShell."
+    return 1
+  }
+  # Validate archive entries against ZipSlip before Expand-Archive runs.
+  # The PowerShell command intentionally receives literal $env: lookups.
+  local ps_rc=0
+  # shellcheck disable=SC2016
+  GOS_PS_ARCHIVE="$ps_archive" \
+    GOS_PS_DESTINATION="$ps_stage" \
+    powershell.exe -NoProfile -NonInteractive -Command \
+    '$ErrorActionPreference = "Stop"; Add-Type -AssemblyName System.IO.Compression.FileSystem; $z = [IO.Compression.ZipFile]::OpenRead($env:GOS_PS_ARCHIVE); try { if ($z.Entries.Count -eq 0) { exit 44 }; foreach ($e in $z.Entries) { $p = ($e.FullName -replace "\\","/") -replace "^(\./)+",""; if ($p -match "^([A-Za-z]:|/)" -or ("/$p/" -match "/\.\./") -or ($p -notmatch "^go(/|$)")) { [Console]::Error.WriteLine("Unsafe archive entry: $($e.FullName)"); exit 44 } } } finally { $z.Dispose() }; Expand-Archive -LiteralPath $env:GOS_PS_ARCHIVE -DestinationPath $env:GOS_PS_DESTINATION -Force' || ps_rc=$?
+  if [ "$ps_rc" -eq 44 ]; then
+    _gos_fail verification "archive ${archive_label} contains unsafe or empty zip entries."
+    return 1
+  elif [ "$ps_rc" -ne 0 ]; then
+    return 1
+  fi
+}
+
+# Try each zip extractor in turn: unzip, tar on PATH, Windows' own tar.exe, then
+# PowerShell. A tool that cannot read the archive hands over to the next one.
+_gos_extract_zip() {
+  local tmp_file="$1" stage_dir="$2" entries_file="$3" verbose_file="$4" archive_label="$5"
+  local err_file="${entries_file}.err" rc tried="" path_tar="" system_tar=""
+  _gos_zip_list_error=""
+
+  if command -v unzip &>/dev/null; then
+    tried="unzip"
+    rc=0
+    _gos_extract_zip_unzip "$tmp_file" "$stage_dir" "$entries_file" "$verbose_file" "$archive_label" "$err_file" || rc=$?
+    [ "$rc" -eq 3 ] || return "$rc"
+  fi
+
+  if path_tar=$(command -v tar 2>/dev/null) && [ -n "$path_tar" ]; then
+    tried="${tried:+${tried}, }tar"
+    rc=0
+    _gos_extract_zip_tar tar "$tmp_file" "$stage_dir" "$entries_file" "$verbose_file" "$archive_label" "$err_file" || rc=$?
+    [ "$rc" -eq 3 ] || return "$rc"
+  fi
+
+  if system_tar=$(_gos_windows_system_tar) && [ "$system_tar" != "$path_tar" ]; then
+    tried="${tried:+${tried}, }System32 tar.exe"
+    rc=0
+    _gos_extract_zip_tar "$system_tar" "$tmp_file" "$stage_dir" "$entries_file" "$verbose_file" "$archive_label" "$err_file" || rc=$?
+    [ "$rc" -eq 3 ] || return "$rc"
+  fi
+
+  if command -v powershell.exe &>/dev/null && command -v cygpath &>/dev/null; then
+    _gos_extract_zip_powershell "$tmp_file" "$stage_dir" "$archive_label"
+    return
+  fi
+
+  if [ -z "$tried" ]; then
+    _gos_error "no extraction tool found (unzip, tar, or powershell with cygpath)."
+  else
+    _gos_error "failed to list zip archive entries: ${archive_label} (tried ${tried}; ${_gos_zip_list_error})."
+  fi
+  return 1
+}
+
 _gos_extract_archive() {
   local ext="$1" tmp_file="$2" stage_dir="$3"
-  local ps_archive ps_stage work_dir entries_file verbose_file archive_label="${tmp_file##*/}"
+  local work_dir entries_file verbose_file archive_label="${tmp_file##*/}"
   work_dir=$(_gos_dirname "$stage_dir")
   entries_file="${work_dir}/archive-entries"
   verbose_file="${work_dir}/archive-verbose"
 
   if [ "$ext" = "zip" ]; then
-    if command -v unzip &>/dev/null; then
-      if ! unzip -Z1 "$tmp_file" >"$entries_file" 2>/dev/null; then
-        _gos_error "failed to list zip archive entries: ${archive_label}."
-        return 1
-      fi
-      _gos_inspect_archive_entries_file "$archive_label" "$entries_file" || return 1
-      if unzip -Z "$tmp_file" >"$verbose_file" 2>/dev/null; then
-        if grep -qE '^l' "$verbose_file"; then
-          _gos_fail verification "archive ${archive_label} contains a symlink entry."
-          return 1
-        fi
-      fi
-      unzip -q "$tmp_file" -d "$stage_dir" || return 1
-    elif command -v tar &>/dev/null; then
-      # Windows 10+ ships with tar that can handle zip.
-      if ! tar -tf "$tmp_file" >"$entries_file" 2>/dev/null; then
-        _gos_error "failed to list zip archive entries: ${archive_label}."
-        return 1
-      fi
-      _gos_inspect_archive_entries_file "$archive_label" "$entries_file" || return 1
-      if ! tar -tvf "$tmp_file" >"$verbose_file" 2>/dev/null; then
-        _gos_error "failed to inspect zip archive metadata: ${archive_label}."
-        return 1
-      fi
-      _gos_inspect_tar_verbose_file "$archive_label" "$verbose_file" || return 1
-      tar -xf "$tmp_file" -C "$stage_dir" || return 1
-    elif command -v powershell.exe &>/dev/null && command -v cygpath &>/dev/null; then
-      ps_archive=$(cygpath -w "$tmp_file") || {
-        _gos_error "failed to convert archive path for PowerShell."
-        return 1
-      }
-      ps_stage=$(cygpath -w "$stage_dir") || {
-        _gos_error "failed to convert stage path for PowerShell."
-        return 1
-      }
-      # Validate archive entries against ZipSlip before Expand-Archive runs.
-      # The PowerShell command intentionally receives literal $env: lookups.
-      local ps_rc=0
-      # shellcheck disable=SC2016
-      GOS_PS_ARCHIVE="$ps_archive" \
-        GOS_PS_DESTINATION="$ps_stage" \
-        powershell.exe -NoProfile -NonInteractive -Command \
-        '$ErrorActionPreference = "Stop"; Add-Type -AssemblyName System.IO.Compression.FileSystem; $z = [IO.Compression.ZipFile]::OpenRead($env:GOS_PS_ARCHIVE); try { if ($z.Entries.Count -eq 0) { exit 44 }; foreach ($e in $z.Entries) { $p = ($e.FullName -replace "\\","/") -replace "^(\./)+",""; if ($p -match "^([A-Za-z]:|/)" -or ("/$p/" -match "/\.\./") -or ($p -notmatch "^go(/|$)")) { [Console]::Error.WriteLine("Unsafe archive entry: $($e.FullName)"); exit 44 } } } finally { $z.Dispose() }; Expand-Archive -LiteralPath $env:GOS_PS_ARCHIVE -DestinationPath $env:GOS_PS_DESTINATION -Force' || ps_rc=$?
-      if [ "$ps_rc" -eq 44 ]; then
-        _gos_fail verification "archive ${archive_label} contains unsafe or empty zip entries."
-        return 1
-      elif [ "$ps_rc" -ne 0 ]; then
-        return 1
-      fi
-    else
-      _gos_error "no extraction tool found (unzip, tar, or powershell with cygpath)."
-      return 1
-    fi
+    _gos_extract_zip "$tmp_file" "$stage_dir" "$entries_file" "$verbose_file" "$archive_label" || return 1
   else
     if ! tar -tzf "$tmp_file" >"$entries_file" 2>/dev/null; then
       _gos_error "failed to list archive entries: ${archive_label}."
