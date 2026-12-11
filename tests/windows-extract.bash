@@ -213,7 +213,7 @@ write_powershell_fakes() {
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ "${1:-}" != "-w" ] || [ "$#" -ne 2 ]; then
+if { [ "${1:-}" != "-w" ] && [ "${1:-}" != "-u" ]; } || [ "$#" -ne 2 ]; then
   echo "unexpected cygpath args: $*" >&2
   exit 1
 fi
@@ -259,6 +259,37 @@ FAKE_POWERSHELL
   chmod +x "${case_bin}/cygpath" "${case_bin}/powershell.exe"
 }
 
+write_broken_unzip_fake() {
+  cat >"${case_bin}/unzip" <<'FAKE_UNZIP'
+#!/usr/bin/env bash
+printf 'unzip-list\n' >>"$GOS_TEST_EXTRACT_LOG"
+echo "  End-of-central-directory signature not found." >&2
+exit 9
+FAKE_UNZIP
+  chmod +x "${case_bin}/unzip"
+}
+
+# GNU tar, as Git for Windows ships it: it cannot read zip archives.
+write_gnu_tar_fake() {
+  cat >"${case_bin}/tar" <<'FAKE_TAR'
+#!/usr/bin/env bash
+printf 'gnu-tar-list\n' >>"$GOS_TEST_EXTRACT_LOG"
+echo "tar: This does not look like a tar archive" >&2
+exit 2
+FAKE_TAR
+  chmod +x "${case_bin}/tar"
+}
+
+# Windows' own bsdtar under SYSTEMROOT, which reads zip.
+write_system_tar_fake() {
+  local system_dir="${case_dir}/Windows/System32"
+  mkdir -p "$system_dir"
+  write_tar_fake
+  sed 's/^printf .tar.n. >>/printf '"'"'system-tar\\n'"'"' >>/' "${case_bin}/tar" >"${system_dir}/tar.exe"
+  chmod +x "${system_dir}/tar.exe"
+  rm -f "${case_bin}/tar"
+}
+
 run_install() {
   local name="$1" extractor="$2"
   case_dir="${test_root}/${name} path with spaces 'quote"
@@ -290,6 +321,23 @@ run_install() {
       ;;
     none)
       ;;
+    broken_unzip_then_tar)
+      write_broken_unzip_fake
+      write_tar_fake
+      ;;
+    gnu_tar_then_system_tar)
+      write_system_tar_fake
+      write_gnu_tar_fake
+      write_powershell_fakes
+      ;;
+    gnu_tar_then_powershell)
+      write_gnu_tar_fake
+      write_powershell_fakes
+      ;;
+    all_broken)
+      write_broken_unzip_fake
+      write_gnu_tar_fake
+      ;;
     *)
       fail "unknown extractor: ${extractor}"
       ;;
@@ -298,6 +346,7 @@ run_install() {
   set +e
   output="$(
     PATH="$case_bin" \
+      SYSTEMROOT="${case_dir}/Windows" \
       GOS_INSTALL_DIR="$install_dir" \
       GOS_CACHE_DIR="${case_dir}/cache" \
       GOS_TEST_EXTRACT_LOG="$extract_log" \
@@ -356,6 +405,36 @@ assert_file_contains "$extract_log" "\$env:GOS_PS_DESTINATION" "powershell env"
 assert_file_contains "$cygpath_log" "cygpath" "powershell env"
 assert_new_install_active "powershell env"
 pass "Windows PowerShell fallback uses LiteralPath environment variables"
+
+run_install "broken_unzip" "broken_unzip_then_tar"
+assert_status 0 "$status" "broken unzip" "$output"
+assert_file_contains "$extract_log" "unzip-list" "broken unzip"
+assert_file_contains "$extract_log" "tar" "broken unzip"
+assert_new_install_active "broken unzip"
+pass "Windows zip extraction falls back to tar when unzip cannot read the archive"
+
+run_install "gnu_tar_system_tar" "gnu_tar_then_system_tar"
+assert_status 0 "$status" "system tar" "$output"
+assert_file_contains "$extract_log" "gnu-tar-list" "system tar"
+assert_file_contains "$extract_log" "system-tar" "system tar"
+assert_file_not_contains "$extract_log" "powershell" "system tar"
+assert_new_install_active "system tar"
+pass "Windows zip extraction uses System32 tar.exe when Git's GNU tar cannot read zip"
+
+run_install "gnu_tar_powershell" "gnu_tar_then_powershell"
+assert_status 0 "$status" "gnu tar powershell" "$output"
+assert_file_contains "$extract_log" "gnu-tar-list" "gnu tar powershell"
+assert_file_contains "$extract_log" "powershell" "gnu tar powershell"
+assert_new_install_active "gnu tar powershell"
+pass "Windows zip extraction falls back to PowerShell when no tar reads zip"
+
+run_install "all_broken" "all_broken"
+assert_nonzero_status "$status" "all broken" "$output"
+case "$output" in
+  *"failed to list zip archive entries"*"tried unzip, tar"*"does not look like a tar archive"*) ;;
+  *) fail "all broken: missing tool list or reason. Output: ${output}" ;;
+esac
+pass "Windows zip extraction names the tools it tried when none can read the archive"
 
 run_install "no_tools" "none"
 assert_nonzero_status "$status" "no tools" "$output"
