@@ -77,10 +77,28 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      # The hosted image ships third-party apt sources (packages.microsoft.com
+      # among them). When one of those mirrors answers 403 or loses its
+      # signature, `apt-get update` exits 100 even though the Ubuntu archive
+      # indexes were refreshed, and the whole smoke job goes red for a reason
+      # unrelated to gos. Retry the refresh, then fall back to a warning and let
+      # `apt-get install` be the real gate: it still fails loudly if zsh or fish
+      # cannot actually be installed.
       - name: Install completion shells
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
+          updated=0
+          for attempt in 1 2 3; do
+            if sudo apt-get update; then
+              updated=1
+              break
+            fi
+            echo "apt-get update failed (attempt ${attempt}/3)" >&2
+            sleep $((attempt * 5))
+          done
+          if [ "${updated}" -ne 1 ]; then
+            echo '::warning title=apt-get update::A package source failed to refresh; continuing with the indexes that did update.'
+          fi
           sudo apt-get install -y zsh fish
 
       # Every tracked shell file, derived from git so a new script can never be
