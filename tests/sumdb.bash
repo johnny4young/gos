@@ -388,6 +388,8 @@ done
 GOS_TEST_VERIFY="bogus" run_sumdb_gos "$case_dir" doctor --json
 assert_status 1 "$status" "doctor reports invalid GOS_VERIFY" "$output"
 assert_contains "$output" "GOS_VERIFY='bogus' must be unset or 'sumdb'" "doctor invalid GOS_VERIFY message"
+assert_contains "$output" '"name":"verify-policy"' "doctor reports GOS_VERIFY under its own check"
+assert_not_contains "$output" "Unset GOS_REQUIRE_CHECKSUM" "doctor GOS_VERIFY hint must not blame GOS_REQUIRE_CHECKSUM"
 pass "invalid GOS_VERIFY and malformed sumdb/goproxy URLs fail with exit 2 and redact userinfo"
 
 # ---- 3. Default (GOS_VERIFY unset) skips sumdb completely -------------------
@@ -566,6 +568,20 @@ assert_status 4 "$status" "unreachable goproxy" "$output"
 assert_contains "$output" "failed to download toolchain module zip" "unreachable goproxy message"
 [ ! -e "${case_dir}/go" ] || fail "unreachable goproxy must not activate"
 
+# The sumdb gate must run before --from-file executes the staged bin/go.
+case_dir="${test_root}/from-file-sumdb-first"
+mkdir -p "${case_dir}/evil/go/bin"
+printf '#!/usr/bin/env bash\n: >"%s"\necho "go version go1.24.0 darwin/arm64"\n' "${case_dir}/ran-go" >"${case_dir}/evil/go/bin/go"
+chmod +x "${case_dir}/evil/go/bin/go"
+printf 'go1.24.0\n' >"${case_dir}/evil/go/VERSION"
+tar -czf "${case_dir}/evil.tar.gz" -C "${case_dir}/evil" go
+evil_sha="$(shasum -a 256 "${case_dir}/evil.tar.gz" | cut -d' ' -f1)"
+GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_MODE="fail" \
+  run_sumdb_gos "$case_dir" install 1.24.0 --from-file "${case_dir}/evil.tar.gz" --sha256 "$evil_sha"
+assert_status 4 "$status" "--from-file with unreachable sumdb" "$output"
+[ ! -e "${case_dir}/ran-go" ] || fail "--from-file must not run the staged go binary before sumdb verification"
+[ ! -e "${case_dir}/go" ] || fail "--from-file with unreachable sumdb must not activate"
+
 # Pre-1.21 Go versions fail closed with a clear message before hitting sumdb/goproxy.
 case_dir="${test_root}/pre-121"
 GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" install 1.20.14
@@ -610,6 +626,62 @@ assert_status 4 "$status" "zip dot-segment entry" "$output"
 assert_contains "$output" "unsafe or unexpected path" "zip dot-segment message"
 [ ! -e "${case_dir}/go" ] || fail "zip dot-segment must not activate"
 pass "malicious module zips (duplicate, traversal, symlink, //, /./) fail closed with exit 4"
+
+# Case-only duplicates collide on case-insensitive filesystems (and make unzip
+# prompt), and entry names must not reach the terminal with control bytes.
+entries_dir="${test_root}/entries"
+mkdir -p "$entries_dir"
+printf 'root/VERSION\nroot/version\n' >"${entries_dir}/case-dup"
+printf 'root/ok\n../x\033]0;pwn\007\n' >"${entries_dir}/ctrl-unsafe"
+printf 'root/a\033[31m\nroot/a\033[31m\n' >"${entries_dir}/ctrl-dup"
+for entries_case in case-dup ctrl-unsafe ctrl-dup; do
+  set +e
+  entries_err="$(
+    bash -c '
+      . "$1"
+      _gos_inspect_archive_entries_file label "$2" root
+    ' bash "$sourceable_script" "${entries_dir}/${entries_case}" 2>&1
+  )"
+  entries_rc=$?
+  set -e
+  [ "$entries_rc" -ne 0 ] || fail "zip entries ${entries_case} must be rejected"
+  case "$entries_err" in
+    *$'\033'* | *$'\007'*) fail "zip entries ${entries_case} error must not echo control bytes" ;;
+  esac
+done
+assert_contains "$(printf '%s' "$entries_err")" "duplicate entry" "control-byte duplicate entry message"
+pass "case-only duplicate zip entries are rejected and entry names are sanitized"
+
+# Module zips are capped like Go's MaxZipFile, before any byte is extracted.
+python3 - "${test_root}/big.zip" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    zf.writestr("root/big", b"\0" * 4096)
+PY
+for zip_case in "unzip 1024" "tar 1024" "unzip 16"; do
+  zip_tool="${zip_case% *}"
+  zip_limit="${zip_case#* }"
+  zip_stage="${test_root}/big-stage-${zip_tool}-${zip_limit}"
+  mkdir -p "$zip_stage"
+  set +e
+  zip_err="$(
+    bash -c '
+      . "$1"
+      _GOS_TOOLCHAIN_ZIP_MAX_BYTES="$4"
+      if [ "$3" = "tar" ]; then
+        _gos_extract_zip_tar tar "$2" "$5" "$5.entries" "$5.verbose" big.zip "$5.err" root
+      else
+        _gos_extract_zip "$2" "$5" "$5.entries" "$5.verbose" big.zip root
+      fi
+    ' bash "$sourceable_script" "${test_root}/big.zip" "$zip_tool" "$zip_limit" "$zip_stage" 2>&1
+  )"
+  zip_rc=$?
+  set -e
+  [ "$zip_rc" -ne 0 ] || fail "oversized module zip (${zip_case}) must be rejected"
+  assert_contains "$zip_err" "exceeds" "oversized module zip (${zip_case}) message"
+  [ -z "$(ls -A "$zip_stage")" ] || fail "oversized module zip (${zip_case}) must not be extracted"
+done
+pass "oversized module zips are rejected before extraction"
 
 # ---- 9. Missing base64 tool fails closed with exit 4 before downloading -----
 

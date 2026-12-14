@@ -104,10 +104,11 @@ one:
    temp staging directory (`mktemp -d`, removed by the EXIT trap), verify no
    escaping symlinks were created, and check that `go/bin/go` exists. When
    `GOS_VERIFY=sumdb` is set (Go 1.21+), fetch the `h1:` digest over HTTPS from
-   `GOS_SUMDB_URL` and verify the `GOS_GOPROXY_URL` toolchain module zip and
-   staged `go` tree byte-for-byte (rejecting unexpected symlinks and unexpected
-   files under `bin/`, `pkg/`, `src/`, `lib/`, and deferring archive caching
-   until sumdb passes); `gos` does not verify the sumdb Ed25519 tree-head
+   `GOS_SUMDB_URL` and verify the `GOS_GOPROXY_URL` toolchain module zip
+   (capped at Go's 500 MiB module limit) and staged `go` tree byte-for-byte
+   before the `--from-file` `go version` probe (rejecting unexpected symlinks
+   and unexpected files under `bin/`, `pkg/`, `src/`, `lib/`, and deferring
+   archive caching until sumdb passes); `gos` does not verify the sumdb Ed25519 tree-head
    signature or Merkle inclusion proof, so this protects against single-origin
    `go.dev`/`dl.google.com` or mirror compromise while relying on HTTPS
    transport trust to `GOS_SUMDB_URL`. Any mismatch or fetch error aborts with

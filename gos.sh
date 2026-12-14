@@ -1438,7 +1438,6 @@ _gos_validate_checksum_policy() {
     _gos_fail usage "GOS_ALLOW_UNVERIFIED=1 cannot be combined with GOS_REQUIRE_CHECKSUM='${GOS_REQUIRE_CHECKSUM}'."
     return 1
   fi
-  _gos_validate_verify_policy || return 1
 }
 
 # Checksum verification is fail-closed by default.
@@ -1929,7 +1928,7 @@ _gos_inspect_archive_entries_file() {
     count=$((count + 1))
     if ! _gos_validate_archive_entry "$entry" "$expected_root"; then
       [ "$expected_root" = "go" ] || exec 4>&-
-      _gos_fail verification "archive ${archive_label} contains unsafe or unexpected path: ${entry}."
+      _gos_fail verification "archive ${archive_label} contains unsafe or unexpected path: ${entry//[[:cntrl:]]/?}."
       return 1
     fi
     if [ "$expected_root" != "go" ]; then
@@ -1950,13 +1949,14 @@ _gos_inspect_archive_entries_file() {
   fi
   if [ "$expected_root" != "go" ] && [ -s "${entries_file}.files" ]; then
     local dup_entry=""
-    if ! LC_ALL=C sort "${entries_file}.files" | LC_ALL=C uniq -d >"${entries_file}.dups"; then
+    # Fold case: entries differing only in case collide on macOS and Windows.
+    if ! LC_ALL=C tr '[:upper:]' '[:lower:]' <"${entries_file}.files" | LC_ALL=C sort | LC_ALL=C uniq -d >"${entries_file}.dups"; then
       _gos_fail verification "could not inspect archive ${archive_label} for duplicate entries."
       return 1
     fi
     if [ -s "${entries_file}.dups" ]; then
       IFS= read -r dup_entry <"${entries_file}.dups" || dup_entry=""
-      _gos_fail verification "archive ${archive_label} contains duplicate entry: ${dup_entry}."
+      _gos_fail verification "archive ${archive_label} contains duplicate entry: ${dup_entry//[[:cntrl:]]/?}."
       return 1
     fi
   fi
@@ -2076,6 +2076,23 @@ _gos_zip_list_failed() {
   _gos_zip_list_error="${tool}: ${line:-could not list entries}"
 }
 
+# Go's x/mod/zip caps module zips and their uncompressed contents at 500 MiB.
+_GOS_TOOLCHAIN_ZIP_MAX_BYTES=524288000
+
+_gos_check_zip_size() {
+  local archive_label="$1" kind="$2" bytes="$3"
+  case "$bytes" in
+    '' | *[!0-9]*)
+      _gos_fail verification "could not determine ${kind} size of archive ${archive_label}."
+      return 1
+      ;;
+  esac
+  if [ "${#bytes}" -gt 15 ] || [ "$bytes" -gt "$_GOS_TOOLCHAIN_ZIP_MAX_BYTES" ]; then
+    _gos_fail verification "archive ${archive_label} ${kind} size exceeds ${_GOS_TOOLCHAIN_ZIP_MAX_BYTES} bytes."
+    return 1
+  fi
+}
+
 _gos_extract_zip_unzip() {
   local tmp_file="$1" stage_dir="$2" entries_file="$3" verbose_file="$4" archive_label="$5" err_file="$6" expected_root="${7:-go}"
   if ! unzip -Z1 "$tmp_file" >"$entries_file" 2>"$err_file"; then
@@ -2088,6 +2105,10 @@ _gos_extract_zip_unzip() {
       _gos_fail verification "archive ${archive_label} contains a symlink entry."
       return 1
     fi
+  fi
+  if [ "$expected_root" != "go" ]; then
+    _gos_check_zip_size "$archive_label" uncompressed \
+      "$(awk '/ bytes uncompressed, / { t = $3 } END { print t }' "$verbose_file")" || return 1
   fi
   unzip -q "$tmp_file" -d "$stage_dir" || return 1
 }
@@ -2108,6 +2129,10 @@ _gos_extract_zip_tar() {
     return 1
   fi
   _gos_inspect_tar_verbose_file "$archive_label" "$verbose_file" "$reject_symlinks" || return 1
+  if [ "$expected_root" != "go" ]; then
+    _gos_check_zip_size "$archive_label" uncompressed \
+      "$(awk '{ t += $5 } END { printf "%.0f\n", t }' "$verbose_file")" || return 1
+  fi
   "$tar_cmd" -xf "$tmp_file" -C "$stage_dir" || return 1
 }
 
@@ -2141,8 +2166,9 @@ _gos_extract_zip_powershell() {
   GOS_PS_ARCHIVE="$ps_archive" \
     GOS_PS_DESTINATION="$ps_stage" \
     GOS_PS_EXPECTED_ROOT="$expected_root" \
+    GOS_PS_MAX_BYTES="$_GOS_TOOLCHAIN_ZIP_MAX_BYTES" \
     powershell.exe -NoProfile -NonInteractive -Command \
-    '$ErrorActionPreference = "Stop"; Add-Type -AssemblyName System.IO.Compression.FileSystem; $root = $env:GOS_PS_EXPECTED_ROOT; $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); $z = [IO.Compression.ZipFile]::OpenRead($env:GOS_PS_ARCHIVE); try { if ($z.Entries.Count -eq 0) { exit 44 }; foreach ($e in $z.Entries) { $p = ($e.FullName -replace "\\","/") -replace "^(\./)+",""; if ($p -match "^([A-Za-z]:|/)" -or ($p -match "//|/\./|/\.$") -or ("/$p/" -match "/\.\./") -or (($p -cne $root) -and (-not $p.StartsWith($root + "/", [StringComparison]::Ordinal)))) { [Console]::Error.WriteLine("Unsafe archive entry: $($e.FullName)"); exit 44 }; if (($root -cne "go") -and ($p -cne "") -and (-not $p.EndsWith("/", [StringComparison]::Ordinal))) { if (-not $seen.Add($p)) { [Console]::Error.WriteLine("Duplicate archive entry: $($e.FullName)"); exit 44 } } } } finally { $z.Dispose() }; Expand-Archive -LiteralPath $env:GOS_PS_ARCHIVE -DestinationPath $env:GOS_PS_DESTINATION -Force' || ps_rc=$?
+    '$ErrorActionPreference = "Stop"; Add-Type -AssemblyName System.IO.Compression.FileSystem; $root = $env:GOS_PS_EXPECTED_ROOT; $seen = New-Object "System.Collections.Generic.HashSet[string]" ([StringComparer]::OrdinalIgnoreCase); $total = [long]0; $z = [IO.Compression.ZipFile]::OpenRead($env:GOS_PS_ARCHIVE); try { if ($z.Entries.Count -eq 0) { exit 44 }; foreach ($e in $z.Entries) { $p = ($e.FullName -replace "\\","/") -replace "^(\./)+",""; if ($p -match "^([A-Za-z]:|/)" -or ($p -match "//|/\./|/\.$") -or ("/$p/" -match "/\.\./") -or (($p -cne $root) -and (-not $p.StartsWith($root + "/", [StringComparison]::Ordinal)))) { [Console]::Error.WriteLine("Unsafe archive entry: $($e.FullName)"); exit 44 }; if (($root -cne "go") -and ($p -cne "") -and (-not $p.EndsWith("/", [StringComparison]::Ordinal))) { if (-not $seen.Add($p)) { [Console]::Error.WriteLine("Duplicate archive entry: $($e.FullName)"); exit 44 }; $total += $e.Length } }; if (($root -cne "go") -and ($total -gt [long]$env:GOS_PS_MAX_BYTES)) { [Console]::Error.WriteLine("Archive uncompressed size exceeds limit"); exit 44 } } finally { $z.Dispose() }; Expand-Archive -LiteralPath $env:GOS_PS_ARCHIVE -DestinationPath $env:GOS_PS_DESTINATION -Force' || ps_rc=$?
   if [ "$ps_rc" -eq 44 ]; then
     _gos_fail verification "archive ${archive_label} contains unsafe or empty zip entries."
     return 1
@@ -2157,6 +2183,9 @@ _gos_extract_zip() {
   local tmp_file="$1" stage_dir="$2" entries_file="$3" verbose_file="$4" archive_label="$5" expected_root="${6:-go}"
   local err_file="${entries_file}.err" rc tried="" path_tar="" system_tar=""
   _gos_zip_list_error=""
+  if [ "$expected_root" != "go" ]; then
+    _gos_check_zip_size "$archive_label" compressed "$(wc -c <"$tmp_file" | tr -d ' ')" || return 1
+  fi
 
   if command -v unzip &>/dev/null; then
     tried="unzip"
@@ -3205,6 +3234,11 @@ _gos_install_version() {
   _gos_discard_completed_partial
 
   _gos_validate_staged_install "$staged_go_dir" || return 1
+  # Verify before the --from-file identity probe runs the staged bin/go.
+  if [ "${GOS_VERIFY:-}" = "sumdb" ]; then
+    _gos_verify_sumdb "$version" "$(_gos_os)" "$(_gos_arch)" "$staged_go_dir" "${tmp_dir}/sumdb" "bin pkg src lib" || return 1
+  fi
+
   if [ -n "$GOS_ARCHIVE_FROM_FILE" ]; then
     # A digest binds bytes, not the version/platform requested by the operator.
     # Suppress Go's per-project toolchain selection when identifying those bytes.
@@ -3217,10 +3251,6 @@ _gos_install_version() {
       _gos_fail verification "local archive does not provide go${version} for ${expected_platform}."
       return 1
     fi
-  fi
-
-  if [ "${GOS_VERIFY:-}" = "sumdb" ]; then
-    _gos_verify_sumdb "$version" "$(_gos_os)" "$(_gos_arch)" "$staged_go_dir" "${tmp_dir}/sumdb" "bin pkg src lib" || return 1
   fi
 
   if [ -n "$GOS_ARCHIVE_FROM_FILE" ] || [ "$_gos_obtained_needs_cache" = "true" ]; then
@@ -7192,6 +7222,13 @@ cmd_doctor() {
     _gos_doctor_check "problem" "checksum-policy" "$checksum_policy_error" "Unset GOS_REQUIRE_CHECKSUM or set it to 1 or feed (and do not combine it with GOS_ALLOW_UNVERIFIED=1)."
   fi
 
+  local verify_policy_error
+  if verify_policy_error=$(_gos_validate_verify_policy 2>&1); then
+    _gos_doctor_check "ok" "verify-policy" "GOS_VERIFY is valid"
+  else
+    _gos_doctor_check "problem" "verify-policy" "$verify_policy_error" "Unset GOS_VERIFY or set it to sumdb with https:// GOS_SUMDB_URL and GOS_GOPROXY_URL."
+  fi
+
   local attestation_policy_error
   if attestation_policy_error=$(_gos_validate_attestation_policy 2>&1); then
     _gos_doctor_check "ok" "attestation-policy" "GOS_REQUIRE_ATTESTATION is valid"
@@ -8324,7 +8361,7 @@ _gos_preflight() {
   local check
   for check in "$@"; do
     case "$check" in
-      checksum-policy) _gos_validate_checksum_policy || return 1 ;;
+      checksum-policy) { _gos_validate_checksum_policy && _gos_validate_verify_policy; } || return 1 ;;
       attestation-policy) _gos_validate_attestation_policy || return 1 ;;
       install-dir) _gos_validate_install_dir "$GOS_INSTALL_DIR" || return 1 ;;
       cache-dir) _gos_validate_cache_dir || return 1 ;;

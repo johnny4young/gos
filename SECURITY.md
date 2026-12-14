@@ -112,10 +112,13 @@ For Go toolchain installs:
   against the Go checksum database (`sum.golang.org`, overridable via
   `GOS_SUMDB_URL`) and Go module proxy (`proxy.golang.org`, overridable via
   `GOS_GOPROXY_URL`, unaffected by `GOS_DOWNLOAD_MIRROR`). After a downloaded
-  archive is extracted (before activation or caching), or during `gos verify`,
+  archive is extracted (before activation, caching, or the `--from-file`
+  `go version` probe), or during `gos verify`,
   `gos` fetches the `h1:` dirhash over HTTPS from `GOS_SUMDB_URL` for
   `golang.org/toolchain@v0.0.1-go<version>.<os>-<arch>`, downloads and safely
-  inspects the module zip in private temporary staging, verifies its computed
+  inspects the module zip (rejecting case-insensitive duplicate entries and
+  zips or contents over Go's 500 MiB module limit) in private temporary
+  staging, verifies its computed
   `dirhash.Hash1` (`h1:`) digest against the sumdb record, rejects unexpected
   symlinks and unexpected files under `bin/`, `src/`, `lib/` and `pkg/` (only
   `pkg/tool/` during `gos verify`), and compares every file in the verified

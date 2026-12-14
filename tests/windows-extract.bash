@@ -402,6 +402,8 @@ assert_file_contains "$extract_log" "powershell" "powershell env"
 assert_file_contains "$extract_log" 'args <-NoProfile> <-NonInteractive> <-Command>' "powershell env"
 assert_file_contains "$extract_log" "\$env:GOS_PS_ARCHIVE" "powershell env"
 assert_file_contains "$extract_log" "\$env:GOS_PS_DESTINATION" "powershell env"
+# ::new() needs PowerShell 5; hosts without tar.exe may only have older ones.
+assert_file_not_contains "$extract_log" ']::new(' "powershell env"
 assert_file_contains "$cygpath_log" "cygpath" "powershell env"
 assert_new_install_active "powershell env"
 pass "Windows PowerShell fallback uses LiteralPath environment variables"
