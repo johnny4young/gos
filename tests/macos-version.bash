@@ -143,14 +143,14 @@ assert_contains "$output" "go1.27.5 requires macOS 13 or later; this machine run
 assert_contains "$output" "GOS_ALLOW_UNSUPPORTED_OS=1" "macOS 12.7 override hint"
 [ ! -s "${case_dir}/urls.log" ] || fail "blocked install must not download anything: $(cat "${case_dir}/urls.log")"
 
-# Bare minor 1.27 also fails before touching the network.
+# Bare minor 1.27 resolves through the feed, then fails before downloading.
 GOS_TEST_MACOS_VERSION="12.7" \
   GOS_TEST_FEED_DEFAULT_FILE="$feed_default" \
   GOS_TEST_FEED_ALL_FILE="$feed_all" \
   run_gos "$case_dir" bash "$script" install 1.27
 assert_status 2 "$status" "macOS 12.7 install 1.27 bare minor exit code" "$output"
-assert_contains "$output" "go1.27 requires macOS 13 or later; this machine runs macOS 12.7." "macOS 12.7 bare minor error"
-[ ! -s "${case_dir}/urls.log" ] || fail "blocked bare-minor install must not fetch feed: $(cat "${case_dir}/urls.log")"
+assert_contains "$output" "go1.27.5 requires macOS 13 or later; this machine runs macOS 12.7." "macOS 12.7 bare minor error"
+assert_not_contains "$(cat "${case_dir}/urls.log")" ".tar.gz" "blocked bare-minor install must not download an archive"
 
 # Explicit GOS_ALLOW_UNSUPPORTED_OS=0 still enforces the check.
 GOS_TEST_MACOS_VERSION="12.7" \
@@ -174,6 +174,23 @@ override_stderr=$(<"${case_dir}/stderr")
 assert_contains "$override_stderr" "Warning: go1.27.5 requires macOS 13 or later; this machine runs macOS 12.7" "override stderr warning"
 assert_contains "$override_stderr" "GOS_ALLOW_UNSUPPORTED_OS=1" "override stderr mentions env var"
 pass "macOS 12.7 blocks Go 1.27.5 before network access and honors GOS_ALLOW_UNSUPPORTED_OS=1"
+
+# A toolchain installed earlier with the override stays usable offline: the
+# guard only protects downloads, never the already-active or side-by-side paths.
+case_dir="${test_root}/installed-macos12"
+versions_dir="${case_dir}/go-versions"
+for step in "1:install 1.27.5" ":install 1.27.5" ":install 1.26.12" ":use 1.27.5"; do
+  # shellcheck disable=SC2086 # word-split the command on purpose
+  GOS_TEST_MACOS_VERSION="12.7" \
+    GOS_TEST_ALLOW_UNSUPPORTED_OS="${step%%:*}" \
+    GOS_TEST_VERSIONS_DIR="$versions_dir" \
+    GOS_TEST_FEED_DEFAULT_FILE="$feed_default" \
+    GOS_TEST_FEED_ALL_FILE="$feed_all" \
+    run_gos "$case_dir" bash "$script" ${step#*:}
+  [ "$status" -eq 0 ] || fail "macOS 12.7 '${step#*:}' with installed go1.27.5 failed: ${output}"
+done
+assert_not_contains "$(cat "${case_dir}/urls.log")" "go1.27.5" "switching back to installed go1.27.5 must not download"
+pass "macOS 12.7 keeps switching to an already-installed go1.27.5 without the override"
 
 # 3. macOS 13.0 + install 1.27.5 succeeds without warnings.
 case_dir="${test_root}/install-macos13-ok"

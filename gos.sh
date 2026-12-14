@@ -404,15 +404,13 @@ _gos_allow_unsupported_os() {
 }
 
 _gos_check_platform_support() {
-  local version="$1" warn_override="${2:-true}"
+  local version="$1"
   _gos_validate_platform_policy || return 1
   if _gos_platform_supports "$version"; then
     return 0
   fi
   if _gos_allow_unsupported_os; then
-    if [ "$warn_override" = "true" ]; then
-      _gos_warning "go${version} requires macOS ${_GOS_REQUIRED_MACOS} or later; this machine runs macOS ${_GOS_MACOS_VERSION_CACHE} (proceeding because GOS_ALLOW_UNSUPPORTED_OS=1)."
-    fi
+    _gos_warning "go${version} requires macOS ${_GOS_REQUIRED_MACOS} or later; this machine runs macOS ${_GOS_MACOS_VERSION_CACHE} (proceeding because GOS_ALLOW_UNSUPPORTED_OS=1)."
     return 0
   fi
   _gos_fail usage "go${version} requires macOS ${_GOS_REQUIRED_MACOS} or later; this machine runs macOS ${_GOS_MACOS_VERSION_CACHE}. Set GOS_ALLOW_UNSUPPORTED_OS=1 to force installation."
@@ -2708,7 +2706,6 @@ _gos_install_version() {
   local ext tmp_dir stage_dir staged_go_dir version_dir
 
   _gos_validate_version "$version" || return 1
-  _gos_check_platform_support "$version" true || return 1
 
   # Side-by-side fast path: the requested version is already installed, so
   # switching is just a symlink flip — no network, no extraction.
@@ -2728,6 +2725,8 @@ _gos_install_version() {
   if [ "$activate" != "true" ]; then
     _gos_require_versions_mode "installing without activation" || return 1
   fi
+  # Guard only what is about to be downloaded; installed toolchains stay usable.
+  _gos_check_platform_support "$version" || return 1
 
   # Use a unique temp directory to prevent symlink/TOCTOU attacks.
   # The EXIT/INT/TERM trap removes it on every exit path.
@@ -3417,7 +3416,7 @@ cmd_install() {
   version="${version#go}"
 
   _gos_validate_version "$version" || return 1
-  _gos_check_platform_support "$version" false || return 1
+  _gos_validate_platform_policy || return 1
   _gos_acquire_lock || return 1
 
   # Only a bare X.Y needs resolution to the newest patch release. The warm and
