@@ -88,6 +88,42 @@ jobs:
           ./gos.sh list --installed
           "$GOS_INSTALL_DIR/bin/go" version | grep -F 'go1.24.0'
 
+      - name: Pre-release discovery and installation
+        timeout-minutes: 10
+        env:
+          GOS_REQUIRE_CHECKSUM: feed
+        run: |
+          export GOS_INSTALL_DIR="$HOME/canary-pre-go"
+          export PATH="$GOS_INSTALL_DIR/bin:$PATH"
+          unset GOROOT
+
+          versions="$(./gos.sh list)"
+          latest_entry="$(printf '%s\n' "$versions" | grep -E '^go[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$' | tail -n 1)"
+          latest_pre="$(printf '%s\n' "$versions" | grep -E '^go[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)$' | tail -n 1)"
+          [ -n "$latest_entry" ]
+          [ -n "$latest_pre" ]
+          ./gos.sh list --json | grep -F "\"${latest_pre}\"" >/dev/null
+          ./gos.sh list --minor | tail -n 1 | grep -Fx "$latest_entry" >/dev/null
+
+          ./gos.sh latest --pre
+          GOTOOLCHAIN=local "$GOS_INSTALL_DIR/bin/go" version | grep -F "${latest_entry} "
+
+          # Between a final release and the next rc1, latest --pre resolves to
+          # the newest stable release. Install the newest published rc/beta
+          # explicitly so pre-release download, feed checksum, doctor, and verify
+          # run on every nightly build; once go1.28rc1 (or any newer rc/beta)
+          # ships, latest_entry == latest_pre and latest --pre installs it.
+          if [ "$latest_entry" != "$latest_pre" ]; then
+            ./gos.sh install "$latest_pre"
+            GOTOOLCHAIN=local "$GOS_INSTALL_DIR/bin/go" version | grep -F "${latest_pre} "
+          fi
+
+          ./gos.sh current | grep -Fx "$latest_pre"
+          ./gos.sh doctor
+          verify_json="$(./gos.sh verify --json)"
+          printf '%s\n' "$verify_json" | grep -F "\"version\":\"${latest_pre}\""
+          printf '%s\n' "$verify_json" | grep -F '"ok":true'
+
       - name: Open or update the tracking issue
         if: failure()
         timeout-minutes: 5
