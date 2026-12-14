@@ -207,6 +207,11 @@ jobs:
         env:
           INSTALLED: ${{ steps.setup.outputs.go-version }}
           GO_ROOT: ${{ steps.setup.outputs.go-root }}
+          GO_PATH: ${{ steps.setup.outputs.go-path }}
+          GO_MOD_CACHE: ${{ steps.setup.outputs.go-mod-cache }}
+          GO_CACHE: ${{ steps.setup.outputs.go-cache }}
+          GO_ENV_VERSION: ${{ steps.setup.outputs.go-env-version }}
+          GO_TOOLCHAIN: ${{ steps.setup.outputs.go-toolchain }}
         run: |
           case "$INSTALLED" in
             1.25.*) ;;
@@ -217,6 +222,33 @@ jobs:
           esac
           go version | grep -F "go${INSTALLED}"
           echo "GOROOT from go: $(go env GOROOT); from the action: ${GO_ROOT}"
+          for value in "$GO_PATH" "$GO_MOD_CACHE" "$GO_CACHE" "$GO_ENV_VERSION" "$GO_TOOLCHAIN"; do
+            case "$value" in
+              '' | *$'\n'* | *$'\r'*)
+                echo "expected non-empty single-line go env output without CR, got '${value}'" >&2
+                exit 1
+                ;;
+            esac
+          done
+          if [ "$GO_ENV_VERSION" != "go${INSTALLED}" ]; then
+            echo "expected go-env-version 'go${INSTALLED}', got '${GO_ENV_VERSION}'" >&2
+            exit 1
+          fi
+          expected_gopath=$(GOTOOLCHAIN=local go env GOPATH)
+          expected_gomodcache=$(GOTOOLCHAIN=local go env GOMODCACHE)
+          expected_gocache=$(GOTOOLCHAIN=local go env GOCACHE)
+          expected_goversion=$(GOTOOLCHAIN=local go env GOVERSION)
+          expected_gotoolchain=$(go env GOTOOLCHAIN)
+          expected_gopath="${expected_gopath%$'\r'}"
+          expected_gomodcache="${expected_gomodcache%$'\r'}"
+          expected_gocache="${expected_gocache%$'\r'}"
+          expected_goversion="${expected_goversion%$'\r'}"
+          expected_gotoolchain="${expected_gotoolchain%$'\r'}"
+          [ "$GO_PATH" = "$expected_gopath" ] || { echo "go-path mismatch: '${GO_PATH}' vs '${expected_gopath}'" >&2; exit 1; }
+          [ "$GO_MOD_CACHE" = "$expected_gomodcache" ] || { echo "go-mod-cache mismatch: '${GO_MOD_CACHE}' vs '${expected_gomodcache}'" >&2; exit 1; }
+          [ "$GO_CACHE" = "$expected_gocache" ] || { echo "go-cache mismatch: '${GO_CACHE}' vs '${expected_gocache}'" >&2; exit 1; }
+          [ "$GO_ENV_VERSION" = "$expected_goversion" ] || { echo "go-env-version mismatch: '${GO_ENV_VERSION}' vs '${expected_goversion}'" >&2; exit 1; }
+          [ "$GO_TOOLCHAIN" = "$expected_gotoolchain" ] || { echo "go-toolchain mismatch: '${GO_TOOLCHAIN}' vs '${expected_gotoolchain}'" >&2; exit 1; }
           gos status
           gos verify --json | grep -F '"ok":true'
           gos which
@@ -227,6 +259,11 @@ jobs:
         env:
           EXPECTED_ROOT: ${{ steps.setup.outputs.go-root }}
           EXPECTED_VERSION: ${{ steps.setup.outputs.go-version }}
+          EXPECTED_GOPATH: ${{ steps.setup.outputs.go-path }}
+          EXPECTED_GOMODCACHE: ${{ steps.setup.outputs.go-mod-cache }}
+          EXPECTED_GOCACHE: ${{ steps.setup.outputs.go-cache }}
+          EXPECTED_GOVERSION: ${{ steps.setup.outputs.go-env-version }}
+          EXPECTED_GOTOOLCHAIN: ${{ steps.setup.outputs.go-toolchain }}
         run: |
           $ErrorActionPreference = 'Stop'
           gos version
@@ -237,6 +274,18 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $actual -ne $env:EXPECTED_ROOT) { throw "Wrong GOROOT: $actual" }
           $version = go version
           if ($LASTEXITCODE -ne 0 -or $version -notlike "*go$env:EXPECTED_VERSION *") { throw "Wrong Go: $version" }
+          foreach ($pair in @(
+            @('GOPATH', $env:EXPECTED_GOPATH),
+            @('GOMODCACHE', $env:EXPECTED_GOMODCACHE),
+            @('GOCACHE', $env:EXPECTED_GOCACHE),
+            @('GOVERSION', $env:EXPECTED_GOVERSION),
+            @('GOTOOLCHAIN', $env:EXPECTED_GOTOOLCHAIN)
+          )) {
+            $name, $expected = $pair[0], $pair[1]
+            if ($expected.Contains("`r")) { throw "$name output contains CR" }
+            $val = go env $name
+            if ($LASTEXITCODE -ne 0 -or $val -ne $expected) { throw "Wrong ${name}: '$val' vs '$expected'" }
+          }
 
       - name: Check Windows cmd launcher
         if: runner.os == 'Windows'

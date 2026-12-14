@@ -22,21 +22,56 @@ case "$1" in
     mkdir -p "$GOS_INSTALL_DIR/bin"
     cat >"$GOS_INSTALL_DIR/bin/go" <<GO_BIN
 #!/usr/bin/env bash
-[ "\${GOTOOLCHAIN:-}" = local ] || exit 42
 case "\${1:-}" in
   env)
+    [ -z "\${GOROOT:-}" ] || exit 43
+    if [ "\${2:-}" = GOTOOLCHAIN ]; then
+      if [ "\${GOS_TEST_GOTOOLCHAIN+set}" = set ]; then
+        printf '%s%s\n' "\$GOS_TEST_GOTOOLCHAIN" "\${GOS_TEST_CRLF:-}"
+      else
+        printf '%s%s\n' "\${GOTOOLCHAIN:-auto}" "\${GOS_TEST_CRLF:-}"
+      fi
+      exit 0
+    fi
+    [ "\${GOTOOLCHAIN:-}" = local ] || exit 42
     case "\${2:-}" in
-      GOMODCACHE) printf '%s/pkg/mod%s\n' "\$HOME" "\${GOS_TEST_CRLF:-}" ;;
+      GOPATH)
+        if [ "\${GOS_TEST_GOPATH+set}" = set ]; then
+          printf '%s%s\n' "\$GOS_TEST_GOPATH" "\${GOS_TEST_CRLF:-}"
+        else
+          printf '%s/go%s\n' "\$HOME" "\${GOS_TEST_CRLF:-}"
+        fi
+        ;;
+      GOMODCACHE)
+        if [ "\${GOS_TEST_GOMODCACHE+set}" = set ]; then
+          printf '%s%s\n' "\$GOS_TEST_GOMODCACHE" "\${GOS_TEST_CRLF:-}"
+        else
+          printf '%s/pkg/mod%s\n' "\$HOME" "\${GOS_TEST_CRLF:-}"
+        fi
+        ;;
       GOCACHE)
         if [ -n "\${GOS_TEST_GOCACHE_OFF:-}" ]; then
           printf 'off%s\n' "\${GOS_TEST_CRLF:-}"
+        elif [ "\${GOS_TEST_GOCACHE+set}" = set ]; then
+          printf '%s%s\n' "\$GOS_TEST_GOCACHE" "\${GOS_TEST_CRLF:-}"
         else
           printf '%s/.cache/go-build%s\n' "\$HOME" "\${GOS_TEST_CRLF:-}"
         fi
         ;;
+      GOVERSION)
+        if [ "\${GOS_TEST_GOVERSION+set}" = set ]; then
+          printf '%s%s\n' "\$GOS_TEST_GOVERSION" "\${GOS_TEST_CRLF:-}"
+        else
+          printf 'go${2}%s\n' "\${GOS_TEST_CRLF:-}"
+        fi
+        ;;
+      *) exit 44 ;;
     esac
     ;;
-  *) printf 'go version go${2} test/amd64\n' ;;
+  *)
+    [ "\${GOTOOLCHAIN:-}" = local ] || exit 42
+    printf 'go version go${2} test/amd64\n'
+    ;;
 esac
 GO_BIN
     chmod +x "$GOS_INSTALL_DIR/bin/go"
@@ -97,11 +132,38 @@ grep -Fxq 'GOROOT=D:\native\go' "$GITHUB_ENV" || fail "action did not export nat
 grep -Fxq "GOS_INSTALL_DIR=$GOS_INSTALL_DIR" "$GITHUB_ENV" || fail "action did not preserve Bash install root"
 grep -Fxq "GOS_CACHE_DIR=$HOME/.cache/gos" "$GITHUB_ENV" || fail "action cache disagrees with actions/cache path"
 : >"$GITHUB_OUTPUT"
-bash "$test_root/go-cache-paths.bash" >"$test_root/log" 2>&1 || fail "action go-cache-paths: $(cat "$test_root/log")"
-grep -Fxq "gomodcache=$HOME/pkg/mod" "$GITHUB_OUTPUT" || fail "action did not emit gomodcache output"
-grep -Fxq "gocache=$HOME/.cache/go-build" "$GITHUB_OUTPUT" || fail "action did not emit gocache output"
+GOROOT=/stale/goroot bash "$test_root/go-env.bash" >"$test_root/log" 2>&1 || fail "action go-env: $(cat "$test_root/log")"
+grep -Fxq "go-path=$HOME/go" "$GITHUB_OUTPUT" || fail "action did not emit go-path output"
+grep -Fxq "go-mod-cache=$HOME/pkg/mod" "$GITHUB_OUTPUT" || fail "action did not emit go-mod-cache output"
+grep -Fxq "go-cache=$HOME/.cache/go-build" "$GITHUB_OUTPUT" || fail "action did not emit go-cache output"
+grep -Fxq "go-env-version=go1.25.7" "$GITHUB_OUTPUT" || fail "action did not emit go-env-version output"
+grep -Fxq "go-toolchain=auto" "$GITHUB_OUTPUT" || fail "action did not emit effective go-toolchain output"
+
 : >"$GITHUB_OUTPUT"
-GOS_TEST_CRLF=$'\r' GOS_TEST_GOCACHE_OFF=1 bash "$test_root/go-cache-paths.bash" >"$test_root/log" 2>&1 || fail "action go-cache-paths CRLF: $(cat "$test_root/log")"
-grep -Fxq "gomodcache=$HOME/pkg/mod" "$GITHUB_OUTPUT" || fail "action did not strip CRLF from gomodcache output"
-grep -Fxq "gocache=" "$GITHUB_OUTPUT" || fail "action did not normalize GOCACHE=off to empty output"
-pass "action normalizes Windows paths, installs Bash and native launchers, and exports matching roots"
+GOTOOLCHAIN=go1.26.0+auto GOS_TEST_CRLF=$'\r' GOS_TEST_GOCACHE_OFF=1 bash "$test_root/go-env.bash" >"$test_root/log" 2>&1 || fail "action go-env CRLF: $(cat "$test_root/log")"
+grep -Fxq "go-path=$HOME/go" "$GITHUB_OUTPUT" || fail "action did not strip CRLF from go-path output"
+grep -Fxq "go-mod-cache=$HOME/pkg/mod" "$GITHUB_OUTPUT" || fail "action did not strip CRLF from go-mod-cache output"
+grep -Fxq "go-cache=" "$GITHUB_OUTPUT" || fail "action did not normalize GOCACHE=off to empty output"
+grep -Fxq "go-env-version=go1.25.7" "$GITHUB_OUTPUT" || fail "action did not strip CRLF from go-env-version output"
+grep -Fxq "go-toolchain=go1.26.0+auto" "$GITHUB_OUTPUT" || fail "action did not preserve caller GOTOOLCHAIN without CRLF"
+
+: >"$GITHUB_OUTPUT"
+GOS_TEST_GOTOOLCHAIN="" bash "$test_root/go-env.bash" >"$test_root/log" 2>&1 || fail "action go-env empty GOTOOLCHAIN: $(cat "$test_root/log")"
+grep -Fxq "go-toolchain=" "$GITHUB_OUTPUT" || fail "action did not allow empty GOTOOLCHAIN (Go < 1.21)"
+
+assert_bad_go_env() {
+  local label="$1"
+  shift
+  local status=0
+  : >"$GITHUB_OUTPUT"
+  env "$@" bash "$test_root/go-env.bash" >"$test_root/log" 2>&1 || status=$?
+  [ "$status" -ne 0 ] || fail "action go-env accepted unsafe ${label}"
+  [ ! -s "$GITHUB_OUTPUT" ] || fail "unsafe ${label} reached runner outputs"
+}
+assert_bad_go_env "multiline GOPATH" "GOS_TEST_GOPATH=/tmp/go"$'\n'"forged=1"
+assert_bad_go_env "CR in GOMODCACHE" "GOS_TEST_GOMODCACHE=/tmp/mod"$'\r'"forged"
+assert_bad_go_env "empty GOCACHE" "GOS_TEST_GOCACHE="
+assert_bad_go_env "empty GOVERSION" "GOS_TEST_GOVERSION="
+assert_bad_go_env "multiline GOTOOLCHAIN" "GOS_TEST_GOTOOLCHAIN=auto"$'\n'"forged=1"
+assert_bad_go_env "CR in GOTOOLCHAIN" "GOS_TEST_GOTOOLCHAIN=auto"$'\r'"forged"
+pass "action normalizes Windows paths, installs Bash and native launchers, and exports matching roots and go env outputs"

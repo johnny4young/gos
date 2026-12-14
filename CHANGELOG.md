@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- GitHub Action outputs `go-path` (`GOPATH`), `go-mod-cache` (`GOMODCACHE`), `go-cache` (`GOCACHE`, empty when `GOCACHE=off`), `go-env-version` (`GOVERSION`), and `go-toolchain` (effective `GOTOOLCHAIN`), published after installation and reused by `cache-go` without duplicating cache path resolution.
+
 ### Fixed
 
 - Windows installs no longer fail with "failed to list zip archive entries" when the first zip tool gos finds cannot read the archive, as on GitHub's December 2026 Windows runner image. gos now tries unzip, the `tar` on `PATH` (in Git Bash that is GNU tar, which does not read zip), Windows' own `System32\tar.exe` and PowerShell in turn, and names the tools it tried when none works.
