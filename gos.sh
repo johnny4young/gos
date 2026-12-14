@@ -2093,6 +2093,18 @@ _gos_check_zip_size() {
   fi
 }
 
+# Count the bytes the extractor really writes, stopping just past the cap:
+# listed sizes come from the archive, and tar listing columns vary by tool.
+_gos_check_zip_output_size() {
+  local archive_label="$1" bytes
+  shift
+  bytes=$(
+    set -o pipefail
+    "$@" 2>/dev/null </dev/null | head -c "$((_GOS_TOOLCHAIN_ZIP_MAX_BYTES + 1))" | wc -c | tr -d ' '
+  ) || [ "${bytes:-0}" -gt "$_GOS_TOOLCHAIN_ZIP_MAX_BYTES" ] || bytes=""
+  _gos_check_zip_size "$archive_label" uncompressed "$bytes"
+}
+
 _gos_extract_zip_unzip() {
   local tmp_file="$1" stage_dir="$2" entries_file="$3" verbose_file="$4" archive_label="$5" err_file="$6" expected_root="${7:-go}"
   if ! unzip -Z1 "$tmp_file" >"$entries_file" 2>"$err_file"; then
@@ -2109,6 +2121,7 @@ _gos_extract_zip_unzip() {
   if [ "$expected_root" != "go" ]; then
     _gos_check_zip_size "$archive_label" uncompressed \
       "$(awk '/ bytes uncompressed, / { t = $3 } END { print t }' "$verbose_file")" || return 1
+    _gos_check_zip_output_size "$archive_label" unzip -p "$tmp_file" || return 1
   fi
   unzip -q "$tmp_file" -d "$stage_dir" || return 1
 }
@@ -2130,8 +2143,7 @@ _gos_extract_zip_tar() {
   fi
   _gos_inspect_tar_verbose_file "$archive_label" "$verbose_file" "$reject_symlinks" || return 1
   if [ "$expected_root" != "go" ]; then
-    _gos_check_zip_size "$archive_label" uncompressed \
-      "$(awk '{ t += $5 } END { printf "%.0f\n", t }' "$verbose_file")" || return 1
+    _gos_check_zip_output_size "$archive_label" "$tar_cmd" -xOf "$tmp_file" || return 1
   fi
   "$tar_cmd" -xf "$tmp_file" -C "$stage_dir" || return 1
 }

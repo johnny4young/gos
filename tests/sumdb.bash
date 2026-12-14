@@ -653,33 +653,56 @@ assert_contains "$(printf '%s' "$entries_err")" "duplicate entry" "control-byte 
 pass "case-only duplicate zip entries are rejected and entry names are sanitized"
 
 # Module zips are capped like Go's MaxZipFile, before any byte is extracted.
-python3 - "${test_root}/big.zip" <<'PY'
-import sys, zipfile
-with zipfile.ZipFile(sys.argv[1], "w", compression=zipfile.ZIP_DEFLATED) as zf:
-    zf.writestr("root/big", b"\0" * 4096)
+# lying.zip declares 10 bytes; tarball.zip is a tar.gz, which every tar reads.
+python3 - "$test_root" <<'PY'
+import io, struct, sys, tarfile, zipfile
+root = sys.argv[1]
+data = b"\0" * 4096
+with zipfile.ZipFile(root + "/big.zip", "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    zf.writestr("root/big", data)
+with open(root + "/big.zip", "rb") as f:
+    raw = bytearray(f.read())
+central = raw.index(b"PK\x01\x02")
+raw[22:26] = raw[central + 24:central + 28] = struct.pack("<I", 10)
+with open(root + "/lying.zip", "wb") as f:
+    f.write(raw)
+with tarfile.open(root + "/tarball.zip", "w:gz") as tf:
+    info = tarfile.TarInfo("root/big")
+    info.size, info.mode, info.uname, info.gname = len(data), 0o644, "root", "root"
+    tf.addfile(info, io.BytesIO(data))
 PY
-for zip_case in "unzip 1024" "tar 1024" "unzip 16"; do
-  zip_tool="${zip_case% *}"
-  zip_limit="${zip_case#* }"
-  zip_stage="${test_root}/big-stage-${zip_tool}-${zip_limit}"
+run_zip_cap() {
+  zip_stage="${test_root}/cap-$1-$2-$3"
   mkdir -p "$zip_stage"
   set +e
   zip_err="$(
     bash -c '
       . "$1"
       _GOS_TOOLCHAIN_ZIP_MAX_BYTES="$4"
-      if [ "$3" = "tar" ]; then
-        _gos_extract_zip_tar tar "$2" "$5" "$5.entries" "$5.verbose" big.zip "$5.err" root
-      else
-        _gos_extract_zip "$2" "$5" "$5.entries" "$5.verbose" big.zip root
-      fi
-    ' bash "$sourceable_script" "${test_root}/big.zip" "$zip_tool" "$zip_limit" "$zip_stage" 2>&1
+      if [ "$3" = "tar" ]; then unzip() { return 9; }; fi
+      _gos_extract_zip "$2" "$5" "$5.entries" "$5.verbose" archive.zip root
+    ' bash "$sourceable_script" "${test_root}/$2.zip" "$1" "$3" "$zip_stage" 2>&1
   )"
   zip_rc=$?
   set -e
+}
+for zip_case in "unzip big 1024" "unzip big 16" "unzip lying 1024" "tar big 1024" "tar tarball 1024"; do
+  # shellcheck disable=SC2086
+  run_zip_cap $zip_case
+  zip_expected="exceeds"
+  # GNU tar cannot read zip, so it must refuse the archive with a message instead.
+  if [ "$zip_case" = "tar big 1024" ] && ! tar -tf "${test_root}/big.zip" >/dev/null 2>&1; then
+    zip_expected="failed to list zip archive entries"
+  fi
   [ "$zip_rc" -ne 0 ] || fail "oversized module zip (${zip_case}) must be rejected"
-  assert_contains "$zip_err" "exceeds" "oversized module zip (${zip_case}) message"
+  assert_contains "$zip_err" "$zip_expected" "oversized module zip (${zip_case}) message"
   [ -z "$(ls -A "$zip_stage")" ] || fail "oversized module zip (${zip_case}) must not be extracted"
+done
+for zip_case in "unzip big 4096" "tar tarball 4096"; do
+  # shellcheck disable=SC2086
+  run_zip_cap $zip_case
+  assert_status 0 "$zip_rc" "module zip at the cap (${zip_case})" "$zip_err"
+  [ -f "${zip_stage}/root/big" ] || fail "module zip at the cap (${zip_case}) must be extracted"
 done
 pass "oversized module zips are rejected before extraction"
 
