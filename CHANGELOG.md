@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- `GOS_REQUIRE_ATTESTATION=1` to require GitHub release build attestation verification (failing closed with exit `4` when `gh` is missing or unauthenticated) during `gos self-update` and `gos self-verify`.
+
+### Changed
+
+- **Security:** `gos self-update` now verifies the downloaded `gos.sh` release build attestation via `gh attestation verify` pinned to `--signer-workflow johnny4young/gos/.github/workflows/release.yml` and GitHub-hosted runners (shared with `gos self-verify`) after checksum verification and before replacing the running script. An explicit verification failure always aborts with exit `4`; when `gh` is unavailable or unauthenticated, `gos self-update` warns by default and aborts with exit `4` when `GOS_REQUIRE_ATTESTATION=1`.
+
 ### Fixed
 
 - macOS minimum version requirements for Go toolchains are now enforced on `darwin` using a memoized `sw_vers -productVersion` probe (for example, Go 1.27+ requires macOS 13, Go 1.25–1.26 requires macOS 12, Go 1.23–1.24 requires macOS 11, and Go 1.21–1.22 requires macOS 10.15). `gos install` fails before downloading with exit `2` when the host macOS is too old unless `GOS_ALLOW_UNSUPPORTED_OS=1` is set (which warns and proceeds); `gos latest`, `gos latest --pre`, `gos install latest`, and `gos check` skip unsupported newer releases and select the newest compatible release with a stderr notice; and `gos doctor` reports the detected macOS version and warns if the active Go requires a newer macOS release.

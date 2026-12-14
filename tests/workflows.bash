@@ -123,6 +123,7 @@ release = workflows.fetch(".github/workflows/release.yml")
 ci = workflows.fetch(".github/workflows/ci.yml")
 canary = workflows.fetch(".github/workflows/canary.yml")
 scorecard = workflows.fetch(".github/workflows/scorecard.yml")
+check_ci_tools = workflows.fetch(".github/workflows/check-ci-tools.yml")
 readme = file_text("README.md")
 releasing = file_text("RELEASING.md")
 contributing = file_text("CONTRIBUTING.md")
@@ -160,6 +161,114 @@ workflows.each do |path, config|
     assert(used.match?(/\A[^@\s]+@[0-9a-f]{40}\z/), "#{path} must pin #{used} to a full commit SHA")
   end
 end
+
+# Any workflow step that downloads files with curl must verify a pinned SHA-256
+# digest before unpacking or installing them. The sole exception is release.yml's
+# update-formula step, which hashes this repository's own just-tagged source
+# tarball to populate Formula/gos.rb and immediately deletes the archive.
+def curl_step_violation(path, job_name, step, job_env)
+  run = step["run"].to_s
+  return nil if run.empty?
+
+  code_lines = run.lines.reject { |line| line.lstrip.start_with?("#") }
+  curl_indices = code_lines.each_index.select { |idx| code_lines[idx].match?(/(?:^|[;&|(\s])curl(?:\s|$)/) }
+  return nil if curl_indices.empty?
+
+  step_label = step["name"] || step["id"] || "unnamed step"
+  use_re = /(?:^|[;&|(\s])(?:tar|unzip|sudo|install|chmod|bash|sh)(?:\s|[;&|)]|$)/
+  verify_re = /\b(?:sha256sum|shasum\s+-a\s+256)\b.*\s-c\b/
+
+  if path == ".github/workflows/release.yml" && job_name == "update-formula" && step["name"] == "Publish the formula to the central Homebrew tap"
+    unless curl_indices.length == 1 &&
+        code_lines.any? { |line| line.include?("sha256sum /tmp/gos-release.tar.gz") } &&
+        code_lines.any? { |line| line.include?("rm /tmp/gos-release.tar.gz") } &&
+        code_lines.none? { |line| line.match?(use_re) }
+      return "#{path} #{job_name} (#{step_label}) must only hash and delete the release tarball"
+    end
+    return nil
+  end
+
+  curl_indices.each_with_index do |curl_idx, pos|
+    next_curl_idx = curl_indices[pos + 1] || code_lines.length
+    use_line_idx = (curl_idx...next_curl_idx).find { |idx| code_lines[idx].match?(use_re) }
+    verify_line_idx = ((curl_idx + 1)...next_curl_idx).find { |idx| code_lines[idx].match?(verify_re) }
+
+    if use_line_idx == curl_idx
+      return "#{path} #{job_name} (#{step_label}) must not pipe or chain curl directly into extraction, installation, or a shell"
+    end
+    unless verify_line_idx
+      return "#{path} #{job_name} (#{step_label}) downloads with curl without verifying a SHA-256 checksum before the next download or end of step"
+    end
+    if use_line_idx && verify_line_idx >= use_line_idx
+      return "#{path} #{job_name} (#{step_label}) must verify the SHA-256 checksum before extracting or installing"
+    end
+  end
+
+  step_env = job_env.merge(step["env"].is_a?(Hash) ? step["env"] : {})
+  pinned_sha_envs = step_env.select { |key, value| key.to_s.end_with?("_SHA256") && value.to_s.match?(/\A[0-9a-f]{64}\z/) }
+  if pinned_sha_envs.empty?
+    return "#{path} #{job_name} (#{step_label}) must pin a 64-hex *_SHA256 env var for its curl download"
+  end
+
+  referenced = pinned_sha_envs.keys.any? do |key|
+    ref_re = /\$(?:\{#{Regexp.escape(key.to_s)}\b|#{Regexp.escape(key.to_s)}\b)/
+    code_lines.any? { |line| line.match?(ref_re) }
+  end
+  unless referenced
+    return "#{path} #{job_name} (#{step_label}) must reference a pinned *_SHA256 env var in its run script"
+  end
+
+  nil
+end
+
+workflows.each do |path, config|
+  workflow_env = config["env"].is_a?(Hash) ? config["env"] : {}
+  config.fetch("jobs").each do |job_name, job|
+    job_env = workflow_env.merge(job["env"].is_a?(Hash) ? job["env"] : {})
+    (job["steps"] || []).each do |step|
+      violation = curl_step_violation(path, job_name, step, job_env)
+      assert(violation.nil?, violation.to_s)
+    end
+  end
+end
+
+# Self-checks proving the curl checksum guard catches common bypasses.
+sample_sha_env = { "TOOL_SHA256" => "a" * 64 }
+assert(
+  curl_step_violation(".github/workflows/ci.yml", "test", {
+    "name" => "valid",
+    "run" => "curl -fsSL -o /tmp/t.tgz https://example.invalid/t.tgz\nprintf '%s  %s\\n' \"$TOOL_SHA256\" /tmp/t.tgz | sha256sum -c -\ntar -xzf /tmp/t.tgz\n"
+  }, sample_sha_env).nil?,
+  "valid curl download + verify + unpack step must pass the checksum invariant"
+)
+assert(
+  !curl_step_violation(".github/workflows/ci.yml", "test", {
+    "name" => "pipe-to-tar",
+    "run" => "curl -fsSL https://example.invalid/t.tgz | tar -xz\nprintf '%s  %s\\n' \"$TOOL_SHA256\" /tmp/dummy | sha256sum -c -\n"
+  }, sample_sha_env).nil?,
+  "curl piped directly to tar must be rejected"
+)
+assert(
+  !curl_step_violation(".github/workflows/ci.yml", "test", {
+    "name" => "multi-curl-bypass",
+    "run" => "curl -fsSL -o /tmp/a https://example.invalid/a\nprintf '%s  %s\\n' \"$TOOL_SHA256\" /tmp/a | sha256sum -c -\ncurl -fsSL -o /tmp/b https://example.invalid/b\nchmod 0755 /tmp/b\n"
+  }, sample_sha_env).nil?,
+  "second unverified curl download in the same step must be rejected"
+)
+assert(
+  !curl_step_violation(".github/workflows/ci.yml", "test", {
+    "name" => "chmod-before-verify",
+    "run" => "curl -fsSL -o /tmp/bin https://example.invalid/bin\nchmod 0755 /tmp/bin\nprintf '%s  %s\\n' \"$TOOL_SHA256\" /tmp/bin | sha256sum -c -\n"
+  }, sample_sha_env).nil?,
+  "chmod before checksum verification must be rejected"
+)
+assert(
+  !curl_step_violation(".github/workflows/ci.yml", "test", {
+    "name" => "unused-sha-env",
+    "run" => "curl -fsSL -o /tmp/bin https://example.invalid/bin\nprintf '%s  %s\\n' \"$(sha256sum /tmp/bin)\" | sha256sum -c -\n"
+  }, sample_sha_env).nil?,
+  "inherited *_SHA256 env var that is never referenced in code_lines must be rejected"
+)
 
 validate_powershell_files = script_array(validate_local, "powershell_files")
 
@@ -392,7 +501,7 @@ assert(!update_formula_runs.include?("HOMEBREW_TAP_TOKEN"), "update-formula must
 # A job without a timeout runs to the 6-hour default: one hung macOS job bills
 # thousands of minutes and a hung version-bump holds the release concurrency
 # group forever.
-[["ci", ci], ["release", release], ["canary", canary], ["scorecard", scorecard]].each do |name, workflow|
+[["ci", ci], ["release", release], ["canary", canary], ["scorecard", scorecard], ["check-ci-tools", check_ci_tools]].each do |name, workflow|
   workflow.fetch("jobs").each do |job_name, job|
     timeout = job["timeout-minutes"]
     assert(timeout.is_a?(Integer) && timeout.between?(1, 60), "#{name} job #{job_name} must set timeout-minutes between 1 and 60")
@@ -425,6 +534,33 @@ canary_live_steps.each do |step|
   assert(timeout.is_a?(Integer) && timeout.between?(1, 15), "canary live step #{step["name"]} must set a short timeout so issue reporting can still run")
 end
 assert(canary_failure_step["timeout-minutes"].is_a?(Integer), "canary issue reporter must have its own timeout")
+
+check_ci_tools_on = workflow_on(check_ci_tools)
+assert(check_ci_tools_on["schedule"].is_a?(Array) && !check_ci_tools_on["schedule"].empty?, "check-ci-tools workflow must run on a weekly schedule")
+assert(check_ci_tools_on.key?("workflow_dispatch"), "check-ci-tools workflow must support manual runs")
+assert(check_ci_tools.dig("permissions", "contents") == "read", "check-ci-tools workflow must use read-only top-level contents permission")
+assert(check_ci_tools.dig("defaults", "run", "shell") == "bash", "check-ci-tools workflow must default to bash shell")
+assert(check_ci_tools.dig("concurrency", "group") == "check-ci-tools", "check-ci-tools workflow must serialize its issue upsert")
+assert(check_ci_tools.dig("concurrency", "cancel-in-progress") == false, "check-ci-tools workflow must not cancel an active run")
+check_ci_tools_job = check_ci_tools.fetch("jobs").fetch("check-ci-tools") { fail!("check-ci-tools workflow must define check-ci-tools job") }
+assert(check_ci_tools_job.dig("permissions", "issues") == "write", "check-ci-tools job must scope issues: write to the job")
+check_ci_tools_runs = check_ci_tools_job.fetch("steps").map { |step| step["run"].to_s }.join("\n")
+[
+  "repos/${repo}/releases/latest",
+  ".github/workflows/ci.yml",
+  "koalaman/shellcheck",
+  "mvdan/sh",
+  "rhysd/actionlint",
+  '--author "app/github-actions"',
+  "<!-- ci-linter-table:start -->",
+  "<!-- ci-linter-table:end -->",
+  "gh issue create",
+  "gh issue edit",
+  "gh issue close"
+].each do |fragment|
+  assert(check_ci_tools_runs.include?(fragment), "check-ci-tools workflow must include #{fragment}")
+end
+assert(!check_ci_tools_runs.include?("--search"), "check-ci-tools workflow must list issues directly instead of using --search")
 
 ci_on = workflow_on(ci)
 assert(ci_on.key?("pull_request"), "CI must run on pull_request")
@@ -530,6 +666,8 @@ end
 workflow_validation_runs = ci_jobs.dig("workflow-validation", "steps").map { |step| step["run"].to_s }.join("\n")
 actionlint_runs = ci_jobs.dig("actionlint", "steps").map { |step| step["run"].to_s }.join("\n")
 assert(ci_jobs.dig("actionlint", "env", "ACTIONLINT_VERSION").to_s.match?(/\A\d+\.\d+\.\d+\z/), "actionlint job must pin an exact rhysd/actionlint release")
+assert(ci_jobs.dig("actionlint", "env", "ACTIONLINT_SHA256").to_s.match?(/\A[0-9a-f]{64}\z/), "actionlint job must pin a SHA-256 checksum")
+assert(actionlint_runs.include?('"$ACTIONLINT_SHA256"') && actionlint_runs.include?("sha256sum -c -"), "actionlint job must verify its release checksum before installing")
 assert(actionlint_runs.match?(/^\s*actionlint\s*$/), "actionlint job must lint the workflows")
 assert(workflow_validation_runs.include?("bash tests/workflows.bash"), "workflow-validation job must run the invariant suite")
 assert(workflow_validation_runs.include?("git diff --check \"$(git hash-object -t tree /dev/null)\" HEAD"), "workflow-validation job must check every tracked file for whitespace errors and conflict markers")
@@ -537,14 +675,18 @@ assert(workflow_validation_runs.include?("git diff --check \"$(git hash-object -
 shellcheck_runs = ci_jobs.dig("shellcheck", "steps").map { |step| step["run"].to_s }.join("\n")
 assert(shellcheck_runs.include?("shellcheck gos.sh install.sh completions/gos.bash scripts/*.bash scripts/*.sh tests/*.bash"), "ShellCheck job must cover scripts and tests")
 assert(ci_jobs.dig("shellcheck", "env", "SHELLCHECK_VERSION").to_s.match?(/\Av\d+\.\d+\.\d+\z/), "ShellCheck job must pin an exact koalaman/shellcheck release")
+assert(ci_jobs.dig("shellcheck", "env", "SHELLCHECK_SHA256").to_s.match?(/\A[0-9a-f]{64}\z/), "ShellCheck job must pin a SHA-256 checksum")
 assert(shellcheck_runs.include?("koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"), "ShellCheck job must install the pinned release binary")
+assert(shellcheck_runs.include?('"$SHELLCHECK_SHA256"') && shellcheck_runs.include?("sha256sum -c -"), "ShellCheck job must verify its release checksum before installing")
 assert(!shellcheck_runs.include?("apt-get install -y shellcheck"), "ShellCheck job must not depend on the runner image package")
 
 shfmt_job = ci_jobs.fetch("shfmt") { fail!("CI must define shfmt job") }
 assert(shfmt_job["runs-on"] == "ubuntu-latest", "shfmt job must run on ubuntu")
 assert(shfmt_job.dig("env", "SHFMT_VERSION").to_s.match?(/\Av\d+\.\d+\.\d+\z/), "shfmt job must pin an exact mvdan/sh release")
+assert(shfmt_job.dig("env", "SHFMT_SHA256").to_s.match?(/\A[0-9a-f]{64}\z/), "shfmt job must pin a SHA-256 checksum")
 shfmt_runs = shfmt_job.fetch("steps").map { |step| step["run"].to_s }.join("\n")
 assert(shfmt_runs.include?("mvdan/sh/releases/download/${SHFMT_VERSION}/shfmt_${SHFMT_VERSION}_linux_amd64"), "shfmt job must install pinned release binary")
+assert(shfmt_runs.include?('"$SHFMT_SHA256"') && shfmt_runs.include?("sha256sum -c -"), "shfmt job must verify its release checksum before installing")
 assert(shfmt_runs.include?("shfmt -d -i 2 -ci -bn ."), "shfmt job must enforce repo formatting")
 
 matrix_os = ci_jobs.dig("smoke", "strategy", "matrix", "os") || []
@@ -863,7 +1005,7 @@ assert(map_sections == real_sections, "gos.sh section map #{map_sections.inspect
 # section. Internal state variables are recognised by prefix.
 env_manifest = `bash gos.sh __env`.lines.map { |line| line.split("|").first }
 assert($?.success? && !env_manifest.empty?, "gos __env must print the environment manifest")
-internal_prefixes = %w[GOS_AUTO_ GOS_DOCTOR_ GOS_EXIT_ GOS_FEED_JSON GOS_FEED_PARSER GOS_LAST_ERROR GOS_OUTPUT_JSON GOS_PS_ GOS_SUDO_TARGET GOS_ACTIVATION_BACKUP GOS_REPLACEMENT_ GOS_COMPLETED_PARTIAL GOS_TMP_DIR GOS_LOCK_DIR GOS_RELEASE_BASE_URL GOS_VERSION GOS_JSON_COMMANDS GOS_PROGRESS_FD GOS_VERSIONS_MODE_EXAMPLE GOS_TEST_]
+internal_prefixes = %w[GOS_AUTO_ GOS_DOCTOR_ GOS_EXIT_ GOS_FEED_JSON GOS_FEED_PARSER GOS_LAST_ERROR GOS_OUTPUT_JSON GOS_PS_ GOS_SUDO_TARGET GOS_ACTIVATION_BACKUP GOS_REPLACEMENT_ GOS_COMPLETED_PARTIAL GOS_TMP_DIR GOS_LOCK_DIR GOS_RELEASE_REPO GOS_RELEASE_BASE_URL GOS_RELEASE_SIGNER_WORKFLOW GOS_VERSION GOS_JSON_COMMANDS GOS_PROGRESS_FD GOS_VERSIONS_MODE_EXAMPLE GOS_TEST_]
 gos_sh.scan(/\$\{(GOS_[A-Z0-9_]+|NO_COLOR|TERM|XDG_[A-Z0-9_]+|GOTOOLCHAIN)[:}-]/).flatten.uniq.each do |name|
   next if internal_prefixes.any? { |prefix| prefix.end_with?("_") ? name.start_with?(prefix) : name == prefix }
   assert(env_manifest.include?(name), "gos.sh reads #{name} but _gos_env_manifest does not document it")
@@ -874,7 +1016,14 @@ end
 assert(readme.include?("<!-- gos-env:begin -->"), "README configuration table must be generated from gos __env")
 assert(readme.include?("## Troubleshooting"), "README must keep a Troubleshooting section")
 assert(readme.include?("gos prune --rollback   # remove known cached archives"), "README uninstall must cover what gos managed, not only the command")
-assert(security.include?("gh attestation verify gos.sh --repo johnny4young/gos"), "SECURITY.md must show how to verify the release attestations")
+assert(security.include?("gh attestation verify gos.sh --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml"), "SECURITY.md must show how to verify the release attestations with --signer-workflow")
+
+# The signer workflow pinned in gos.sh must stay the workflow that attests the release.
+signer_wf = gos_sh[%r{^GOS_RELEASE_SIGNER_WORKFLOW="\$\{GOS_RELEASE_REPO\}/([^"]+)"$}, 1]
+assert(signer_wf, "gos.sh must define GOS_RELEASE_SIGNER_WORKFLOW under ${GOS_RELEASE_REPO}/")
+signer_steps = workflows.fetch(signer_wf, {}).fetch("jobs", {}).values.flat_map { |job| job["steps"] || [] }
+assert(signer_steps.any? { |step| step["uses"].to_s.start_with?("actions/attest@") },
+  "GOS_RELEASE_SIGNER_WORKFLOW (#{signer_wf}) must be a workflow that attests the release with actions/attest")
 
 assert(!gos_sh.include?("may not exist"),
   "download errors must give a next step (retry / gos list), not guess 'may not exist'")
