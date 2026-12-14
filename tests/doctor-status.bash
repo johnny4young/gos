@@ -279,3 +279,135 @@ assert_not_contains "$output" '"name":"proxy"' "wget ignores curl-only proxy var
 GOS_TEST_DOWNLOADER=wget https_proxy=http://lower.invalid run_gos "$case_dir" bash "$script" doctor --json
 assert_contains "$output" 'configured via https_proxy' "wget lowercase HTTPS proxy"
 pass "doctor hides proxy secrets and reports downloader-specific HTTPS configuration"
+
+# Support-window evaluation: Go supports the two newest stable major.minor
+# release lines (1.27 and 1.26 here; 1.28rc1 is a pre-release and does not
+# displace 1.26). Offline commands must use only cached metadata and return
+# unknown/null without touching the network when no cache is present.
+case_dir="${test_root}/eol-support"
+mkdir -p "${case_dir}/cache" "${case_dir}/project"
+eol_feed='[{"version":"go1.25.9"},{"version":"go1.26.12"},{"version":"go1.27.5"},{"version":"go1.28rc1"}]'
+
+# Without any cached feed, status/current/doctor stay offline and report unknown.
+GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" current --json
+assert_status 0 "$status" "current --json without feed cache" "$output"
+assert_json "$output" "current --json without feed cache"
+assert_contains "$output" '"supported":null' "current json unknown without cache"
+[ ! -s "${case_dir}/urls.log" ] || fail "current --json must stay offline"
+
+GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" status --json
+assert_status 0 "$status" "status --json without feed cache" "$output"
+assert_json "$output" "status --json without feed cache"
+assert_contains "$output" '"supported":null' "status json unknown without cache"
+[ ! -s "${case_dir}/urls.log" ] || fail "status --json must stay offline"
+
+GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" doctor --json
+assert_status 0 "$status" "doctor --json without feed cache" "$output"
+assert_contains "$output" '"name":"support","status":"ok"' "doctor support ok without cache"
+assert_contains "$output" "support status unknown (no fresh feed metadata" "doctor support unknown message"
+[ ! -s "${case_dir}/urls.log" ] || fail "doctor must stay offline"
+
+# Populate the discovery feed cache and exercise all versions + parsers.
+printf '%s\n' "$eol_feed" >"${case_dir}/cache/feed-default.json"
+
+unit_support_results=$(
+  GOS_CACHE_DIR="${case_dir}/cache" GOS_FEED_TTL=600 bash -c '
+    set -euo pipefail
+    . "$1"
+    for v in 1.25.9 1.26.12 1.27.5 1.28rc1 none ""; do
+      printf "%s=%s\n" "$v" "$(_gos_version_support "$v")"
+    done
+    printf "explicit-empty=%s\n" "$(_gos_version_support "1.25.0" "")"
+    unset GOS_FEED_JSON_DEFAULT GOS_FEED_JSON_ALL
+    printf "unset-vars=%s\n" "$(_gos_version_support "1.25.9")"
+  ' _ "$sourceable_script"
+)
+assert_contains "$unit_support_results" "1.25.9=unsupported" "unit _gos_version_support 1.25.9"
+assert_contains "$unit_support_results" "1.26.12=supported" "unit _gos_version_support 1.26.12"
+assert_contains "$unit_support_results" "1.27.5=supported" "unit _gos_version_support 1.27.5"
+assert_contains "$unit_support_results" "1.28rc1=supported" "unit _gos_version_support 1.28rc1"
+assert_contains "$unit_support_results" "none=unknown" "unit _gos_version_support none"
+assert_contains "$unit_support_results" "explicit-empty=unknown" "unit _gos_version_support explicit empty minors"
+assert_contains "$unit_support_results" "unset-vars=unsupported" "unit _gos_version_support set -u safe with unset feed vars"
+
+for parsers in jq python3 none; do
+  if [ "$parsers" != none ] && [ ! -x "${test_root}/parser-${parsers}/${parsers}" ]; then
+    continue
+  fi
+  GOS_TEST_PARSERS="$parsers" GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" current --json
+  assert_status 0 "$status" "current --json 1.25.9 (${parsers})" "$output"
+  assert_contains "$output" '"supported":false' "1.25.9 unsupported under ${parsers}"
+  [ ! -s "${case_dir}/urls.log" ] || fail "current --json (${parsers}) must stay offline"
+
+  GOS_TEST_PARSERS="$parsers" GOS_TEST_GO_VERSION="1.26.12" run_gos "$case_dir" bash "$script" current --json
+  assert_status 0 "$status" "current --json 1.26.12 (${parsers})" "$output"
+  assert_contains "$output" '"supported":true' "1.26.12 supported under ${parsers}"
+done
+
+# GOS_FEED_TTL=0 disables reading the disk cache.
+GOS_TEST_FEED_TTL=0 GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" current --json
+assert_status 0 "$status" "current --json with GOS_FEED_TTL=0" "$output"
+assert_contains "$output" '"supported":null' "GOS_FEED_TTL=0 ignores disk feed cache"
+
+# A feed older than GOS_FEED_TTL may predate newer minors: it can still prove
+# a minor unsupported, never supported.
+touch -t 202001010000 "${case_dir}/cache/feed-default.json"
+GOS_TEST_GO_VERSION="1.26.12" run_gos "$case_dir" bash "$script" current --json
+assert_contains "$output" '"supported":null' "stale feed cache cannot prove support"
+GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" current --json
+assert_contains "$output" '"supported":false' "stale feed cache still proves end of life"
+GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" doctor
+assert_contains "$output" "security patches (supported: 1.27, 1.26)" "stale marker stays out of doctor copy"
+GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" status
+assert_contains "$output" "security patches; supported: 1.27, 1.26)" "stale marker stays out of status copy"
+printf '%s\n' "$eol_feed" >"${case_dir}/cache/feed-default.json"
+
+# doctor warns on EOL active Go and stays ok on supported Go.
+GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" doctor
+assert_status 0 "$status" "doctor with EOL Go warns without failing" "$output"
+assert_contains "$output" "warn - support: Go 1.25 (active: go1.25.9) no longer receives security patches (supported: 1.27, 1.26)" "doctor EOL warning"
+assert_contains "$output" "fix - Upgrade with: gos latest (or gos install 1.26)" "doctor EOL fix hint"
+[ ! -s "${case_dir}/urls.log" ] || fail "doctor with cached feed must stay offline"
+
+GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" doctor --json
+assert_status 0 "$status" "doctor --json with EOL Go" "$output"
+assert_json "$output" "doctor --json with EOL Go"
+assert_contains "$output" '"name":"support","status":"warn"' "doctor json support warn"
+
+GOS_TEST_GO_VERSION="1.26.12" run_gos "$case_dir" bash "$script" doctor --json
+assert_status 0 "$status" "doctor --json with supported Go" "$output"
+assert_contains "$output" '"name":"support","status":"ok","message":"go1.26.12 receives security patches (supported: 1.27, 1.26)"' "doctor json support ok"
+
+# status warns on EOL active Go and on an EOL project pin while staying offline.
+GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" status
+assert_status 0 "$status" "status with EOL active Go" "$output"
+assert_contains "$output" "Support:      unsupported (Go 1.25 no longer receives security patches; supported: 1.27, 1.26)" "status EOL active line"
+[ ! -s "${case_dir}/urls.log" ] || fail "status must stay offline"
+
+GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" status --json
+assert_status 0 "$status" "status --json with EOL active Go" "$output"
+assert_contains "$output" '"supported":false' "status json EOL active"
+
+printf '1.25\n' >"${case_dir}/project/.go-version"
+pushd "${case_dir}/project" >/dev/null
+GOS_TEST_GO_VERSION="1.27.5" run_gos "$case_dir" bash "$script" status
+popd >/dev/null
+assert_status 0 "$status" "status with supported active and EOL project" "$output"
+assert_contains "$output" "Support:      project unsupported (project Go 1.25 no longer receives security patches; supported: 1.27, 1.26)" "status EOL project line"
+
+pushd "${case_dir}/project" >/dev/null
+GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script"
+popd >/dev/null
+assert_status 0 "$status" "bare gos with cached feed" "$output"
+[ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" -eq 3 ] || fail "bare gos must keep its three-line contract: ${output}"
+
+# Corrupt or single-minor cache degrades cleanly to unknown.
+printf '[{"version":"go1.27.5"}]\n' >"${case_dir}/cache/feed-default.json"
+GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" current --json
+assert_status 0 "$status" "current --json with single-minor feed" "$output"
+assert_contains "$output" '"supported":null' "single-minor feed yields unknown"
+printf 'not json\n' >"${case_dir}/cache/feed-default.json"
+GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" current --json
+assert_status 0 "$status" "current --json with corrupt feed" "$output"
+assert_contains "$output" '"supported":null' "corrupt feed yields unknown"
+pass "offline support-window checks warn on EOL Go without network calls"

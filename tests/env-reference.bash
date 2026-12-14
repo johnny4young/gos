@@ -59,7 +59,7 @@ internal = %w[GOS_ACTIVATION_BACKUP GOS_REPLACEMENT_BACKUP GOS_REPLACEMENT_TARGE
     source.scan(/\$\{(GOS_[A-Z0-9_]+|NO_COLOR|TERM|XDG_[A-Z0-9_]+|GOTOOLCHAIN)[:}+\-]/).flatten
   end
   names.uniq.each do |name|
-    next if internal.include?(name) || name.start_with?("GOS_AUTO_", "GOS_DOCTOR_")
+    next if internal.include?(name) || name.start_with?("GOS_AUTO_", "GOS_DOCTOR_", "GOS_FEED_JSON_")
     assert(by_name.fetch(name).fetch("readers").include?(reader), "#{path} reader missing for #{name}")
   end
 end
