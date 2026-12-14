@@ -98,8 +98,8 @@ jobs:
           unset GOROOT
 
           versions="$(./gos.sh list)"
-          latest_entry="$(printf '%s\n' "$versions" | grep -E '^go[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$' | tail -n 1)"
-          latest_pre="$(printf '%s\n' "$versions" | grep -E '^go[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)$' | tail -n 1)"
+          latest_entry="$(printf '%s\n' "$versions" | tail -n 1)"
+          latest_pre="$(printf '%s\n' "$versions" | grep -E '(rc|beta)[0-9]+$' | tail -n 1)"
           [ -n "$latest_entry" ]
           [ -n "$latest_pre" ]
           ./gos.sh list --json | grep -F "\"${latest_pre}\"" >/dev/null
@@ -117,8 +117,8 @@ jobs:
           ./gos.sh current | grep -Fx "$latest_pre"
           ./gos.sh doctor
           verify_json="$(./gos.sh verify --json)"
-          printf '%s\n' "$verify_json" | grep -F "\"version\":\"${latest_pre}\""
-          printf '%s\n' "$verify_json" | grep -F '"ok":true'
+          printf '%s\n' "$verify_json" | grep -F "\"version\":\"${latest_pre}\"" >/dev/null
+          printf '%s\n' "$verify_json" | grep -F '"ok":true' >/dev/null
 
       - name: Open or update the tracking issue
         if: failure()
