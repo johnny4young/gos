@@ -279,34 +279,40 @@ runs:
       shell: bash
       env:
         GOS_INSTALL_DIR: ${{ steps.resolve.outputs.install-dir }}
-        INPUT_CACHE_GO: ${{ inputs.cache-go }}
+        INPUT_CACHE_GO: ${{ inputs.cache-go == 'true' }}
       run: |
         set -euo pipefail
         unset GOROOT
         go_bin="${GOS_INSTALL_DIR}/bin/go"
-        # A failing probe only aborts when cache-go needs the paths; otherwise
-        # the output stays empty so unrelated setups keep working.
+        # A failed probe leaves its output empty with a warning; only the cache
+        # paths abort, and only when cache-go will use them.
         probe() {
-          local out status=0
+          local status=0
           if [ "$1" = GOTOOLCHAIN ]; then
             # Go handles bare "go env GOTOOLCHAIN" locally without switching
             # or downloading, so this reads the setting itself.
-            out=$("$go_bin" env GOTOOLCHAIN) || status=$?
+            probe_out=$("$go_bin" env GOTOOLCHAIN) || status=$?
           else
-            out=$(GOTOOLCHAIN=local "$go_bin" env "$1") || status=$?
+            probe_out=$(GOTOOLCHAIN=local "$go_bin" env "$1") || status=$?
           fi
-          if [ "$status" -ne 0 ]; then
-            [ "$INPUT_CACHE_GO" != true ] || exit "$status"
-            echo "::warning::go env $1 failed; leaving its output empty" >&2
-            out=""
+          [ "$status" -ne 0 ] || return 0
+          probe_out=""
+          if [ "$INPUT_CACHE_GO" = true ] && { [ "$1" = GOMODCACHE ] || [ "$1" = GOCACHE ]; }; then
+            echo "::error::go env $1 failed (exit $status) and cache-go needs it"
+            exit "$status"
           fi
-          printf '%s' "$out"
+          echo "::warning::go env $1 failed (exit $status); leaving its output empty"
         }
-        go_path=$(probe GOPATH)
-        go_mod_cache=$(probe GOMODCACHE)
-        go_cache=$(probe GOCACHE)
-        go_env_version=$(probe GOVERSION)
-        go_toolchain=$(probe GOTOOLCHAIN)
+        probe GOPATH
+        go_path=$probe_out
+        probe GOMODCACHE
+        go_mod_cache=$probe_out
+        probe GOCACHE
+        go_cache=$probe_out
+        probe GOVERSION
+        go_env_version=$probe_out
+        probe GOTOOLCHAIN
+        go_toolchain=$probe_out
         go_path="${go_path%$'\r'}"
         go_mod_cache="${go_mod_cache%$'\r'}"
         go_cache="${go_cache%$'\r'}"

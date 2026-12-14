@@ -197,21 +197,41 @@ assert_bad_go_env "multiline GOCACHE" "GOS_TEST_GOCACHE=/tmp/cache"$'\n'"forged=
 assert_bad_go_env "CR in GOVERSION" "GOS_TEST_GOVERSION=go1.25.7"$'\r'"forged"
 assert_bad_go_env "multiline GOTOOLCHAIN" "GOS_TEST_GOTOOLCHAIN=auto"$'\n'"forged=1"
 assert_bad_go_env "CR in GOTOOLCHAIN" "GOS_TEST_GOTOOLCHAIN=auto"$'\r'"forged"
-# A failing probe must not break setups that never asked for the cache paths.
-: >"$GITHUB_OUTPUT"
-GOS_TEST_FAIL_ENV=GOPATH bash "$test_root/go-env.bash" >"$test_root/log" 2>&1 || fail "action go-env failed without cache-go: $(cat "$test_root/log")"
-grep -Fxq "go-path=" "$GITHUB_OUTPUT" || fail "action did not leave go-path empty after a failed probe"
-grep -Fq "::warning::go env GOPATH failed" "$test_root/log" || fail "action did not warn about the failed probe"
-for case_env in GOS_TEST_FAIL_ENV=GOMODCACHE GOS_TEST_GOMODCACHE= GOS_TEST_GOCACHE=; do
+# A failing probe warns on stdout (where the runner reads commands) and stays
+# empty unless cache-go needs that path.
+for failing in GOPATH:go-path GOMODCACHE:go-mod-cache GOCACHE:go-cache GOVERSION:go-env-version; do
+  output_name=${failing#*:}
+  failing=${failing%%:*}
+  : >"$GITHUB_OUTPUT"
+  GOS_TEST_FAIL_ENV=$failing bash "$test_root/go-env.bash" >"$test_root/log" 2>"$test_root/err" || fail "action go-env failed on ${failing} without cache-go: $(cat "$test_root/log" "$test_root/err")"
+  grep -Fxq "::warning::go env ${failing} failed (exit 2); leaving its output empty" "$test_root/log" || fail "action did not warn on stdout about failed ${failing}"
+  grep -Fxq "${output_name}=" "$GITHUB_OUTPUT" || fail "action did not leave ${output_name} empty after a failed probe"
+done
+for failing in GOPATH GOVERSION; do
+  : >"$GITHUB_OUTPUT"
+  INPUT_CACHE_GO=true GOS_TEST_FAIL_ENV=$failing bash "$test_root/go-env.bash" >"$test_root/log" 2>&1 || fail "action go-env aborted on ${failing} with cache-go: $(cat "$test_root/log")"
+  grep -Fxq "go-mod-cache=$HOME/pkg/mod" "$GITHUB_OUTPUT" || fail "action lost cache paths after a failed ${failing} probe"
+done
+for failing in GOMODCACHE GOCACHE; do
+  : >"$GITHUB_OUTPUT"
+  status=0
+  INPUT_CACHE_GO=true GOS_TEST_FAIL_ENV=$failing bash "$test_root/go-env.bash" >"$test_root/log" 2>&1 || status=$?
+  [ "$status" -eq 2 ] || fail "action go-env did not stop with the probe status on ${failing} with cache-go (got ${status})"
+  grep -Fxq "::error::go env ${failing} failed (exit 2) and cache-go needs it" "$test_root/log" || fail "action did not report failed ${failing} with cache-go"
+  [ ! -s "$GITHUB_OUTPUT" ] || fail "failed ${failing} reached runner outputs with cache-go"
+done
+for case_env in GOS_TEST_GOMODCACHE= GOS_TEST_GOCACHE=; do
   : >"$GITHUB_OUTPUT"
   status=0
   env INPUT_CACHE_GO=true "$case_env" bash "$test_root/go-env.bash" >"$test_root/log" 2>&1 || status=$?
-  [ "$status" -ne 0 ] || fail "action go-env accepted ${case_env} with cache-go"
+  [ "$status" -eq 1 ] || fail "action go-env accepted ${case_env} with cache-go (status ${status})"
+  grep -Fq "::error::go env cache paths must be single-line and non-empty" "$test_root/log" || fail "action did not explain empty ${case_env} with cache-go"
   [ ! -s "$GITHUB_OUTPUT" ] || fail "${case_env} reached runner outputs with cache-go"
 done
 : >"$GITHUB_OUTPUT"
 INPUT_CACHE_GO=true GOS_TEST_GOCACHE_OFF=1 bash "$test_root/go-env.bash" >"$test_root/log" 2>&1 || fail "action go-env rejected GOCACHE=off with cache-go: $(cat "$test_root/log")"
 grep -Fxq "go-cache=" "$GITHUB_OUTPUT" || fail "action did not map GOCACHE=off to empty with cache-go"
+grep -Fxq "go-mod-cache=$HOME/pkg/mod" "$GITHUB_OUTPUT" || fail "action dropped go-mod-cache with GOCACHE=off"
 pass "action normalizes Windows paths, installs Bash and native launchers, and exports matching roots and go env outputs"
 
 # Support check step: warns with manifest file by default, fails when

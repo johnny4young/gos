@@ -310,7 +310,7 @@ steps:
 | `project-dir` | `.` | Where `.go-version`, `.tool-versions`, or `go.mod` is read when `go-version` is empty. |
 | `install-dir` | `~/.gos/go` | Installation directory (GOROOT); its basename must contain `go`. |
 | `cache` | `true` | Cache the verified archive in `~/.cache/gos` with `actions/cache`, keyed by version, OS, and architecture. |
-| `cache-go` | `false` | Also cache Go's `GOMODCACHE` and `GOCACHE` with `actions/cache`, keyed by `cache-dependency-path`. |
+| `cache-go` | `false` | Also cache Go's `GOMODCACHE` and `GOCACHE` with `actions/cache`, keyed by `cache-dependency-path`. Fails the job when the toolchain cannot report a non-empty `GOMODCACHE` and `GOCACHE` (so Go 1.15 or newer); `GOCACHE=off` caches only `GOMODCACHE`. |
 | `cache-dependency-path` | `**/go.sum` | Glob path(s) hashed for the `cache-go` key. |
 | `verify` | `false` | Run `gos verify` after installing: every file the official archive ships is compared with the installed copy. |
 | `require-checksum` | `feed` | `GOS_REQUIRE_CHECKSUM` policy; `feed` refuses to install anything the go.dev feed cannot vouch for. |
@@ -327,6 +327,8 @@ steps:
 | `go-env-version` | `GOVERSION` reported by the installed toolchain (`GOTOOLCHAIN=local`, for example `go1.26.1`); empty when unavailable (Go < 1.16). |
 | `go-toolchain` | `GOTOOLCHAIN` setting reported by `go env` without triggering a download or resolving against `go.mod` (for example `auto` or `local`); empty when unavailable (Go < 1.21). |
 | `supported` | Whether the installed Go minor still receives security patches: `true`, `false`, or `unknown`. |
+
+A `go env` query that fails (for example a relative `GOPATH`) leaves its output empty and adds a `::warning::` annotation; only `cache-go: 'true'` turns a failed `GOMODCACHE` or `GOCACHE` query into a job failure. Values containing a line break always fail the step.
 
 Using the outputs in later steps (for custom caches, linters, or `GOPATH/bin`):
 

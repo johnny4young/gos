@@ -1050,7 +1050,7 @@ assert(go_env_step && !go_env_step.key?("if"), "action.yml must run go-env uncon
 assert(action_steps.none? { |step| step["id"] == "go-cache-paths" }, "action.yml must reuse go-env outputs instead of duplicating cache path resolution")
 cache_go_step = action_steps.find { |step| step["name"] == "Restore Go build and module caches" }
 assert(cache_go_step && cache_go_step.dig("with", "path").to_s.include?("steps.go-env.outputs.go-mod-cache") && cache_go_step.dig("with", "path").to_s.include?("steps.go-env.outputs.go-cache"), "action.yml cache-go step must reuse steps.go-env outputs")
-assert(cache_go_step["if"].to_s.include?("inputs.cache-go == 'true'") && go_env_step.dig("env", "INPUT_CACHE_GO") == "${{ inputs.cache-go }}", "action.yml go-env must fail on missing cache paths only when cache-go is true")
+assert(cache_go_step["if"].to_s.include?("inputs.cache-go == 'true'") && go_env_step.dig("env", "INPUT_CACHE_GO") == "${{ inputs.cache-go == 'true' }}", "action.yml go-env must fail on missing cache paths only when cache-go is true")
 %w[go-version go-root cache-hit go-path go-mod-cache go-cache go-env-version go-toolchain].each do |name|
   assert(action.fetch("outputs").key?(name), "action.yml must declare the #{name} output")
 end
