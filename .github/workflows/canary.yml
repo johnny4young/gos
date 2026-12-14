@@ -108,11 +108,7 @@ jobs:
           ./gos.sh latest --pre
           GOTOOLCHAIN=local "$GOS_INSTALL_DIR/bin/go" version | grep -F "${latest_entry} "
 
-          # Between a final release and the next rc1, latest --pre resolves to
-          # the newest stable release. Install the newest published rc/beta
-          # explicitly so pre-release download, feed checksum, doctor, and verify
-          # run on every nightly build; once go1.28rc1 (or any newer rc/beta)
-          # ships, latest_entry == latest_pre and latest --pre installs it.
+          # When no prerelease is newer than stable, install the newest published one explicitly.
           if [ "$latest_entry" != "$latest_pre" ]; then
             ./gos.sh install "$latest_pre"
             GOTOOLCHAIN=local "$GOS_INSTALL_DIR/bin/go" version | grep -F "${latest_pre} "

@@ -25,8 +25,8 @@ sort_output="$(
       _gos_go_version_is_newer 1.28rc2 1.28rc1
       _gos_go_version_is_newer 1.28.0 1.28rc1
       _gos_go_version_is_newer 1.28rc1 1.28beta1
-      ! _gos_go_version_is_newer 1.27.5 1.28rc1
-      ! _gos_go_version_is_newer 1.28rc1 1.28.0
+      if _gos_go_version_is_newer 1.27.5 1.28rc1; then exit 1; fi
+      if _gos_go_version_is_newer 1.28rc1 1.28.0; then exit 1; fi
       _gos_version_syntax_is_valid 1.28rc1
       _gos_go_version_output_is_valid "go version go1.28rc1 darwin/arm64"
       _gos_go_version_output_is_valid "go version go1.28rc1 linux/amd64"
@@ -308,6 +308,17 @@ assert_contains "$output" "Checksum verified." "install 1.28rc1 verifies feed ch
 probe_out="$("${case_dir}/go/bin/go" version)"
 assert_contains "$probe_out" "go version go1.28rc1 darwin/arm64" "install 1.28rc1 go version probe"
 
+run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" current
+assert_status 0 "$status" "current with go1.28rc1" "$output"
+[ "$output" = "go1.28rc1" ] || fail "expected plain current go1.28rc1, got: ${output}"
+
+GOS_TEST_FEED_DEFAULT_FILE="$feed_default" \
+  GOS_TEST_FEED_ALL_FILE="$feed_all_rc1" \
+  run_gos "$case_dir" bash "$script" list
+assert_status 0 "$status" "list with go1.28rc1" "$output"
+printf '%s\n' "$output" | grep -Fx "go1.28rc1" >/dev/null \
+  || fail "plain list missing exact go1.28rc1 line: ${output}"
+
 run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" current --json
 assert_status 0 "$status" "current --json with go1.28rc1" "$output"
 assert_json "$output" "current --json with go1.28rc1"
@@ -348,7 +359,32 @@ GOS_TEST_REQUIRE_CHECKSUM=feed \
 assert_status 0 "$status" "install historical rc before next rc1" "$output"
 assert_contains "$output" "Checksum verified." "historical rc verifies feed checksum"
 [ "$(<"${case_dir}/go/VERSION_MARKER")" = "new-1.27rc3" ] || fail "install go1.27rc3 did not activate"
-pass "pre-freeze window handles latest --pre and explicit rc installation"
+
+run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" current
+assert_status 0 "$status" "current with go1.27rc3" "$output"
+[ "$output" = "go1.27rc3" ] || fail "expected plain current go1.27rc3, got: ${output}"
+
+run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" current --json
+assert_status 0 "$status" "current --json with go1.27rc3" "$output"
+assert_json "$output" "current --json with go1.27rc3"
+assert_contains "$output" '"version":"1.27rc3","current":"go1.27rc3"' "current --json reports 1.27rc3"
+
+run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor --json
+assert_status 0 "$status" "doctor --json with go1.27rc3" "$output"
+assert_json "$output" "doctor --json with go1.27rc3"
+assert_contains "$output" '"status":"ok"' "doctor passes on go1.27rc3"
+assert_contains "$output" 'go version go1.27rc3 darwin/arm64' "doctor reports go1.27rc3 runtime"
+
+GOS_TEST_STDERR_FILE="${case_dir}/verify.stderr" \
+  GOS_TEST_REQUIRE_CHECKSUM=feed \
+  GOS_TEST_FEED_DEFAULT_FILE="$feed_default" \
+  GOS_TEST_FEED_ALL_FILE="$feed_all_pre_freeze" \
+  run_gos "$case_dir" bash "$script" verify --json
+assert_status 0 "$status" "verify --json on go1.27rc3" "$output"
+assert_json "$output" "verify --json on go1.27rc3"
+assert_contains "$output" '"version":"go1.27rc3"' "verify reports go1.27rc3"
+assert_contains "$output" '"ok":true' "verify confirms pristine go1.27rc3 install"
+pass "pre-freeze window handles latest --pre, explicit rc install, current, doctor, and verify"
 
 # Side-by-side matrix execution across stable 1.27.5 and pre-release 1.28rc1.
 case_dir="${test_root}/each-rc1"
