@@ -112,7 +112,9 @@ one:
    signature or Merkle inclusion proof, so this protects against single-origin
    `go.dev`/`dl.google.com` or mirror compromise while relying on HTTPS
    transport trust to `GOS_SUMDB_URL`. Any mismatch or fetch error aborts with
-   exit `4` without caching or touching `GOS_INSTALL_DIR`.
+   exit `4` without caching or touching `GOS_INSTALL_DIR`. Preflight rejects
+   credentials in either URL (they would show in `ps`); these two requests
+   pass `--netrc-optional` to `curl` instead.
 5. Activate. Flat layout: rename the staged tree into `GOS_INSTALL_DIR`.
    Side-by-side layout (`GOS_VERSIONS_DIR` or Unix `GOS_HOME` set): move it to
    `GOS_VERSIONS_DIR/go<version>` and point the `GOS_INSTALL_DIR` symlink at it.

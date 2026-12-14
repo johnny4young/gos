@@ -110,10 +110,10 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 \&Optional independent toolchain verification mode for Go 1.21+. Set to sumdb to fetch the h1: dirhash over HTTPS from sum.golang.org and verify the proxy.golang.org toolchain module zip and extracted files byte-for-byte before activation and during gos verify (does not verify Ed25519 tree-head signatures or Merkle inclusion proofs). Fails closed with exit 4 on any mismatch or fetch error. Default: unset.
 .TP
 .B GOS_SUMDB_URL
-\&HTTPS base URL for the Go checksum database queried when GOS_VERIFY=sumdb. Default: https://sum.golang.org.
+\&HTTPS base URL for the Go checksum database queried when GOS_VERIFY=sumdb. Must not contain credentials; put them in ~/.netrc. Default: https://sum.golang.org.
 .TP
 .B GOS_GOPROXY_URL
-\&HTTPS base URL for the Go module proxy used to download golang.org/toolchain module zips when GOS_VERIFY=sumdb (unaffected by GOS_DOWNLOAD_MIRROR). Default: https://proxy.golang.org.
+\&HTTPS base URL for the Go module proxy used to download golang.org/toolchain module zips when GOS_VERIFY=sumdb (unaffected by GOS_DOWNLOAD_MIRROR). Must not contain credentials; put them in ~/.netrc. Default: https://proxy.golang.org.
 .TP
 .B GOS_ALLOW_UNSUPPORTED_OS
 \&Set to 1 to bypass macOS minimum-version checks when resolving latest or installing Go releases that require a newer macOS version. Set to 0 or leave unset to enforce them. Default: unset.

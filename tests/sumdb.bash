@@ -125,10 +125,12 @@ for bad_case in bad-num bad-hash dup-line wrong-ver; do
 done
 pass "sumdb lookup parser extracts exact h1: and rejects malformed responses"
 
-# Passwords may contain '/', so redaction must cut up to the last '@'.
-redacted="$(bash -c '. "$1"; _gos_redact_url_userinfo "https://ci:to/ken@sumdb.corp/x"' bash "$sourceable_script")"
-[ "$redacted" = "https://sumdb.corp/x" ] || fail "userinfo with '/' was not redacted: ${redacted}"
-pass "URL redaction strips userinfo containing '/'"
+# '@' and ':' are legal in a path, and IPv6 hosts and ports stay valid.
+for good_url in "https://corp.example/@team/go@v1" "https://corp.example:8443/a:b" "https://[::1]:8443"; do
+  bash -c '. "$1"; _gos_validate_sumdb_endpoint GOS_GOPROXY_URL "$2"' bash "$sourceable_script" "$good_url" \
+    || fail "valid endpoint URL was rejected: ${good_url}"
+done
+pass "sumdb endpoint validation accepts '@' in paths, ports, and IPv6 hosts"
 
 # ---- Fixture builder for real tar.gz + module zip + sumdb lookup ------------
 
@@ -262,6 +264,7 @@ set -euo pipefail
 
 output=""
 url=""
+netrc=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o)
@@ -270,6 +273,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --proto | --proto-redir | --connect-timeout | --max-time | --speed-limit | --speed-time | --retry | -C)
       shift 2
+      ;;
+    --netrc-optional)
+      netrc=" netrc"
+      shift
       ;;
     --tlsv1.2 | --compressed | --progress-bar | -fsSL | -fSL)
       shift
@@ -282,6 +289,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 printf '%s\n' "$url" >>"$GOS_TEST_URL_LOG"
+printf '%s%s\n' "$url" "$netrc" >>"${GOS_TEST_URL_LOG%.log}-netrc.log"
 
 case "$url" in
   'https://go.dev/dl/?mode=json' | 'https://go.dev/dl/?mode=json&include=all')
@@ -291,7 +299,7 @@ case "$url" in
     pkg="${url##*/}"
     cp "${GOS_TEST_FIXTURES}/${pkg}" "$output"
     ;;
-  https://sum.golang.org/lookup/golang.org/toolchain@* | https://sumdb.corp.example/lookup/golang.org/toolchain@* | https://*@sumdb.corp.example/lookup/golang.org/toolchain@*)
+  https://sum.golang.org/lookup/golang.org/toolchain@* | https://sumdb.corp.example/lookup/golang.org/toolchain@* | https://sumdb.corp.example/@team/db/lookup/golang.org/toolchain@*)
     if [ "${GOS_TEST_SUMDB_MODE:-ok}" = "fail" ]; then
       echo "curl: (22) The requested URL returned error: 503" >&2
       exit 22
@@ -299,7 +307,7 @@ case "$url" in
     mod_ver="${url##*@}"
     cat "${GOS_TEST_FIXTURES}/${mod_ver}.lookup"
     ;;
-  https://proxy.golang.org/golang.org/toolchain/@v/*.zip | https://proxy.corp.example/golang.org/toolchain/@v/*.zip)
+  https://proxy.golang.org/golang.org/toolchain/@v/*.zip | https://proxy.corp.example/golang.org/toolchain/@v/*.zip | https://proxy.corp.example/@team/go/golang.org/toolchain/@v/*.zip)
     if [ "${GOS_TEST_GOPROXY_MODE:-ok}" = "fail" ]; then
       echo "curl: (22) The requested URL returned error: 503" >&2
       exit 22
@@ -379,10 +387,9 @@ for bad_url in \
   "https://sum.golang.org evil" \
   "https://sum.golang.org?foo=1" \
   "https://sum.golang.org#frag" \
-  "https://user:secret@sum.golang.org?foo=1"; do
+  "https://sum.golang.org:port"; do
   GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="$bad_url" run_sumdb_gos "$case_dir" install 1.24.0
   assert_status 2 "$status" "malformed GOS_SUMDB_URL (${bad_url})" "$output"
-  assert_not_contains "$output" "user:secret" "URL validation error must strip userinfo"
 done
 
 GOS_TEST_VERIFY="bogus" run_sumdb_gos "$case_dir" doctor --json
@@ -390,7 +397,44 @@ assert_status 1 "$status" "doctor reports invalid GOS_VERIFY" "$output"
 assert_contains "$output" "GOS_VERIFY='bogus' must be unset or 'sumdb'" "doctor invalid GOS_VERIFY message"
 assert_contains "$output" '"name":"verify-policy"' "doctor reports GOS_VERIFY under its own check"
 assert_not_contains "$output" "Unset GOS_REQUIRE_CHECKSUM" "doctor GOS_VERIFY hint must not blame GOS_REQUIRE_CHECKSUM"
-pass "invalid GOS_VERIFY and malformed sumdb/goproxy URLs fail with exit 2 and redact userinfo"
+pass "invalid GOS_VERIFY and malformed sumdb/goproxy URLs fail with exit 2"
+
+# Credentials would show in `ps`, so both URLs refuse them without echoing them.
+case_dir="${test_root}/url-credentials"
+for url_var in GOS_SUMDB_URL GOS_GOPROXY_URL; do
+  for bad_url in \
+    "https://ci-user:s3cr3t@corp.example" \
+    "https://s3cr3t@corp.example/go" \
+    "https://ci-user:s3cr3t@corp.example?foo=1" \
+    "http://ci-user:s3cr3t@corp.example" \
+    "ci-user:s3cr3t@corp.example" \
+    "https://ci-user:s3cr3t/x@corp.example"; do
+    for command in "install 1.24.0" "verify --json" "doctor" "doctor --json"; do
+      GOS_TEST_SUMDB_URL="" GOS_TEST_GOPROXY_URL=""
+      case "$url_var" in
+        GOS_SUMDB_URL) GOS_TEST_SUMDB_URL="$bad_url" ;;
+        *) GOS_TEST_GOPROXY_URL="$bad_url" ;;
+      esac
+      # shellcheck disable=SC2086 # command carries its own arguments
+      GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" $command
+      case "$command" in
+        doctor*) assert_status 1 "$status" "${command} with credentials in ${url_var}" "$output" ;;
+        *) assert_status 2 "$status" "${command} with credentials in ${url_var}" "$output" ;;
+      esac
+      assert_contains "$output" "${url_var} must " "${command} names ${url_var}"
+      assert_contains "$output" "credentials" "${command} explains the rejection of ${url_var}"
+      assert_not_contains "$output" "s3cr3t" "${command} must not print the password in ${url_var}"
+      assert_not_contains "$output" "ci-user" "${command} must not print the user in ${url_var}"
+      [ ! -s "${case_dir}/urls.log" ] || fail "${command} must reject credentials in ${url_var} before network access"
+    done
+    assert_contains "$output" '"name":"verify-policy"' "doctor reports ${url_var} credentials under verify-policy"
+    assert_contains "$output" ".netrc" "doctor points ${url_var} credentials to netrc"
+  done
+done
+unset GOS_TEST_SUMDB_URL GOS_TEST_GOPROXY_URL
+GOS_TEST_VERIFY="sumdb" GOS_TEST_GOPROXY_URL="https://ci-user:s3cr3t@corp.example" run_sumdb_gos "$case_dir" install 1.24.0
+assert_contains "$output" "add the host to ~/.netrc" "install points credentials to netrc"
+pass "credentials in GOS_SUMDB_URL and GOS_GOPROXY_URL are rejected unprinted before any download"
 
 # ---- 3. Default (GOS_VERIFY unset) skips sumdb completely -------------------
 
@@ -452,6 +496,24 @@ grep -qx "https://sumdb.corp.example/lookup/golang.org/toolchain@v0.0.1-go1.27rc
 grep -qx "https://proxy.corp.example/golang.org/toolchain/@v/v0.0.1-go1.27rc1.darwin-arm64.zip" "${case_dir}/urls.log" \
   || fail "custom goproxy URL or prerelease zip mismatch: $(cat "${case_dir}/urls.log")"
 pass "GOS_VERIFY=sumdb supports prerelease module names and custom HTTPS endpoints"
+
+# An '@' in the path is not userinfo. Only the sumdb and proxy requests may read
+# netrc, so a mirror or go.dev never receives its credentials.
+case_dir="${test_root}/sumdb-at-path"
+GOS_TEST_VERIFY="sumdb" GOS_TEST_MIRROR="https://mirror.example/dl" \
+  GOS_TEST_SUMDB_URL="https://sumdb.corp.example/@team/db" \
+  GOS_TEST_GOPROXY_URL="https://proxy.corp.example/@team/go" \
+  run_sumdb_gos "$case_dir" install 1.24.0
+assert_status 0 "$status" "custom endpoints with '@' in the path" "$output"
+for endpoint_url in \
+  "https://sumdb.corp.example/@team/db/lookup/golang.org/toolchain@v0.0.1-go1.24.0.darwin-arm64" \
+  "https://proxy.corp.example/@team/go/golang.org/toolchain/@v/v0.0.1-go1.24.0.darwin-arm64.zip"; do
+  grep -Fqx "${endpoint_url} netrc" "${case_dir}/urls-netrc.log" \
+    || fail "endpoint request must use its path and read netrc: $(cat "${case_dir}/urls-netrc.log")"
+done
+grep -qx "https://mirror.example/dl/go1.24.0.darwin-arm64.tar.gz" "${case_dir}/urls-netrc.log" \
+  || fail "mirror download must not read netrc: $(cat "${case_dir}/urls-netrc.log")"
+pass "custom endpoints accept '@' in the path and only they read netrc"
 
 # ---- 5. Tampered zip (h1: mismatch) fails with exit 4 and never activates ---
 
@@ -554,12 +616,11 @@ pass "valid h1: zip catches tarball tampering, injected src/ files, missing file
 
 case_dir="${test_root}/sumdb-down"
 GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_MODE="fail" \
-  GOS_TEST_SUMDB_URL="https://user:secret@sumdb.corp.example" \
+  GOS_TEST_SUMDB_URL="https://sumdb.corp.example" \
   run_sumdb_gos "$case_dir" install 1.24.0
 assert_status 4 "$status" "unreachable sumdb" "$output"
 assert_contains "$output" "sumdb lookup failed" "unreachable sumdb message"
-assert_contains "$output" "https://sumdb.corp.example" "unreachable sumdb shows redacted host"
-assert_not_contains "$output" "user:secret" "unreachable sumdb error must strip userinfo"
+assert_contains "$output" "https://sumdb.corp.example" "unreachable sumdb shows the endpoint"
 [ ! -e "${case_dir}/go" ] || fail "unreachable sumdb must not activate"
 
 case_dir="${test_root}/goproxy-down"

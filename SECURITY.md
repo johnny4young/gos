@@ -132,6 +132,10 @@ For Go toolchain installs:
   relying on HTTPS transport trust to `GOS_SUMDB_URL`. Any missing tool,
   pre-1.21 version, fetch error, hash mismatch, or file discrepancy aborts
   fail-closed with exit `4`.
+- `GOS_SUMDB_URL` and `GOS_GOPROXY_URL` reject an embedded user, password, or
+  token with exit `2` before any network access, without printing it: it would
+  be visible to other local users in the `curl` or `wget` command line. Private endpoints authenticate through `~/.netrc`, which
+  `gos` lets `curl` read for these two requests only.
 - Go replacement is transactional: the new archive is staged, verified,
   activated, and rolled back if activation fails.
 

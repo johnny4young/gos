@@ -894,8 +894,9 @@ _gos_download_progress_enabled() {
 # checksum is computed against. wget cannot resume with -O and cannot ask for
 # compression portably, so it just fetches.
 #
-# Usage: _gos_http_get <url> [<output-file> [resume]]
-# Without an output file the body goes to stdout.
+# Usage: _gos_http_get <url> [<output-file> [resume|netrc]]
+# Without an output file the body goes to stdout. netrc lets curl read
+# ~/.netrc, which wget always does.
 _GOS_WGET_STRICT_TLS=""
 
 _gos_wget_supports_strict_tls() {
@@ -915,13 +916,14 @@ _gos_wget_supports_strict_tls() {
 }
 
 _gos_http_get() {
-  local url="$1" output="${2:-}" resume="${3:-}"
+  local url="$1" output="${2:-}" mode="${3:-}"
   if command -v curl &>/dev/null; then
     local -a args
     args=(--proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15)
+    [ "$mode" = "netrc" ] && args=("${args[@]}" --netrc-optional)
     if [ -n "$output" ]; then
       args=("${args[@]}" --speed-limit 1024 --speed-time 30 --retry 2 --compressed)
-      [ "$resume" = "resume" ] && args=("${args[@]}" -C -)
+      [ "$mode" = "resume" ] && args=("${args[@]}" -C -)
       if _gos_download_progress_enabled; then
         args=("${args[@]}" --progress-bar -fSL)
       else
@@ -951,14 +953,14 @@ _gos_http_get() {
   fi
 }
 
-# Download a URL to a file; a third "resume" argument continues a partial file.
+# Download a URL to a file; "resume" continues a partial file.
 _gos_download() {
   _gos_http_get "$1" "$2" "${3:-}"
 }
 
 # Download a URL to stdout.
 _gos_download_stdout() {
-  _gos_http_get "$1"
+  _gos_http_get "$1" "" "${2:-}"
 }
 
 # ─── Go downloads feed ────────────────────────────────────────────────────────
@@ -1549,23 +1551,31 @@ _gos_goproxy_base_url() {
   _gos_strip_trailing_slashes "$GOS_GOPROXY_URL"
 }
 
-# Cut through the last '@' after the scheme: passwords may contain '/'.
-_gos_redact_url_userinfo() {
-  local url="$1"
-  case "$url" in
-    *://*@*) printf '%s://%s' "${url%%://*}" "${url##*@}" ;;
-    *) printf '%s' "$url" ;;
-  esac
+_gos_is_valid_https_base_url() {
+  # No commas: GOPROXY-style lists ("https://a,direct") are not supported.
+  local LC_ALL=C re='^https://([^][:space:]/?#,:@[]+|\[[0-9A-Za-z:.%]+\])(:[0-9]+)?(/[^[:space:]?#,]*)?$'
+  [[ "$1" =~ $re ]]
 }
 
-_gos_is_valid_https_base_url() {
-  local url="$1"
-  # No commas: GOPROXY-style lists ("https://a,direct") are not supported.
-  local LC_ALL=C re='^https://[^[:space:]/?#,]+(/[^[:space:]?#,]*)?$'
-  [[ "$url" =~ $re ]] || return 1
-  case "${url#https://}" in
-    *@ | *@/*) return 1 ;;
+# Credentials in the URL would reach curl/wget argv, which `ps` shows to other
+# local users. Only the authority holds userinfo; '@' is legal in a path.
+_gos_validate_sumdb_endpoint() {
+  local name="$1" url="$2" authority
+  authority="${url#*://}"
+  authority="${authority%%[/?#]*}"
+  case "$authority" in
+    *@*)
+      _gos_fail usage "${name} must not contain credentials. Remove them from the URL and add the host to ~/.netrc instead."
+      return 1
+      ;;
   esac
+  _gos_is_valid_https_base_url "$url" && return 0
+  # A malformed URL with '@' may still hold a password, so do not echo it.
+  case "$url" in
+    *@*) _gos_fail usage "${name} must be an https:// URL without credentials." ;;
+    *) _gos_fail usage "${name}='${url}' must be an https:// URL." ;;
+  esac
+  return 1
 }
 
 _gos_validate_verify_policy() {
@@ -1577,14 +1587,8 @@ _gos_validate_verify_policy() {
       ;;
   esac
   [ "${GOS_VERIFY:-}" = "sumdb" ] || return 0
-  if ! _gos_is_valid_https_base_url "$GOS_SUMDB_URL"; then
-    _gos_fail usage "GOS_SUMDB_URL='$(_gos_redact_url_userinfo "$GOS_SUMDB_URL")' must be an https:// URL."
-    return 1
-  fi
-  if ! _gos_is_valid_https_base_url "$GOS_GOPROXY_URL"; then
-    _gos_fail usage "GOS_GOPROXY_URL='$(_gos_redact_url_userinfo "$GOS_GOPROXY_URL")' must be an https:// URL."
-    return 1
-  fi
+  _gos_validate_sumdb_endpoint GOS_SUMDB_URL "$GOS_SUMDB_URL" || return 1
+  _gos_validate_sumdb_endpoint GOS_GOPROXY_URL "$GOS_GOPROXY_URL" || return 1
 }
 
 _gos_validate_checksum_policy() {
@@ -2581,7 +2585,7 @@ _gos_verify_sumdb() {
   local version="$1" os="$2" arch="$3" installed_go_dir="$4" work_dir="$5"
   local extra_dirs="${6:-}" quiet="${7:-false}"
   local hash_tool sumdb_arch mod_path="golang.org/toolchain" mod_ver mod_prefix
-  local sumdb_base goproxy_base sumdb_display goproxy_display lookup_url zip_url
+  local sumdb_base goproxy_base lookup_url zip_url
   local expected_h1 actual_h1 zip_stage zip_root
   local ver_major ver_minor ver_rest LC_ALL=C digits_re='^[0-9]+$'
   _GOS_SUMDB_ERROR=""
@@ -2621,8 +2625,6 @@ _gos_verify_sumdb() {
   mod_prefix="${mod_path}@${mod_ver}"
   sumdb_base=$(_gos_sumdb_base_url)
   goproxy_base=$(_gos_goproxy_base_url)
-  sumdb_display=$(_gos_redact_url_userinfo "$sumdb_base")
-  goproxy_display=$(_gos_redact_url_userinfo "$goproxy_base")
   lookup_url="${sumdb_base}/lookup/${mod_prefix}"
   zip_url="${goproxy_base}/${mod_path}/@v/${mod_ver}.zip"
   zip_stage="${work_dir}/zip-stage"
@@ -2634,9 +2636,9 @@ _gos_verify_sumdb() {
   }
 
   _gos_progress "Verifying against sumdb (${mod_prefix})..."
-  if ! _gos_download_stdout "$lookup_url" >"${work_dir}/sumdb-lookup" 2>/dev/null \
+  if ! _gos_download_stdout "$lookup_url" netrc >"${work_dir}/sumdb-lookup" 2>/dev/null \
     || [ ! -s "${work_dir}/sumdb-lookup" ]; then
-    _gos_sumdb_fail "$quiet" "sumdb lookup failed for ${mod_prefix} at ${sumdb_display}."
+    _gos_sumdb_fail "$quiet" "sumdb lookup failed for ${mod_prefix} at ${sumdb_base}."
     return 1
   fi
 
@@ -2646,9 +2648,9 @@ _gos_verify_sumdb() {
     return 1
   fi
 
-  if ! _gos_download "$zip_url" "${work_dir}/toolchain.zip" 2>/dev/null \
+  if ! _gos_download "$zip_url" "${work_dir}/toolchain.zip" netrc 2>/dev/null \
     || [ ! -s "${work_dir}/toolchain.zip" ]; then
-    _gos_sumdb_fail "$quiet" "failed to download toolchain module zip for ${mod_prefix} from ${goproxy_display}."
+    _gos_sumdb_fail "$quiet" "failed to download toolchain module zip for ${mod_prefix} from ${goproxy_base}."
     return 1
   fi
 
@@ -7399,7 +7401,7 @@ cmd_doctor() {
   if verify_policy_error=$(_gos_validate_verify_policy 2>&1); then
     _gos_doctor_check "ok" "verify-policy" "GOS_VERIFY is valid"
   else
-    _gos_doctor_check "problem" "verify-policy" "$verify_policy_error" "Unset GOS_VERIFY or set it to sumdb with https:// GOS_SUMDB_URL and GOS_GOPROXY_URL."
+    _gos_doctor_check "problem" "verify-policy" "$verify_policy_error" "Unset GOS_VERIFY or set it to sumdb with https:// GOS_SUMDB_URL and GOS_GOPROXY_URL, keeping credentials in ~/.netrc."
   fi
 
   local platform_policy_error
@@ -8210,8 +8212,8 @@ GOS_DOWNLOAD_MIRROR|gos|unset|HTTPS base URL to download Go archives from (e.g. 
 GOS_REQUIRE_CHECKSUM|gos,install.sh,install.ps1|unset|Checksum verification is fail-closed by default in gos. Set to 1 to enforce strict verification explicitly (disallowing GOS_ALLOW_UNVERIFIED=1) and to make unpinned install.sh/install.ps1 runs fail closed. Set to feed to additionally require the digest to come from the go.dev downloads feed (cross-origin), rejecting the same-origin .sha256 fallback.
 GOS_ALLOW_UNVERIFIED|gos|unset|Set to 1 to allow installing an archive when checksum metadata or a local SHA256 tool is unavailable. Cannot be combined with GOS_REQUIRE_CHECKSUM; never applies to GOS_DOWNLOAD_MIRROR, gos verify, or gos self-update.
 GOS_VERIFY|gos|unset|Optional independent toolchain verification mode for Go 1.21+. Set to sumdb to fetch the h1: dirhash over HTTPS from sum.golang.org and verify the proxy.golang.org toolchain module zip and extracted files byte-for-byte before activation and during gos verify (does not verify Ed25519 tree-head signatures or Merkle inclusion proofs). Fails closed with exit 4 on any mismatch or fetch error.
-GOS_SUMDB_URL|gos|https://sum.golang.org|HTTPS base URL for the Go checksum database queried when GOS_VERIFY=sumdb.
-GOS_GOPROXY_URL|gos|https://proxy.golang.org|HTTPS base URL for the Go module proxy used to download golang.org/toolchain module zips when GOS_VERIFY=sumdb (unaffected by GOS_DOWNLOAD_MIRROR).
+GOS_SUMDB_URL|gos|https://sum.golang.org|HTTPS base URL for the Go checksum database queried when GOS_VERIFY=sumdb. Must not contain credentials; put them in ~/.netrc.
+GOS_GOPROXY_URL|gos|https://proxy.golang.org|HTTPS base URL for the Go module proxy used to download golang.org/toolchain module zips when GOS_VERIFY=sumdb (unaffected by GOS_DOWNLOAD_MIRROR). Must not contain credentials; put them in ~/.netrc.
 GOS_ALLOW_UNSUPPORTED_OS|gos|unset|Set to 1 to bypass macOS minimum-version checks when resolving latest or installing Go releases that require a newer macOS version. Set to 0 or leave unset to enforce them.
 GOS_REQUIRE_ATTESTATION|gos|unset|Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update and gos self-verify. When unset or 0, unavailable attestation verification warns during self-update and reports unavailable in self-verify; an explicit verification failure always aborts with exit 4.
 GOS_FEED_TTL|gos|600|Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata.
