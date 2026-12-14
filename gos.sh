@@ -2708,13 +2708,8 @@ _gos_read_go_mod_version() {
   ' "$file"
 }
 
-# Locate the active go.work file, honoring GOWORK as `go` does:
-#   - GOWORK=off disables workspace lookup;
-#   - unset, empty, or GOWORK=auto walks upward from start_dir for go.work;
-#   - any other value is a file path (relative paths resolve from $PWD), used
-#     when readable.
-# Prints "<mode>|<path>" where mode is "auto" or "env". Returns 1 when no
-# workspace file applies.
+# Locate go.work honoring GOWORK (off, empty/auto upward walk, or readable
+# path relative to $PWD). Prints "<auto|env>|<path>" or returns 1.
 _gos_find_go_work() {
   local start_dir="$1" gowork="${GOWORK:-}" dir candidate gowork_dir gowork_base
 
