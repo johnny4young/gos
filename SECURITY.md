@@ -83,9 +83,13 @@ For Go toolchain installs:
   SHA256 tool exists — a mirror can therefore deny service but cannot serve
   tampered archives undetected.
 - `gos self-update` downloads the latest released `gos.sh` over HTTPS,
-  verifies it against the release `checksums.txt` manifest, syntax-checks it,
-  and only then replaces the running script. It refuses to overwrite
-  Homebrew-managed or git-checkout installs.
+  verifies it against the release `checksums.txt` manifest, verifies its GitHub
+  release build attestation with `gh attestation verify` pinned to
+  `johnny4young/gos/.github/workflows/release.yml` when `gh` is available
+  (aborting on verification failure, or also when `gh` is unavailable under
+  `GOS_REQUIRE_ATTESTATION=1`), syntax-checks it, and only then replaces the
+  running script. It refuses to overwrite Homebrew-managed or git-checkout
+  installs.
 - Cached archives and completed downloads are snapshotted into private staging
   before hashing; extraction uses that same verified snapshot even if a shared
   cache entry changes. Cache publication uses a temporary sibling and atomic
@@ -135,14 +139,19 @@ For `gos` installer assets:
   Verify one before trusting it, with the GitHub CLI:
 
   ```bash
-  gh attestation verify gos.sh --repo johnny4young/gos
-  gh attestation verify checksums.txt --repo johnny4young/gos
+  gh attestation verify gos.sh --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml
+  gh attestation verify checksums.txt --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml
   ```
 
   `gos self-verify` automates that check for the running script: it compares
   its SHA256 with the `checksums.txt` of its own release and runs
-  `gh attestation verify` when the GitHub CLI is available. `gos verify`
-  re-checks an installed Go tree file by file against the official archive.
+  `gh attestation verify` pinned to
+  `johnny4young/gos/.github/workflows/release.yml` on a GitHub-hosted runner
+  when the GitHub CLI is available. The pin names the workflow file, not the
+  branch or tag it ran from. Set `GOS_REQUIRE_ATTESTATION=1` to fail closed (exit `4`) in both
+  `gos self-update` and `gos self-verify` when attestation verification is
+  unavailable. `gos verify` re-checks an installed Go tree file by file against
+  the official archive.
 - The Homebrew tap publish step pins GitHub's SSH host keys, fetched over
   TLS from the GitHub meta API (an independent trust channel), instead of
   trusting the first key the SSH connection presents.
