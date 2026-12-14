@@ -4370,7 +4370,7 @@ _gos_release_asset_url() {
 # Verify a gos script's release attestation pinned to GOS_RELEASE_SIGNER_WORKFLOW.
 # Populates _GOS_ATTESTATION_STATE (verified|unavailable|failed) and _GOS_ATTESTATION_DETAIL.
 _gos_verify_release_attestation() {
-  local target_file="$1" gh_output=""
+  local target_file="$1" gh_output="" gh_diag=""
 
   _GOS_ATTESTATION_STATE="unavailable"
   _GOS_ATTESTATION_DETAIL=""
@@ -4379,14 +4379,38 @@ _gos_verify_release_attestation() {
     return 0
   fi
 
-  if gh_output=$(gh attestation verify "$target_file" --repo "$GOS_RELEASE_REPO" --signer-workflow "$GOS_RELEASE_SIGNER_WORKFLOW" 2>&1); then
+  if gh_output=$(GH_HOST=github.com gh attestation verify --repo "$GOS_RELEASE_REPO" --signer-workflow "$GOS_RELEASE_SIGNER_WORKFLOW" -- "$target_file" </dev/null 2>&1); then
     _GOS_ATTESTATION_STATE="verified"
     return 0
   fi
 
+  gh_output=$(printf '%s\n' "$gh_output" | tr -d '\r') || gh_output=""
   _GOS_ATTESTATION_DETAIL=$(printf '%s\n' "$gh_output" | sed '/^$/d' | tail -1) || _GOS_ATTESTATION_DETAIL=""
-  case "$gh_output" in
-    *'unknown command "attestation"'* | *'unknown command "verify" for "gh attestation"'* | *"auth login"* | *"GH_TOKEN"* | *"not logged in"* | *"authentication"* | *"could not resolve host"* | *"connect"*)
+
+  # Strip the digest banner and echoed target path before classifying so
+  # directory names cannot trigger unavailability patterns and fail open.
+  gh_diag=$(printf '%s\n' "$gh_output" | _gos_target="$target_file" awk '
+    /^Loaded digest / { next }
+    {
+      t = ENVIRON["_gos_target"]
+      if (t != "") {
+        while ((i = index($0, t)) > 0) {
+          $0 = substr($0, 1, i - 1) substr($0, i + length(t))
+        }
+      }
+      print
+    }
+  ') || gh_diag=""
+
+  case "$gh_diag" in
+    *"Verification failed"* | *"no attestations found"* | *"certificate identity"*)
+      _GOS_ATTESTATION_STATE="failed"
+      ;;
+    *'unknown command "attestation"'* | *'unknown command "verify" for "gh attestation"'* | *'unknown flag: --signer-workflow'* | \
+      *"auth login"* | *"GH_TOKEN"* | *"not logged in"* | *"Requires authentication"* | *"HTTP 401"* | \
+      *"could not resolve host"* | *"dial tcp"* | *"connection refused"* | *"connection reset"* | \
+      *"connection timed out"* | *"no such host"* | *"i/o timeout"* | *"TLS handshake"* | \
+      *"rate limit"* | *"HTTP 5"* | *"tuf"* | *"TUF"*)
       _GOS_ATTESTATION_STATE="unavailable"
       ;;
     *)
