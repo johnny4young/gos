@@ -418,7 +418,7 @@ help_json_cmds=$(sed -n 's/^GOS_JSON_COMMANDS="\(.*\)"$/\1/p' "$script")
 [ -n "$help_json_cmds" ] || fail "could not read GOS_JSON_COMMANDS from ${script}"
 for cmd in $help_json_cmds; do
   case "$cmd" in __*) continue ;; esac
-  printf '%s\n' "$help_options" | grep -Eq "(^|[[:space:]])${cmd}(,|$|[[:space:]])" \
+  grep -Eq "(^|[[:space:]])${cmd}(,|$|[[:space:]])" <<<"$help_options" \
     || fail "gos help OPTIONS --json missing token '${cmd}': ${help_options}"
 done
 assert_contains "$help_options" "use --print" "gos help OPTIONS --json lists use --print"

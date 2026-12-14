@@ -84,7 +84,7 @@ current_changelog_requires_unreleased_notes_when_ahead_of_latest_tag() {
   fi
 
   notes=$(unreleased_notes "$changelog")
-  if ! printf '%s\n' "$notes" | grep -Eq '^- '; then
+  if ! grep -Eq '^- ' <<<"$notes"; then
     printf 'not ok - CHANGELOG.md has %s post-%s commit(s), but Unreleased has no bullet notes\n' "$commit_count" "$latest_tag" >&2
     exit 1
   fi
@@ -114,7 +114,7 @@ test_promotes_unreleased_notes() {
   assert_file_contains "$changelog" "[1.1.0]: https://github.com/johnny4young/gos/compare/v1.0.0...v1.1.0"
 
   notes="$(unreleased_notes "$changelog")"
-  if printf '%s\n' "$notes" | grep -Eq '^- '; then
+  if grep -Eq '^- ' <<<"$notes"; then
     printf 'not ok - Unreleased should be reset after release\n' >&2
     exit 1
   fi
