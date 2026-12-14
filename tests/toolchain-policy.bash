@@ -44,7 +44,7 @@ fi
 DOCTOR_GO
 chmod +x "${case_dir}/go/bin/go"
 
-for case_spec in auto:text path:json go1.24.0+auto:json go1.24.0+path:text; do
+for case_spec in auto:text path:json go1.24.0+auto:json go1.24.0+path:text local+auto:json local+path:text; do
   eff="${case_spec%:*}" mode="${case_spec##*:}"
   args=()
   [ "$mode" != json ] || args=(--json)
@@ -220,13 +220,21 @@ printf 'module example.com/high\n\ngo 1.99\n' >"${mod_high}/go.mod"
 
 pushd "$mod_high" >/dev/null
 GOS_TEST_VERSIONS_DIR="$versions_dir" \
-  run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" each 1.20.0,1.21.6 -- sh -c 'echo SHOULD_NOT_RUN; exit 1'
+  run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" each 1.21rc1,1.21.6 -- sh -c 'echo SHOULD_NOT_RUN; exit 1'
 assert_status 1 "$status" "each exits 1 when all versions are skipped below go.mod go 1.99" "$output"
 assert_not_contains "$output" "SHOULD_NOT_RUN" "each must not run command for skipped versions"
 assert_contains "$output" "skipped: module requires go1.99" "each reports skip reason"
-assert_contains "$output" "- go1.20.0 (skipped: module requires go1.99)" "each summary lists skipped go1.20.0"
+assert_contains "$output" "- go1.21rc1 (skipped: module requires go1.99)" "each summary lists skipped go1.21rc1"
 assert_contains "$output" "- go1.21.6 (skipped: module requires go1.99)" "each summary lists skipped go1.21.6"
 assert_contains "$output" "all 2 version(s) skipped." "each summary reports all skipped"
+
+# Go 1.20 and older treat the go line as advisory, so they still run; a bare
+# 1.21 skips before resolution.
+GOS_TEST_VERSIONS_DIR="$versions_dir" \
+  run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" each 1.20.0,1.21 -- go env GOTOOLCHAIN
+assert_status 0 "$status" "each runs pre-1.21 versions despite go 1.99" "$output"
+assert_contains "$output" "TC=local VER=1.20.0" "each runs go1.20.0 against go 1.99"
+assert_contains "$output" "- go1.21 (skipped: module requires go1.99)" "each skips bare 1.21 before resolution"
 
 # Under --toolchain=inherit, go.mod does NOT skip.
 GOS_TEST_VERSIONS_DIR="$versions_dir" \
@@ -243,25 +251,23 @@ printf 'module example.com/mixed\n\ngo 1.21.0\n\ntoolchain go1.99.0\n' >"${mod_m
 
 pushd "${mod_mixed}/sub/pkg" >/dev/null
 GOS_TEST_VERSIONS_DIR="$versions_dir" \
-  run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" each 1.20.0,1.21.6 -- go env GOTOOLCHAIN
+  run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" each 1.21rc1,1.21.6 -- go env GOTOOLCHAIN
 assert_status 0 "$status" "each ignores toolchain directive and skips only below go directive" "$output"
-assert_not_contains "$output" "VER=1.20.0" "each skips go1.20.0 below go 1.21.0"
-assert_contains "$output" "- go1.20.0 (skipped: module requires go1.21.0)" "each summary marks go1.20.0 skipped"
+assert_not_contains "$output" "VER=1.21rc1" "each skips go1.21rc1 below go 1.21.0"
+assert_contains "$output" "- go1.21rc1 (skipped: module requires go1.21.0)" "each summary marks go1.21rc1 skipped"
 assert_contains "$output" "TC=local VER=1.21.6" "each runs go1.21.6 despite toolchain go1.99.0"
 assert_contains "$output" "✓ go1.21.6" "each summary marks go1.21.6 passed"
 assert_contains "$output" "1/2 version(s) passed (1 skipped)." "each partial-skip summary"
 
-# Bare-minor versions: 1.20 skips before resolution, 1.21 resolves to 1.21.6 (>= 1.21.0) and runs.
+# Bare minor 1.21 resolves to 1.21.6 (>= 1.21.0) and runs.
 GOS_TEST_VERSIONS_DIR="$versions_dir" \
-  run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" each 1.20,1.21 -- go env GOTOOLCHAIN
-assert_status 0 "$status" "each bare-minor skip vs run against go 1.21.0" "$output"
-assert_contains "$output" "- go1.20 (skipped: module requires go1.21.0)" "each bare-minor 1.20 skipped"
+  run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" each 1.21 -- go env GOTOOLCHAIN
+assert_status 0 "$status" "each bare-minor run against go 1.21.0" "$output"
 assert_contains "$output" "TC=local VER=1.21.6" "each bare-minor 1.21 resolved to 1.21.6 and ran"
-assert_contains "$output" "1/2 version(s) passed (1 skipped)." "each bare-minor partial-skip summary"
 
 # When the non-skipped version fails, aggregate exit is still 1.
 GOS_TEST_VERSIONS_DIR="$versions_dir" \
-  run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" each 1.20.0,1.21.6 -- false
+  run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" each 1.21rc1,1.21.6 -- false
 assert_status 1 "$status" "each fails when non-skipped version fails" "$output"
 assert_contains "$output" "1/2 version(s) failed (1 skipped)." "each mixed fail+skip summary"
 popd >/dev/null
@@ -272,9 +278,8 @@ mkdir -p "$mod_minor"
 printf 'module example.com/minor\n\ngo 1.21\n' >"${mod_minor}/go.mod"
 pushd "$mod_minor" >/dev/null
 GOS_TEST_VERSIONS_DIR="$versions_dir" \
-  run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" each 1.20.0,1.21rc1 -- go env GOTOOLCHAIN
+  run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" each 1.21rc1 -- go env GOTOOLCHAIN
 assert_status 0 "$status" "each runs a same-minor rc against a bare go directive" "$output"
-assert_contains "$output" "- go1.20.0 (skipped: module requires go1.21)" "each skips older minor against bare go directive"
 assert_contains "$output" "TC=local VER=1.21rc1" "each runs 1.21rc1 against go 1.21"
 popd >/dev/null
 
@@ -288,6 +293,7 @@ GOS_TEST_VERSIONS_DIR="$versions_dir" \
 assert_status 1 "$status" "each exits 1 when single resolved version is skipped below go.mod" "$output"
 assert_not_contains "$output" "SHOULD_NOT_RUN" "each must not run when resolved patch < go.mod"
 assert_contains "$output" "- go1.21.6 (skipped: module requires go1.21.7)" "each reports resolved skipped version"
+assert_contains "$output" "(go1.21 resolved to go1.21.6; request go1.21.7 or newer)" "each hints at a newer patch"
 assert_contains "$output" "all 1 version(s) skipped." "each reports all skipped"
 popd >/dev/null
 pass "each skips versions below go.mod go directive under local policy while ignoring toolchain directive"
@@ -366,9 +372,9 @@ pushd "$mod_high" >/dev/null
 : >"${case_dir}/bisect-skip.log"
 GOS_TEST_BISECT_LOG="${case_dir}/bisect-skip.log" \
   GOS_TEST_VERSIONS_DIR="$versions_dir" \
-  run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" bisect --good 1.20.0 --bad 1.22rc1 --pre -- "${case_dir}/bisect-probe.sh"
+  run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" bisect --good 1.21rc1 --bad 1.22rc1 --pre -- "${case_dir}/bisect-probe.sh"
 assert_status 1 "$status" "bisect skips endpoint when go.mod requires go 1.99" "$output"
-assert_contains "$output" "[bisect] go1.20.0 -> skip (module requires go1.99)" "bisect reports go.mod skip"
+assert_contains "$output" "[bisect] go1.21rc1 -> skip (module requires go1.99)" "bisect reports go.mod skip"
 assert_contains "$output" "go.mod requires go1.99" "bisect error explains go.mod requirement"
 assert_contains "$output" "raise --good to at least go1.99" "bisect suggests raising --good"
 assert_not_contains "$output" "--toolchain=inherit" "bisect endpoint skip does not suggest --toolchain=inherit"

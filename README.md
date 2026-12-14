@@ -85,7 +85,7 @@ version actually runs that Go binary instead of letting Go 1.21+'s `go.env`
 - When `--toolchain` is omitted and the caller explicitly exported a non-local
   `GOTOOLCHAIN`, `each` and `bisect` honor that exported value and print a
   one-time warning on stderr; otherwise they export `GOTOOLCHAIN=local`.
-- Under effective `local` policy, versions strictly lower than the nearest
+- Under effective `local` policy, Go 1.21+ versions strictly lower than the nearest
   `go.mod` `go` directive (ignoring `toolchain`) are skipped cleanly (`each`
   marks them skipped without failing a run where at least one version ran and
   passed, and exits `1` if every requested version is skipped; `bisect` stops

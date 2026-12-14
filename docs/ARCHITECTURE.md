@@ -254,7 +254,7 @@ Process ownership stays with the callers:
 - `cmd_each` calls the same helper inside a separate subshell for each
   version. Its parent retains the original environment, collects the child's
   real exit status, continues after failures, and prints the summary. Under
-  effective `local` toolchain policy, versions strictly older than the nearest
+  effective `local` toolchain policy, Go 1.21+ versions strictly older than the nearest
   `go.mod` `go` directive (ignoring `toolchain`) are skipped; any failed
   version or an all-skipped run (zero commands executed) makes the aggregate
   exit status `1`.

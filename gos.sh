@@ -1363,7 +1363,7 @@ _gos_run_go_env_gotoolchain() {
 # toolchain than the managed `go` binary on PATH.
 _gos_gotoolchain_is_overriding() {
   local LC_ALL=C
-  local pattern='^(auto|path|go[0-9][A-Za-z0-9._-]*(\+(auto|path))?)$'
+  local pattern='^(auto|path|go[0-9][A-Za-z0-9._-]*|(local|go[0-9][A-Za-z0-9._-]*)\+(auto|path))$'
   [[ "$1" =~ $pattern ]]
 }
 
@@ -2754,14 +2754,17 @@ _gos_go_version_major_minor() {
   printf '%s.%s\n' "$major" "$minor"
 }
 
-# True when <version> is older than the go.mod minimum <min>. A bare X.Y on
-# either side names a whole minor (Go orders 1.21 before 1.21rc1), so only
+# True when <version> would refuse the go.mod minimum <min>. Go 1.20 and older
+# treat the go line as advisory, so they never qualify. A bare X.Y on either
+# side names a whole minor (Go orders 1.21 before 1.21rc1), so only
 # major.minor is compared then.
 _gos_version_below_go_mod() {
-  local min="$1" version="$2"
+  local min="$1" version="$2" version_minor
+  version_minor=$(_gos_go_version_major_minor "$version")
+  ! _gos_go_version_is_newer 1.21 "$version_minor" || return 1
   if _gos_version_is_bare_minor "$min" || _gos_version_is_bare_minor "$version"; then
     min=$(_gos_go_version_major_minor "$min")
-    version=$(_gos_go_version_major_minor "$version")
+    version="$version_minor"
   fi
   _gos_go_version_is_newer "$min" "$version"
 }
@@ -3616,7 +3619,11 @@ cmd_each() {
       skip_version="$_gos_ensured_version"
     fi
     if [ -n "$skip_version" ]; then
-      _gos_print_styled_value 33 '' "skipped: module requires go${_gos_go_mod_min}"
+      if [ "$skip_version" != "$version" ]; then
+        _gos_print_styled_value 33 '' "skipped: module requires go${_gos_go_mod_min} (go${version} resolved to go${skip_version}; request go${_gos_go_mod_min} or newer)"
+      else
+        _gos_print_styled_value 33 '' "skipped: module requires go${_gos_go_mod_min}"
+      fi
       skipped=$((skipped + 1))
       result_label+=("go${skip_version} (skipped: module requires go${_gos_go_mod_min})")
       result_ok+=("skip")
