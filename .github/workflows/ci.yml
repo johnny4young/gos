@@ -82,23 +82,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # A failing third-party apt source (packages.microsoft.com 403s) makes
-      # `apt-get update` exit 100 although the Ubuntu indexes refreshed; retry,
-      # then warn and let `apt-get install` be the gate.
+      # `apt-get update` exit 100 although the Ubuntu indexes refreshed; warn and
+      # let `apt-get install` be the gate.
       - name: Install completion shells
         if: runner.os == 'Linux'
         run: |
-          updated=0
-          for attempt in 1 2 3; do
-            if sudo apt-get update; then
-              updated=1
-              break
-            fi
-            echo "apt-get update failed (attempt ${attempt}/3)" >&2
-            sleep $((attempt * 5))
-          done
-          if [ "${updated}" -ne 1 ]; then
-            echo '::warning title=apt-get update::A package source failed to refresh; continuing with the indexes that did update.'
-          fi
+          sudo apt-get update || echo '::warning title=apt-get update::A package source failed to refresh; continuing with the indexes that did update.'
           sudo apt-get install -y zsh fish
 
       # Every tracked shell file, derived from git so a new script can never be
