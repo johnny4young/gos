@@ -1164,29 +1164,19 @@ _gos_version_minor_line() {
 }
 
 _gos_supported_minors_from_json() {
-  local json="$1" lines older="" newest="" count=0 line
-  [ -n "$json" ] || return 1
+  local lines newest older
   lines=$(
-    _gos_feed_versions "$json" 2>/dev/null \
+    _gos_feed_versions "$1" 2>/dev/null \
       | tr -d '\r' \
       | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?$' \
       | awk -F. '{ printf "%s.%s\n", $1, $2 }' \
       | _gos_sort_versions \
       | uniq \
       | tail -n 2
-  ) || lines=""
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    count=$((count + 1))
-    if [ "$count" -eq 1 ]; then
-      older="$line"
-    elif [ "$count" -eq 2 ]; then
-      newest="$line"
-    fi
-  done <<EOF
-$lines
-EOF
-  [ "$count" -eq 2 ] || return 1
+  ) || return 1
+  newest="${lines##*$'\n'}"
+  older="${lines%%$'\n'*}"
+  [ -n "$older" ] && [ "$older" != "$newest" ] || return 1
   printf '%s|%s\n' "$newest" "$older"
 }
 
@@ -1194,52 +1184,19 @@ EOF
 # Reads only in-memory feed data or existing on-disk discovery caches; never
 # contacts the network or mutates parent error state.
 _gos_supported_minors() {
-  local json="" result="" default_file all_file first_file="" second_file=""
-
-  if [ -n "${GOS_FEED_JSON_DEFAULT:-}" ]; then
-    if result=$(_gos_supported_minors_from_json "$GOS_FEED_JSON_DEFAULT"); then
-      printf '%s\n' "$result"
-      return 0
-    fi
-  fi
-  if [ -n "${GOS_FEED_JSON_ALL:-}" ]; then
-    if result=$(_gos_supported_minors_from_json "$GOS_FEED_JSON_ALL"); then
-      printf '%s\n' "$result"
-      return 0
-    fi
-  fi
+  local json file
+  for json in "${GOS_FEED_JSON_DEFAULT:-}" "${GOS_FEED_JSON_ALL:-}"; do
+    [ -n "$json" ] && _gos_supported_minors_from_json "$json" && return 0
+  done
 
   (_gos_validate_cache_dir >/dev/null 2>&1) || return 1
   (_gos_feed_cache_enabled >/dev/null 2>&1) || return 1
-
-  default_file=$(_gos_feed_cache_path false)
-  all_file=$(_gos_feed_cache_path true)
   # Prefer the small default feed (~20 KB) over the full history feed (~2 MB).
-  if [ -f "$default_file" ] && [ -r "$default_file" ]; then
-    first_file="$default_file"
-    if [ -f "$all_file" ] && [ -r "$all_file" ]; then
-      second_file="$all_file"
-    fi
-  elif [ -f "$all_file" ] && [ -r "$all_file" ]; then
-    first_file="$all_file"
-  else
-    return 1
-  fi
-
-  if [ -n "$first_file" ]; then
-    json=$(cat "$first_file" 2>/dev/null) || json=""
-    if [ -n "$json" ] && result=$(_gos_supported_minors_from_json "$json"); then
-      printf '%s\n' "$result"
-      return 0
-    fi
-  fi
-  if [ -n "$second_file" ]; then
-    json=$(cat "$second_file" 2>/dev/null) || json=""
-    if [ -n "$json" ] && result=$(_gos_supported_minors_from_json "$json"); then
-      printf '%s\n' "$result"
-      return 0
-    fi
-  fi
+  for file in "$(_gos_feed_cache_path false)" "$(_gos_feed_cache_path true)"; do
+    [ -f "$file" ] && [ -r "$file" ] || continue
+    json=$(cat "$file" 2>/dev/null) && [ -n "$json" ] \
+      && _gos_supported_minors_from_json "$json" && return 0
+  done
   return 1
 }
 
