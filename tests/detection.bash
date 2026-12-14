@@ -18,11 +18,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
+unset GOS_ARCH
 mkdir -p "$fake_bin" "${test_root}/install"
 
 cat >"${fake_bin}/uname" <<'FAKE_UNAME'
 #!/usr/bin/env bash
 set -euo pipefail
+
+if [ -n "${GOS_TEST_UNAME_LOG:-}" ]; then
+  printf '%s\n' "$*" >>"$GOS_TEST_UNAME_LOG"
+fi
 
 case "${1:-}" in
   -m) printf '%s\n' "$GOS_TEST_UNAME_M" ;;
@@ -30,6 +35,38 @@ case "${1:-}" in
 esac
 FAKE_UNAME
 chmod +x "${fake_bin}/uname"
+
+cat >"${fake_bin}/sysctl" <<'FAKE_SYSCTL'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ -n "${GOS_TEST_SYSCTL_LOG:-}" ]; then
+  printf '%s\n' "$*" >>"$GOS_TEST_SYSCTL_LOG"
+fi
+
+if [ "${1:-}" = "-n" ]; then
+  shift
+fi
+
+case "${1:-}" in
+  sysctl.proc_translated)
+    case "${GOS_TEST_PROC_TRANSLATED:-0}" in
+      fail) exit 1 ;;
+      *) printf '%s\n' "${GOS_TEST_PROC_TRANSLATED:-0}" ;;
+    esac
+    ;;
+  hw.optional.arm64)
+    case "${GOS_TEST_HW_ARM64:-0}" in
+      fail) exit 1 ;;
+      *) printf '%s\n' "${GOS_TEST_HW_ARM64:-0}" ;;
+    esac
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+FAKE_SYSCTL
+chmod +x "${fake_bin}/sysctl"
 
 cat >"${fake_bin}/sw_vers" <<'FAKE_SW_VERS'
 #!/usr/bin/env bash
@@ -68,6 +105,9 @@ doctor_for() {
     PATH="${fake_bin}:${original_path}" \
       GOS_TEST_UNAME_S="$uname_s" \
       GOS_TEST_UNAME_M="$uname_m" \
+      GOS_TEST_PROC_TRANSLATED="${GOS_TEST_PROC_TRANSLATED:-0}" \
+      GOS_TEST_HW_ARM64="${GOS_TEST_HW_ARM64:-0}" \
+      GOS_ARCH="${GOS_TEST_ARCH:-}" \
       GOS_TEST_MACOS_VERSION="$macos_ver" \
       GOS_INSTALL_DIR="${test_root}/install/go" \
       bash "$script" doctor --json 2>&1
@@ -131,24 +171,128 @@ assert_contains "$output" '"name":"platform","status":"problem"' "unsupported pl
 assert_contains "$output" "unsupported platform detected: Plan9/mystery" "unsupported platform message"
 pass "unsupported uname pairs are reported as a doctor problem"
 
-# OS detection is lazy at source time, and once warmed in the parent shell
-# repeated command substitutions inherit the cached result without re-running uname.
+# macOS Rosetta 2 detection: Darwin/x86_64 with sysctl.proc_translated=1 selects arm64;
+# 0 or a failing sysctl stays on amd64.
+GOS_TEST_PROC_TRANSLATED=1 doctor_for "Darwin" "x86_64"
+[ "$status" -eq 0 ] || fail "doctor --json failed under Rosetta: ${output}"
+assert_json "$output" "rosetta detection"
+assert_contains "$output" '"message":"detected darwin/arm64 from Darwin/x86_64 (running under Rosetta 2)"' "rosetta selects arm64"
+
+GOS_TEST_PROC_TRANSLATED=0 doctor_for "Darwin" "x86_64"
+[ "$status" -eq 0 ] || fail "doctor --json failed with proc_translated=0: ${output}"
+assert_contains "$output" '"message":"detected darwin/amd64 from Darwin/x86_64"' "proc_translated=0 keeps amd64"
+
+GOS_TEST_PROC_TRANSLATED=fail doctor_for "Darwin" "x86_64"
+[ "$status" -eq 0 ] || fail "doctor --json failed when sysctl errors: ${output}"
+assert_contains "$output" '"message":"detected darwin/amd64 from Darwin/x86_64"' "sysctl error keeps amd64"
+
+pass "macOS Rosetta 2 selects arm64 when translated and falls back to amd64 otherwise"
+
+# GOS_ARCH overrides Rosetta and host detection.
+GOS_TEST_PROC_TRANSLATED=1 GOS_TEST_ARCH=amd64 doctor_for "Darwin" "x86_64"
+[ "$status" -eq 0 ] || fail "GOS_ARCH=amd64 under Rosetta failed: ${output}"
+assert_json "$output" "GOS_ARCH override under Rosetta"
+assert_contains "$output" '"message":"detected darwin/amd64 from Darwin/x86_64 (overridden by GOS_ARCH=amd64; running under Rosetta 2)"' "GOS_ARCH overrides Rosetta"
+
+GOS_TEST_ARCH=riscv64 doctor_for "Linux" "x86_64"
+[ "$status" -eq 0 ] || fail "GOS_ARCH=riscv64 failed: ${output}"
+assert_contains "$output" '"message":"detected linux/riscv64 from Linux/x86_64 (overridden by GOS_ARCH=riscv64)"' "GOS_ARCH on Linux"
+pass "GOS_ARCH overrides Rosetta and host detection"
+
+# Invalid GOS_ARCH fails with exit 2 on commands that select an architecture,
+# and is reported as a platform problem by doctor.
+set +e
+bad_arch_out=$(
+  PATH="${fake_bin}:${original_path}" \
+    GOS_ARCH=mips \
+    GOS_INSTALL_DIR="${test_root}/install/go" \
+    GOS_CACHE_DIR="${test_root}/cache" \
+    bash "$script" install 1.21.6 2>&1
+)
+bad_arch_status=$?
+set -e
+assert_status 2 "$bad_arch_status" "invalid GOS_ARCH on install" "$bad_arch_out"
+assert_contains "$bad_arch_out" "GOS_ARCH='mips' is not a supported Go architecture" "invalid GOS_ARCH error"
+assert_contains "$bad_arch_out" "amd64, arm64, 386, armv6l, ppc64le, ppc64, s390x, riscv64, loong64" "invalid GOS_ARCH lists supported values"
+
+set +e
+bad_arch_json=$(
+  PATH="${fake_bin}:${original_path}" \
+    GOS_ARCH=mips \
+    GOS_INSTALL_DIR="${test_root}/install/go" \
+    GOS_CACHE_DIR="${test_root}/cache" \
+    bash "$script" verify --json 2>/dev/null
+)
+bad_arch_json_status=$?
+set -e
+assert_status 2 "$bad_arch_json_status" "invalid GOS_ARCH on verify --json" "$bad_arch_json"
+assert_json "$bad_arch_json" "invalid GOS_ARCH JSON error"
+assert_contains "$bad_arch_json" '"code":"usage"' "invalid GOS_ARCH JSON error code"
+
+GOS_TEST_ARCH="amd64 arm64" doctor_for "Darwin" "arm64"
+[ "$status" -eq 1 ] || fail "doctor should exit 1 on whitespace GOS_ARCH, got ${status}: ${output}"
+assert_contains "$output" '"name":"platform","status":"problem"' "doctor whitespace GOS_ARCH platform problem"
+
+GOS_TEST_ARCH=mips doctor_for "Darwin" "arm64"
+[ "$status" -eq 1 ] || fail "doctor should exit 1 on invalid GOS_ARCH, got ${status}: ${output}"
+assert_json "$output" "doctor invalid GOS_ARCH"
+assert_contains "$output" '"name":"platform","status":"problem"' "doctor invalid GOS_ARCH platform problem"
+assert_contains "$output" "GOS_ARCH='mips' is not a supported Go architecture" "doctor invalid GOS_ARCH message"
+pass "invalid GOS_ARCH is rejected with exit 2 and reported by doctor"
+
+# OS and arch detection are lazy at source time, and once warmed in the parent
+# shell repeated command substitutions inherit the cached results without
+# re-running uname or sysctl.
 sed '$d' "$script" >"$test_root/functions.bash"
-cat >"$fake_bin/uname" <<'UNAME'
-#!/usr/bin/env bash
-[ -z "${GOS_TEST_UNAME_LOG:-}" ] || printf '%s\n' "$*" >>"$GOS_TEST_UNAME_LOG"
-printf 'Darwin\n'
-UNAME
 : >"$test_root/uname.log"
-GOS_TEST_UNAME_LOG="$test_root/uname.log" PATH="$fake_bin:$original_path" \
+: >"$test_root/sysctl.log"
+GOS_TEST_UNAME_S="Darwin" GOS_TEST_UNAME_M="x86_64" GOS_TEST_PROC_TRANSLATED=1 \
+  GOS_TEST_UNAME_LOG="$test_root/uname.log" GOS_TEST_SYSCTL_LOG="$test_root/sysctl.log" \
+  PATH="$fake_bin:$original_path" \
   bash -c '. "$1"' _ "$test_root/functions.bash"
 [ "$(wc -l <"$test_root/uname.log" | tr -d ' ')" -eq 0 ] || fail "sourcing gos should not run uname eagerly"
-: >"$test_root/uname.log"
-GOS_TEST_UNAME_LOG="$test_root/uname.log" PATH="$fake_bin:$original_path" \
-  bash -c '. "$1"; _gos_init_os; for i in 1 2 3 4; do value=$(_gos_os); [ "$value" = darwin ] || exit 1; done' _ "$test_root/functions.bash"
-[ "$(wc -l <"$test_root/uname.log" | tr -d ' ')" -eq 1 ] || fail "OS cache does not survive command substitutions"
-pass "OS detection is lazy and calls uname once across repeated command substitutions"
+[ "$(wc -l <"$test_root/sysctl.log" | tr -d ' ')" -eq 0 ] || fail "sourcing gos should not run sysctl eagerly"
 
+: >"$test_root/uname.log"
+: >"$test_root/sysctl.log"
+GOS_TEST_UNAME_S="Darwin" GOS_TEST_UNAME_M="x86_64" GOS_TEST_PROC_TRANSLATED=1 \
+  GOS_TEST_UNAME_LOG="$test_root/uname.log" GOS_TEST_SYSCTL_LOG="$test_root/sysctl.log" \
+  PATH="$fake_bin:$original_path" \
+  bash -c '
+    . "$1"
+    _gos_init_os
+    _gos_init_arch
+    for i in 1 2 3 4; do
+      [ "$(_gos_os)" = darwin ] || exit 1
+      [ "$(_gos_arch)" = arm64 ] || exit 1
+    done
+    [ "$(GOS_ARCH=amd64 _gos_arch)" = amd64 ] || exit 1
+    [ "$(_gos_arch)" = arm64 ] || exit 1
+  ' _ "$test_root/functions.bash"
+[ "$(wc -l <"$test_root/uname.log" | tr -d ' ')" -eq 2 ] || fail "OS+arch cache should call uname twice total (-s and -m), got $(cat "$test_root/uname.log")"
+[ "$(wc -l <"$test_root/sysctl.log" | tr -d ' ')" -eq 1 ] || fail "arch cache should call sysctl once under Rosetta, got $(cat "$test_root/sysctl.log")"
+pass "OS and arch detection are lazy and memoized across command substitutions"
+
+# cron/launchd PATHs lack /usr/sbin, so Rosetta detection falls back to it.
+no_sbin_bin="${test_root}/no-sbin-bin"
+mkdir -p "$no_sbin_bin"
+ln -s "${fake_bin}/uname" "${no_sbin_bin}/uname"
+# A wrapper, not a link: Git Bash's ln -s copies bash.exe away from its DLLs.
+cat >"${no_sbin_bin}/bash" <<NO_SBIN_BASH
+#!/bin/sh
+exec "$(command -v bash)" "\$@"
+NO_SBIN_BASH
+chmod +x "${no_sbin_bin}/bash"
+GOS_TEST_UNAME_S="Darwin" GOS_TEST_UNAME_M="x86_64" GOS_TEST_PROC_TRANSLATED=1 \
+  PATH="$no_sbin_bin" \
+  bash -c '
+    . "$1"
+    _GOS_SYSCTL_FALLBACK="$2"
+    [ "$(_gos_arch)" = arm64 ]
+  ' _ "$test_root/functions.bash" "${fake_bin}/sysctl" || fail "Rosetta detection should fall back to /usr/sbin/sysctl when sysctl is not on PATH"
+pass "Rosetta detection works without /usr/sbin on PATH"
+
+export GOS_TEST_UNAME_S="Darwin" GOS_TEST_UNAME_M="arm64"
 : >"$test_root/sw_vers.log"
 GOS_TEST_SW_VERS_LOG="$test_root/sw_vers.log" GOS_TEST_MACOS_VERSION="15.3" \
   PATH="$fake_bin:$original_path" \
@@ -174,13 +318,8 @@ SYSTEM_VERSION_COMPAT=1 GOS_TEST_SW_VERS_LOG="$test_root/sw_vers.log" GOS_TEST_M
 assert_file_contains "$test_root/sw_vers.log" "compat=0 -productVersion"
 pass "macOS version detection passes SYSTEM_VERSION_COMPAT=0 and strips trailing CR"
 
-cat >"$fake_bin/uname" <<'LINUX_UNAME'
-#!/usr/bin/env bash
-printf 'Linux\n'
-LINUX_UNAME
-chmod +x "$fake_bin/uname"
 : >"$test_root/sw_vers.log"
-GOS_TEST_SW_VERS_LOG="$test_root/sw_vers.log" GOS_TEST_MACOS_VERSION="15.3" \
+GOS_TEST_UNAME_S="Linux" GOS_TEST_SW_VERS_LOG="$test_root/sw_vers.log" GOS_TEST_MACOS_VERSION="15.3" \
   PATH="$fake_bin:$original_path" \
   bash -c '. "$1"; _gos_init_macos_version; value=$(_gos_macos_version); [ -z "$value" ]' _ "$test_root/functions.bash"
 [ "$(wc -l <"$test_root/sw_vers.log" | tr -d ' ')" -eq 0 ] || fail "non-darwin should never run sw_vers"
