@@ -212,8 +212,9 @@ into a `sudo sh -c`.
   SHA-256 hashing; it refuses to report success without an actually verified
   official checksum. When `GOS_VERIFY=sumdb` is set, it also verifies the
   installed tree against `sum.golang.org` and `proxy.golang.org` (`h1:` dirhash
-  plus byte-for-byte comparison, recording `"sumdb": "verified"|"failed"`, or
-  `"skipped"` when unset).
+  plus byte-for-byte comparison, and no extra files under `bin/`, `src/`,
+  `lib/` or `pkg/tool/`), recording `"sumdb": "verified"|"failed"` with a
+  `"sumdb_error"` reason on failure, or `"skipped"` when unset.
   Like installs, it snapshots cached archives before hashing; it downloads
   privately without writing shared cache entries or resumable partials
   (verification takes no mutation lock). `gos self-verify`

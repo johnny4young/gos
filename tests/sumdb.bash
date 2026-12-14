@@ -125,6 +125,11 @@ for bad_case in bad-num bad-hash dup-line wrong-ver; do
 done
 pass "sumdb lookup parser extracts exact h1: and rejects malformed responses"
 
+# Passwords may contain '/', so redaction must cut up to the last '@'.
+redacted="$(bash -c '. "$1"; _gos_redact_url_userinfo "https://ci:to/ken@sumdb.corp/x"' bash "$sourceable_script")"
+[ "$redacted" = "https://sumdb.corp/x" ] || fail "userinfo with '/' was not redacted: ${redacted}"
+pass "URL redaction strips userinfo containing '/'"
+
 # ---- Fixture builder for real tar.gz + module zip + sumdb lookup ------------
 
 fixtures_dir="${test_root}/fixtures"
@@ -359,13 +364,15 @@ assert_contains "$output" "GOS_VERIFY='bogus' must be unset or 'sumdb'" "invalid
 GOS_TEST_VERIFY="bogus" run_sumdb_gos "$case_dir" verify
 assert_status 2 "$status" "invalid GOS_VERIFY on verify" "$output"
 
-GOS_TEST_SUMDB_URL="http://sum.golang.org" run_sumdb_gos "$case_dir" install 1.24.0
+GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="http://sum.golang.org" run_sumdb_gos "$case_dir" install 1.24.0
 assert_status 2 "$status" "non-https GOS_SUMDB_URL" "$output"
 assert_contains "$output" "GOS_SUMDB_URL='http://sum.golang.org' must be an https:// URL" "invalid sumdb url message"
 
-GOS_TEST_GOPROXY_URL="http://proxy.golang.org" run_sumdb_gos "$case_dir" install 1.24.0
-assert_status 2 "$status" "non-https GOS_GOPROXY_URL" "$output"
-assert_contains "$output" "GOS_GOPROXY_URL='http://proxy.golang.org' must be an https:// URL" "invalid goproxy url message"
+for bad_proxy in "http://proxy.golang.org" "https://goproxy.io,direct"; do
+  GOS_TEST_VERIFY="sumdb" GOS_TEST_GOPROXY_URL="$bad_proxy" run_sumdb_gos "$case_dir" install 1.24.0
+  assert_status 2 "$status" "invalid GOS_GOPROXY_URL (${bad_proxy})" "$output"
+  assert_contains "$output" "GOS_GOPROXY_URL='${bad_proxy}' must be an https:// URL" "invalid goproxy url message"
+done
 
 for bad_url in \
   "https://" \
@@ -373,7 +380,7 @@ for bad_url in \
   "https://sum.golang.org?foo=1" \
   "https://sum.golang.org#frag" \
   "https://user:secret@sum.golang.org?foo=1"; do
-  GOS_TEST_SUMDB_URL="$bad_url" run_sumdb_gos "$case_dir" install 1.24.0
+  GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="$bad_url" run_sumdb_gos "$case_dir" install 1.24.0
   assert_status 2 "$status" "malformed GOS_SUMDB_URL (${bad_url})" "$output"
   assert_not_contains "$output" "user:secret" "URL validation error must strip userinfo"
 done
@@ -386,8 +393,9 @@ pass "invalid GOS_VERIFY and malformed sumdb/goproxy URLs fail with exit 2 and r
 # ---- 3. Default (GOS_VERIFY unset) skips sumdb completely -------------------
 
 case_dir="${test_root}/default-skip"
-run_sumdb_gos "$case_dir" install 1.24.0
-assert_status 0 "$status" "default install" "$output"
+# Endpoint URLs only matter when sumdb verification is on.
+GOS_TEST_SUMDB_URL="http://sum.golang.org" run_sumdb_gos "$case_dir" install 1.24.0
+assert_status 0 "$status" "default install ignores GOS_SUMDB_URL" "$output"
 ! grep -q 'sum\.golang\.org\|proxy\.golang\.org' "${case_dir}/urls.log" \
   || fail "default install must not contact sumdb or goproxy"
 
@@ -462,7 +470,8 @@ GOS_TEST_VERIFY="sumdb" GOS_TEST_GOPROXY_MODE="tampered-zip" \
   GOS_TEST_STDERR_FILE="${case_dir}/verify.err" \
   run_sumdb_gos "$case_dir" verify --json
 assert_status 4 "$status" "verify --json tampered zip" "$output"
-assert_contains "$output" '"sumdb":"failed","ok":false}' "verify --json reports sumdb failed"
+assert_contains "$output" '"sumdb":"failed","sumdb_error":"sumdb h1: mismatch' "verify --json reports sumdb failed with its reason"
+assert_contains "$output" '"ok":false}' "verify --json reports ok false"
 assert_not_contains "$output" '"error"' "verify --json must emit report, not error document"
 [ "$(printf '%s\n' "$output" | grep -c .)" -eq 1 ] \
   || fail "verify --json must emit exactly one line: ${output}"
@@ -518,6 +527,25 @@ ln -s "${case_dir}/outside-src" "${case_dir}/go/src"
 GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" verify
 assert_status 4 "$status" "verify symlinked parent dir under sumdb" "$output"
 assert_contains "$output" "unexpected symlink (src)" "symlinked parent dir must be reported"
+
+# Files planted after install under bin/, src/, lib/ or pkg/tool/ fail verify,
+# and --json names the reason; other pkg/ content (build caches) is ignored.
+case_dir="${test_root}/verify-planted"
+run_sumdb_gos "$case_dir" install 1.24.0
+assert_status 0 "$status" "install before planted files test" "$output"
+mkdir -p "${case_dir}/go/pkg/cache"
+: >"${case_dir}/go/pkg/cache/entry"
+GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" verify
+assert_status 0 "$status" "verify ignores pkg/ caches under sumdb" "$output"
+for planted in bin/evil src/os/zz_evil_linux.go lib/evil pkg/tool/darwin_arm64/evil; do
+  mkdir -p "$(dirname "${case_dir}/go/${planted}")"
+  : >"${case_dir}/go/${planted}"
+  GOS_TEST_VERIFY="sumdb" GOS_TEST_STDERR_FILE="${case_dir}/verify.err" run_sumdb_gos "$case_dir" verify --json
+  assert_status 4 "$status" "verify planted ${planted} under sumdb" "$output"
+  assert_contains "$output" '"sumdb":"failed"' "planted ${planted} reports sumdb failed"
+  assert_contains "$output" "unexpected file(s) not in golang.org/toolchain@v0.0.1-go1.24.0.darwin-arm64 (${planted})" "planted ${planted} reason in JSON"
+  rm -f "${case_dir}/go/${planted}"
+done
 pass "valid h1: zip catches tarball tampering, injected src/ files, missing files, and symlinked parent dirs"
 
 # ---- 7. Unreachable sumdb or goproxy fails closed with exit 4 ---------------
@@ -600,3 +628,49 @@ assert_contains "$output" "requires base64, openssl, or python3" "missing base64
   || fail "missing base64 tool must fail before downloading sumdb/goproxy assets"
 [ ! -e "${case_dir}/go" ] || fail "missing base64 tool must not activate"
 pass "missing base64 encoder fails closed with exit 4 before sumdb downloads"
+
+# GNU tar cannot read zip: without unzip, fail before the module zip download.
+gnutar_bin="${test_root}/gnutar-bin"
+mkdir -p "$gnutar_bin"
+for cmd in "${nob64_bin}"/*; do
+  case "${cmd##*/}" in unzip | tar) ;; *) ln -sf "$cmd" "${gnutar_bin}/${cmd##*/}" ;; esac
+done
+ln -sf "$(command -v base64)" "${gnutar_bin}/base64"
+real_tar="$(command -v tar)"
+cat >"${gnutar_bin}/tar" <<FAKE_TAR
+#!/usr/bin/env bash
+[ "\${1:-}" != "--version" ] || { echo "tar (GNU tar) 1.35"; exit 0; }
+case " \$* " in *.zip\ *) echo "tar: This does not look like a tar archive" >&2; exit 2 ;; esac
+exec "${real_tar}" "\$@"
+FAKE_TAR
+chmod +x "${gnutar_bin}/tar"
+case_dir="${test_root}/gnu-tar-only"
+GOS_TEST_VERIFY="sumdb" GOS_TEST_PATH_OVERRIDE="${fake_bin}:${gnutar_bin}" run_sumdb_gos "$case_dir" install 1.24.0
+assert_status 4 "$status" "GNU tar without unzip" "$output"
+assert_contains "$output" "requires unzip" "GNU tar without unzip message"
+! grep -q 'proxy\.golang\.org' "${case_dir}/urls.log" \
+  || fail "GNU tar without unzip must fail before downloading the module zip"
+pass "zip tool precheck rejects GNU tar before sumdb downloads"
+
+# A relative TMPDIR must not break hashing after cd into the tree. GNU mktemp
+# returns a relative path for it; BSD mktemp ignores it, so emulate GNU.
+reltmp_bin="${test_root}/reltmp-bin"
+mkdir -p "$reltmp_bin" "${test_root}/reltmp"
+real_mktemp="$(command -v mktemp)"
+cat >"${reltmp_bin}/mktemp" <<FAKE_MKTEMP
+#!/usr/bin/env bash
+if [ "\$*" = "-d" ]; then
+  d="reltmp/tmp.\$\$.\${RANDOM}"
+  mkdir "\$d" && printf '%s\n' "\$d"
+else
+  exec "${real_mktemp}" "\$@"
+fi
+FAKE_MKTEMP
+chmod +x "${reltmp_bin}/mktemp"
+case_dir="${test_root}/relative-tmpdir"
+cd "$test_root"
+GOS_TEST_VERIFY="sumdb" GOS_TEST_PATH_OVERRIDE="${fake_bin}:${reltmp_bin}:${original_path}" \
+  run_sumdb_gos "$case_dir" install 1.24.0
+cd "$repo_root"
+assert_status 0 "$status" "sumdb install with relative TMPDIR" "$output"
+pass "sumdb verification works with a relative TMPDIR"

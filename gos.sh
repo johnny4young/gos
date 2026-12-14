@@ -1270,36 +1270,19 @@ _gos_goproxy_base_url() {
   _gos_strip_trailing_slashes "$GOS_GOPROXY_URL"
 }
 
+# Cut through the last '@' after the scheme: passwords may contain '/'.
 _gos_redact_url_userinfo() {
-  local url="$1" scheme rest authority path
+  local url="$1"
   case "$url" in
-    *://*)
-      scheme="${url%%://*}://"
-      rest="${url#*://}"
-      case "$rest" in
-        */*)
-          authority="${rest%%/*}"
-          path="/${rest#*/}"
-          ;;
-        *)
-          authority="$rest"
-          path=""
-          ;;
-      esac
-      case "$authority" in
-        *@*)
-          printf '%s%s%s' "$scheme" "${authority##*@}" "$path"
-          return 0
-          ;;
-      esac
-      ;;
+    *://*@*) printf '%s://%s' "${url%%://*}" "${url##*@}" ;;
+    *) printf '%s' "$url" ;;
   esac
-  printf '%s' "$url"
 }
 
 _gos_is_valid_https_base_url() {
   local url="$1"
-  local LC_ALL=C re='^https://[^[:space:]/?#]+(/[^[:space:]?#]*)?$'
+  # No commas: GOPROXY-style lists ("https://a,direct") are not supported.
+  local LC_ALL=C re='^https://[^[:space:]/?#,]+(/[^[:space:]?#,]*)?$'
   [[ "$url" =~ $re ]] || return 1
   case "${url#https://}" in
     *@ | *@/*) return 1 ;;
@@ -1314,6 +1297,7 @@ _gos_validate_verify_policy() {
       return 1
       ;;
   esac
+  [ "${GOS_VERIFY:-}" = "sumdb" ] || return 0
   if ! _gos_is_valid_https_base_url "$GOS_SUMDB_URL"; then
     _gos_fail usage "GOS_SUMDB_URL='$(_gos_redact_url_userinfo "$GOS_SUMDB_URL")' must be an https:// URL."
     return 1
@@ -2234,18 +2218,19 @@ _gos_sumdb_fail() {
 # proxy.golang.org (golang.org/toolchain@v0.0.1-go<version>.<os>-<arch>).
 # Always fails closed with exit 4 (verification) on missing tools, pre-1.21
 # versions, network errors, h1: mismatch, unexpected symlinks, or file
-# discrepancies. When check_extra_files is true (fresh staged install), also
-# rejects unexpected files under bin/, pkg/, src/, or lib/ absent from the
-# verified module zip. When quiet is true, records _GOS_SUMDB_ERROR without
+# discrepancies. Also rejects files under the space-separated extra_dirs that
+# are absent from the verified module zip. When quiet is true, records _GOS_SUMDB_ERROR without
 # calling _gos_fail so cmd_verify can emit a single report/error.
 _gos_verify_sumdb() {
   local version="$1" os="$2" arch="$3" installed_go_dir="$4" work_dir="$5"
-  local check_extra_files="${6:-false}" quiet="${7:-false}"
+  local extra_dirs="${6:-}" quiet="${7:-false}"
   local hash_tool sumdb_arch mod_path="golang.org/toolchain" mod_ver mod_prefix
   local sumdb_base goproxy_base sumdb_display goproxy_display lookup_url zip_url
   local expected_h1 actual_h1 zip_stage zip_root
   local ver_major ver_minor ver_rest LC_ALL=C digits_re='^[0-9]+$'
   _GOS_SUMDB_ERROR=""
+  # Later steps cd into trees and read work files, so a relative TMPDIR breaks.
+  case "$work_dir" in /*) ;; *) work_dir="${PWD}/${work_dir}" ;; esac
 
   ver_major="${version%%.*}"
   ver_rest="${version#*.}"
@@ -2264,7 +2249,11 @@ _gos_verify_sumdb() {
     _gos_sumdb_fail "$quiet" "GOS_VERIFY=sumdb requires base64, openssl, or python3 to compute dirhash h1: digests."
     return 1
   fi
-  if ! command -v unzip &>/dev/null && ! command -v tar &>/dev/null \
+  # GNU tar cannot read zip; only bsdtar (libarchive) can.
+  local tar_version
+  tar_version=$(tar --version 2>/dev/null) || tar_version=""
+  if ! command -v unzip &>/dev/null && [[ "$tar_version" != *bsdtar* ]] \
+    && ! _gos_windows_system_tar >/dev/null \
     && ! { command -v powershell.exe &>/dev/null && command -v cygpath &>/dev/null; }; then
     _gos_sumdb_fail "$quiet" "GOS_VERIFY=sumdb requires unzip (or a zip-capable tar) to inspect toolchain module zips."
     return 1
@@ -2430,18 +2419,17 @@ _gos_verify_sumdb() {
     return 1
   fi
 
-  # For fresh staged installs, reject extra files injected under executable or
-  # stdlib trees (bin/, pkg/, src/, lib/). Official go.dev archives only add
-  # api/, doc/, misc/, and test/ beyond the toolchain module zip.
-  if [ "$check_extra_files" = "true" ]; then
+  # Reject files injected under executable or stdlib trees. Official go.dev
+  # archives only add api/, doc/, misc/, and test/ beyond the module zip.
+  if [ -n "$extra_dirs" ]; then
     local check_dir
     local -a check_dirs=()
-    for check_dir in bin pkg src lib; do
+    for check_dir in $extra_dirs; do
       [ -d "${installed_go_dir}/${check_dir}" ] && check_dirs+=("$check_dir")
     done
     if [ "${#check_dirs[@]}" -gt 0 ]; then
       if ! (cd "$installed_go_dir" && find "${check_dirs[@]}" -type f -print0) >"${work_dir}/staged-exec-raw" 2>/dev/null; then
-        _gos_sumdb_fail "$quiet" "could not scan staged tree for unexpected files during sumdb verification of go${version}."
+        _gos_sumdb_fail "$quiet" "could not scan target tree for unexpected files during sumdb verification of go${version}."
         return 1
       fi
       exec 4>"${work_dir}/staged-exec-names"
@@ -2451,7 +2439,7 @@ _gos_verify_sumdb() {
         case "$rel" in
           *$'\n'*)
             exec 4>&-
-            _gos_sumdb_fail "$quiet" "sumdb verification failed for go${version}: staged tree contains filename with newline."
+            _gos_sumdb_fail "$quiet" "sumdb verification failed for go${version}: target tree contains filename with newline."
             return 1
             ;;
         esac
@@ -2469,7 +2457,7 @@ _gos_verify_sumdb() {
         local extra_count first_extra=""
         extra_count=$(grep -c . "${work_dir}/extra-files") || extra_count=1
         IFS= read -r first_extra <"${work_dir}/extra-files" || first_extra=""
-        _gos_sumdb_fail "$quiet" "sumdb verification failed for go${version}: staged tree contains ${extra_count} unexpected file(s) not in ${mod_prefix} (${first_extra})."
+        _gos_sumdb_fail "$quiet" "sumdb verification failed for go${version}: tree contains ${extra_count} unexpected file(s) not in ${mod_prefix} (${first_extra})."
         return 1
       fi
     fi
@@ -3083,7 +3071,7 @@ _gos_install_version() {
   fi
 
   if [ "${GOS_VERIFY:-}" = "sumdb" ]; then
-    _gos_verify_sumdb "$version" "$(_gos_os)" "$(_gos_arch)" "$staged_go_dir" "${tmp_dir}/sumdb" true || return 1
+    _gos_verify_sumdb "$version" "$(_gos_os)" "$(_gos_arch)" "$staged_go_dir" "${tmp_dir}/sumdb" "bin pkg src lib" || return 1
   fi
 
   if [ -n "$GOS_ARCHIVE_FROM_FILE" ] || [ "$_gos_obtained_needs_cache" = "true" ]; then
@@ -4806,7 +4794,8 @@ cmd_verify() {
   fi
   local sumdb_status="skipped" sumdb_error=""
   if [ "${GOS_VERIFY:-}" = "sumdb" ]; then
-    if _gos_verify_sumdb "$version" "$(_gos_os)" "$(_gos_arch)" "$target_dir" "${tmp_dir}/sumdb" false true; then
+    # Skip the rest of pkg/ in an installed tree, where build caches may appear.
+    if _gos_verify_sumdb "$version" "$(_gos_os)" "$(_gos_arch)" "$target_dir" "${tmp_dir}/sumdb" "bin src lib pkg/tool" true; then
       sumdb_status="verified"
     else
       sumdb_status="failed"
@@ -4839,6 +4828,10 @@ cmd_verify() {
     printf '[%s]' "$missing_json"
     printf '},"sumdb":'
     _gos_json_string "$sumdb_status"
+    if [ -n "$sumdb_error" ]; then
+      printf ',"sumdb_error":'
+      _gos_json_string "$sumdb_error"
+    fi
     printf ',"ok":%s}\n' "$ok"
     GOS_JSON_REPORT_EMITTED=1
     if [ "$ok" != "true" ]; then
