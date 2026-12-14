@@ -1563,13 +1563,8 @@ _gos_go_version_from_output() {
   return 1
 }
 
-# Extract the bare version that a `go` binary reports.
-# Identify the bundled binary, independent of project directives or the caller's
-# GOTOOLCHAIN. Probing installed versions must not download or run another Go.
-# An empty GOROOT lets the binary locate its own tree (a stale exported GOROOT
-# would make a healthy go exit 2), and stdin is closed so a probe inside a
-# `while read` loop can never consume the loop's input. A nonzero exit or
-# output activation would reject yields no version.
+# Extract the bare version a `go` binary reports; a probe that activation would
+# reject yields no version.
 _gos_go_version_of() {
   _gos_check_go_version "$1" 2>/dev/null || return 1
   _gos_go_version_from_output "$_gos_checked_version"
