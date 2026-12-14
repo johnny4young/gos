@@ -296,11 +296,126 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 _GOS_OS_CACHE=""
+_GOS_MACOS_VERSION_CACHE=""
+_GOS_MACOS_VERSION_PROBED=0
+_GOS_REQUIRED_MACOS=""
+_GOS_MIN_MACOS_RESULT=""
 
 # Warm OS detection lazily in the parent shell so subshells inherit it without
 # paying for `uname -s` on commands that never inspect the host OS.
 _gos_init_os() {
   [ -n "$_GOS_OS_CACHE" ] || _GOS_OS_CACHE=$(_gos_detect_os)
+}
+
+# Warm macOS version detection lazily in the parent shell so subshells inherit
+# it without re-running sw_vers, including when sw_vers is missing or fails.
+_gos_init_macos_version() {
+  _gos_init_os
+  if [ "$_GOS_MACOS_VERSION_PROBED" -eq 0 ]; then
+    _GOS_MACOS_VERSION_PROBED=1
+    if [ "$_GOS_OS_CACHE" = "darwin" ]; then
+      _GOS_MACOS_VERSION_CACHE=$(_gos_detect_macos_version)
+    else
+      _GOS_MACOS_VERSION_CACHE=""
+    fi
+  fi
+}
+
+_gos_macos_version() {
+  if [ "$_GOS_MACOS_VERSION_PROBED" -eq 0 ]; then
+    _gos_init_macos_version
+  fi
+  if [ -n "$_GOS_MACOS_VERSION_CACHE" ]; then
+    printf '%s\n' "$_GOS_MACOS_VERSION_CACHE"
+  fi
+}
+
+_gos_detect_macos_version() {
+  local version cr=$'\r' pattern='^[0-9]+(\.[0-9]+)*$'
+  local LC_ALL=C
+  [ "$(_gos_os)" = "darwin" ] || return 0
+  version=$(SYSTEM_VERSION_COMPAT=0 sw_vers -productVersion 2>/dev/null) || return 0
+  version="${version%"$cr"}"
+  if [[ "$version" =~ $pattern ]]; then
+    printf '%s\n' "$version"
+  fi
+}
+
+# Minimum macOS version documented in the Go release notes for each Go minor,
+# stored in _GOS_MIN_MACOS_RESULT (empty before Go 1.15) so feed scans avoid a
+# subshell per version. Unlisted newer minors inherit the newest floor.
+_gos_min_macos_for_go() {
+  local LC_ALL=C pattern='^0*([0-9]+)\.0*([0-9]+)'
+  _GOS_MIN_MACOS_RESULT=""
+  [[ "${1#go}" =~ $pattern ]] || return 0
+  case "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" in
+    0.* | 1.[0-9] | 1.1[0-4]) ;;
+    1.1[56]) _GOS_MIN_MACOS_RESULT="10.12" ;;
+    1.1[789] | 1.20) _GOS_MIN_MACOS_RESULT="10.13" ;;
+    1.2[12]) _GOS_MIN_MACOS_RESULT="10.15" ;;
+    1.2[34]) _GOS_MIN_MACOS_RESULT="11" ;;
+    1.2[56]) _GOS_MIN_MACOS_RESULT="12" ;;
+    *) _GOS_MIN_MACOS_RESULT="13" ;;
+  esac
+}
+
+# Compare macOS versions by major then minor; patch releases never move a floor.
+_gos_macos_version_at_least() {
+  local LC_ALL=C pattern='^0*([0-9]+)(\.0*([0-9]+))?'
+  local actual_major actual_minor req_major req_minor
+  [[ "$1" =~ $pattern ]] || return 1
+  actual_major="${BASH_REMATCH[1]}"
+  actual_minor="${BASH_REMATCH[3]:-0}"
+  [[ "$2" =~ $pattern ]] || return 0
+  req_major="${BASH_REMATCH[1]}"
+  req_minor="${BASH_REMATCH[3]:-0}"
+  if [ "$actual_major" != "$req_major" ]; then
+    _gos_decimal_is_greater "$actual_major" "$req_major"
+    return
+  fi
+  [ "$actual_minor" = "$req_minor" ] || _gos_decimal_is_greater "$actual_minor" "$req_minor"
+}
+
+_gos_platform_supports() {
+  local version="$1" host_macos min_macos
+  _GOS_REQUIRED_MACOS=""
+  _gos_init_macos_version
+  [ "$_GOS_OS_CACHE" = "darwin" ] || return 0
+  host_macos="$_GOS_MACOS_VERSION_CACHE"
+  [ -n "$host_macos" ] || return 0
+  _gos_min_macos_for_go "$version"
+  min_macos="$_GOS_MIN_MACOS_RESULT"
+  [ -n "$min_macos" ] || return 0
+  _GOS_REQUIRED_MACOS="$min_macos"
+  _gos_macos_version_at_least "$host_macos" "$min_macos"
+}
+
+_gos_validate_platform_policy() {
+  case "${GOS_ALLOW_UNSUPPORTED_OS:-}" in
+    '' | 0 | 1) ;;
+    *)
+      _gos_fail usage "GOS_ALLOW_UNSUPPORTED_OS='${GOS_ALLOW_UNSUPPORTED_OS}' must be unset, '0', or '1'."
+      return 1
+      ;;
+  esac
+}
+
+_gos_allow_unsupported_os() {
+  [ "${GOS_ALLOW_UNSUPPORTED_OS:-}" = "1" ]
+}
+
+_gos_check_platform_support() {
+  local version="$1"
+  _gos_validate_platform_policy || return 1
+  if _gos_platform_supports "$version"; then
+    return 0
+  fi
+  if _gos_allow_unsupported_os; then
+    _gos_warning "go${version} requires macOS ${_GOS_REQUIRED_MACOS} or later; this machine runs macOS ${_GOS_MACOS_VERSION_CACHE} (proceeding because GOS_ALLOW_UNSUPPORTED_OS=1)."
+    return 0
+  fi
+  _gos_fail usage "go${version} requires macOS ${_GOS_REQUIRED_MACOS} or later; this machine runs macOS ${_GOS_MACOS_VERSION_CACHE}. Set GOS_ALLOW_UNSUPPORTED_OS=1 to force installation."
+  return 1
 }
 
 _gos_os() {
@@ -1104,14 +1219,67 @@ _gos_fetch_latest() {
   _gos_latest_from_json "$json"
 }
 
-_gos_fetch_latest_pre() {
-  local allow_disk_cache="${1:-false}"
-  local json
-  json=$(_gos_feed_json true "$allow_disk_cache") || return 1
-  _gos_feed_versions "$json" \
-    | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$' \
-    | _gos_sort_versions \
-    | tail -1
+_gos_resolved_latest=""
+_gos_resolved_latest_from_all="false"
+
+# Resolve the newest Go release from the feed that supports the host OS version.
+# Runs in the parent shell so feed memoization and classified errors survive.
+_gos_resolve_latest() {
+  local include_pre="${1:-false}" allow_disk_cache="${2:-false}"
+  local use_all="$include_pre" json versions pattern v latest_compatible=""
+  local skipped_newest="" skipped_min_macos="" filter_platform="false"
+  _gos_resolved_latest=""
+  _gos_resolved_latest_from_all="false"
+
+  _gos_validate_platform_policy || return 1
+  _gos_init_macos_version
+  if [ "$_GOS_OS_CACHE" = "darwin" ] && [ -n "$_GOS_MACOS_VERSION_CACHE" ] && ! _gos_allow_unsupported_os; then
+    filter_platform="true"
+  fi
+  pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?$'
+  [ "$include_pre" != "true" ] || pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
+
+  # The default feed only lists the two active minors; when neither supports the
+  # host macOS, retry once with include=all so older machines still resolve.
+  while :; do
+    if ! _gos_feed_json "$use_all" "$allow_disk_cache" >/dev/null; then
+      [ -n "$GOS_EXIT_CODE" ] || _gos_fail network "could not fetch latest version. Check your internet connection."
+      return 1
+    fi
+    json="$GOS_FEED_JSON_DEFAULT"
+    [ "$use_all" != "true" ] || json="$GOS_FEED_JSON_ALL"
+    versions=$(_gos_feed_versions "$json" | grep -E "$pattern" | _gos_sort_versions) || versions=""
+    if [ -z "$versions" ]; then
+      _gos_fail network "could not fetch latest version. Check your internet connection."
+      return 1
+    fi
+    while IFS= read -r v; do
+      if [ "$filter_platform" != "true" ] || _gos_platform_supports "$v"; then
+        latest_compatible="$v"
+      else
+        skipped_newest="$v"
+        skipped_min_macos="$_GOS_REQUIRED_MACOS"
+      fi
+    done <<EOF_VERSIONS
+$versions
+EOF_VERSIONS
+    if [ -n "$latest_compatible" ] || [ "$filter_platform" != "true" ] || [ "$use_all" = "true" ]; then
+      break
+    fi
+    use_all="true"
+  done
+
+  if [ -z "$latest_compatible" ]; then
+    _gos_fail usage "no Go release in the downloads feed supports macOS ${_GOS_MACOS_VERSION_CACHE} (newest available is go${skipped_newest}, which requires macOS ${skipped_min_macos} or later). Set GOS_ALLOW_UNSUPPORTED_OS=1 to allow unsupported releases."
+    return 1
+  fi
+  # Floors only rise with the Go minor, so any skip means the newest was skipped.
+  if [ -n "$skipped_newest" ]; then
+    _gos_warning "skipping go${skipped_newest} (requires macOS ${skipped_min_macos} or later; this machine runs macOS ${_GOS_MACOS_VERSION_CACHE}); using latest compatible go${latest_compatible}. Set GOS_ALLOW_UNSUPPORTED_OS=1 to include unsupported releases."
+  fi
+
+  _gos_resolved_latest="$latest_compatible"
+  _gos_resolved_latest_from_all="$use_all"
 }
 
 # Resolve a bare X.Y version to the newest matching release in the feed.
@@ -1508,9 +1676,7 @@ _gos_check_go_version() {
   return 1
 }
 
-# Extract the bare version (e.g. 1.22.0, 1.23rc1) that a `go` binary reports.
-# Identify the bundled binary, independent of project directives or the caller's
-# GOTOOLCHAIN. Probing installed versions must not download or run another Go.
+# Extract the bare version (e.g. 1.22.0, 1.23rc1) from `go version` output.
 # The parse lives here once so the rc/beta regex cannot drift between callers.
 # An empty GOROOT lets the binary locate its own tree (a stale exported GOROOT
 # would make a healthy go exit 2), and stdin is closed so a probe inside a
@@ -2688,6 +2854,8 @@ _gos_install_version() {
   if [ "$activate" != "true" ]; then
     _gos_require_versions_mode "installing without activation" || return 1
   fi
+  # Guard only what is about to be downloaded; installed toolchains stay usable.
+  _gos_check_platform_support "$version" || return 1
 
   # Use a unique temp directory to prevent symlink/TOCTOU attacks.
   # The EXIT/INT/TERM trap removes it on every exit path.
@@ -2822,31 +2990,106 @@ _gos_read_tool_versions_file() {
   return 1
 }
 
-# Resolve the Go version requested by a go.mod. Precedence mirrors the Go
-# toolchain itself: an explicit `toolchain goX.Y.Z` directive wins over the
-# `go X.Y` language directive; only the first `go` directive is considered.
+# True when the `go` line $1 needs a newer Go than the `toolchain` line $2. A
+# bare X.Y on either side is met by any release of that minor, rc included, so
+# within one minor the line that names an exact version wins.
+_gos_go_line_outranks_toolchain() {
+  local go_version="$1" toolchain="${2%%-*}" LC_ALL=C
+  local pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
+
+  [[ "$go_version" =~ $pattern && "$toolchain" =~ $pattern ]] || return 1
+  if [ "$(_gos_go_version_major_minor "$go_version")" = "$(_gos_go_version_major_minor "$toolchain")" ]; then
+    ! _gos_version_is_bare_minor "$go_version" || return 1
+    ! _gos_version_is_bare_minor "$toolchain" || return 0
+  fi
+  _gos_go_version_is_newer "$go_version" "$toolchain"
+}
+
+# Resolve the Go version requested by a go.mod or go.work file. Like the Go
+# toolchain itself, use the newer of the `toolchain goX.Y.Z` and `go X.Y`
+# directives; only the first `go` directive is considered. Handles inline `//` comments, optional quotes, and CRLF endings.
 # When $2 is "go-only", ignore `toolchain` and return only the `go` directive.
 _gos_read_go_mod_version() {
-  local file="$1" mode="${2:-default}"
-  awk -v mode="$mode" '
-    { sub(/\r$/, "") }
-    mode != "go-only" && $1 == "toolchain" && $2 ~ /^go[0-9]+\.[0-9]+/ {
-      sub(/^go/, "", $2)
-      toolchain = $2
+  local file="$1" mode="${2:-default}" directives go_version toolchain
+  directives=$(awk -v mode="$mode" '
+    {
+      sub(/\r$/, "")
+      sub(/\/\/.*/, "")
     }
-    $1 == "go" && $2 ~ /^[0-9]+\.[0-9]+/ && go_version == "" {
-      go_version = $2
-    }
-    END {
-      if (toolchain != "") {
-        print toolchain
-      } else if (go_version != "") {
-        print go_version
-      } else {
-        exit 1
+    NF == 2 {
+      v = $2
+      if ((v ~ /^".*"$/) || (v ~ /^`.*`$/)) {
+        v = substr(v, 2, length(v) - 2)
+      }
+      if (mode != "go-only" && $1 == "toolchain" && v ~ /^go[0-9]+\.[0-9]+/) {
+        sub(/^go/, "", v)
+        toolchain = v
+      } else if ($1 == "go" && v ~ /^[0-9]+\.[0-9]+/ && go_version == "") {
+        go_version = v
       }
     }
-  ' "$file"
+    END {
+      if (toolchain == "" && go_version == "") {
+        exit 1
+      }
+      print go_version " " toolchain
+    }
+  ' "$file") || return 1
+  go_version="${directives%% *}"
+  toolchain="${directives#* }"
+
+  if [ -z "$toolchain" ] || { [ -n "$go_version" ] && _gos_go_line_outranks_toolchain "$go_version" "$toolchain"; }; then
+    printf '%s\n' "$go_version"
+  else
+    printf '%s\n' "$toolchain"
+  fi
+}
+
+# Locate go.work the way `go` does: GOWORK=off disables it, unset/empty/auto
+# walks upward from start_dir, and anything else must be an absolute path to a
+# readable file (`go` rejects relative values). Prints "<auto|env>|<path>".
+_gos_find_go_work() {
+  local dir="$1" gowork="${GOWORK:-}"
+
+  case "$gowork" in
+    off)
+      return 1
+      ;;
+    "" | auto)
+      while :; do
+        if [ -f "${dir%/}/go.work" ]; then
+          printf 'auto|%s\n' "${dir%/}/go.work"
+          return 0
+        fi
+        [ "$dir" = "/" ] && break
+        dir="${dir%/*}"
+        [ -n "$dir" ] || dir="/"
+      done
+      return 1
+      ;;
+    /* | [A-Za-z]:/* | [A-Za-z]:\\* | \\\\*)
+      if [ -f "$gowork" ] && [ -r "$gowork" ]; then
+        printf 'env|%s\n' "$gowork"
+        return 0
+      fi
+      return 1
+      ;;
+  esac
+  return 1
+}
+
+# Print the nearest go.mod walking upward from the absolute directory $1.
+_gos_find_go_mod() {
+  local dir="$1"
+  while :; do
+    if [ -f "${dir%/}/go.mod" ]; then
+      printf '%s\n' "${dir%/}/go.mod"
+      return 0
+    fi
+    [ "$dir" = "/" ] && return 1
+    dir="${dir%/*}"
+    [ -n "$dir" ] || dir="/"
+  done
 }
 
 # Return the `go` directive from the nearest go.mod (walking upward from $1),
@@ -2857,21 +3100,10 @@ _gos_find_go_mod_min_version() {
   local pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
 
   dir=$(CDPATH='' cd -- "$start_dir" 2>/dev/null && pwd) || return 1
-
-  while :; do
-    candidate="${dir%/}/go.mod"
-    if [ -f "$candidate" ]; then
-      version=$(_gos_read_go_mod_version "$candidate" go-only 2>/dev/null) || return 1
-      [[ "$version" =~ $pattern ]] || return 1
-      printf '%s\n' "$version"
-      return 0
-    fi
-    [ "$dir" = "/" ] && break
-    dir="${dir%/*}"
-    [ -n "$dir" ] || dir="/"
-  done
-
-  return 1
+  candidate=$(_gos_find_go_mod "$dir") || return 1
+  version=$(_gos_read_go_mod_version "$candidate" go-only 2>/dev/null) || return 1
+  [[ "$version" =~ $pattern ]] || return 1
+  printf '%s\n' "$version"
 }
 
 _gos_go_version_major_minor() {
@@ -2901,8 +3133,29 @@ _gos_version_below_go_mod() {
 # the manifest path on stdout when the nearest one declares no usable version.
 _gos_resolve_project_version() {
   local start_dir="$1" dir candidate version
+  local gowork_found="" gowork_mode="" gowork_file="" gowork_dir="" gowork_norm=""
+  local gowork_version="" gowork_unreadable="false" gowork_over_ancestors="false"
 
-  dir=$(cd "$start_dir" 2>/dev/null && pwd) || return 1
+  dir=$(CDPATH='' cd -- "$start_dir" 2>/dev/null && pwd) || return 1
+
+  if gowork_found=$(_gos_find_go_work "$dir"); then
+    gowork_mode="${gowork_found%%|*}"
+    gowork_file="${gowork_found#*|}"
+    gowork_norm="${gowork_file//\\//}"
+    gowork_dir="${gowork_norm%/*}"
+    [ -n "$gowork_dir" ] || gowork_dir="/"
+    if [ ! -r "$gowork_file" ]; then
+      gowork_unreadable="true"
+    else
+      gowork_version=$(_gos_read_go_mod_version "$gowork_file" 2>/dev/null) || gowork_version=""
+    fi
+    # Without a go.mod to bound the project, an ancestor pin (say, in $HOME) is
+    # less specific than an explicit GOWORK; only a pin in start_dir beats it.
+    if [ "$gowork_mode" = "env" ] && [ -n "$gowork_version" ] \
+      && ! _gos_find_go_mod "$dir" >/dev/null; then
+      gowork_over_ancestors="true"
+    fi
+  fi
 
   while :; do
     candidate="${dir%/}/.go-version"
@@ -2921,7 +3174,7 @@ _gos_resolve_project_version() {
         printf '%s|%s\n' "$version" "$candidate"
         return 0
       else
-        # Status 1 means no Go entry: keep looking in go.mod and parents.
+        # Status 1 means no Go entry: keep looking in go.work, go.mod, and parents.
         # An unreadable file or explicit incomplete Go entry must still fail.
         if [ "$?" -ne 1 ]; then
           printf '%s\n' "$candidate"
@@ -2930,20 +3183,64 @@ _gos_resolve_project_version() {
       fi
     fi
 
+    if [ "$gowork_over_ancestors" = "true" ]; then
+      printf '%s|%s\n' "$gowork_version" "$gowork_file"
+      return 0
+    fi
+
+    if [ -n "$gowork_dir" ] && { [ "$dir" = "$gowork_dir" ] || [ "$dir" -ef "$gowork_dir" ]; }; then
+      if [ "$gowork_unreadable" = "true" ]; then
+        printf '%s\n' "$gowork_file"
+        return 2
+      fi
+      if [ -n "$gowork_version" ]; then
+        printf '%s|%s\n' "$gowork_version" "$gowork_file"
+        return 0
+      fi
+    fi
+
     candidate="${dir%/}/go.mod"
     if [ -f "$candidate" ]; then
-      version=$(_gos_read_go_mod_version "$candidate") || {
-        printf '%s\n' "$candidate"
-        return 2
-      }
-      printf '%s|%s\n' "$version" "$candidate"
-      return 0
+      if [ "$gowork_unreadable" = "true" ]; then
+        # Fail closed on an unreadable auto-discovered go.work rather than
+        # silently falling back to a child go.mod; keep walking so a closer
+        # .go-version or .tool-versions in the workspace root still wins.
+        :
+      elif [ -n "$gowork_version" ]; then
+        if [ "$gowork_mode" = "env" ]; then
+          printf '%s|%s\n' "$gowork_version" "$gowork_file"
+          return 0
+        fi
+        # Auto-discovered go.work lives in an ancestor directory; keep walking
+        # so a .go-version or .tool-versions closer to (or alongside) go.work
+        # still takes precedence before go.work is selected.
+      else
+        version=$(_gos_read_go_mod_version "$candidate") || {
+          printf '%s\n' "$candidate"
+          return 2
+        }
+        printf '%s|%s\n' "$version" "$candidate"
+        return 0
+      fi
     fi
 
     [ "$dir" = "/" ] && break
     dir="${dir%/*}"
     [ -n "$dir" ] || dir="/"
   done
+
+  if [ "$gowork_unreadable" = "true" ]; then
+    printf '%s\n' "$gowork_file"
+    return 2
+  fi
+  if [ -n "$gowork_version" ]; then
+    printf '%s|%s\n' "$gowork_version" "$gowork_file"
+    return 0
+  fi
+  if [ -n "$gowork_file" ]; then
+    printf '%s\n' "$gowork_file"
+    return 2
+  fi
 
   return 1
 }
@@ -3231,19 +3528,11 @@ cmd_latest() {
   local latest current
   if [ "$include_pre" = "true" ]; then
     echo "Fetching latest Go version (including pre-releases)..."
-    _gos_feed_json true >/dev/null || true
-    latest=$(_gos_fetch_latest_pre) || latest=""
   else
     echo "Fetching latest stable Go version..."
-    # Warm the default-feed cache in the parent shell so the version lookup and
-    # the checksum lookup share one network request.
-    _gos_feed_json false >/dev/null || true
-    latest=$(_gos_fetch_latest) || latest=""
   fi
-  if [ -z "$latest" ]; then
-    _gos_fail network "could not fetch latest version. Check your internet connection."
-    return 1
-  fi
+  _gos_resolve_latest "$include_pre" false || return 1
+  latest="$_gos_resolved_latest"
 
   current=$(_gos_current)
   echo "Latest: go${latest}"
@@ -3270,7 +3559,7 @@ cmd_latest() {
   else
     echo "Current: go${current} -> go${latest}"
   fi
-  _gos_install_version "$latest" "$include_pre"
+  _gos_install_version "$latest" "$_gos_resolved_latest_from_all"
 }
 
 cmd_check() {
@@ -3283,17 +3572,8 @@ cmd_check() {
     echo "Checking for Go updates..."
   fi
 
-  # Warm the default feed in the parent shell so latest and support checks reuse
-  # a single fetch even when GOS_FEED_TTL=0 disables on-disk caching.
-  if ! _gos_feed_json false true >/dev/null; then
-    _gos_fail network "could not fetch latest version. Check your internet connection."
-    return 1
-  fi
-  latest=$(_gos_latest_from_json "${GOS_FEED_JSON_DEFAULT:-}") || latest=""
-  if [ -z "$latest" ]; then
-    _gos_fail network "could not fetch latest version. Check your internet connection."
-    return 1
-  fi
+  _gos_resolve_latest false true || return 1
+  latest="$_gos_resolved_latest"
 
   current=$(_gos_current)
   if [ "$current" = "$latest" ]; then
@@ -3458,6 +3738,7 @@ cmd_install() {
   version="${version#go}"
 
   _gos_validate_version "$version" || return 1
+  _gos_validate_platform_policy || return 1
   _gos_acquire_lock || return 1
 
   # Only a bare X.Y needs resolution to the newest patch release. The warm and
@@ -3632,7 +3913,7 @@ cmd_run() {
       _gos_error "could not read a Go version from ${project_resolved}."
       return 1
     else
-      _gos_error "no version given and no .go-version or go.mod found from ${PWD} upward."
+      _gos_error "no version given and no .go-version, .tool-versions, go.work, or go.mod found from ${PWD} upward."
       _gos_usage run
       return 1
     fi
@@ -5142,7 +5423,7 @@ cmd_use() {
     _gos_error "could not read a Go version from ${resolved}."
     return 1
   else
-    _gos_error "no .go-version or go.mod found from ${start_dir} upward."
+    _gos_error "no .go-version, .tool-versions, go.work, or go.mod found from ${start_dir} upward."
     return 1
   fi
 
@@ -5419,52 +5700,124 @@ __gos_auto_switch() {
     setopt local_options nonomatch
   fi
 
-  # Pure-shell snapshot of the nearest manifest so an unchanged prompt avoids
-  # spawning gos, while `gos pin`, an editor save, or a Git branch switch in
-  # the same directory still invalidates the cached PATH decision.
+  # Pure-shell snapshot of GOWORK, go.work, and the nearest manifest so an
+  # unchanged prompt avoids spawning gos, while `gos pin`, an editor save, a
+  # Git branch switch, or changing GOWORK still invalidates the cached PATH.
   local gos_version gos_bin gos_key gos_manifest="" gos_manifest_line gos_trimmed
   local gos_dir="$PWD" gos_candidate gos_installed="$gos_versions_dir"
-  local gos_has_pin gos_is_mod gos_p
+  local gos_has_pin gos_pin_found gos_p
+  local gos_gowork="" gos_gowork_file="" gos_gowork_is_auto=false gos_wdir gos_decl
+  # Only an exported GOWORK reaches gos and go; the fork runs only when it is set.
+  if [ -n "${GOWORK+x}" ]; then
+    gos_decl=$(declare -p GOWORK 2>/dev/null)
+    case "${gos_decl%% GOWORK=*}" in
+      export | *-*x*) gos_gowork="$GOWORK" ;;
+    esac
+  fi
+  gos_manifest="GOWORK=${gos_gowork}"$'\n'
+  case "$gos_gowork" in
+    off) ;;
+    "" | auto)
+      gos_wdir="$PWD"
+      while :; do
+        gos_candidate="${gos_wdir%/}/go.work"
+        if [ -f "$gos_candidate" ]; then
+          gos_gowork_file="$gos_candidate"
+          gos_gowork_is_auto=true
+          break
+        fi
+        [ "$gos_wdir" = "/" ] && break
+        gos_wdir="${gos_wdir%/*}"
+        [ -n "$gos_wdir" ] || gos_wdir="/"
+      done
+      ;;
+    /* | [A-Za-z]:/* | [A-Za-z]:\\* | \\\\*)
+      if [ -f "$gos_gowork" ] && [ -r "$gos_gowork" ]; then
+        gos_gowork_file="$gos_gowork"
+      fi
+      ;;
+  esac
+  if [ -n "$gos_gowork_file" ]; then
+    gos_manifest+="gowork:${gos_gowork_file}"$'\n'
+    if {
+      while IFS= read -r gos_manifest_line || [ -n "$gos_manifest_line" ]; do
+        case "$gos_manifest_line" in
+          go[[:space:]]* | toolchain[[:space:]]* | [[:space:]]*go[[:space:]]* | [[:space:]]*toolchain[[:space:]]*)
+            gos_trimmed="${gos_manifest_line#"${gos_manifest_line%%[![:space:]]*}"}"
+            case "$gos_trimmed" in
+              go[[:space:]]* | toolchain[[:space:]]*)
+                gos_manifest+="${gos_trimmed}"$'\n'
+                ;;
+            esac
+            ;;
+        esac
+      done <"$gos_gowork_file"
+    } 2>/dev/null; then
+      :
+    else
+      gos_manifest+="unreadable:${gos_gowork_file}"$'\n'
+    fi
+  fi
+
   while :; do
-    for gos_candidate in "${gos_dir%/}/.go-version" "${gos_dir%/}/.tool-versions" "${gos_dir%/}/go.mod"; do
+    gos_pin_found=false
+    for gos_candidate in "${gos_dir%/}/.go-version" "${gos_dir%/}/.tool-versions"; do
       if [ -f "$gos_candidate" ]; then
         gos_manifest+="${gos_candidate}"$'\n'
         gos_has_pin=true
-        gos_is_mod=false
         case "${gos_candidate##*/}" in
           .tool-versions) gos_has_pin=false ;;
-          go.mod) gos_is_mod=true ;;
         esac
         if {
           while IFS= read -r gos_manifest_line || [ -n "$gos_manifest_line" ]; do
-            if [ "$gos_is_mod" = true ]; then
-              # Only go/toolchain directives affect the selected version; skip
-              # large require blocks so prompts stay fast in big modules.
-              case "$gos_manifest_line" in
-                go[[:space:]]* | toolchain[[:space:]]* | [[:space:]]*go[[:space:]]* | [[:space:]]*toolchain[[:space:]]*)
-                  gos_trimmed="${gos_manifest_line#"${gos_manifest_line%%[![:space:]]*}"}"
-                  case "$gos_trimmed" in
-                    go[[:space:]]* | toolchain[[:space:]]*) gos_manifest+="${gos_trimmed}"$'\n' ;;
-                  esac
-                  ;;
+            gos_manifest+="${gos_manifest_line}"$'\n'
+            if [ "$gos_has_pin" = false ]; then
+              case "${gos_manifest_line#"${gos_manifest_line%%[![:space:]]*}"}" in
+                go | golang | go[[:space:]]* | golang[[:space:]]*) gos_has_pin=true ;;
               esac
-            else
-              gos_manifest+="${gos_manifest_line}"$'\n'
-              if [ "$gos_has_pin" = false ]; then
-                case "${gos_manifest_line#"${gos_manifest_line%%[![:space:]]*}"}" in
-                  go | golang | go[[:space:]]* | golang[[:space:]]*) gos_has_pin=true ;;
-                esac
-              fi
             fi
           done <"$gos_candidate"
         } 2>/dev/null; then
-          [ "$gos_has_pin" = false ] || break 2
+          gos_pin_found="$gos_has_pin"
         else
           gos_manifest+="unreadable:${gos_candidate}"
-          break 2
+          gos_pin_found=true
         fi
+        [ "$gos_pin_found" = false ] || break
       fi
     done
+    # Under an explicit GOWORK an ancestor pin counts only when a go.mod exists
+    # at or above it, so keep walking until that go.mod is in the key.
+    if [ "$gos_pin_found" = true ]; then
+      if [ -z "$gos_gowork_file" ] || [ "$gos_gowork_is_auto" = true ] || [ "$gos_dir" = "$PWD" ]; then
+        break
+      fi
+    fi
+    gos_candidate="${gos_dir%/}/go.mod"
+    if [ -f "$gos_candidate" ]; then
+      gos_manifest+="${gos_candidate}"$'\n'
+      if {
+        while IFS= read -r gos_manifest_line || [ -n "$gos_manifest_line" ]; do
+          # Only go/toolchain directives affect the selected version; skip
+          # large require blocks so prompts stay fast in big modules.
+          case "$gos_manifest_line" in
+            go[[:space:]]* | toolchain[[:space:]]* | [[:space:]]*go[[:space:]]* | [[:space:]]*toolchain[[:space:]]*)
+              gos_trimmed="${gos_manifest_line#"${gos_manifest_line%%[![:space:]]*}"}"
+              case "$gos_trimmed" in
+                go[[:space:]]* | toolchain[[:space:]]*) gos_manifest+="${gos_trimmed}"$'\n' ;;
+              esac
+              ;;
+          esac
+        done <"$gos_candidate"
+      } 2>/dev/null; then
+        :
+      else
+        gos_manifest+="unreadable:${gos_candidate}"
+      fi
+      # Under an auto-discovered go.work the resolver may look past go.mod and
+      # past the workspace root, so keep walking; extra entries only widen the key.
+      [ "$gos_gowork_is_auto" = true ] || break
+    fi
     [ "$gos_dir" = "/" ] && break
     gos_dir="${gos_dir%/*}"
     [ -n "$gos_dir" ] || gos_dir="/"
@@ -5568,11 +5921,52 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
   end
   test -n "$gos_versions_dir"; or return 0
 
-  set -l gos_manifest ""
+  set -l gos_gowork ""
+  # Only an exported GOWORK reaches gos and go.
+  if set -qx GOWORK
+    set gos_gowork "$GOWORK"
+  end
+  set -l gos_manifest "GOWORK=$gos_gowork"\n
+  set -l gos_gowork_file ""
+  set -l gos_gowork_is_auto 0
+  if test "$gos_gowork" != off
+    if test -z "$gos_gowork"; or test "$gos_gowork" = auto
+      set -l gos_wdir "$PWD"
+      while true
+        set -l gos_wcandidate (string trim -r -c / -- "$gos_wdir")"/go.work"
+        if test -f "$gos_wcandidate"
+          set gos_gowork_file "$gos_wcandidate"
+          set gos_gowork_is_auto 1
+          break
+        end
+        test "$gos_wdir" = /; and break
+        set gos_wdir (string replace -r '/[^/]*$' '' -- "$gos_wdir")
+        test -n "$gos_wdir"; or set gos_wdir /
+      end
+    else
+      if string match -qr '^(/|[A-Za-z]:[\\\\/]|\\\\\\\\)' -- "$gos_gowork"; and test -f "$gos_gowork"; and test -r "$gos_gowork"
+        set gos_gowork_file "$gos_gowork"
+      end
+    end
+  end
+  if test -n "$gos_gowork_file"
+    set gos_manifest "$gos_manifest""gowork:$gos_gowork_file"\n
+    if test -r "$gos_gowork_file"
+      while read -l gos_line
+        set -l gos_trim (string trim -l -- "$gos_line")
+        if string match -qr '^(go|toolchain)[[:space:]]' -- "$gos_trim"
+          set gos_manifest "$gos_manifest$gos_trim"\n
+        end
+      end <"$gos_gowork_file"
+    else
+      set gos_manifest "$gos_manifest""unreadable:$gos_gowork_file"\n
+    end
+  end
+
   set -l gos_dir "$PWD"
-  set -l gos_found 0
   while true
-    for gos_name in .go-version .tool-versions go.mod
+    set -l gos_found 0
+    for gos_name in .go-version .tool-versions
       set -l gos_candidate (string trim -r -c / -- "$gos_dir")"/$gos_name"
       if test -f "$gos_candidate"
         set gos_manifest "$gos_manifest$gos_candidate"\n
@@ -5580,17 +5974,10 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
         test "$gos_name" = .tool-versions; and set gos_has_pin 0
         if test -r "$gos_candidate"
           while read -l gos_line
-            if test "$gos_name" = go.mod
-              set -l gos_trim (string trim -l -- "$gos_line")
-              if string match -qr '^(go|toolchain)[[:space:]]' -- "$gos_trim"
-                set gos_manifest "$gos_manifest$gos_trim"\n
-              end
-            else
-              set gos_manifest "$gos_manifest$gos_line"\n
-              if test "$gos_has_pin" -eq 0
-                if string match -qr '^[[:space:]]*(go|golang)([[:space:]]|$)' -- "$gos_line"
-                  set gos_has_pin 1
-                end
+            set gos_manifest "$gos_manifest$gos_line"\n
+            if test "$gos_has_pin" -eq 0
+              if string match -qr '^[[:space:]]*(go|golang)([[:space:]]|$)' -- "$gos_line"
+                set gos_has_pin 1
               end
             end
           end <"$gos_candidate"
@@ -5605,7 +5992,30 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
         end
       end
     end
-    test "$gos_found" -eq 1; and break
+    # Under an explicit GOWORK an ancestor pin counts only when a go.mod exists
+    # at or above it, so keep walking until that go.mod is in the key.
+    if test "$gos_found" -eq 1
+      if test -z "$gos_gowork_file"; or test "$gos_gowork_is_auto" -eq 1; or test "$gos_dir" = "$PWD"
+        break
+      end
+    end
+    set -l gos_mod_candidate (string trim -r -c / -- "$gos_dir")"/go.mod"
+    if test -f "$gos_mod_candidate"
+      set gos_manifest "$gos_manifest$gos_mod_candidate"\n
+      if test -r "$gos_mod_candidate"
+        while read -l gos_line
+          set -l gos_trim (string trim -l -- "$gos_line")
+          if string match -qr '^(go|toolchain)[[:space:]]' -- "$gos_trim"
+            set gos_manifest "$gos_manifest$gos_trim"\n
+          end
+        end <"$gos_mod_candidate"
+      else
+        set gos_manifest "$gos_manifest""unreadable:$gos_mod_candidate"
+      end
+      # Under an auto-discovered go.work the resolver may look past go.mod and
+      # past the workspace root, so keep walking; extra entries only widen the key.
+      test "$gos_gowork_is_auto" -eq 1; or break
+    end
     test "$gos_dir" = /; and break
     set gos_dir (string replace -r '/[^/]*$' '' -- "$gos_dir")
     test -n "$gos_dir"; or set gos_dir /
@@ -6420,7 +6830,7 @@ _gos_go_version_output_is_valid() {
 
 cmd_doctor() {
   local go_status
-  local os arch raw_os raw_arch install_error mirror_error versions_error feed_ttl_error cache_dir_error go_path go_version go_bin arg doctor_fix="false" cache_dir_valid="true"
+  local os arch macos_version raw_os raw_arch install_error mirror_error versions_error feed_ttl_error cache_dir_error go_path go_version go_bin arg doctor_fix="false" cache_dir_valid="true"
   GOS_DOCTOR_PROBLEMS=0
   GOS_DOCTOR_WARNINGS=0
   GOS_DOCTOR_JSON_ITEMS=""
@@ -6450,12 +6860,16 @@ cmd_doctor() {
   fi
 
   _gos_init_os
+  _gos_init_macos_version
   os=$(_gos_os)
   arch=$(_gos_arch)
+  macos_version=$(_gos_macos_version)
   raw_os=$(uname -s)
   raw_arch=$(uname -m)
   if [ "$os" = "unsupported" ] || [ "$arch" = "unsupported" ]; then
     _gos_doctor_check "problem" "platform" "unsupported platform detected: ${raw_os}/${raw_arch}" "Open an issue with the detected OS and architecture before installing Go."
+  elif [ "$os" = "darwin" ] && [ -n "$macos_version" ]; then
+    _gos_doctor_check "ok" "platform" "detected ${os}/${arch} (macOS ${macos_version}) from ${raw_os}/${raw_arch}"
   else
     _gos_doctor_check "ok" "platform" "detected ${os}/${arch} from ${raw_os}/${raw_arch}"
   fi
@@ -6487,6 +6901,11 @@ cmd_doctor() {
     else
       _gos_doctor_check "ok" "go" "${go_path} reports: ${go_version}"
       active_go_ver=$(_gos_extract_go_version "$go_version") || active_go_ver=""
+      if [ "$os" = "darwin" ] && [ -n "$macos_version" ] && [ -n "$active_go_ver" ]; then
+        if ! _gos_platform_supports "$active_go_ver"; then
+          _gos_doctor_check "warn" "macos-version" "active go${active_go_ver} requires macOS ${_GOS_REQUIRED_MACOS} or later; this machine runs macOS ${macos_version}" "Upgrade macOS or switch to a supported Go release with gos latest."
+        fi
+      fi
     fi
   else
     _gos_doctor_check "problem" "go" "go is not on PATH" "Run gos latest or add ${GOS_INSTALL_DIR}/bin to PATH after installing Go."
@@ -6557,6 +6976,33 @@ cmd_doctor() {
     fi
   else
     _gos_doctor_check "ok" "gotoolchain" "GOTOOLCHAIN does not override the managed go"
+  fi
+
+  local doctor_gowork_found="" doctor_gowork_file=""
+  if [ -n "${GOWORK:-}" ] && [ "${GOWORK}" != "off" ] && [ "${GOWORK}" != "auto" ]; then
+    if ! _gos_find_go_work "$PWD" >/dev/null 2>&1; then
+      _gos_doctor_check "warn" "gowork" "GOWORK=${GOWORK} is not an absolute path to a readable file; workspace resolution falls back to other manifests" "Point GOWORK at a readable go.work file, set GOWORK=off, or unset it."
+    fi
+  elif [ "${GOWORK:-}" != "off" ] && doctor_gowork_found=$(_gos_find_go_work "$PWD" 2>/dev/null); then
+    doctor_gowork_file="${doctor_gowork_found#*|}"
+    if [ ! -r "$doctor_gowork_file" ]; then
+      _gos_doctor_check "warn" "gowork" "${doctor_gowork_file} is not readable" "Fix file permissions on ${doctor_gowork_file} or set GOWORK=off."
+    fi
+  fi
+
+  local doctor_project_resolved="" doctor_project_status=0 doctor_project_version="" doctor_project_source=""
+  doctor_project_resolved=$(_gos_resolve_project_version "$PWD" 2>/dev/null) || doctor_project_status=$?
+  if [ "$doctor_project_status" -eq 0 ] && [ -n "$doctor_project_resolved" ]; then
+    doctor_project_version="${doctor_project_resolved%%|*}"
+    doctor_project_source="${doctor_project_resolved#*|}"
+    doctor_project_version="${doctor_project_version#go}"
+    if _gos_version_syntax_is_valid "$doctor_project_version"; then
+      _gos_doctor_check "ok" "project" "project requests go${doctor_project_version} (from ${doctor_project_source})"
+    else
+      _gos_doctor_check "warn" "project" "project manifest ${doctor_project_source} has an unrecognized Go version '${doctor_project_version}'" "Fix the Go version in ${doctor_project_source}."
+    fi
+  elif [ "$doctor_project_status" -eq 2 ] && [ -n "$doctor_project_resolved" ]; then
+    _gos_doctor_check "warn" "project" "could not read a Go version from ${doctor_project_resolved}" "Add a valid Go version to ${doctor_project_resolved}."
   fi
 
   if command -v curl &>/dev/null; then
@@ -6661,6 +7107,17 @@ cmd_doctor() {
     fi
   else
     _gos_doctor_check "problem" "checksum-policy" "$checksum_policy_error" "Unset GOS_REQUIRE_CHECKSUM or set it to 1 or feed (and do not combine it with GOS_ALLOW_UNVERIFIED=1)."
+  fi
+
+  local platform_policy_error
+  if [ -n "${GOS_ALLOW_UNSUPPORTED_OS:-}" ]; then
+    if platform_policy_error=$(_gos_validate_platform_policy 2>&1); then
+      if _gos_allow_unsupported_os; then
+        _gos_doctor_check "warn" "platform-policy" "GOS_ALLOW_UNSUPPORTED_OS=1 is set; macOS minimum-version checks are bypassed" "Unset GOS_ALLOW_UNSUPPORTED_OS to restore macOS minimum-version enforcement."
+      fi
+    else
+      _gos_doctor_check "problem" "platform-policy" "$platform_policy_error" "Unset GOS_ALLOW_UNSUPPORTED_OS or set it to 0 or 1."
+    fi
   fi
 
   local attestation_policy_error
@@ -6963,7 +7420,7 @@ _gos() {
     'install:Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest'
     'rollback:Restore the previous Go installation, if available; --dry-run only previews the swap'
     'uninstall:Remove an installed version (side-by-side mode); --inactive removes all but the active and rollback'
-    'use:Switch to a version or install the Go version from .go-version, .tool-versions, or go.mod; --print only resolves it'
+    'use:Switch to a version or install the Go version from .go-version, .tool-versions, go.work, or go.mod; --print only resolves it'
     'pin:Write .go-version in the current directory (active version by default)'
     'run:Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version'
     'each:Run a command against several side-by-side Go versions and report a pass/fail summary (defaults to GOTOOLCHAIN=local)'
@@ -7246,7 +7703,7 @@ complete -c gos -n '__gos_needs_command' -a 'latest' -d 'Install the latest stab
 complete -c gos -n '__gos_needs_command' -a 'install' -d 'Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest'
 complete -c gos -n '__gos_needs_command' -a 'rollback' -d 'Restore the previous Go installation, if available; --dry-run only previews the swap'
 complete -c gos -n '__gos_needs_command' -a 'uninstall' -d 'Remove an installed version (side-by-side mode); --inactive removes all but the active and rollback'
-complete -c gos -n '__gos_needs_command' -a 'use' -d 'Switch to a version or install the Go version from .go-version, .tool-versions, or go.mod; --print only resolves it'
+complete -c gos -n '__gos_needs_command' -a 'use' -d 'Switch to a version or install the Go version from .go-version, .tool-versions, go.work, or go.mod; --print only resolves it'
 complete -c gos -n '__gos_needs_command' -a 'pin' -d 'Write .go-version in the current directory (active version by default)'
 complete -c gos -n '__gos_needs_command' -a 'run' -d 'Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version'
 complete -c gos -n '__gos_needs_command' -a 'each' -d 'Run a command against several side-by-side Go versions and report a pass/fail summary (defaults to GOTOOLCHAIN=local)'
@@ -7401,7 +7858,7 @@ latest|latest [--pre]|Install the latest stable Go version (or newest pre-releas
 install|install <version> [--from-file <archive> [--sha256 <hex>]]|Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest|Install & switch
 rollback|rollback [--dry-run]|Restore the previous Go installation, if available; --dry-run only previews the swap|Install & switch
 uninstall|uninstall <version or --inactive> [--dry-run]|Remove an installed version (side-by-side mode); --inactive removes all but the active and rollback|Install & switch
-use|use [--print [--json]] [version or path]|Switch to a version or install the Go version from .go-version, .tool-versions, or go.mod; --print only resolves it|Project
+use|use [--print [--json]] [version or path]|Switch to a version or install the Go version from .go-version, .tool-versions, go.work, or go.mod; --print only resolves it|Project
 pin|pin [version]|Write .go-version in the current directory (active version by default)|Project
 run|run [version] [--] <command> [args...]|Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version|Project
 each|each [--toolchain <local/inherit>] <v1,v2,...> [--] <command> [args...]|Run a command against several side-by-side Go versions and report a pass/fail summary (defaults to GOTOOLCHAIN=local)|Project
@@ -7459,12 +7916,14 @@ GOS_CACHE_DIR|gos|$XDG_CACHE_HOME/gos or $HOME/.cache/gos|Where verified Go arch
 GOS_DOWNLOAD_MIRROR|gos|unset|HTTPS base URL to download Go archives from (e.g. https://golang.google.cn/dl behind restrictive networks). Checksums are still resolved from go.dev, and mirror downloads fail closed when they cannot be verified.
 GOS_REQUIRE_CHECKSUM|gos,install.sh,install.ps1|unset|Checksum verification is fail-closed by default in gos. Set to 1 to enforce strict verification explicitly (disallowing GOS_ALLOW_UNVERIFIED=1) and to make unpinned install.sh/install.ps1 runs fail closed. Set to feed to additionally require the digest to come from the go.dev downloads feed (cross-origin), rejecting the same-origin .sha256 fallback.
 GOS_ALLOW_UNVERIFIED|gos|unset|Set to 1 to allow installing an archive when checksum metadata or a local SHA256 tool is unavailable. Cannot be combined with GOS_REQUIRE_CHECKSUM; never applies to GOS_DOWNLOAD_MIRROR, gos verify, or gos self-update.
+GOS_ALLOW_UNSUPPORTED_OS|gos|unset|Set to 1 to bypass macOS minimum-version checks when resolving latest or installing Go releases that require a newer macOS version. Set to 0 or leave unset to enforce them.
 GOS_REQUIRE_ATTESTATION|gos|unset|Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update and gos self-verify. When unset or 0, unavailable attestation verification warns during self-update and reports unavailable in self-verify; an explicit verification failure always aborts with exit 4.
 GOS_FEED_TTL|gos|600|Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata.
 GOS_NO_COLOR|gos|unset|Set to 1 to disable interactive color and symbol styling.
 NO_COLOR|gos|unset|The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS_NO_COLOR=1).
 TERM|gos|from the terminal|TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json.
 GOTOOLCHAIN|gos|unset|Read by gos doctor (which also probes go env GOTOOLCHAIN when unset) and by gos each/bisect (which default to GOTOOLCHAIN=local unless GOTOOLCHAIN is explicitly exported non-local or --toolchain=inherit is passed).
+GOWORK|gos|auto|Controls go.work discovery during project version resolution and auto-switching (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them).
 XDG_CACHE_HOME|gos|$HOME/.cache|Base of the default GOS_CACHE_DIR.
 XDG_DATA_HOME|gos|$HOME/.local/share|Where gos completions bash --install and zsh --install write their files (bash-completion/completions/gos, zsh/site-functions/_gos).
 XDG_CONFIG_HOME|gos|$HOME/.config|Where gos completions fish --install writes fish/completions/gos.fish.
@@ -7793,6 +8252,7 @@ _gos_preflight() {
   for check in "$@"; do
     case "$check" in
       checksum-policy) _gos_validate_checksum_policy || return 1 ;;
+      platform-policy) _gos_validate_platform_policy || return 1 ;;
       attestation-policy) _gos_validate_attestation_policy || return 1 ;;
       install-dir) _gos_validate_install_dir "$GOS_INSTALL_DIR" || return 1 ;;
       cache-dir) _gos_validate_cache_dir || return 1 ;;
@@ -7937,31 +8397,31 @@ main() {
 
   case "$cmd" in
     latest)
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       cmd_latest "$@"
       ;;
     install)
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       cmd_install "$@"
       ;;
     run)
       GOS_PROGRESS_FD=2
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       cmd_run "$@"
       ;;
     each)
       GOS_PROGRESS_FD=2
       # Each version installs under its own lock; no command-level lock here.
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       cmd_each "$@"
       ;;
     bisect)
       GOS_PROGRESS_FD=2
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       cmd_bisect "$@"
       ;;
     use)
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       cmd_use "$@"
       ;;
     pin) cmd_pin "$@" ;;
@@ -7974,7 +8434,7 @@ main() {
       cmd_prune "$@"
       ;;
     check)
-      _gos_preflight cache-dir || return 1
+      _gos_preflight platform-policy cache-dir || return 1
       cmd_check "$@"
       ;;
     self-update | selfupdate)

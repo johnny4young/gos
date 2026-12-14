@@ -1,5 +1,5 @@
 name: 'Setup Go with gos'
-description: 'Install a checksum-verified Go toolchain with gos: the version from .go-version, .tool-versions, or go.mod, or an explicit one, cached across runs.'
+description: 'Install a checksum-verified Go toolchain with gos: the version from .go-version, .tool-versions, go.work, or go.mod, or an explicit one, cached across runs.'
 author: 'johnny4young'
 branding:
   icon: 'download'
@@ -7,7 +7,7 @@ branding:
 
 inputs:
   go-version:
-    description: 'Go version to install: exact (1.26.1), a minor (1.26 installs its newest patch), or latest. Empty resolves it from .go-version, .tool-versions, or go.mod in project-dir.'
+    description: 'Go version to install: exact (1.26.1), a minor (1.26 installs its newest patch), or latest. Empty resolves it from .go-version, .tool-versions, go.work, or go.mod in project-dir.'
     required: false
     default: ''
   project-dir:
