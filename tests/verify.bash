@@ -127,7 +127,7 @@ GOS_TEST_PARSERS=jq run_gos "$case_dir" bash "$script" self-verify
 assert_contains "$output" "Fetching the checksums of gos v${gos_version}..." "self-verify progress"
 assert_contains "$output" "gos v${gos_version} at ${script}" "self-verify header"
 assert_contains "$output" "Checksum:    matches release v${gos_version} (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)" "self-verify checksum line"
-assert_contains "$output" "Attestation: not checked (install the GitHub CLI and run: gh attestation verify ${script} --repo johnny4young/gos)" "self-verify attestation hint"
+assert_contains "$output" "Attestation: not checked (install the GitHub CLI and run: gh attestation verify ${script} --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml)" "self-verify attestation hint"
 assert_contains "$output" "gos v${gos_version} is the released script." "self-verify verdict"
 grep -qx "https://github.com/johnny4young/gos/releases/download/v${gos_version}/checksums.txt" "${case_dir}/urls.log" \
   || fail "self-verify must fetch the checksums of its own release tag: $(cat "${case_dir}/urls.log")"
@@ -188,6 +188,7 @@ run_self_verify_with_gh() {
   output="$(
     PATH="${gh_dir}:${fake_bin}:${parser_jq_bin}:${tools_bin}" \
       GOS_INSTALL_DIR="${case_dir}/go" GOS_CACHE_DIR="${case_dir}/cache" \
+      GOS_REQUIRE_ATTESTATION="${GOS_TEST_REQUIRE_ATTESTATION:-}" \
       GOS_TEST_URL_LOG="${case_dir}/urls.log" GOS_TEST_GH_LOG="${case_dir}/gh.log" GOS_TEST_GH_MODE="$mode" \
       bash "$script" self-verify "$@" 2>"${case_dir}/gh-stderr"
   )"
@@ -196,11 +197,28 @@ run_self_verify_with_gh() {
 }
 run_self_verify_with_gh verified
 [ "$status" -eq 0 ] || fail "self-verify with a verified attestation failed: ${output}"
-assert_contains "$output" "Attestation: verified by gh attestation (johnny4young/gos)" "self-verify verified attestation"
-grep -qx "attestation verify ${script} --repo johnny4young/gos" "${case_dir}/gh.log" || fail "self-verify must call gh attestation verify on the running script: $(cat "${case_dir}/gh.log")"
+assert_contains "$output" "Attestation: verified by gh attestation (johnny4young/gos/.github/workflows/release.yml)" "self-verify verified attestation"
+grep -qx "attestation verify ${script} --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml" "${case_dir}/gh.log" \
+  || fail "self-verify must call gh attestation verify with --signer-workflow on the running script: $(cat "${case_dir}/gh.log")"
 run_self_verify_with_gh unauthenticated --json
 [ "$status" -eq 0 ] || fail "an unauthenticated gh must not fail self-verify: ${output}"
 assert_contains "$output" '"attestation":"unavailable","attestation_detail":"To get started with GitHub CLI, please run:  gh auth login","ok":true}' "self-verify unauthenticated gh"
+GOS_TEST_REQUIRE_ATTESTATION=1 run_self_verify_with_gh unauthenticated --json
+assert_status 4 "$status" "self-verify --json requires attestation when GOS_REQUIRE_ATTESTATION=1" "$output"
+assert_contains "$output" '"attestation":"unavailable","attestation_detail":"To get started with GitHub CLI, please run:  gh auth login","ok":false}' "self-verify json unavailable with GOS_REQUIRE_ATTESTATION=1"
+GOS_TEST_REQUIRE_ATTESTATION=1 run_self_verify_with_gh verified --json
+assert_status 0 "$status" "self-verify --json passes with verified attestation under GOS_REQUIRE_ATTESTATION=1" "$output"
+assert_contains "$output" '"attestation":"verified","attestation_detail":"","ok":true}' "self-verify json verified with GOS_REQUIRE_ATTESTATION=1"
+GOS_TEST_PARSERS=jq GOS_TEST_REQUIRE_ATTESTATION=1 run_gos "$case_dir" bash "$script" self-verify
+assert_status 4 "$status" "self-verify without gh fails under GOS_REQUIRE_ATTESTATION=1" "$output"
+assert_contains "$output" "GOS_REQUIRE_ATTESTATION=1 but the build attestation of gos v${gos_version} is unavailable." "self-verify missing gh error under GOS_REQUIRE_ATTESTATION=1"
+GOS_TEST_PARSERS=jq GOS_TEST_REQUIRE_ATTESTATION=yes run_gos "$case_dir" bash "$script" self-verify
+assert_status 2 "$status" "self-verify rejects invalid GOS_REQUIRE_ATTESTATION" "$output"
+assert_contains "$output" "GOS_REQUIRE_ATTESTATION='yes' must be unset, '0', or '1'" "self-verify invalid GOS_REQUIRE_ATTESTATION message"
+[ ! -s "${case_dir}/urls.log" ] || fail "invalid GOS_REQUIRE_ATTESTATION must fail before network access"
+GOS_TEST_PARSERS=jq GOS_TEST_REQUIRE_ATTESTATION=yes GOS_TEST_STDERR_FILE="${case_dir}/stderr" run_gos "$case_dir" bash "$script" self-verify --json
+assert_status 2 "$status" "self-verify --json rejects invalid GOS_REQUIRE_ATTESTATION" "$output"
+assert_contains "$output" '{"error":{"code":"usage"' "self-verify --json invalid GOS_REQUIRE_ATTESTATION json error"
 run_self_verify_with_gh failed
 assert_status 4 "$status" "self-verify failed attestation" "$output"
 assert_contains "$output" "Attestation: FAILED (✗ Verification failed: no attestations found for subject)" "self-verify failed attestation line"

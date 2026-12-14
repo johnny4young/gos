@@ -863,7 +863,7 @@ assert(map_sections == real_sections, "gos.sh section map #{map_sections.inspect
 # section. Internal state variables are recognised by prefix.
 env_manifest = `bash gos.sh __env`.lines.map { |line| line.split("|").first }
 assert($?.success? && !env_manifest.empty?, "gos __env must print the environment manifest")
-internal_prefixes = %w[GOS_AUTO_ GOS_DOCTOR_ GOS_EXIT_ GOS_FEED_JSON GOS_FEED_PARSER GOS_LAST_ERROR GOS_OUTPUT_JSON GOS_PS_ GOS_SUDO_TARGET GOS_ACTIVATION_BACKUP GOS_REPLACEMENT_ GOS_COMPLETED_PARTIAL GOS_TMP_DIR GOS_LOCK_DIR GOS_RELEASE_BASE_URL GOS_VERSION GOS_JSON_COMMANDS GOS_PROGRESS_FD GOS_VERSIONS_MODE_EXAMPLE GOS_TEST_]
+internal_prefixes = %w[GOS_AUTO_ GOS_DOCTOR_ GOS_EXIT_ GOS_FEED_JSON GOS_FEED_PARSER GOS_LAST_ERROR GOS_OUTPUT_JSON GOS_PS_ GOS_SUDO_TARGET GOS_ACTIVATION_BACKUP GOS_REPLACEMENT_ GOS_COMPLETED_PARTIAL GOS_TMP_DIR GOS_LOCK_DIR GOS_RELEASE_ GOS_VERSION GOS_JSON_COMMANDS GOS_PROGRESS_FD GOS_VERSIONS_MODE_EXAMPLE GOS_TEST_]
 gos_sh.scan(/\$\{(GOS_[A-Z0-9_]+|NO_COLOR|TERM|XDG_[A-Z0-9_]+|GOTOOLCHAIN)[:}-]/).flatten.uniq.each do |name|
   next if internal_prefixes.any? { |prefix| prefix.end_with?("_") ? name.start_with?(prefix) : name == prefix }
   assert(env_manifest.include?(name), "gos.sh reads #{name} but _gos_env_manifest does not document it")
@@ -874,7 +874,38 @@ end
 assert(readme.include?("<!-- gos-env:begin -->"), "README configuration table must be generated from gos __env")
 assert(readme.include?("## Troubleshooting"), "README must keep a Troubleshooting section")
 assert(readme.include?("gos prune --rollback   # remove known cached archives"), "README uninstall must cover what gos managed, not only the command")
-assert(security.include?("gh attestation verify gos.sh --repo johnny4young/gos"), "SECURITY.md must show how to verify the release attestations")
+assert(security.include?("gh attestation verify gos.sh --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml"), "SECURITY.md must show how to verify the release attestations with --signer-workflow")
+
+# Drift guard: the signer workflow pinned in gos.sh must point to an existing
+# workflow file in this repository that actually attests gos.sh.
+release_repo_match = gos_sh.match(/^GOS_RELEASE_REPO="([^"]+)"$/)
+assert(release_repo_match, "gos.sh must define GOS_RELEASE_REPO")
+release_repo = release_repo_match[1]
+signer_wf_match = gos_sh.match(/^GOS_RELEASE_SIGNER_WORKFLOW="([^"]+)"$/)
+assert(signer_wf_match, "gos.sh must define GOS_RELEASE_SIGNER_WORKFLOW")
+signer_workflow = signer_wf_match[1].gsub("${GOS_RELEASE_REPO}", release_repo)
+assert(signer_workflow.start_with?("#{release_repo}/"), "GOS_RELEASE_SIGNER_WORKFLOW (#{signer_workflow}) must be scoped to #{release_repo}/")
+signer_wf_rel = signer_workflow.delete_prefix("#{release_repo}/")
+assert(File.file?(signer_wf_rel), "signer workflow path #{signer_wf_rel} from GOS_RELEASE_SIGNER_WORKFLOW must exist")
+signer_wf_yaml = workflows.fetch(signer_wf_rel) { fail!("signer workflow #{signer_wf_rel} must be a tracked GitHub workflow") }
+attesting_jobs = (signer_wf_yaml["jobs"] || {}).values.select do |job|
+  perms = job["permissions"] || {}
+  steps = job["steps"] || []
+  next false unless perms["id-token"] == "write" && perms["attestations"] == "write"
+  attest_steps = steps.select { |step| step["uses"].to_s.start_with?("actions/attest@") }
+  attest_steps.any? do |step|
+    with_cfg = step["with"] || {}
+    if with_cfg["subject-path"].to_s.split.include?("gos.sh")
+      true
+    elsif with_cfg["subject-checksums"]
+      checksum_file = with_cfg["subject-checksums"].to_s
+      steps.any? { |s| s["run"].to_s.include?("sha256sum gos.sh") && s["run"].to_s.include?(checksum_file) }
+    else
+      false
+    end
+  end
+end
+assert(!attesting_jobs.empty?, "signer workflow #{signer_wf_rel} must attest gos.sh with actions/attest")
 
 assert(!gos_sh.include?("may not exist"),
   "download errors must give a next step (retry / gos list), not guess 'may not exist'")

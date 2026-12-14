@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- `GOS_REQUIRE_ATTESTATION=1` to require GitHub release build attestation verification (failing closed with exit `4` when `gh` is missing or unauthenticated) during `gos self-update` and `gos self-verify`.
+
+### Changed
+
+- **Security:** `gos self-update` now verifies the downloaded `gos.sh` release build attestation via `gh attestation verify` pinned to `--signer-workflow johnny4young/gos/.github/workflows/release.yml` (shared with `gos self-verify`) after checksum verification and before replacing the running script. An explicit verification failure always aborts with exit `4`; when `gh` is unavailable or unauthenticated, `gos self-update` warns by default and aborts with exit `4` when `GOS_REQUIRE_ATTESTATION=1`.
+
 ### Fixed
 
 - Windows installs no longer fail with "failed to list zip archive entries" when the first zip tool gos finds cannot read the archive, as on GitHub's December 2026 Windows runner image. gos now tries unzip, the `tar` on `PATH` (in Git Bash that is GNU tar, which does not read zip), Windows' own `System32\tar.exe` and PowerShell in turn, and names the tools it tried when none works.
