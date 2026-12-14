@@ -445,7 +445,7 @@ go1.24rc1
 go1.24.1
 
 $ gos doctor --fix
-ok - platform: detected darwin/arm64 from Darwin/arm64
+ok - platform: detected darwin/arm64 (macOS 15.3) from Darwin/arm64
 ok - install-dir: /usr/local/go can be created or updated
 ok - go: /usr/local/go/bin/go reports: go version go1.24.1 darwin/arm64
 ...
@@ -511,7 +511,7 @@ Every failure exits non-zero; the code tells scripts what kind:
 |---|---|
 | `0` | Success |
 | `1` | Generic failure (installation, activation, or an unexpected state) |
-| `2` | Invalid arguments or configuration (unknown option, bad version, unsafe `GOS_*` value) |
+| `2` | Invalid arguments or configuration (unknown option, bad version, unsafe `GOS_*` value, or Go release requiring a newer macOS version without `GOS_ALLOW_UNSUPPORTED_OS=1`) |
 | `3` | A download or feed fetch failed (network, go.dev, or the mirror unavailable) |
 | `4` | A checksum or release could not be verified (mismatch, missing checksum metadata or SHA256 tool without `GOS_ALLOW_UNVERIFIED=1`, unverifiable self-update) |
 | `5` | Another gos holds the mutation lock |
@@ -529,6 +529,7 @@ With `--json`, a failed command prints one `{"error":{"code":"usage|network|veri
 | `GOS_DOWNLOAD_MIRROR` | `gos` | unset | HTTPS base URL to download Go archives from (e.g. https://golang.google.cn/dl behind restrictive networks). Checksums are still resolved from go.dev, and mirror downloads fail closed when they cannot be verified. |
 | `GOS_REQUIRE_CHECKSUM` | `gos`, `install.sh`, `install.ps1` | unset | Checksum verification is fail-closed by default in gos. Set to 1 to enforce strict verification explicitly (disallowing GOS\_ALLOW\_UNVERIFIED=1) and to make unpinned install.sh/install.ps1 runs fail closed. Set to feed to additionally require the digest to come from the go.dev downloads feed (cross-origin), rejecting the same-origin .sha256 fallback. |
 | `GOS_ALLOW_UNVERIFIED` | `gos` | unset | Set to 1 to allow installing an archive when checksum metadata or a local SHA256 tool is unavailable. Cannot be combined with GOS\_REQUIRE\_CHECKSUM; never applies to GOS\_DOWNLOAD\_MIRROR, gos verify, or gos self-update. |
+| `GOS_ALLOW_UNSUPPORTED_OS` | `gos` | unset | Set to 1 to bypass macOS minimum-version checks when resolving latest or installing Go releases that require a newer macOS version. Set to 0 or leave unset to enforce them. |
 | `GOS_FEED_TTL` | `gos` | `600` | Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata. |
 | `GOS_NO_COLOR` | `gos` | unset | Set to 1 to disable interactive color and symbol styling. |
 | `NO_COLOR` | `gos` | unset | The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS\_NO\_COLOR=1). |
@@ -800,6 +801,7 @@ the Windows launcher. Use the symptom-specific checks below for those cases.
 | `gos requires Git Bash` on Windows | Only the WSL launcher `bash.exe` is installed | Install Git for Windows, or run gos inside WSL |
 | `go 1.24` in `go.mod` but the hook says it is not installed | No `go1.24.x` is installed, or several are | `gos use` installs one; with several installed, pin an exact version with `gos pin` |
 | `GOTOOLCHAIN` warning in `gos doctor` | The Go toolchain may run a per-module version instead of the one on `PATH` | Expected; set `GOTOOLCHAIN=local` to always use the managed Go |
+| `go1.27.5 requires macOS 13 or later` (exit 2) | The requested Go release dropped support for your macOS version | Upgrade macOS, run `gos latest` to pick the newest compatible Go release, or set `GOS_ALLOW_UNSUPPORTED_OS=1` to force installation |
 
 ## Security
 

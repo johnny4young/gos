@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- macOS minimum version requirements for Go toolchains are now enforced on `darwin` using a memoized `sw_vers -productVersion` probe (for example, Go 1.27+ requires macOS 13, Go 1.25–1.26 requires macOS 12, Go 1.23–1.24 requires macOS 11, and Go 1.21–1.22 requires macOS 10.15). `gos install` fails before downloading with exit `2` when the host macOS is too old unless `GOS_ALLOW_UNSUPPORTED_OS=1` is set (which warns and proceeds); `gos latest`, `gos latest --pre`, `gos install latest`, and `gos check` skip unsupported newer releases and select the newest compatible release with a stderr notice; and `gos doctor` reports the detected macOS version and warns if the active Go requires a newer macOS release.
 - Windows installs no longer fail with "failed to list zip archive entries" when the first zip tool gos finds cannot read the archive, as on GitHub's December 2026 Windows runner image. gos now tries unzip, the `tar` on `PATH` (in Git Bash that is GNU tar, which does not read zip), Windows' own `System32\tar.exe` and PowerShell in turn, and names the tools it tried when none works.
 
 ## [1.12.0] - 2026-11-29
