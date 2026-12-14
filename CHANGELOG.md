@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- End-of-life Go release warnings across `gos doctor`, `gos status`, `gos current`, `gos check`, and the GitHub Action (`action.yml`): any Go minor older than the two newest stable release lines on go.dev is flagged as no longer receiving security patches. Offline commands (`doctor`, `status`, `current`) consult only cached discovery feed metadata and report `"supported": null` when unavailable without touching the network; a feed cached longer than `GOS_FEED_TTL` can still flag end of life but never confirms support. Added `"supported": true | false | null` to `status --json`, `current --json`, and `check --json` (and their JSON Schemas in `docs/schema/`; strict schema consumers should update their pinned schemas), plus `fail-on-unsupported` input and `supported` output in `action.yml`.
 - `GOS_REQUIRE_ATTESTATION=1` to require GitHub release build attestation verification (failing closed with exit `4` when `gh` is missing or unauthenticated) during `gos self-update` and `gos self-verify`.
 
 ### Changed
