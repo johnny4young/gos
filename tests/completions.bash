@@ -470,7 +470,10 @@ fi
     if [ "$cmd" = run ]; then
       assert_contains "$candidates" '--' 'bash run project mode'
     else
-      assert_not_contains "$candidates" '--' 'bash each version-only mode'
+      if grep -Fxq -- '--' <<<"$candidates"; then
+        fail "bash each must not offer bare --: ${candidates}"
+      fi
+      assert_contains "$candidates" '--toolchain' 'bash each toolchain option'
     fi
     for separator in '' --; do
       args=("$cmd" 1.21.6)
@@ -481,6 +484,17 @@ fi
       [ "$candidates" = fixture-target ] || fail "bash nested files: ${candidates}"
     done
   done
+  candidates=$(complete_words each --toolchain '')
+  assert_contains "$candidates" 'local' 'bash each --toolchain local'
+  assert_contains "$candidates" 'inherit' 'bash each --toolchain inherit'
+  candidates=$(complete_words each --toolchain=)
+  assert_contains "$candidates" '--toolchain=local' 'bash each --toolchain=local'
+  assert_contains "$candidates" '--toolchain=inherit' 'bash each --toolchain=inherit'
+  candidates=$(complete_words each --toolchain local 1.21.6 -- gos-probe-)
+  assert_contains "$candidates" gos-probe-command 'bash each --toolchain nested command'
+  candidates=$(complete_words bisect --toolchain '')
+  assert_contains "$candidates" 'local' 'bash bisect --toolchain local'
+  assert_contains "$candidates" 'inherit' 'bash bisect --toolchain inherit'
   candidates=$(complete_words run -- gos-probe-)
   assert_contains "$candidates" gos-probe-command 'bash project-mode command'
   candidates=$(complete_words run -- gos-probe-command fixture-t)

@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- `gos each` and `gos bisect` now default to `GOTOOLCHAIN=local` (configurable via `--toolchain <local/inherit>`) so Go 1.21+'s `go.env` `GOTOOLCHAIN=auto` does not silently download and run a different Go version than the one being tested. When `--toolchain` is omitted and the caller explicitly exported a non-local `GOTOOLCHAIN`, `each` and `bisect` honor it with a one-time warning on stderr. Under effective `local` policy, versions strictly lower than the nearest `go.mod` `go` directive (ignoring `toolchain`) are skipped cleanly (`each` reports them as skipped without failing the run; `bisect` treats them as skipped). `gos run` keeps the caller's `GOTOOLCHAIN` unchanged.
+- `gos doctor` now probes the managed `go` with `go env GOTOOLCHAIN` when `GOTOOLCHAIN` is unset in the environment, emitting a warning when `go.env` or `go env -w` sets an overriding value such as `auto` or `path` and showing how to set `GOTOOLCHAIN=local`.
 - Windows installs no longer fail with "failed to list zip archive entries" when the first zip tool gos finds cannot read the archive, as on GitHub's December 2026 Windows runner image. gos now tries unzip, the `tar` on `PATH` (in Git Bash that is GNU tar, which does not read zip), Windows' own `System32\tar.exe` and PowerShell in turn, and names the tools it tried when none works.
 
 ## [1.12.0] - 2026-11-29

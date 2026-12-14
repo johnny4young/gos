@@ -43,8 +43,12 @@ _gos_completions() {
             versions=$(gos __versions --remote-cached 2>/dev/null || true)
           fi
           words="$versions"
+        elif [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "--toolchain" ]; then
+          words="local inherit"
+        elif [[ "$cur" == --toolchain=* ]]; then
+          words="--toolchain=local --toolchain=inherit"
         else
-          words="--good --bad --pre --"
+          words="--good --bad --pre --toolchain --"
         fi
         ;;
       install | platforms)
@@ -56,15 +60,36 @@ _gos_completions() {
         ;;
       run | each)
         # Slot after the command is the version (or a bare -- for run's
-        # project mode); the slot after that (past an optional --) is the
-        # command to run, then its arguments as files.
+        # project mode); for each, leading --toolchain options may precede it.
+        # The slot after that (past an optional --) is the command to run,
+        # then its arguments as files.
         slot=$((cmd_index + 1))
-        if [ "$COMP_CWORD" -eq "$slot" ]; then
-          if command -v gos >/dev/null 2>&1; then
-            versions=$(gos __versions --remote-cached 2>/dev/null || true)
+        if [ "$cmd" = "each" ]; then
+          while [ "$slot" -lt "$COMP_CWORD" ]; do
+            if [ "${COMP_WORDS[$slot]:-}" = "--toolchain" ]; then
+              slot=$((slot + 2))
+            elif [[ "${COMP_WORDS[$slot]:-}" == --toolchain=* ]]; then
+              slot=$((slot + 1))
+            else
+              break
+            fi
+          done
+        fi
+        if [ "$cmd" = "each" ] && [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "--toolchain" ] && [ "$COMP_CWORD" -eq "$((slot - 1))" ]; then
+          words="local inherit"
+        elif [ "$COMP_CWORD" -eq "$slot" ]; then
+          if [ "$cmd" = "each" ] && [[ "$cur" == --toolchain=* ]]; then
+            words="--toolchain=local --toolchain=inherit"
+          elif [ "$cmd" = "each" ] && [[ "$cur" == -* ]]; then
+            words="--toolchain"
+          else
+            if command -v gos >/dev/null 2>&1; then
+              versions=$(gos __versions --remote-cached 2>/dev/null || true)
+            fi
+            words="$versions"
+            [ "$cmd" != "run" ] || words="-- $words"
+            [ "$cmd" != "each" ] || words="--toolchain $words"
           fi
-          words="$versions"
-          [ "$cmd" != "run" ] || words="-- $words"
         else
           [ "${COMP_WORDS[$slot]:-}" = "--" ] || slot=$((slot + 1))
           [ "${COMP_WORDS[$slot]:-}" != "--" ] || slot=$((slot + 1))
