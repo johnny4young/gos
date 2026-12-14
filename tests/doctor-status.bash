@@ -281,7 +281,7 @@ assert_contains "$output" 'configured via https_proxy' "wget lowercase HTTPS pro
 pass "doctor hides proxy secrets and reports downloader-specific HTTPS configuration"
 
 case_dir="${test_root}/doctor-rosetta"
-mkdir -p "${case_dir}/go/bin"
+mkdir -p "${case_dir}/go/bin" "${case_dir}/go/pkg/tool/darwin_amd64"
 cat >"${case_dir}/go/bin/go" <<'ROSETTA_AMD64_GO'
 #!/usr/bin/env bash
 echo "go version go1.21.6 darwin/amd64"

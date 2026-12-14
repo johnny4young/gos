@@ -383,6 +383,8 @@ case "$base_archive" in
     version="${extracted%%.[a-z]*}"
     ;;
 esac
+arch="arm64"
+case "$base_archive" in *.darwin-amd64.*) arch="amd64" ;; esac
 
 case "${GOS_TEST_EXTRACT_MODE:-ok}" in
   interrupt)
@@ -414,10 +416,10 @@ FAKE_BAD_GO_BIN
     ;;
 esac
 
-mkdir -p "${stage_dir}/go/bin"
+mkdir -p "${stage_dir}/go/bin" "${stage_dir}/go/pkg/tool/darwin_${arch}"
 cat >"${stage_dir}/go/bin/go" <<FAKE_GO_BIN
 #!/usr/bin/env bash
-echo "go version go${version} darwin/arm64"
+echo "go version go${version} darwin/${arch}"
 FAKE_GO_BIN
 chmod +x "${stage_dir}/go/bin/go"
 printf 'new-%s\n' "$version" >"${stage_dir}/go/VERSION_MARKER"
