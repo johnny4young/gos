@@ -246,7 +246,7 @@ CHILD
   GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" run -- go version
   popd >/dev/null
   [ "$status" -ne 0 ] || fail "run -- without a project manifest should fail"
-  assert_contains "$output" "no version given and no .go-version or go.mod found" "run project mode without manifest"
+  assert_contains "$output" "no version given and no .go-version, .tool-versions, go.work, or go.mod found" "run project mode without manifest"
 
   GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" each 1.20.0,1.21.6 -- go version
   [ "$status" -eq 0 ] || fail "each across installed versions failed: ${output}"

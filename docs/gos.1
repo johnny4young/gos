@@ -25,7 +25,7 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 \&Remove an installed version (side-by-side mode); \-\-inactive removes all but the active and rollback
 .TP
 .B gos use [\-\-print [\-\-json]] [version or path]
-\&Switch to a version or install the Go version from .go-version, .tool-versions, or go.mod; \-\-print only resolves it
+\&Switch to a version or install the Go version from .go-version, .tool-versions, go.work, or go.mod; \-\-print only resolves it
 .TP
 .B gos pin [version]
 \&Write .go-version in the current directory (active version by default)
@@ -129,6 +129,9 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .TP
 .B GOTOOLCHAIN
 \&Read by gos doctor (which also probes go env GOTOOLCHAIN when unset) and by gos each/bisect (which default to GOTOOLCHAIN=local unless GOTOOLCHAIN is explicitly exported non-local or \-\-toolchain=inherit is passed). Default: unset.
+.TP
+.B GOWORK
+\&Controls go.work discovery during project version resolution and auto-switching (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them). Default: auto.
 .TP
 .B XDG_CACHE_HOME
 \&Base of the default GOS_CACHE_DIR. Default: $HOME/.cache.
