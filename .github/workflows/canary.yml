@@ -30,7 +30,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Live checks have shorter step deadlines so a hung command fails while the
     # issue-reporting step can still run. This remains an outer safety bound.
-    timeout-minutes: 45
+    timeout-minutes: 55
     # issues: write only so a failed run can open or update a tracking issue;
     # without it a scheduled failure reaches nobody but the last committer's
     # inbox, and a canary nobody sees fail is no canary at all.

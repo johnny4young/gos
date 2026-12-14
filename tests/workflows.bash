@@ -550,6 +550,8 @@ canary_live_steps.each do |step|
   assert(timeout.is_a?(Integer) && timeout.between?(1, 15), "canary live step #{step["name"]} must set a short timeout so issue reporting can still run")
 end
 assert(canary_failure_step["timeout-minutes"].is_a?(Integer), "canary issue reporter must have its own timeout")
+canary_step_minutes = canary.dig("jobs", "live-feed", "steps").sum { |step| step["timeout-minutes"].to_i }
+assert(canary_step_minutes < canary.dig("jobs", "live-feed", "timeout-minutes"), "canary job timeout must exceed its step timeouts combined so issue reporting can still run")
 
 check_ci_tools_on = workflow_on(check_ci_tools)
 assert(check_ci_tools_on["schedule"].is_a?(Array) && !check_ci_tools_on["schedule"].empty?, "check-ci-tools workflow must run on a weekly schedule")
