@@ -182,9 +182,11 @@ grep -Fxq "  version \"9.9.9\"" "$formula" || fail "published formula is missing
 grep -Fxq "  sha256 \"${good_sha}\"" "$formula" || fail "published formula is missing the sha256 stanza"
 grep -Fxq "  url \"${url}\"" "$formula" || fail "published formula is missing the url stanza"
 grep -q '^class ' "$formula" || fail "published formula lost its class header"
-if head -1 "$formula" | grep -q '^#'; then
-  fail "published formula kept the repo-only header comment"
-fi
+formula_first_line=""
+IFS= read -r formula_first_line <"$formula" || true
+case "$formula_first_line" in
+  \#*) fail "published formula kept the repo-only header comment" ;;
+esac
 ruby -c "$formula" >/dev/null || fail "published formula is not valid Ruby"
 pass "publish pushes the regenerated formula and removes its temporary clone"
 
@@ -213,6 +215,13 @@ run_tap --kind formula --name gos --version 9.9.10 --sha256 "not-a-sha" \
   --url "$url" --template packaging/Formula/gos.rb
 [ "$status" -ne 0 ] || fail "malformed sha should be rejected"
 pass "malformed checksums are refused before any push"
+
+multiline_sha="$(printf '%s\nextra' "$good_sha")"
+run_tap --kind formula --name gos --version 9.9.10 --sha256 "$multiline_sha" \
+  --url "$url" --template packaging/Formula/gos.rb
+[ "$status" -ne 0 ] || fail "multiline sha should be rejected"
+assert_contains "$output" "sha256 is missing, malformed, or the placeholder" "multiline sha rejection"
+pass "multiline checksums are refused before any push"
 
 GOS_TEST_TAP_KEY="" run_tap --kind formula --name gos --version bad/version --sha256 "$good_sha" \
   --url "$url" --template packaging/Formula/gos.rb
