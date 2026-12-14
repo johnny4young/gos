@@ -33,11 +33,11 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .B gos run [version] [\-\-] <command> [args...]
 \&Run a command with a side-by-side Go version without activating it globally; a bare \-\- uses the project version
 .TP
-.B gos each <v1,v2,...> [\-\-] <command> [args...]
-\&Run a command against several side-by-side Go versions and report a pass/fail summary
+.B gos each [\-\-toolchain <local/inherit>] <v1,v2,...> [\-\-] <command> [args...]
+\&Run a command against several side-by-side Go versions and report a pass/fail summary (defaults to GOTOOLCHAIN=local)
 .TP
-.B gos bisect \-\-good <v1> \-\-bad <v2> [\-\-pre] [\-\-] <command> [args...]
-\&Binary search Go versions in side-by-side mode to find the first release where a command fails
+.B gos bisect \-\-good <v1> \-\-bad <v2> [\-\-pre] [\-\-toolchain <local/inherit>] [\-\-] <command> [args...]
+\&Binary search Go versions in side-by-side mode to find the first release where a command fails (defaults to GOTOOLCHAIN=local)
 .TP
 .B gos check [\-\-json]
 \&Check whether newer stable Go or gos releases are available (no install)
@@ -125,7 +125,7 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 \&TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under \-\-json. Default: from the terminal.
 .TP
 .B GOTOOLCHAIN
-\&Read only by gos doctor, which explains how a per-module toolchain composes with the go gos manages on PATH. Default: unset.
+\&Read by gos doctor (which also probes go env GOTOOLCHAIN when unset) and by gos each/bisect (which default to GOTOOLCHAIN=local unless GOTOOLCHAIN is explicitly exported non-local or \-\-toolchain=inherit is passed). Default: unset.
 .TP
 .B XDG_CACHE_HOME
 \&Base of the default GOS_CACHE_DIR. Default: $HOME/.cache.
