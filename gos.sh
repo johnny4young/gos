@@ -336,76 +336,34 @@ _gos_detect_macos_version() {
   fi
 }
 
-# Compute the minimum macOS version documented in Go release notes for each Go
-# minor and store it in _GOS_MIN_MACOS_RESULT (empty when no floor applies).
-_gos_min_macos_for_go_into() {
-  local version="${1#go}" major="" minor=""
-  local LC_ALL=C
-  local pattern='^([0-9]+)\.([0-9]+)'
-  _GOS_MIN_MACOS_RESULT=""
-  [[ "$version" =~ $pattern ]] || return 0
-  major="${BASH_REMATCH[1]}"
-  minor="${BASH_REMATCH[2]}"
-  while [ "${#major}" -gt 1 ] && [ "${major#0}" != "$major" ]; do
-    major="${major#0}"
-  done
-  while [ "${#minor}" -gt 1 ] && [ "${minor#0}" != "$minor" ]; do
-    minor="${minor#0}"
-  done
-  if [ "${#major}" -gt 1 ] || [ "$major" -gt 1 ]; then
-    _GOS_MIN_MACOS_RESULT="13"
-    return 0
-  fi
-  [ "$major" -eq 1 ] || return 0
-  if [ "${#minor}" -gt 2 ] || [ "$minor" -ge 27 ]; then
-    _GOS_MIN_MACOS_RESULT="13"
-  elif [ "$minor" -ge 25 ]; then
-    _GOS_MIN_MACOS_RESULT="12"
-  elif [ "$minor" -ge 23 ]; then
-    _GOS_MIN_MACOS_RESULT="11"
-  elif [ "$minor" -ge 21 ]; then
-    _GOS_MIN_MACOS_RESULT="10.15"
-  elif [ "$minor" -ge 17 ]; then
-    _GOS_MIN_MACOS_RESULT="10.13"
-  elif [ "$minor" -ge 15 ]; then
-    _GOS_MIN_MACOS_RESULT="10.12"
-  fi
-}
-
-# Minimum macOS version documented in the Go release notes for each Go minor.
-# Prints nothing when no floor is enforced (Go < 1.15 or unrecognized strings).
+# Minimum macOS version documented in the Go release notes for each Go minor,
+# stored in _GOS_MIN_MACOS_RESULT (empty before Go 1.15) so feed scans avoid a
+# subshell per version. Unlisted newer minors inherit the newest floor.
 _gos_min_macos_for_go() {
-  _gos_min_macos_for_go_into "$1"
-  if [ -n "$_GOS_MIN_MACOS_RESULT" ]; then
-    printf '%s\n' "$_GOS_MIN_MACOS_RESULT"
-  fi
+  local LC_ALL=C pattern='^0*([0-9]+)\.0*([0-9]+)'
+  _GOS_MIN_MACOS_RESULT=""
+  [[ "${1#go}" =~ $pattern ]] || return 0
+  case "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" in
+    0.* | 1.[0-9] | 1.1[0-4]) ;;
+    1.1[56]) _GOS_MIN_MACOS_RESULT="10.12" ;;
+    1.1[789] | 1.20) _GOS_MIN_MACOS_RESULT="10.13" ;;
+    1.2[12]) _GOS_MIN_MACOS_RESULT="10.15" ;;
+    1.2[34]) _GOS_MIN_MACOS_RESULT="11" ;;
+    1.2[56]) _GOS_MIN_MACOS_RESULT="12" ;;
+    *) _GOS_MIN_MACOS_RESULT="13" ;;
+  esac
 }
 
+# Compare macOS versions by major then minor; patch releases never move a floor.
 _gos_macos_version_at_least() {
-  local actual="$1" required="$2"
-  local actual_major actual_minor="0" req_major req_minor="0" rest
-  actual_major="${actual%%.*}"
-  if [ "$actual_major" != "$actual" ]; then
-    rest="${actual#*.}"
-    actual_minor="${rest%%.*}"
-  fi
-  req_major="${required%%.*}"
-  if [ "$req_major" != "$required" ]; then
-    rest="${required#*.}"
-    req_minor="${rest%%.*}"
-  fi
-  while [ "${#actual_major}" -gt 1 ] && [ "${actual_major#0}" != "$actual_major" ]; do
-    actual_major="${actual_major#0}"
-  done
-  while [ "${#actual_minor}" -gt 1 ] && [ "${actual_minor#0}" != "$actual_minor" ]; do
-    actual_minor="${actual_minor#0}"
-  done
-  while [ "${#req_major}" -gt 1 ] && [ "${req_major#0}" != "$req_major" ]; do
-    req_major="${req_major#0}"
-  done
-  while [ "${#req_minor}" -gt 1 ] && [ "${req_minor#0}" != "$req_minor" ]; do
-    req_minor="${req_minor#0}"
-  done
+  local LC_ALL=C pattern='^0*([0-9]+)(\.0*([0-9]+))?'
+  local actual_major actual_minor req_major req_minor
+  [[ "$1" =~ $pattern ]] || return 1
+  actual_major="${BASH_REMATCH[1]}"
+  actual_minor="${BASH_REMATCH[3]:-0}"
+  [[ "$2" =~ $pattern ]] || return 0
+  req_major="${BASH_REMATCH[1]}"
+  req_minor="${BASH_REMATCH[3]:-0}"
   if [ "$actual_major" != "$req_major" ]; then
     _gos_decimal_is_greater "$actual_major" "$req_major"
     return
@@ -420,7 +378,7 @@ _gos_platform_supports() {
   [ "$_GOS_OS_CACHE" = "darwin" ] || return 0
   host_macos="$_GOS_MACOS_VERSION_CACHE"
   [ -n "$host_macos" ] || return 0
-  _gos_min_macos_for_go_into "$version"
+  _gos_min_macos_for_go "$version"
   min_macos="$_GOS_MIN_MACOS_RESULT"
   [ -n "$min_macos" ] || return 0
   _GOS_REQUIRED_MACOS="$min_macos"
@@ -1259,95 +1217,60 @@ _gos_resolved_latest_from_all="false"
 # Runs in the parent shell so feed memoization and classified errors survive.
 _gos_resolve_latest() {
   local include_pre="${1:-false}" allow_disk_cache="${2:-false}"
-  local json versions pattern v newest_overall="" latest_compatible=""
+  local use_all="$include_pre" json versions pattern v latest_compatible=""
   local skipped_newest="" skipped_min_macos="" filter_platform="false"
   _gos_resolved_latest=""
   _gos_resolved_latest_from_all="false"
 
   _gos_validate_platform_policy || return 1
   _gos_init_macos_version
-
-  if ! _gos_feed_json "$include_pre" "$allow_disk_cache" >/dev/null; then
-    [ -n "$GOS_EXIT_CODE" ] || _gos_fail network "could not fetch latest version. Check your internet connection."
-    return 1
-  fi
-
-  if [ "$include_pre" = "true" ]; then
-    json="$GOS_FEED_JSON_ALL"
-    pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
-    _gos_resolved_latest_from_all="true"
-  else
-    json="$GOS_FEED_JSON_DEFAULT"
-    pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?$'
-  fi
-
-  versions=$(
-    _gos_feed_versions "$json" \
-      | grep -E "$pattern" \
-      | _gos_sort_versions
-  ) || versions=""
-  if [ -z "$versions" ]; then
-    _gos_fail network "could not fetch latest version. Check your internet connection."
-    return 1
-  fi
-
   if [ "$_GOS_OS_CACHE" = "darwin" ] && [ -n "$_GOS_MACOS_VERSION_CACHE" ] && ! _gos_allow_unsupported_os; then
     filter_platform="true"
   fi
+  pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?$'
+  [ "$include_pre" != "true" ] || pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
 
-  while IFS= read -r v; do
-    [ -n "$v" ] || continue
-    newest_overall="$v"
-    if [ "$filter_platform" = "true" ]; then
-      if _gos_platform_supports "$v"; then
+  # The default feed only lists the two active minors; when neither supports the
+  # host macOS, retry once with include=all so older machines still resolve.
+  while :; do
+    if ! _gos_feed_json "$use_all" "$allow_disk_cache" >/dev/null; then
+      [ -n "$GOS_EXIT_CODE" ] || _gos_fail network "could not fetch latest version. Check your internet connection."
+      return 1
+    fi
+    json="$GOS_FEED_JSON_DEFAULT"
+    [ "$use_all" != "true" ] || json="$GOS_FEED_JSON_ALL"
+    versions=$(_gos_feed_versions "$json" | grep -E "$pattern" | _gos_sort_versions) || versions=""
+    if [ -z "$versions" ]; then
+      _gos_fail network "could not fetch latest version. Check your internet connection."
+      return 1
+    fi
+    while IFS= read -r v; do
+      if [ "$filter_platform" != "true" ] || _gos_platform_supports "$v"; then
         latest_compatible="$v"
       else
         skipped_newest="$v"
         skipped_min_macos="$_GOS_REQUIRED_MACOS"
       fi
-    else
-      latest_compatible="$v"
-    fi
-  done <<EOF
+    done <<EOF_VERSIONS
 $versions
-EOF
-
-  # The default feed only lists the two active minors; fall back to include=all
-  # when neither supports the host macOS so older machines still resolve the
-  # newest compatible stable release.
-  if [ -z "$latest_compatible" ] && [ "$filter_platform" = "true" ] && [ "$include_pre" != "true" ]; then
-    if ! _gos_feed_json true "$allow_disk_cache" >/dev/null; then
-      [ -n "$GOS_EXIT_CODE" ] || _gos_fail network "could not fetch latest version. Check your internet connection."
-      return 1
+EOF_VERSIONS
+    if [ -n "$latest_compatible" ] || [ "$filter_platform" != "true" ] || [ "$use_all" = "true" ]; then
+      break
     fi
-    versions=$(
-      _gos_feed_versions "$GOS_FEED_JSON_ALL" \
-        | grep -E "$pattern" \
-        | _gos_sort_versions
-    ) || versions=""
-    while IFS= read -r v; do
-      [ -n "$v" ] || continue
-      if _gos_platform_supports "$v"; then
-        latest_compatible="$v"
-      fi
-    done <<EOF
-$versions
-EOF
-    if [ -n "$latest_compatible" ]; then
-      _gos_resolved_latest_from_all="true"
-    fi
-  fi
+    use_all="true"
+  done
 
   if [ -z "$latest_compatible" ]; then
     _gos_fail usage "no Go release in the downloads feed supports macOS ${_GOS_MACOS_VERSION_CACHE} (newest available is go${skipped_newest}, which requires macOS ${skipped_min_macos} or later). Set GOS_ALLOW_UNSUPPORTED_OS=1 to allow unsupported releases."
     return 1
   fi
-
-  if [ -n "$skipped_newest" ] && [ "$latest_compatible" != "$newest_overall" ]; then
+  # Floors only rise with the Go minor, so any skip means the newest was skipped.
+  if [ -n "$skipped_newest" ]; then
     _gos_warning "skipping go${skipped_newest} (requires macOS ${skipped_min_macos} or later; this machine runs macOS ${_GOS_MACOS_VERSION_CACHE}); using latest compatible go${latest_compatible}. Set GOS_ALLOW_UNSUPPORTED_OS=1 to include unsupported releases."
   fi
 
   _gos_resolved_latest="$latest_compatible"
+  _gos_resolved_latest_from_all="$use_all"
 }
 
 # Resolve a bare X.Y version to the newest matching release in the feed.
@@ -1610,9 +1533,11 @@ _gos_check_go_version() {
   return 1
 }
 
+# Extract the bare version (e.g. 1.22.0, 1.23rc1) from `go version` output.
+# The parse lives here once so the rc/beta regex cannot drift between callers.
 _gos_go_version_from_output() {
   local LC_ALL=C
-  local pattern='^go version go([0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?)'
+  local pattern='go([0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?)'
   if [[ "$1" =~ $pattern ]]; then
     printf '%s\n' "${BASH_REMATCH[1]}"
     return 0
@@ -1620,23 +1545,16 @@ _gos_go_version_from_output() {
   return 1
 }
 
-# Extract the bare version (e.g. 1.22.0, 1.23rc1) that a `go` binary reports.
+# Extract the bare version that a `go` binary reports.
 # Identify the bundled binary, independent of project directives or the caller's
 # GOTOOLCHAIN. Probing installed versions must not download or run another Go.
-# The parse lives here once so the rc/beta regex cannot drift between callers.
 # An empty GOROOT lets the binary locate its own tree (a stale exported GOROOT
 # would make a healthy go exit 2), and stdin is closed so a probe inside a
 # `while read` loop can never consume the loop's input. A nonzero exit or
 # output activation would reject yields no version.
 _gos_go_version_of() {
   _gos_check_go_version "$1" 2>/dev/null || return 1
-  local LC_ALL=C
-  local pattern='go([0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?)'
-  if [[ "$_gos_checked_version" =~ $pattern ]]; then
-    printf '%s\n' "${BASH_REMATCH[1]}"
-    return 0
-  fi
-  return 1
+  _gos_go_version_from_output "$_gos_checked_version"
 }
 
 _gos_current() {

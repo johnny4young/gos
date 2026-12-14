@@ -20,8 +20,9 @@ table_output="$(
     bash -c '
       set -euo pipefail
       . "$1"
-      for ver in 1.14.9 1.15.0 1.16.15 1.17.0 1.20.14 1.21.0 1.21rc1 1.22.12 1.23.0 1.24.5 1.25.0 1.26.12 1.27 1.27rc1 1.27.5 1.28.0 2.0.0 go1.27.5; do
-        printf "%s=%s\n" "$ver" "$(_gos_min_macos_for_go "$ver")"
+      for ver in 1.14.9 1.15.0 1.16.15 1.17.0 1.20.14 1.21.0 1.21rc1 1.22.12 1.23.0 1.24.5 1.25.0 1.26.12 1.27 1.27rc1 1.27.5 1.28.0 2.0.0 go1.27.5 01.025.0; do
+        _gos_min_macos_for_go "$ver"
+        printf "%s=%s\n" "$ver" "$_GOS_MIN_MACOS_RESULT"
       done
     ' bash "$sourceable_script"
 )"
@@ -45,6 +46,7 @@ expected_table="$(
 1.28.0=13
 2.0.0=13
 go1.27.5=13
+01.025.0=12
 TABLE
 )"
 [ "$table_output" = "$expected_table" ] || fail "Go minimum macOS table mismatch:\n${table_output}"
