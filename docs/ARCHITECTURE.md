@@ -270,6 +270,14 @@ Process ownership stays with the callers:
   `local` toolchain policy, a `--good` version older than the nearest `go.mod`
   `go` directive fails fast; every later candidate is newer.
 
+`$GOS_VERSIONS_DIR/go<version>` carries no architecture, so one directory serves
+every caller. With an explicit `GOS_ARCH`, `_gos_require_version_dir_arch` makes
+these three commands refuse (exit 2) an installed version that reports another
+architecture, or none; only `install`, `use`, and `latest` replace it. `cmd_each`
+and `cmd_bisect` check every installed version they may run before the first user
+command; `_gos_ensure_version_dir` repeats the check per version and installs
+missing ones.
+
 Keep the helper a normal function, rather than a subshell function: moving
 the process boundary into it would change `run`'s replacement semantics. Bash
 exports locals that shadow inherited exported names, including locals in callers.

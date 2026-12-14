@@ -397,15 +397,16 @@ for leftover in "${sbs_versions_dir}/go1.21.6.gos-backup."*; do
   [ ! -e "$leftover" ] || fail "side-by-side replacement leaked backup dir: ${leftover}"
 done
 
-# gos run applies the same explicit GOS_ARCH rule to an installed version dir.
+# gos run refuses a version dir of another arch instead of replacing it.
 cat >"${sbs_versions_dir}/go1.21.6/bin/go" <<'SBS_RUN_AMD64_GO'
 #!/usr/bin/env bash
 echo "go version go1.21.6 darwin/amd64"
 SBS_RUN_AMD64_GO
 GOS_TEST_ARCH=arm64 GOS_TEST_VERSIONS_DIR="$sbs_versions_dir" GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 \
   run_gos "$sbs_case_dir" env PATH="${fake_bin}:${original_path}" bash "$script" run 1.21.6 go version
-[ "$status" -eq 0 ] || fail "GOS_ARCH=arm64 run over an amd64 version dir failed: ${output}"
-assert_contains "$("${sbs_versions_dir}/go1.21.6/bin/go" version)" "darwin/arm64" "GOS_ARCH=arm64 run replaced the amd64 version dir"
+assert_status 2 "$status" "GOS_ARCH=arm64 run over an amd64 version dir" "$output"
+assert_contains "$output" "go1.21.6 under ${sbs_versions_dir} is amd64, but GOS_ARCH=arm64; run 'GOS_ARCH=arm64 gos install 1.21.6' to replace it." "GOS_ARCH=arm64 run names the installed arch and the fix"
+assert_contains "$("${sbs_versions_dir}/go1.21.6/bin/go" version)" "darwin/amd64" "GOS_ARCH=arm64 run kept the amd64 version dir"
 
 # A version dir whose go cannot report its arch is repaired, not reused.
 cat >"${sbs_versions_dir}/go1.21.6/bin/go" <<'SBS_BROKEN_GO'

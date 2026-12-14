@@ -425,6 +425,102 @@ PROBE_SKIP
   assert_contains "$output" "Could not isolate a single first bad version; remaining candidates were skipped:" "bisect all-skipped summary"
   assert_contains "$output" "go1.21.6" "bisect all-skipped lists remaining candidate"
   pass "gos bisect pinpoints the first failing Go release and supports exit 125 skips"
+
+  # An explicit GOS_ARCH never lets run, each or bisect replace a version dir of
+  # another arch; they refuse before any user command and name the fix.
+  case_dir="${test_root}/arch-refusal"
+  arch_versions="${case_dir}/versions"
+  arch_go="${arch_versions}/go1.21.6/bin/go"
+  arch_calls="${case_dir}/calls.log"
+  write_arch_go() {
+    mkdir -p "${arch_versions}/go$1/bin"
+    case "$2" in
+      broken) printf '#!/usr/bin/env bash\nexit 126\n' ;;
+      *) printf '#!/usr/bin/env bash\necho "go version go%s darwin/%s"\n' "$1" "$2" ;;
+    esac >"${arch_versions}/go$1/bin/go"
+    chmod +x "${arch_versions}/go$1/bin/go"
+  }
+  run_arch_gos() {
+    GOS_TEST_ARCH=arm64 GOS_TEST_VERSIONS_DIR="$arch_versions" run_gos "$case_dir" bash "$script" "$@"
+  }
+  mkdir -p "$case_dir"
+  cat >"${case_dir}/probe.sh" <<'ARCH_PROBE'
+#!/usr/bin/env bash
+go version >>"${0%/*}/calls.log"
+case "$(go version)" in *"go1.20.0 "*) exit 0 ;; esac
+[ "${1:-}" != "bisect" ]
+ARCH_PROBE
+  chmod +x "${case_dir}/probe.sh"
+  write_arch_go 1.20.0 arm64
+  write_arch_go 1.22rc1 arm64
+  for installed_arch in amd64 broken; do
+    write_arch_go 1.21.6 "$installed_arch"
+    cp "$arch_go" "${case_dir}/go.before"
+    for arch_cmd in "run 1.21.6 ${case_dir}/probe.sh" \
+      "each 1.20.0,1.21.6 -- ${case_dir}/probe.sh" \
+      "each 1.20.0,1.21 -- ${case_dir}/probe.sh" \
+      "bisect --good 1.20.0 --bad 1.22rc1 --pre -- ${case_dir}/probe.sh bisect"; do
+      : >"$arch_calls"
+      read -r -a arch_args <<<"$arch_cmd"
+      run_arch_gos "${arch_args[@]}"
+      assert_status 2 "$status" "${arch_cmd} over ${installed_arch}" "$output"
+      case "$installed_arch" in
+        amd64) assert_contains "$output" "go1.21.6 under ${arch_versions} is amd64, but GOS_ARCH=arm64" "${arch_cmd} names the installed arch" ;;
+        *) assert_contains "$output" "go1.21.6 under ${arch_versions} does not report its architecture, but GOS_ARCH=arm64" "${arch_cmd} claims no arch" ;;
+      esac
+      assert_contains "$output" "run 'GOS_ARCH=arm64 gos install 1.21.6' to replace it." "${arch_cmd} names the fix"
+      [ ! -s "$arch_calls" ] || fail "${arch_cmd} ran a user command before refusing"
+      cmp -s "$arch_go" "${case_dir}/go.before" || fail "${arch_cmd} replaced the ${installed_arch} version dir"
+      assert_not_contains "$(cat "${case_dir}/urls.log")" ".tar.gz" "${arch_cmd} downloads no archive"
+    done
+
+    # The suggested install, plus use and latest, still replace it.
+    for arch_cmd in "install 1.21.6" "use 1.21.6" "latest"; do
+      rm -rf "${case_dir}/go"
+      write_arch_go 1.21.6 "$installed_arch"
+      read -r -a arch_args <<<"$arch_cmd"
+      run_arch_gos "${arch_args[@]}"
+      assert_status 0 "$status" "${arch_cmd} over ${installed_arch}" "$output"
+      assert_contains "$("$arch_go" version)" "go1.21.6 darwin/arm64" "${arch_cmd} replaced the ${installed_arch} version dir"
+      run_arch_gos run 1.21.6 "${case_dir}/probe.sh"
+      assert_status 0 "$status" "run after ${arch_cmd}" "$output"
+    done
+
+    # The suggestion also works when a matching flat install is the active go.
+    rm -rf "${case_dir}/go"
+    write_arch_go 1.21.6 arm64
+    cp -R "${arch_versions}/go1.21.6" "${case_dir}/go"
+    write_arch_go 1.21.6 "$installed_arch"
+    GOS_TEST_ARCH=arm64 GOS_TEST_VERSIONS_DIR="$arch_versions" \
+      run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" install 1.21.6
+    assert_status 0 "$status" "install with a matching flat go over ${installed_arch}" "$output"
+    assert_contains "$output" "Go 1.21.6 is installed at ${arch_versions}/go1.21.6, but not for arm64; reinstalling." "install names the wrong-arch version dir"
+    assert_contains "$("$arch_go" version)" "go1.21.6 darwin/arm64" "install replaced the ${installed_arch} copy behind a flat install"
+  done
+  pass "run, each and bisect refuse a version dir of another arch that install, use and latest replace"
+
+  # A matching arch runs as is, and a missing version is still installed.
+  for arch_state in matching missing; do
+    for arch_cmd in "run 1.21.6 ${case_dir}/probe.sh" \
+      "each 1.20.0,1.21.6 -- ${case_dir}/probe.sh" \
+      "bisect --good 1.20.0 --bad 1.21.6 -- ${case_dir}/probe.sh bisect"; do
+      rm -rf "${case_dir}/go" "${arch_versions}/go1.21.6"
+      [ "$arch_state" = "missing" ] || write_arch_go 1.21.6 arm64
+      : >"$arch_calls"
+      read -r -a arch_args <<<"$arch_cmd"
+      run_arch_gos "${arch_args[@]}"
+      assert_status 0 "$status" "${arch_cmd} with a ${arch_state} version" "$output"
+      assert_contains "$(cat "$arch_calls")" "go1.21.6 darwin/arm64" "${arch_cmd} ran go1.21.6 when ${arch_state}"
+    done
+  done
+
+  # Without GOS_ARCH an install of another arch stays usable.
+  write_arch_go 1.21.6 amd64
+  : >"$arch_calls"
+  GOS_TEST_VERSIONS_DIR="$arch_versions" run_gos "$case_dir" bash "$script" each 1.21.6 -- "${case_dir}/probe.sh"
+  assert_status 0 "$status" "each over amd64 without GOS_ARCH" "$output"
+  assert_contains "$(cat "$arch_calls")" "go1.21.6 darwin/amd64" "each without GOS_ARCH runs the installed amd64 go"
+  pass "run, each and bisect keep working with a matching, missing or unconstrained arch"
 else
   rm -f "$coverage_probe"
   skip_assertion "side-by-side coverage cases skipped (filesystem lacks symlink support)"

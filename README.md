@@ -99,6 +99,11 @@ caller-supplied internal cleanup paths are never restored.
 `gos each` requires a nonempty, literal comma-separated version list: wildcard patterns,
 empty entries and malformed versions are usage errors before any child runs.
 
+With an explicit `GOS_ARCH`, `gos run`, `gos each`, and `gos bisect` still install
+missing versions, but never replace one installed for another architecture: they
+exit `2` before running any command and print the `GOS_ARCH=<arch> gos install <version>`
+that replaces it. That install, like `gos use` and `gos latest`, also activates the version.
+
 ---
 
 ## Table of Contents
@@ -531,7 +536,7 @@ Every failure exits non-zero; the code tells scripts what kind:
 |---|---|
 | `0` | Success |
 | `1` | Generic failure (installation, activation, or an unexpected state) |
-| `2` | Invalid arguments or configuration (unknown option, bad version, unsafe `GOS_*` value, or Go release requiring a newer macOS version without `GOS_ALLOW_UNSUPPORTED_OS=1`) |
+| `2` | Invalid arguments or configuration (unknown option, bad version, unsafe `GOS_*` value, Go release requiring a newer macOS version without `GOS_ALLOW_UNSUPPORTED_OS=1`, or a `GOS_ARCH` that `gos run`/`each`/`bisect` cannot use because the version is installed for another architecture) |
 | `3` | A download or feed fetch failed (network, go.dev, or the mirror unavailable) |
 | `4` | A checksum or release could not be verified (mismatch, missing checksum metadata or SHA256 tool without `GOS_ALLOW_UNVERIFIED=1`, unverifiable self-update) |
 | `5` | Another gos holds the mutation lock |
@@ -546,7 +551,7 @@ With `--json`, a failed command prints one `{"error":{"code":"usage|network|veri
 | `GOS_INSTALL_DIR` | `gos` | `/usr/local/go` | Where Go gets installed. Override to install without sudo. Path basename must contain "go". |
 | `GOS_VERSIONS_DIR` | `gos` | unset | Opt-in side-by-side layout (e.g. $HOME/.gos/versions). Each version installs to $GOS\_VERSIONS\_DIR/go&lt;version&gt; and GOS\_INSTALL\_DIR becomes a symlink to the active one, so switching is instant. The versions root must not be /, equal to, or inside GOS\_INSTALL\_DIR. Requires symlink support (macOS, Linux, WSL). |
 | `GOS_CACHE_DIR` | `gos` | `$XDG_CACHE_HOME/gos` or `$HOME/.cache/gos` | Where verified Go archives, resumable partial downloads, and discovery-only feed metadata are cached. Must be an absolute path. Clear it with gos prune. |
-| `GOS_ARCH` | `gos` | `auto-detected` | Override the target Go architecture (amd64, arm64, 386, armv6l, ppc64le, ppc64, s390x, riscv64, loong64). By default gos detects the architecture from uname -m, and selects arm64 on macOS when running under Rosetta 2. |
+| `GOS_ARCH` | `gos` | `auto-detected` | Override the target Go architecture (amd64, arm64, 386, armv6l, ppc64le, ppc64, s390x, riscv64, loong64). By default gos detects the architecture from uname -m, and selects arm64 on macOS when running under Rosetta 2. When set, gos install, gos use and gos latest replace an installed version of another architecture, while gos run, gos each and gos bisect refuse it with exit 2. |
 | `GOS_DOWNLOAD_MIRROR` | `gos` | unset | HTTPS base URL to download Go archives from (e.g. https://golang.google.cn/dl behind restrictive networks). Checksums are still resolved from go.dev, and mirror downloads fail closed when they cannot be verified. |
 | `GOS_REQUIRE_CHECKSUM` | `gos`, `install.sh`, `install.ps1` | unset | Checksum verification is fail-closed by default in gos. Set to 1 to enforce strict verification explicitly (disallowing GOS\_ALLOW\_UNVERIFIED=1) and to make unpinned install.sh/install.ps1 runs fail closed. Set to feed to additionally require the digest to come from the go.dev downloads feed (cross-origin), rejecting the same-origin .sha256 fallback. |
 | `GOS_ALLOW_UNVERIFIED` | `gos` | unset | Set to 1 to allow installing an archive when checksum metadata or a local SHA256 tool is unavailable. Cannot be combined with GOS\_REQUIRE\_CHECKSUM; never applies to GOS\_DOWNLOAD\_MIRROR, gos verify, or gos self-update. |
@@ -824,6 +829,7 @@ the Windows launcher. Use the symptom-specific checks below for those cases.
 | `go 1.24` in `go.mod` but the hook says it is not installed | No `go1.24.x` is installed, or several are | `gos use` installs one; with several installed, pin an exact version with `gos pin` |
 | `GOTOOLCHAIN` warning in `gos doctor` | The Go toolchain may run a per-module version instead of the one on `PATH` | Expected; set `GOTOOLCHAIN=local` to always use the managed Go |
 | `go-arch` warning in `gos doctor` (Apple Silicon) | An `amd64` Go was installed earlier under Rosetta 2 | Reinstall native `arm64` Go with `GOS_ARCH=arm64 gos install <version>` |
+| `go1.21.6 under ... is amd64, but GOS_ARCH=arm64` (exit 2) | `gos run`, `gos each`, or `gos bisect` found that version installed for another architecture, and they never replace it | Unset `GOS_ARCH` to use the installed one, or run the printed `GOS_ARCH=arm64 gos install 1.21.6` to replace and activate it |
 | `go1.27.5 requires macOS 13 or later` (exit 2) | The requested Go release dropped support for your macOS version | Upgrade macOS, run `gos latest` to pick the newest compatible Go release, or set `GOS_ALLOW_UNSUPPORTED_OS=1` to force installation |
 
 ## Security
