@@ -146,8 +146,16 @@ fi
 # Refuse to publish a missing, malformed, or placeholder checksum: a bad value would
 # ship an entry whose `brew install` fails its integrity check for every user until
 # the next release. The placeholder is the all-zeros sha in the committed template.
-if ! printf '%s' "$sha256" | grep -Eq '^[0-9a-f]{64}$' \
-  || [ "$sha256" = "0000000000000000000000000000000000000000000000000000000000000000" ]; then
+is_valid_sha256() {
+  local LC_ALL=C value="$1"
+  [ "${#value}" -eq 64 ] || return 1
+  case "$value" in
+    *[!0-9a-f]*) return 1 ;;
+  esac
+  [ "$value" != "0000000000000000000000000000000000000000000000000000000000000000" ]
+}
+
+if ! is_valid_sha256 "$sha256"; then
   echo "::error::sha256 is missing, malformed, or the placeholder (got '$sha256')" >&2
   exit 1
 fi
