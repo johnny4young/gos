@@ -328,20 +328,40 @@ _gos_detect_os() {
   esac
 }
 
+_GOS_SUPPORTED_ARCHES="amd64 arm64 386 armv6l ppc64le ppc64 s390x riscv64 loong64"
+
+_gos_supported_arches_list() {
+  printf '%s\n' "${_GOS_SUPPORTED_ARCHES// /, }"
+}
+
 _gos_validate_arch() {
-  case "${GOS_ARCH:-}" in
-    '' | amd64 | arm64 | 386 | armv6l | ppc64le | ppc64 | s390x | riscv64 | loong64) ;;
+  [ -n "${GOS_ARCH:-}" ] || return 0
+  case "$GOS_ARCH" in
+    *[[:space:]]*) ;;
     *)
-      _gos_fail usage "GOS_ARCH='${GOS_ARCH}' is not a supported Go architecture (supported: amd64, arm64, 386, armv6l, ppc64le, ppc64, s390x, riscv64, loong64)."
-      return 1
+      case " ${_GOS_SUPPORTED_ARCHES} " in
+        *" ${GOS_ARCH} "*) return 0 ;;
+      esac
       ;;
   esac
+  _gos_fail usage "GOS_ARCH='${GOS_ARCH}' is not a supported Go architecture (supported: $(_gos_supported_arches_list))."
+  return 1
+}
+
+_gos_sysctl() {
+  if command -v sysctl &>/dev/null; then
+    sysctl "$@"
+  elif [ -x /usr/sbin/sysctl ]; then
+    /usr/sbin/sysctl "$@"
+  else
+    return 127
+  fi
 }
 
 _gos_is_rosetta() {
   [ "$(_gos_os)" = "darwin" ] || return 1
   local translated=""
-  translated=$(sysctl -n sysctl.proc_translated 2>/dev/null) || return 1
+  translated=$(_gos_sysctl -n sysctl.proc_translated 2>/dev/null) || return 1
   [ "$translated" = "1" ]
 }
 
@@ -1451,41 +1471,59 @@ _gos_current() {
   fi
 }
 
-# When GOS_ARCH is explicitly set, require the existing binary to report that
-# architecture so e.g. `GOS_ARCH=arm64 gos install <ver>` replaces an amd64
-# Rosetta install instead of taking the already-installed shortcut.
+# True unless the installed binary reports a valid go version output for a
+# different architecture than the target (from GOS_ARCH or host/Rosetta
+# detection). Malformed or unreadable version output is left to the caller's
+# activation/validation path so side-by-side switches stay offline when
+# rejecting a corrupt local runtime.
 _gos_installed_arch_matches() {
   local go_bin="$1" wanted_arch reported
-  [ -n "${GOS_ARCH:-}" ] || return 0
-  wanted_arch="$GOS_ARCH"
-  [ "$wanted_arch" != "armv6l" ] || wanted_arch="arm"
-  reported=$(_gos_run_go_version "$go_bin" 2>/dev/null) || return 1
+  _gos_init_arch || return 1
+  wanted_arch=$(_gos_arch) || return 1
+  case "$wanted_arch" in
+    '' | unsupported) return 0 ;;
+    armv6l) wanted_arch="arm" ;;
+  esac
+  reported=$(_gos_run_go_version "$go_bin" 2>/dev/null) || return 0
   reported="${reported%$'\r'}"
+  _gos_go_version_output_is_valid "$reported" || return 0
   case "$reported" in
     *"/${wanted_arch}") return 0 ;;
     *) return 1 ;;
   esac
 }
 
-# True when the requested version is genuinely served by the managed install:
-# either PATH's go resolves from inside GOS_INSTALL_DIR, or GOS_INSTALL_DIR's
-# own go reports that version. Prevents a matching go elsewhere on PATH
-# (e.g. Homebrew's) from masking a missing or stale managed install.
+_GOS_ACTIVE_MATCH_REASON=""
+
+# True when the requested version is genuinely served by the managed install
+# for the target architecture: either PATH's go resolves from inside
+# GOS_INSTALL_DIR, or GOS_INSTALL_DIR's own go reports that version, and its
+# reported architecture matches. Prevents a matching go elsewhere on PATH
+# (e.g. Homebrew's) or a wrong-arch managed install from masking an install.
 _gos_active_install_matches() {
   local version="$1" go_path installed_go installed_version
+  _GOS_ACTIVE_MATCH_REASON=""
 
   go_path=$(command -v go 2>/dev/null) || go_path=""
   case "$go_path" in
     "${GOS_INSTALL_DIR}/"*)
-      _gos_installed_arch_matches "$go_path"
-      return $?
+      if _gos_installed_arch_matches "$go_path"; then
+        return 0
+      fi
+      _GOS_ACTIVE_MATCH_REASON="arch"
+      return 1
       ;;
   esac
 
   installed_go="${GOS_INSTALL_DIR}/bin/go"
   [ -x "$installed_go" ] || return 1
   installed_version=$(_gos_go_version_of "$installed_go") || installed_version=""
-  [ "$installed_version" = "$version" ] && _gos_installed_arch_matches "$installed_go"
+  [ "$installed_version" = "$version" ] || return 1
+  if _gos_installed_arch_matches "$installed_go"; then
+    return 0
+  fi
+  _GOS_ACTIVE_MATCH_REASON="arch"
+  return 1
 }
 
 _gos_existing_parent_for() {
@@ -3137,8 +3175,8 @@ cmd_latest() {
       echo "Already on Go ${latest}, nothing to do."
       return 0
     fi
-    if [ -n "${GOS_ARCH:-}" ]; then
-      echo "Go ${latest} is active on PATH, but ${GOS_INSTALL_DIR} does not provide it for ${GOS_ARCH}; installing."
+    if [ "$_GOS_ACTIVE_MATCH_REASON" = "arch" ]; then
+      echo "Go ${latest} is installed at ${GOS_INSTALL_DIR}, but not for $(_gos_arch); reinstalling."
     else
       echo "Go ${latest} is active on PATH, but ${GOS_INSTALL_DIR} does not provide it; installing."
     fi
@@ -3343,8 +3381,8 @@ cmd_install() {
       echo "Already on Go ${version}, nothing to do."
       return 0
     fi
-    if [ -n "${GOS_ARCH:-}" ]; then
-      echo "Go ${version} is active on PATH, but ${GOS_INSTALL_DIR} does not provide it for ${GOS_ARCH}; installing."
+    if [ "$_GOS_ACTIVE_MATCH_REASON" = "arch" ]; then
+      echo "Go ${version} is installed at ${GOS_INSTALL_DIR}, but not for $(_gos_arch); reinstalling."
     else
       echo "Go ${version} is active on PATH, but ${GOS_INSTALL_DIR} does not provide it; installing."
     fi
@@ -4421,6 +4459,18 @@ cmd_verify() {
   [ -z "$modified" ] || printf '%s\n' "$modified" | sed '/^$/d; s/^/  modified: /'
   [ -z "$missing" ] || printf '%s\n' "$missing" | sed '/^$/d; s/^/  missing:  /'
   _gos_fail verification "go${version} at ${target_dir} differs from the official release (${modified_count} modified, ${missing_count} missing)."
+  if [ -z "${GOS_ARCH:-}" ] && [ -x "${target_dir}/bin/go" ] && ! _gos_installed_arch_matches "${target_dir}/bin/go"; then
+    local installed_platform
+    installed_platform=$(_gos_run_go_version "${target_dir}/bin/go" 2>/dev/null) || installed_platform=""
+    installed_platform="${installed_platform%$'\r'}"
+    installed_platform="${installed_platform##* }"
+    case "$installed_platform" in
+      */*)
+        echo "Note: ${target_dir}/bin/go reports ${installed_platform}, while gos verified against $(_gos_os)/$(_gos_arch)." >&2
+        echo "Set GOS_ARCH=${installed_platform#*/} to verify that architecture, or reinstall native $(_gos_arch) Go." >&2
+        ;;
+    esac
+  fi
   echo "Reinstall from the matching official archive: gos install ${version} --from-file <archive> --sha256 <official-digest>." >&2
   return 1
 }
@@ -6131,7 +6181,7 @@ cmd_doctor() {
       fi
     else
       arch="unsupported"
-      _gos_doctor_check "problem" "platform" "$arch_error" "Unset GOS_ARCH or set it to one of: amd64, arm64, 386, armv6l, ppc64le, ppc64, s390x, riscv64, loong64."
+      _gos_doctor_check "problem" "platform" "$arch_error" "Unset GOS_ARCH or set it to one of: $(_gos_supported_arches_list)."
     fi
   else
     _gos_init_arch
@@ -6195,9 +6245,13 @@ cmd_doctor() {
     _gos_doctor_check "warn" "path-order" "${go_bin} does not exist yet"
   fi
 
-  if [ "$os" = "darwin" ]; then
+  if [ "$os" = "darwin" ] && [ "${GOS_ARCH:-}" != "amd64" ]; then
     local hw_arm64="" managed_go_version=""
-    hw_arm64=$(sysctl -n hw.optional.arm64 2>/dev/null) || hw_arm64=""
+    if [ "$raw_arch" = "arm64" ] || [ "$rosetta" = "true" ]; then
+      hw_arm64="1"
+    else
+      hw_arm64=$(_gos_sysctl -n hw.optional.arm64 2>/dev/null) || hw_arm64=""
+    fi
     if [ "$hw_arm64" = "1" ]; then
       if [ -n "$go_path" ] \
         && { _gos_path_is_under "$go_path" "$GOS_INSTALL_DIR" || { _gos_versions_mode && _gos_path_is_under "$go_path" "$GOS_VERSIONS_DIR"; }; }; then

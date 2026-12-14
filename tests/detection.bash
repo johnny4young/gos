@@ -158,7 +158,9 @@ GOS_TEST_PROC_TRANSLATED=fail doctor_for "Darwin" "x86_64"
 [ "$status" -eq 0 ] || fail "doctor --json failed when sysctl errors: ${output}"
 assert_contains "$output" '"message":"detected darwin/amd64 from Darwin/x86_64"' "sysctl error keeps amd64"
 
-# Missing sysctl altogether must also fall back cleanly to amd64.
+# Missing sysctl on PATH must fall back cleanly without breaking (and when
+# /usr/sbin/sysctl is absent or unavailable, stay on amd64). Invoke bash by
+# its host path so MSYS2/Git Bash keeps bash.exe next to msys-2.0.dll.
 no_sysctl_bin="${test_root}/no-sysctl-bin"
 mkdir -p "$no_sysctl_bin"
 cat >"${no_sysctl_bin}/uname" <<'NO_SYSCTL_UNAME'
@@ -170,15 +172,29 @@ esac
 NO_SYSCTL_UNAME
 chmod +x "${no_sysctl_bin}/uname"
 real_bash="$(command -v bash)"
-ln -s "$real_bash" "${no_sysctl_bin}/bash"
 sed '$d' "$script" >"$test_root/functions.bash"
+expected_no_sysctl_arch="amd64"
+if [ -x /usr/sbin/sysctl ] && [ "$(/usr/sbin/sysctl -n sysctl.proc_translated 2>/dev/null || true)" = "1" ]; then
+  expected_no_sysctl_arch="arm64"
+fi
 arch_without_sysctl=$(
+  # shellcheck disable=SC2016
   PATH="$no_sysctl_bin" \
     GOS_TEST_UNAME_S="Darwin" \
     GOS_TEST_UNAME_M="x86_64" \
-    bash -c '. "$1"; _gos_arch' _ "$test_root/functions.bash"
+    "$real_bash" -c '. "$1"; _gos_arch' _ "$test_root/functions.bash"
 )
-[ "$arch_without_sysctl" = "amd64" ] || fail "missing sysctl should keep amd64, got '${arch_without_sysctl}'"
+[ "$arch_without_sysctl" = "$expected_no_sysctl_arch" ] \
+  || fail "missing sysctl on PATH should resolve '${expected_no_sysctl_arch}', got '${arch_without_sysctl}'"
+arch_without_any_sysctl=$(
+  # shellcheck disable=SC2016
+  PATH="$no_sysctl_bin" \
+    GOS_TEST_UNAME_S="Darwin" \
+    GOS_TEST_UNAME_M="x86_64" \
+    "$real_bash" -c '. "$1"; _gos_sysctl() { return 127; }; _gos_arch' _ "$test_root/functions.bash"
+)
+[ "$arch_without_any_sysctl" = "amd64" ] \
+  || fail "missing sysctl everywhere should keep amd64, got '${arch_without_any_sysctl}'"
 pass "macOS Rosetta 2 selects arm64 when translated and falls back to amd64 otherwise"
 
 # GOS_ARCH overrides Rosetta and host detection for every supported architecture.
@@ -225,6 +241,10 @@ set -e
 assert_status 2 "$bad_arch_json_status" "invalid GOS_ARCH on verify --json" "$bad_arch_json"
 assert_json "$bad_arch_json" "invalid GOS_ARCH JSON error"
 assert_contains "$bad_arch_json" '"code":"usage"' "invalid GOS_ARCH JSON error code"
+
+GOS_TEST_ARCH="amd64 arm64" doctor_for "Darwin" "arm64"
+[ "$status" -eq 1 ] || fail "doctor should exit 1 on whitespace GOS_ARCH, got ${status}: ${output}"
+assert_contains "$output" '"name":"platform","status":"problem"' "doctor whitespace GOS_ARCH platform problem"
 
 GOS_TEST_ARCH=mips doctor_for "Darwin" "arm64"
 [ "$status" -eq 1 ] || fail "doctor should exit 1 on invalid GOS_ARCH, got ${status}: ${output}"
