@@ -59,6 +59,7 @@ case "\${1:-}" in
       exit 0
     fi
     [ "\${GOTOOLCHAIN:-}" = local ] || exit 42
+    [ "\${GOS_TEST_FAIL_ENV:-}" != "\${2:-}" ] || exit 2
     case "\${2:-}" in
       GOPATH)
         if [ "\${GOS_TEST_GOPATH+set}" = set ]; then
@@ -143,7 +144,7 @@ export GOS_TEST_WINDOWS_ROOT="$test_root/windows go"
 export PATH="$test_root/bin:$PATH"
 resolve
 assert_status 0 "$status" "Windows action resolve" "$(cat "$test_root/log")"
-export GOS_INSTALL_DIR
+export GOS_INSTALL_DIR INPUT_CACHE_GO=false
 GOS_INSTALL_DIR=$(sed -n 's/^install-dir=//p' "$GITHUB_OUTPUT")
 [ "$GOS_INSTALL_DIR" = "$GOS_TEST_WINDOWS_ROOT" ] || fail "native Windows install-dir was not normalized"
 export GOS_VERSION_TO_INSTALL=1.25.7 GOS_REQUIRE_CHECKSUM=feed GOS_CACHE_DIR=/wrong/cache GOS_VERSIONS_DIR=/wrong/versions
@@ -196,6 +197,21 @@ assert_bad_go_env "multiline GOCACHE" "GOS_TEST_GOCACHE=/tmp/cache"$'\n'"forged=
 assert_bad_go_env "CR in GOVERSION" "GOS_TEST_GOVERSION=go1.25.7"$'\r'"forged"
 assert_bad_go_env "multiline GOTOOLCHAIN" "GOS_TEST_GOTOOLCHAIN=auto"$'\n'"forged=1"
 assert_bad_go_env "CR in GOTOOLCHAIN" "GOS_TEST_GOTOOLCHAIN=auto"$'\r'"forged"
+# A failing probe must not break setups that never asked for the cache paths.
+: >"$GITHUB_OUTPUT"
+GOS_TEST_FAIL_ENV=GOPATH bash "$test_root/go-env.bash" >"$test_root/log" 2>&1 || fail "action go-env failed without cache-go: $(cat "$test_root/log")"
+grep -Fxq "go-path=" "$GITHUB_OUTPUT" || fail "action did not leave go-path empty after a failed probe"
+grep -Fq "::warning::go env GOPATH failed" "$test_root/log" || fail "action did not warn about the failed probe"
+for case_env in GOS_TEST_FAIL_ENV=GOMODCACHE GOS_TEST_GOMODCACHE= GOS_TEST_GOCACHE=; do
+  : >"$GITHUB_OUTPUT"
+  status=0
+  env INPUT_CACHE_GO=true "$case_env" bash "$test_root/go-env.bash" >"$test_root/log" 2>&1 || status=$?
+  [ "$status" -ne 0 ] || fail "action go-env accepted ${case_env} with cache-go"
+  [ ! -s "$GITHUB_OUTPUT" ] || fail "${case_env} reached runner outputs with cache-go"
+done
+: >"$GITHUB_OUTPUT"
+INPUT_CACHE_GO=true GOS_TEST_GOCACHE_OFF=1 bash "$test_root/go-env.bash" >"$test_root/log" 2>&1 || fail "action go-env rejected GOCACHE=off with cache-go: $(cat "$test_root/log")"
+grep -Fxq "go-cache=" "$GITHUB_OUTPUT" || fail "action did not map GOCACHE=off to empty with cache-go"
 pass "action normalizes Windows paths, installs Bash and native launchers, and exports matching roots and go env outputs"
 
 # Support check step: warns with manifest file by default, fails when

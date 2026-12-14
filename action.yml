@@ -279,17 +279,34 @@ runs:
       shell: bash
       env:
         GOS_INSTALL_DIR: ${{ steps.resolve.outputs.install-dir }}
+        INPUT_CACHE_GO: ${{ inputs.cache-go }}
       run: |
         set -euo pipefail
         unset GOROOT
         go_bin="${GOS_INSTALL_DIR}/bin/go"
-        go_path=$(GOTOOLCHAIN=local "$go_bin" env GOPATH)
-        go_mod_cache=$(GOTOOLCHAIN=local "$go_bin" env GOMODCACHE)
-        go_cache=$(GOTOOLCHAIN=local "$go_bin" env GOCACHE)
-        go_env_version=$(GOTOOLCHAIN=local "$go_bin" env GOVERSION)
-        # Go handles bare "go env GOTOOLCHAIN" locally without switching or
-        # downloading, so omitting GOTOOLCHAIN=local reads the GOTOOLCHAIN setting.
-        go_toolchain=$("$go_bin" env GOTOOLCHAIN)
+        # A failing probe only aborts when cache-go needs the paths; otherwise
+        # the output stays empty so unrelated setups keep working.
+        probe() {
+          local out status=0
+          if [ "$1" = GOTOOLCHAIN ]; then
+            # Go handles bare "go env GOTOOLCHAIN" locally without switching
+            # or downloading, so this reads the setting itself.
+            out=$("$go_bin" env GOTOOLCHAIN) || status=$?
+          else
+            out=$(GOTOOLCHAIN=local "$go_bin" env "$1") || status=$?
+          fi
+          if [ "$status" -ne 0 ]; then
+            [ "$INPUT_CACHE_GO" != true ] || exit "$status"
+            echo "::warning::go env $1 failed; leaving its output empty" >&2
+            out=""
+          fi
+          printf '%s' "$out"
+        }
+        go_path=$(probe GOPATH)
+        go_mod_cache=$(probe GOMODCACHE)
+        go_cache=$(probe GOCACHE)
+        go_env_version=$(probe GOVERSION)
+        go_toolchain=$(probe GOTOOLCHAIN)
         go_path="${go_path%$'\r'}"
         go_mod_cache="${go_mod_cache%$'\r'}"
         go_cache="${go_cache%$'\r'}"
@@ -303,6 +320,10 @@ runs:
               ;;
           esac
         done
+        if [ "$INPUT_CACHE_GO" = true ] && { [ -z "$go_mod_cache" ] || [ -z "$go_cache" ]; }; then
+          echo '::error::go env cache paths must be single-line and non-empty'
+          exit 1
+        fi
         if [ "$go_cache" = "off" ]; then
           go_cache=""
         fi
@@ -315,7 +336,7 @@ runs:
         } >>"$GITHUB_OUTPUT"
 
     - name: Restore Go build and module caches
-      if: ${{ inputs.cache-go == 'true' && (steps.go-env.outputs.go-mod-cache != '' || steps.go-env.outputs.go-cache != '') }}
+      if: ${{ inputs.cache-go == 'true' }}
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |

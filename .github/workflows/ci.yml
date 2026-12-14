@@ -206,6 +206,7 @@ jobs:
           project-dir: ${{ runner.temp }}/project
           install-dir: ${{ runner.temp }}/gos custom
           verify: 'true'
+          cache-go: 'true'
 
       - name: Check the toolchain the action installed
         env:
