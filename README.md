@@ -501,8 +501,8 @@ upward using the following precedence:
 
 | Priority | Source | Notes |
 |---|---|---|
-| 1 | `.go-version` | Nearest file at or closer than `go.work` / `go.mod`. |
-| 2 | `.tool-versions` | Entries named `golang` or `go`; files that only list other languages are skipped. |
+| 1 | `.go-version` | Nearest file at or closer than `go.work` / `go.mod`. An explicit `GOWORK` file limits which pins count (see below). |
+| 2 | `.tool-versions` | Entries named `golang` or `go`; files that only list other languages are skipped. Same reach as `.go-version`. |
 | 3 | `go.work` (`GOWORK`) | `toolchain goX.Y.Z` wins over `go X.Y`; wins over child `go.mod` when a workspace applies. |
 | 4 | `go.mod` | `toolchain goX.Y.Z` wins over `go X.Y`; also used as fallback when `go.work` has no version directive. |
 
@@ -514,6 +514,14 @@ a different toolchain.
 - `GOWORK=off` disables workspace lookup so resolution falls back to `go.mod` (or closer pins).
 - Unset, empty, or `GOWORK=auto` walks upward from the project directory for `go.work`.
 - Any other value must be an absolute path to a workspace file and is used when readable; `go` rejects relative values, so `gos` ignores them.
+
+When `GOWORK` names a workspace file that provides a version, a pin (`.go-version`,
+or a Go entry in `.tool-versions`) wins over it only from these directories:
+
+| Project | Pins that win over `GOWORK` |
+|---|---|
+| Has a `go.mod` in this directory or above | Pins at or below the nearest `go.mod`, up to the workspace file's directory when the project is inside it. |
+| No `go.mod` | Pins in the current directory only; a pin in a parent directory loses to `GOWORK`. |
 
 ```bash
 gos pin 1.24.1   # writes .go-version

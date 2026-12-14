@@ -785,6 +785,105 @@ for check_dir in "${parity_dir}/ws" "${parity_dir}/ws/sub"; do
 done
 pass "explicit GOWORK=/ws/go.work matches auto-discovery parity with ancestor .go-version"
 
+# An explicit GOWORK outranks ancestor pins unless a go.mod bounds the project;
+# a pin in the project directory itself always wins.
+env_rank_dir="${case_dir}/env-rank"
+mkdir -p "${env_rank_dir}/home/proj/sub" "${env_rank_dir}/home/pinned" "${env_rank_dir}/home/tools/sub" \
+  "${env_rank_dir}/home/mod/deep" "${env_rank_dir}/home/modpin/deep"
+printf '1.20.0\n' >"${env_rank_dir}/home/.go-version"
+printf '1.21.6\n' >"${env_rank_dir}/home/pinned/.go-version"
+printf 'golang 1.21.6\n' >"${env_rank_dir}/home/tools/.tool-versions"
+printf 'module example.com/mod\n\ngo 1.21\n' >"${env_rank_dir}/home/mod/go.mod"
+printf 'module example.com/modpin\n\ngo 1.21\n' >"${env_rank_dir}/home/modpin/go.mod"
+printf '1.20.0\n' >"${env_rank_dir}/home/modpin/.go-version"
+env_rank_work="${env_rank_dir}/x.work"
+printf 'go 1.22.1\n' >"$env_rank_work"
+while read -r rank_path rank_version rank_source; do
+  GOWORK="$env_rank_work" run_gos "$case_dir" bash "$script" use --print --json "${env_rank_dir}/${rank_path}"
+  assert_status 0 "$status" "explicit GOWORK rank in ${rank_path}" "$output"
+  assert_contains "$output" "\"version\":\"go${rank_version}\"" "explicit GOWORK rank version in ${rank_path}"
+  assert_contains "$output" "\"source\":\"${env_rank_dir}/${rank_source}\"" "explicit GOWORK rank source in ${rank_path}"
+done <<'ENV_RANK_CASES'
+home/proj/sub 1.22.1 x.work
+home/pinned 1.21.6 home/pinned/.go-version
+home/tools 1.21.6 home/tools/.tool-versions
+home/tools/sub 1.22.1 x.work
+home/mod 1.22.1 x.work
+home/mod/deep 1.22.1 x.work
+home/modpin/deep 1.20.0 home/modpin/.go-version
+ENV_RANK_CASES
+for rank_gowork in off auto ""; do
+  GOWORK="$rank_gowork" run_gos "$case_dir" bash "$script" use --print --json "${env_rank_dir}/home/proj/sub"
+  assert_status 0 "$status" "ancestor pin with GOWORK='${rank_gowork}'" "$output"
+  assert_contains "$output" "\"source\":\"${env_rank_dir}/home/.go-version\"" "ancestor pin still wins with GOWORK='${rank_gowork}'"
+done
+pass "explicit GOWORK outranks ancestor pins only when no go.mod exists"
+
+# The hooks must pick what the resolver picks, including when a go.mod appears
+# above an ancestor pin that the explicit GOWORK was outranking.
+cat >"${ws_hook_dir}/check-env-rank-hook.sh" <<'ENV_RANK_HOOK_CHECK'
+set -eu
+export GOWORK="$3"
+cd "$2/home/proj/sub"
+source "$1"
+for rank_path in home/proj/sub home/pinned home/tools home/tools/sub home/mod home/mod/deep home/modpin/deep; do
+  cd "$2/$rank_path"
+  __gos_auto_switch
+  [ "$GOS_AUTO_BIN" = "$GOS_VERSIONS_DIR/go$(gos __project-version)/bin" ] || exit 71
+done
+cd "$2/home/proj/sub"
+__gos_auto_switch
+case "$GOS_AUTO_BIN" in */go1.22.1/bin) ;; *) exit 72 ;; esac
+printf 'module example.com/outer\n\ngo 1.21\n' >"$2/go.mod"
+__gos_auto_switch
+case "$GOS_AUTO_BIN" in */go1.20.0/bin) ;; *) exit 73 ;; esac
+rm -f "$2/go.mod"
+__gos_auto_switch
+case "$GOS_AUTO_BIN" in */go1.22.1/bin) ;; *) exit 74 ;; esac
+: >"$4"
+__gos_auto_switch
+[ ! -s "$4" ] || exit 75
+ENV_RANK_HOOK_CHECK
+for hook_shell in bash zsh; do
+  command -v "$hook_shell" >/dev/null 2>&1 || continue
+  PATH="${ws_hook_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="${case_dir}/go" GOS_VERSIONS_DIR="${ws_hook_dir}/versions" \
+    "$hook_shell" "${ws_hook_dir}/check-env-rank-hook.sh" "${ws_hook_dir}/hook.sh" "$env_rank_dir" "$env_rank_work" "${ws_hook_dir}/hook-calls.log" \
+    || fail "${hook_shell} auto hook disagrees with the resolver under an explicit GOWORK (exit $?)"
+done
+if command -v fish >/dev/null 2>&1; then
+  # shellcheck disable=SC2016 # Fish expands $argv/$GOS_AUTO_BIN, not Bash.
+  PATH="${ws_hook_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="${case_dir}/go" GOS_VERSIONS_DIR="${ws_hook_dir}/versions" \
+    fish --no-config -c '
+      set -gx GOWORK "$argv[3]"
+      cd "$argv[2]/home/proj/sub"
+      source "$argv[1]"
+      for rank_path in home/proj/sub home/pinned home/tools home/tools/sub home/mod home/mod/deep home/modpin/deep
+        cd "$argv[2]/$rank_path"
+        __gos_auto_switch
+        set -l want (gos __project-version)
+        test "$GOS_AUTO_BIN" = "$GOS_VERSIONS_DIR/go$want/bin"; or exit 71
+      end
+      cd "$argv[2]/home/proj/sub"
+      __gos_auto_switch
+      test "$GOS_AUTO_BIN" = "$GOS_VERSIONS_DIR/go1.22.1/bin"; or exit 72
+      printf "module example.com/outer\n\ngo 1.21\n" >"$argv[2]/go.mod"
+      __gos_auto_switch
+      test "$GOS_AUTO_BIN" = "$GOS_VERSIONS_DIR/go1.20.0/bin"; or exit 73
+      rm -f "$argv[2]/go.mod"
+      __gos_auto_switch
+      test "$GOS_AUTO_BIN" = "$GOS_VERSIONS_DIR/go1.22.1/bin"; or exit 74
+      printf "" >"$argv[4]"
+      __gos_auto_switch
+      test ! -s "$argv[4]"; or exit 75
+    ' "${ws_hook_dir}/hook.fish" "$env_rank_dir" "$env_rank_work" "${ws_hook_dir}/hook-calls.log" \
+    || fail "fish auto hook disagrees with the resolver under an explicit GOWORK (exit $?)"
+else
+  skip_assertion "fish explicit GOWORK rank check skipped: fish unavailable"
+fi
+pass "auto-switch hooks agree with the resolver under an explicit GOWORK"
+
 # Auto-discovered unreadable go.work fails closed instead of silently falling
 # back to child go.mod, while a closer .go-version still wins and doctor warns.
 unreadable_dir="${case_dir}/unreadable-ws"

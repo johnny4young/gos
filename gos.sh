@@ -3059,6 +3059,20 @@ _gos_find_go_work() {
   return 1
 }
 
+# Print the nearest go.mod walking upward from the absolute directory $1.
+_gos_find_go_mod() {
+  local dir="$1"
+  while :; do
+    if [ -f "${dir%/}/go.mod" ]; then
+      printf '%s\n' "${dir%/}/go.mod"
+      return 0
+    fi
+    [ "$dir" = "/" ] && return 1
+    dir="${dir%/*}"
+    [ -n "$dir" ] || dir="/"
+  done
+}
+
 # Return the `go` directive from the nearest go.mod (walking upward from $1),
 # ignoring any `toolchain` directive. Returns 1 when absent or unrecognized.
 _gos_find_go_mod_min_version() {
@@ -3067,21 +3081,10 @@ _gos_find_go_mod_min_version() {
   local pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
 
   dir=$(CDPATH='' cd -- "$start_dir" 2>/dev/null && pwd) || return 1
-
-  while :; do
-    candidate="${dir%/}/go.mod"
-    if [ -f "$candidate" ]; then
-      version=$(_gos_read_go_mod_version "$candidate" go-only 2>/dev/null) || return 1
-      [[ "$version" =~ $pattern ]] || return 1
-      printf '%s\n' "$version"
-      return 0
-    fi
-    [ "$dir" = "/" ] && break
-    dir="${dir%/*}"
-    [ -n "$dir" ] || dir="/"
-  done
-
-  return 1
+  candidate=$(_gos_find_go_mod "$dir") || return 1
+  version=$(_gos_read_go_mod_version "$candidate" go-only 2>/dev/null) || return 1
+  [[ "$version" =~ $pattern ]] || return 1
+  printf '%s\n' "$version"
 }
 
 _gos_go_version_major_minor() {
@@ -3112,7 +3115,7 @@ _gos_version_below_go_mod() {
 _gos_resolve_project_version() {
   local start_dir="$1" dir candidate version
   local gowork_found="" gowork_mode="" gowork_file="" gowork_dir="" gowork_norm=""
-  local gowork_version="" gowork_unreadable="false"
+  local gowork_version="" gowork_unreadable="false" gowork_over_ancestors="false"
 
   dir=$(CDPATH='' cd -- "$start_dir" 2>/dev/null && pwd) || return 1
 
@@ -3126,6 +3129,12 @@ _gos_resolve_project_version() {
       gowork_unreadable="true"
     else
       gowork_version=$(_gos_read_go_mod_version "$gowork_file" 2>/dev/null) || gowork_version=""
+    fi
+    # Without a go.mod to bound the project, an ancestor pin (say, in $HOME) is
+    # less specific than an explicit GOWORK; only a pin in start_dir beats it.
+    if [ "$gowork_mode" = "env" ] && [ -n "$gowork_version" ] \
+      && ! _gos_find_go_mod "$dir" >/dev/null; then
+      gowork_over_ancestors="true"
     fi
   fi
 
@@ -3153,6 +3162,11 @@ _gos_resolve_project_version() {
           return 2
         fi
       fi
+    fi
+
+    if [ "$gowork_over_ancestors" = "true" ]; then
+      printf '%s|%s\n' "$gowork_version" "$gowork_file"
+      return 0
     fi
 
     if [ -n "$gowork_dir" ] && { [ "$dir" = "$gowork_dir" ] || [ "$dir" -ef "$gowork_dir" ]; }; then
@@ -5672,7 +5686,7 @@ __gos_auto_switch() {
   # Git branch switch, or changing GOWORK still invalidates the cached PATH.
   local gos_version gos_bin gos_key gos_manifest="" gos_manifest_line gos_trimmed
   local gos_dir="$PWD" gos_candidate gos_installed="$gos_versions_dir"
-  local gos_has_pin gos_p
+  local gos_has_pin gos_pin_found gos_p
   local gos_gowork="" gos_gowork_file="" gos_gowork_is_auto=false gos_wdir gos_decl
   # Only an exported GOWORK reaches gos and go; the fork runs only when it is set.
   if [ -n "${GOWORK+x}" ]; then
@@ -5727,6 +5741,7 @@ __gos_auto_switch() {
   fi
 
   while :; do
+    gos_pin_found=false
     for gos_candidate in "${gos_dir%/}/.go-version" "${gos_dir%/}/.tool-versions"; do
       if [ -f "$gos_candidate" ]; then
         gos_manifest+="${gos_candidate}"$'\n'
@@ -5744,13 +5759,21 @@ __gos_auto_switch() {
             fi
           done <"$gos_candidate"
         } 2>/dev/null; then
-          [ "$gos_has_pin" = false ] || break 2
+          gos_pin_found="$gos_has_pin"
         else
           gos_manifest+="unreadable:${gos_candidate}"
-          break 2
+          gos_pin_found=true
         fi
+        [ "$gos_pin_found" = false ] || break
       fi
     done
+    # Under an explicit GOWORK an ancestor pin counts only when a go.mod exists
+    # at or above it, so keep walking until that go.mod is in the key.
+    if [ "$gos_pin_found" = true ]; then
+      if [ -z "$gos_gowork_file" ] || [ "$gos_gowork_is_auto" = true ] || [ "$gos_dir" = "$PWD" ]; then
+        break
+      fi
+    fi
     gos_candidate="${gos_dir%/}/go.mod"
     if [ -f "$gos_candidate" ]; then
       gos_manifest+="${gos_candidate}"$'\n'
@@ -5922,8 +5945,8 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
   end
 
   set -l gos_dir "$PWD"
-  set -l gos_found 0
   while true
+    set -l gos_found 0
     for gos_name in .go-version .tool-versions
       set -l gos_candidate (string trim -r -c / -- "$gos_dir")"/$gos_name"
       if test -f "$gos_candidate"
@@ -5950,7 +5973,13 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
         end
       end
     end
-    test "$gos_found" -eq 1; and break
+    # Under an explicit GOWORK an ancestor pin counts only when a go.mod exists
+    # at or above it, so keep walking until that go.mod is in the key.
+    if test "$gos_found" -eq 1
+      if test -z "$gos_gowork_file"; or test "$gos_gowork_is_auto" -eq 1; or test "$gos_dir" = "$PWD"
+        break
+      end
+    end
     set -l gos_mod_candidate (string trim -r -c / -- "$gos_dir")"/go.mod"
     if test -f "$gos_mod_candidate"
       set gos_manifest "$gos_manifest$gos_mod_candidate"\n
