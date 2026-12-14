@@ -5130,8 +5130,14 @@ __gos_auto_switch() {
   local gos_version gos_bin gos_key gos_manifest="" gos_manifest_line gos_trimmed
   local gos_dir="$PWD" gos_candidate gos_installed="$gos_versions_dir"
   local gos_has_pin gos_p
-  local gos_gowork="${GOWORK:-}" gos_gowork_file="" gos_gowork_dir=""
-  local gos_gowork_is_auto=false gos_gowork_active=false gos_wdir
+  local gos_gowork="" gos_gowork_file="" gos_gowork_is_auto=false gos_wdir gos_decl
+  # Only an exported GOWORK reaches gos and go; the fork runs only when it is set.
+  if [ -n "${GOWORK+x}" ]; then
+    gos_decl=$(declare -p GOWORK 2>/dev/null)
+    case "${gos_decl%% GOWORK=*}" in
+      export | *-*x*) gos_gowork="$GOWORK" ;;
+    esac
+  fi
   gos_manifest="GOWORK=${gos_gowork}"$'\n'
   case "$gos_gowork" in
     off) ;;
@@ -5141,7 +5147,6 @@ __gos_auto_switch() {
         gos_candidate="${gos_wdir%/}/go.work"
         if [ -f "$gos_candidate" ]; then
           gos_gowork_file="$gos_candidate"
-          gos_gowork_dir="$gos_wdir"
           gos_gowork_is_auto=true
           break
         fi
@@ -5153,10 +5158,6 @@ __gos_auto_switch() {
     /* | [A-Za-z]:/* | [A-Za-z]:\\* | \\\\*)
       if [ -f "$gos_gowork" ] && [ -r "$gos_gowork" ]; then
         gos_gowork_file="$gos_gowork"
-        gos_wdir="${gos_gowork//\\//}"
-        gos_wdir="${gos_wdir%/*}"
-        [ -n "$gos_wdir" ] || gos_wdir="/"
-        gos_gowork_dir="$gos_wdir"
       fi
       ;;
   esac
@@ -5170,7 +5171,6 @@ __gos_auto_switch() {
             case "$gos_trimmed" in
               go[[:space:]]* | toolchain[[:space:]]*)
                 gos_manifest+="${gos_trimmed}"$'\n'
-                gos_gowork_active=true
                 ;;
             esac
             ;;
@@ -5180,7 +5180,6 @@ __gos_auto_switch() {
       :
     else
       gos_manifest+="unreadable:${gos_gowork_file}"$'\n'
-      gos_gowork_active=true
     fi
   fi
 
@@ -5230,14 +5229,9 @@ __gos_auto_switch() {
       else
         gos_manifest+="unreadable:${gos_candidate}"
       fi
-      if [ "$gos_gowork_is_auto" = false ] || [ "$gos_gowork_active" = false ]; then
-        break
-      fi
-    fi
-    if [ -n "$gos_gowork_dir" ] \
-      && { [ "$gos_dir" = "$gos_gowork_dir" ] || [ "$gos_dir" -ef "$gos_gowork_dir" ]; } \
-      && [ "$gos_gowork_active" = true ]; then
-      break
+      # Under an auto-discovered go.work the resolver may look past go.mod and
+      # past the workspace root, so keep walking; extra entries only widen the key.
+      [ "$gos_gowork_is_auto" = true ] || break
     fi
     [ "$gos_dir" = "/" ] && break
     gos_dir="${gos_dir%/*}"
@@ -5343,14 +5337,13 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
   test -n "$gos_versions_dir"; or return 0
 
   set -l gos_gowork ""
-  if set -q GOWORK
+  # Only an exported GOWORK reaches gos and go.
+  if set -qx GOWORK
     set gos_gowork "$GOWORK"
   end
   set -l gos_manifest "GOWORK=$gos_gowork"\n
   set -l gos_gowork_file ""
-  set -l gos_gowork_dir ""
   set -l gos_gowork_is_auto 0
-  set -l gos_gowork_active 0
   if test "$gos_gowork" != off
     if test -z "$gos_gowork"; or test "$gos_gowork" = auto
       set -l gos_wdir "$PWD"
@@ -5358,7 +5351,6 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
         set -l gos_wcandidate (string trim -r -c / -- "$gos_wdir")"/go.work"
         if test -f "$gos_wcandidate"
           set gos_gowork_file "$gos_wcandidate"
-          set gos_gowork_dir "$gos_wdir"
           set gos_gowork_is_auto 1
           break
         end
@@ -5369,9 +5361,6 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
     else
       if string match -qr '^(/|[A-Za-z]:[\\\\/]|\\\\\\\\)' -- "$gos_gowork"; and test -f "$gos_gowork"; and test -r "$gos_gowork"
         set gos_gowork_file "$gos_gowork"
-        set -l gos_wnorm (string replace -a '\\' / -- "$gos_gowork")
-        set gos_gowork_dir (string replace -r '/[^/]*$' '' -- "$gos_wnorm")
-        test -n "$gos_gowork_dir"; or set gos_gowork_dir /
       end
     end
   end
@@ -5382,12 +5371,10 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
         set -l gos_trim (string trim -l -- "$gos_line")
         if string match -qr '^(go|toolchain)[[:space:]]' -- "$gos_trim"
           set gos_manifest "$gos_manifest$gos_trim"\n
-          set gos_gowork_active 1
         end
       end <"$gos_gowork_file"
     else
       set gos_manifest "$gos_manifest""unreadable:$gos_gowork_file"\n
-      set gos_gowork_active 1
     end
   end
 
@@ -5434,12 +5421,9 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
       else
         set gos_manifest "$gos_manifest""unreadable:$gos_mod_candidate"
       end
-      if test "$gos_gowork_is_auto" -eq 0; or test "$gos_gowork_active" -eq 0
-        break
-      end
-    end
-    if test -n "$gos_gowork_dir"; and test "$gos_dir" = "$gos_gowork_dir"; and test "$gos_gowork_active" -eq 1
-      break
+      # Under an auto-discovered go.work the resolver may look past go.mod and
+      # past the workspace root, so keep walking; extra entries only widen the key.
+      test "$gos_gowork_is_auto" -eq 1; or break
     end
     test "$gos_dir" = /; and break
     set gos_dir (string replace -r '/[^/]*$' '' -- "$gos_dir")

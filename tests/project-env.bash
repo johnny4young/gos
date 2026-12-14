@@ -627,6 +627,8 @@ done
 printf 'go 1.21\n\nuse ./child\n' >"${ws_hook_dir}/go.work"
 printf 'module example.com/hook-child\n\ngo 1.20\n' >"${ws_hook_dir}/child/go.mod"
 printf 'go 1.22.1\n' >"${ws_hook_dir}/alt.work"
+mkdir -p "${ws_hook_dir}/outer/ws/sub"
+printf 'go // todo\n' >"${ws_hook_dir}/outer/ws/go.work"
 cat >"${ws_hook_dir}/bin/gos" <<WS_COUNTING_GOS
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >>"${ws_hook_dir}/hook-calls.log"
@@ -673,6 +675,21 @@ case "$GOS_AUTO_BIN" in */go1.20.0/bin) ;; *) exit 47 ;; esac
 rm -f ../.go-version
 __gos_auto_switch
 case "$GOS_AUTO_BIN" in */go1.22.1/bin) ;; *) exit 48 ;; esac
+# An unexported GOWORK is invisible to gos and go, so the hook ignores it too.
+GOWORK=off
+__gos_auto_switch
+printf 'go 1.21.6\n\nuse ./child\n' >../go.work
+__gos_auto_switch
+case "$GOS_AUTO_BIN" in */go1.21.6/bin) ;; *) exit 49 ;; esac
+unset GOWORK
+# A go.work without a usable version defers to manifests above the workspace,
+# so the snapshot must keep covering them.
+cd "$4"
+__gos_auto_switch
+case "$GOS_AUTO_BIN" in */go1.20.0/bin) ;; *) exit 50 ;; esac
+printf '1.21.6\n' >../../.go-version
+__gos_auto_switch
+case "$GOS_AUTO_BIN" in */go1.21.6/bin) ;; *) exit 51 ;; esac
 GOWORK_HOOK_CHECK
 
 for hook_shell in bash zsh; do
@@ -680,15 +697,18 @@ for hook_shell in bash zsh; do
   printf 'go 1.21\n\nuse ./child\n' >"${ws_hook_dir}/go.work"
   printf 'go 1.22.1\n' >"${ws_hook_dir}/alt.work"
   rm -f "${ws_hook_dir}/.go-version"
+  printf '1.20.0\n' >"${ws_hook_dir}/outer/.go-version"
   : >"${ws_hook_dir}/hook-calls.log"
   PATH="${ws_hook_dir}/bin:${fake_bin}:${original_path}" \
     GOS_INSTALL_DIR="${case_dir}/go" GOS_VERSIONS_DIR="${ws_hook_dir}/versions" \
-    "$hook_shell" "${ws_hook_dir}/check-gowork-hook.sh" "${ws_hook_dir}/hook.sh" "${ws_hook_dir}/child" "${ws_hook_dir}/alt.work" \
-    || fail "${hook_shell} auto hook failed go.work/GOWORK invalidation"
+    "$hook_shell" "${ws_hook_dir}/check-gowork-hook.sh" "${ws_hook_dir}/hook.sh" "${ws_hook_dir}/child" "${ws_hook_dir}/alt.work" "${ws_hook_dir}/outer/ws/sub" \
+    || fail "${hook_shell} auto hook failed go.work/GOWORK invalidation (exit $?)"
   ws_hook_calls=$(grep -c '__project-version' "${ws_hook_dir}/hook-calls.log" || true)
-  # 8 state transitions (initial, go.work edit, GOWORK=off, GOWORK=alt, alt edit,
-  # unset GOWORK, root .go-version added, root .go-version removed); 2 no-op prompts skipped.
-  [ "$ws_hook_calls" -eq 8 ] || fail "${hook_shell} go.work hook should spawn gos 8 times (not on no-op prompts), got ${ws_hook_calls}: $(cat "${ws_hook_dir}/hook-calls.log")"
+  # 11 state transitions (initial, go.work edit, GOWORK=off, GOWORK=alt, alt edit,
+  # unset GOWORK, root .go-version added and removed, go.work edit under an
+  # unexported GOWORK, versionless workspace, outer .go-version edit); 3 no-op
+  # prompts skipped.
+  [ "$ws_hook_calls" -eq 11 ] || fail "${hook_shell} go.work hook should spawn gos 11 times (not on no-op prompts), got ${ws_hook_calls}: $(cat "${ws_hook_dir}/hook-calls.log")"
 done
 
 if command -v fish >/dev/null 2>&1; then
@@ -698,6 +718,7 @@ if command -v fish >/dev/null 2>&1; then
   printf 'go 1.21\n\nuse ./child\n' >"${ws_hook_dir}/go.work"
   printf 'go 1.22.1\n' >"${ws_hook_dir}/alt.work"
   rm -f "${ws_hook_dir}/.go-version"
+  printf '1.20.0\n' >"${ws_hook_dir}/outer/.go-version"
   : >"${ws_hook_dir}/hook-calls.log"
   # shellcheck disable=SC2016 # Fish expands $argv/$GOS_AUTO_BIN, not Bash.
   PATH="${ws_hook_dir}/bin:${fake_bin}:${original_path}" \
@@ -720,11 +741,26 @@ if command -v fish >/dev/null 2>&1; then
       printf "go 1.21.6\n" >"$argv[3]"
       __gos_auto_switch
       test "$GOS_AUTO_BIN" = "$argv[4]"; or exit 55
+      set -e GOWORK
+      __gos_auto_switch
+      set -g GOWORK off
+      __gos_auto_switch
+      printf "go 1.21.6\n\nuse ./child\n" >../go.work
+      __gos_auto_switch
+      test "$GOS_AUTO_BIN" = "$argv[4]"; or exit 56
+      set -e GOWORK
+      cd "$argv[7]"
+      __gos_auto_switch
+      test "$GOS_AUTO_BIN" = "$argv[6]"; or exit 57
+      printf "1.21.6\n" >../../.go-version
+      __gos_auto_switch
+      test "$GOS_AUTO_BIN" = "$argv[4]"; or exit 58
     ' "${ws_hook_dir}/hook.fish" "${ws_hook_dir}/child" "${ws_hook_dir}/alt.work" \
     "${ws_hook_dir}/versions/go1.21.6/bin" "${ws_hook_dir}/versions/go1.22.1/bin" "${ws_hook_dir}/versions/go1.20.0/bin" \
-    || fail "fish env --auto failed go.work/GOWORK invalidation"
+    "${ws_hook_dir}/outer/ws/sub" \
+    || fail "fish env --auto failed go.work/GOWORK invalidation (exit $?)"
   fish_ws_calls=$(grep -c '__project-version' "${ws_hook_dir}/hook-calls.log" || true)
-  [ "$fish_ws_calls" -eq 5 ] || fail "fish go.work hook should spawn gos 5 times, got ${fish_ws_calls}"
+  [ "$fish_ws_calls" -eq 9 ] || fail "fish go.work hook should spawn gos 9 times, got ${fish_ws_calls}"
 else
   skip_assertion "fish go.work/GOWORK hook execution skipped: fish unavailable"
 fi
