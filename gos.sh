@@ -2708,17 +2708,34 @@ _gos_read_go_mod_version() {
   ' "$file"
 }
 
+# Resolve a directory safely (immune to CDPATH and leading `-`), matching
+# physical symlink traversal while preserving the caller's logical prefix when
+# both refer to the same directory (e.g. macOS /var -> /private/var).
+_gos_resolve_dir() {
+  local target="$1" phys log
+  case "$target" in
+    -*) target="./${target}" ;;
+  esac
+  phys=$(CDPATH='' cd -P -- "$target" 2>/dev/null && pwd -P) || return 1
+  log=$(CDPATH='' cd -- "$target" 2>/dev/null && pwd) || log=""
+  if [ -n "$log" ] && [ "$log" -ef "$phys" ]; then
+    printf '%s\n' "$log"
+  else
+    printf '%s\n' "$phys"
+  fi
+}
+
 # Locate go.work honoring GOWORK (off, empty/auto upward walk, or readable
 # path relative to $PWD). Prints "<auto|env>|<path>" or returns 1.
 _gos_find_go_work() {
-  local start_dir="$1" gowork="${GOWORK:-}" dir candidate gowork_dir gowork_base
+  local start_dir="$1" gowork="${GOWORK:-}" dir candidate gowork_norm gowork_dir gowork_base
 
   case "$gowork" in
     off)
       return 1
       ;;
     "" | auto)
-      dir=$(cd "$start_dir" 2>/dev/null && pwd) || return 1
+      dir=$(_gos_resolve_dir "$start_dir") || return 1
       while :; do
         candidate="${dir%/}/go.work"
         if [ -f "$candidate" ]; then
@@ -2733,19 +2750,20 @@ _gos_find_go_work() {
       ;;
     *)
       case "$gowork" in
-        /* | [A-Za-z]:/* | [A-Za-z]:\\*)
+        /* | [A-Za-z]:/* | [A-Za-z]:\\* | \\\\*)
           candidate="$gowork"
           ;;
         *)
-          case "$gowork" in
+          gowork_norm="${gowork//\\//}"
+          case "$gowork_norm" in
             */*)
-              gowork_dir="${gowork%/*}"
-              gowork_base="${gowork##*/}"
-              gowork_dir=$(cd "${gowork_dir:-/}" 2>/dev/null && pwd) || return 1
+              gowork_dir="${gowork_norm%/*}"
+              gowork_base="${gowork_norm##*/}"
+              gowork_dir=$(_gos_resolve_dir "${gowork_dir:-/}") || return 1
               ;;
             *)
               gowork_dir="$PWD"
-              gowork_base="$gowork"
+              gowork_base="$gowork_norm"
               ;;
           esac
           candidate="${gowork_dir%/}/${gowork_base}"
@@ -2764,18 +2782,29 @@ _gos_find_go_work() {
 # the manifest path on stdout when the nearest one declares no usable version.
 _gos_resolve_project_version() {
   local start_dir="$1" dir candidate version
-  local gowork_found="" gowork_mode="" gowork_file="" gowork_dir="" gowork_version=""
+  local gowork_found="" gowork_mode="" gowork_file="" gowork_dir="" gowork_norm="" gowork_dir_resolved=""
+  local gowork_version="" gowork_unreadable="false"
 
-  dir=$(cd "$start_dir" 2>/dev/null && pwd) || return 1
+  dir=$(_gos_resolve_dir "$start_dir") || return 1
 
   if gowork_found=$(_gos_find_go_work "$dir"); then
     gowork_mode="${gowork_found%%|*}"
     gowork_file="${gowork_found#*|}"
-    if [ "$gowork_mode" = "auto" ]; then
-      gowork_dir="${gowork_file%/go.work}"
+    gowork_norm="${gowork_file//\\//}"
+    gowork_dir="${gowork_norm%/*}"
+    if [ "$gowork_dir" = "$gowork_norm" ]; then
+      gowork_dir=""
+    else
       [ -n "$gowork_dir" ] || gowork_dir="/"
+      if [ "$gowork_mode" = "env" ] && gowork_dir_resolved=$(_gos_resolve_dir "$gowork_dir"); then
+        gowork_dir="$gowork_dir_resolved"
+      fi
     fi
-    gowork_version=$(_gos_read_go_mod_version "$gowork_file" 2>/dev/null) || gowork_version=""
+    if [ ! -r "$gowork_file" ]; then
+      gowork_unreadable="true"
+    else
+      gowork_version=$(_gos_read_go_mod_version "$gowork_file" 2>/dev/null) || gowork_version=""
+    fi
   fi
 
   while :; do
@@ -2804,14 +2833,25 @@ _gos_resolve_project_version() {
       fi
     fi
 
-    if [ "$gowork_mode" = "auto" ] && [ "$dir" = "$gowork_dir" ] && [ -n "$gowork_version" ]; then
-      printf '%s|%s\n' "$gowork_version" "$gowork_file"
-      return 0
+    if [ -n "$gowork_dir" ] && { [ "$dir" = "$gowork_dir" ] || [ "$dir" -ef "$gowork_dir" ]; }; then
+      if [ "$gowork_unreadable" = "true" ]; then
+        printf '%s\n' "$gowork_file"
+        return 2
+      fi
+      if [ -n "$gowork_version" ]; then
+        printf '%s|%s\n' "$gowork_version" "$gowork_file"
+        return 0
+      fi
     fi
 
     candidate="${dir%/}/go.mod"
     if [ -f "$candidate" ]; then
-      if [ -n "$gowork_version" ]; then
+      if [ "$gowork_unreadable" = "true" ]; then
+        # Fail closed on an unreadable auto-discovered go.work rather than
+        # silently falling back to a child go.mod; keep walking so a closer
+        # .go-version or .tool-versions in the workspace root still wins.
+        :
+      elif [ -n "$gowork_version" ]; then
         if [ "$gowork_mode" = "env" ]; then
           printf '%s|%s\n' "$gowork_version" "$gowork_file"
           return 0
@@ -2834,6 +2874,10 @@ _gos_resolve_project_version() {
     [ -n "$dir" ] || dir="/"
   done
 
+  if [ "$gowork_unreadable" = "true" ]; then
+    printf '%s\n' "$gowork_file"
+    return 2
+  fi
   if [ -n "$gowork_version" ]; then
     printf '%s|%s\n' "$gowork_version" "$gowork_file"
     return 0
@@ -5131,7 +5175,7 @@ __gos_auto_switch() {
   local gos_dir="$PWD" gos_candidate gos_installed="$gos_versions_dir"
   local gos_has_pin gos_p gos_rest
   local gos_gowork="${GOWORK:-}" gos_gowork_file="" gos_gowork_dir=""
-  local gos_gowork_is_auto=false gos_gowork_has_ver=false gos_wdir
+  local gos_gowork_is_auto=false gos_gowork_active=false gos_wdir
   gos_manifest="GOWORK=${gos_gowork}"$'\n'
   case "$gos_gowork" in
     off) ;;
@@ -5152,11 +5196,15 @@ __gos_auto_switch() {
       ;;
     *)
       case "$gos_gowork" in
-        /* | [A-Za-z]:/* | [A-Za-z]:\\*) gos_candidate="$gos_gowork" ;;
+        /* | [A-Za-z]:/* | [A-Za-z]:\\* | \\\\*) gos_candidate="$gos_gowork" ;;
         *) gos_candidate="${PWD%/}/${gos_gowork}" ;;
       esac
       if [ -f "$gos_candidate" ] && [ -r "$gos_candidate" ]; then
         gos_gowork_file="$gos_candidate"
+        gos_wdir="${gos_candidate//\\//}"
+        gos_wdir="${gos_wdir%/*}"
+        [ -n "$gos_wdir" ] || gos_wdir="/"
+        gos_gowork_dir="$gos_wdir"
       fi
       ;;
   esac
@@ -5168,16 +5216,32 @@ __gos_auto_switch() {
           go[[:space:]]* | toolchain[[:space:]]* | [[:space:]]*go[[:space:]]* | [[:space:]]*toolchain[[:space:]]*)
             gos_trimmed="${gos_manifest_line#"${gos_manifest_line%%[![:space:]]*}"}"
             case "$gos_trimmed" in
-              go[[:space:]]*)
+              go[[:space:]]* | toolchain[[:space:]]*)
                 gos_manifest+="${gos_trimmed}"$'\n'
-                gos_gowork_has_ver=true
-                ;;
-              toolchain[[:space:]]*)
-                gos_manifest+="${gos_trimmed}"$'\n'
-                gos_rest="${gos_trimmed#toolchain}"
-                gos_rest="${gos_rest#"${gos_rest%%[![:space:]]*}"}"
+                gos_rest="${gos_trimmed%$'\r'}"
+                gos_rest="${gos_rest%%//*}"
+                gos_rest="${gos_rest%"${gos_rest##*[![:space:]]}"}"
                 case "$gos_rest" in
-                  go[0-9]* | \"go[0-9]* | \`go[0-9]*) gos_gowork_has_ver=true ;;
+                  go[[:space:]]*)
+                    gos_rest="${gos_rest#go}"
+                    gos_rest="${gos_rest#"${gos_rest%%[![:space:]]*}"}"
+                    case "$gos_rest" in
+                      *[[:space:]]*) ;;
+                      \"[0-9]*.[0-9]*\" | \`[0-9]*.[0-9]*\` | [0-9]*.[0-9]*)
+                        gos_gowork_active=true
+                        ;;
+                    esac
+                    ;;
+                  toolchain[[:space:]]*)
+                    gos_rest="${gos_rest#toolchain}"
+                    gos_rest="${gos_rest#"${gos_rest%%[![:space:]]*}"}"
+                    case "$gos_rest" in
+                      *[[:space:]]*) ;;
+                      \"go[0-9]*.[0-9]*\" | \`go[0-9]*.[0-9]*\` | go[0-9]*.[0-9]*)
+                        gos_gowork_active=true
+                        ;;
+                    esac
+                    ;;
                 esac
                 ;;
             esac
@@ -5188,6 +5252,7 @@ __gos_auto_switch() {
       :
     else
       gos_manifest+="unreadable:${gos_gowork_file}"$'\n'
+      gos_gowork_active=true
     fi
   fi
 
@@ -5216,9 +5281,6 @@ __gos_auto_switch() {
         fi
       fi
     done
-    if [ "$gos_gowork_is_auto" = true ] && [ "$gos_dir" = "$gos_gowork_dir" ] && [ "$gos_gowork_has_ver" = true ]; then
-      break
-    fi
     gos_candidate="${gos_dir%/}/go.mod"
     if [ -f "$gos_candidate" ]; then
       gos_manifest+="${gos_candidate}"$'\n'
@@ -5240,9 +5302,14 @@ __gos_auto_switch() {
       else
         gos_manifest+="unreadable:${gos_candidate}"
       fi
-      if [ "$gos_gowork_is_auto" = false ] || [ "$gos_gowork_has_ver" = false ]; then
+      if [ "$gos_gowork_is_auto" = false ] || [ "$gos_gowork_active" = false ]; then
         break
       fi
+    fi
+    if [ -n "$gos_gowork_dir" ] \
+      && { [ "$gos_dir" = "$gos_gowork_dir" ] || [ "$gos_dir" -ef "$gos_gowork_dir" ]; } \
+      && [ "$gos_gowork_active" = true ]; then
+      break
     fi
     [ "$gos_dir" = "/" ] && break
     gos_dir="${gos_dir%/*}"
@@ -5355,7 +5422,7 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
   set -l gos_gowork_file ""
   set -l gos_gowork_dir ""
   set -l gos_gowork_is_auto 0
-  set -l gos_gowork_has_ver 0
+  set -l gos_gowork_active 0
   if test "$gos_gowork" != off
     if test -z "$gos_gowork"; or test "$gos_gowork" = auto
       set -l gos_wdir "$PWD"
@@ -5373,11 +5440,14 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
       end
     else
       set -l gos_wcandidate "$gos_gowork"
-      if not string match -qr '^(/|[A-Za-z]:[\\\\/])' -- "$gos_gowork"
+      if not string match -qr '^(/|[A-Za-z]:[\\\\/]|\\\\\\\\)' -- "$gos_gowork"
         set gos_wcandidate (string trim -r -c / -- "$PWD")"/$gos_gowork"
       end
       if test -f "$gos_wcandidate"; and test -r "$gos_wcandidate"
         set gos_gowork_file "$gos_wcandidate"
+        set -l gos_wnorm (string replace -a '\\' / -- "$gos_wcandidate")
+        set gos_gowork_dir (string replace -r '/[^/]*$' '' -- "$gos_wnorm")
+        test -n "$gos_gowork_dir"; or set gos_gowork_dir /
       end
     end
   end
@@ -5388,13 +5458,17 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
         set -l gos_trim (string trim -l -- "$gos_line")
         if string match -qr '^(go|toolchain)[[:space:]]' -- "$gos_trim"
           set gos_manifest "$gos_manifest$gos_trim"\n
-          if string match -qr '^go[[:space:]]' -- "$gos_trim"; or string match -qr '^toolchain[[:space:]]+["`]?go[0-9]' -- "$gos_trim"
-            set gos_gowork_has_ver 1
+          set -l gos_clean (string replace -r '\r$' '' -- "$gos_trim")
+          set gos_clean (string replace -r '//.*$' '' -- "$gos_clean")
+          set gos_clean (string trim -r -- "$gos_clean")
+          if string match -qr '^go[[:space:]]+(("[0-9]+\.[0-9][^[:space:]"]*")|(`[0-9]+\.[0-9][^[:space:]`]*`)|([0-9]+\.[0-9][^[:space:]"`]*))$' -- "$gos_clean"; or string match -qr '^toolchain[[:space:]]+(("go[0-9]+\.[0-9][^[:space:]"]*")|(`go[0-9]+\.[0-9][^[:space:]`]*`)|(go[0-9]+\.[0-9][^[:space:]"`]*))$' -- "$gos_clean"
+            set gos_gowork_active 1
           end
         end
       end <"$gos_gowork_file"
     else
       set gos_manifest "$gos_manifest""unreadable:$gos_gowork_file"\n
+      set gos_gowork_active 1
     end
   end
 
@@ -5428,9 +5502,6 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
       end
     end
     test "$gos_found" -eq 1; and break
-    if test "$gos_gowork_is_auto" -eq 1; and test "$gos_dir" = "$gos_gowork_dir"; and test "$gos_gowork_has_ver" -eq 1
-      break
-    end
     set -l gos_mod_candidate (string trim -r -c / -- "$gos_dir")"/go.mod"
     if test -f "$gos_mod_candidate"
       set gos_manifest "$gos_manifest$gos_mod_candidate"\n
@@ -5444,9 +5515,12 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
       else
         set gos_manifest "$gos_manifest""unreadable:$gos_mod_candidate"
       end
-      if test "$gos_gowork_is_auto" -eq 0; or test "$gos_gowork_has_ver" -eq 0
+      if test "$gos_gowork_is_auto" -eq 0; or test "$gos_gowork_active" -eq 0
         break
       end
+    end
+    if test -n "$gos_gowork_dir"; and test "$gos_dir" = "$gos_gowork_dir"; and test "$gos_gowork_active" -eq 1
+      break
     end
     test "$gos_dir" = /; and break
     set gos_dir (string replace -r '/[^/]*$' '' -- "$gos_dir")
@@ -6330,9 +6404,15 @@ cmd_doctor() {
     _gos_doctor_check "ok" "gotoolchain" "GOTOOLCHAIN does not override the managed go"
   fi
 
+  local doctor_gowork_found="" doctor_gowork_file=""
   if [ -n "${GOWORK:-}" ] && [ "${GOWORK}" != "off" ] && [ "${GOWORK}" != "auto" ]; then
     if ! _gos_find_go_work "$PWD" >/dev/null 2>&1; then
       _gos_doctor_check "warn" "gowork" "GOWORK=${GOWORK} is not a readable file; workspace resolution falls back to other manifests" "Point GOWORK at a readable go.work file, set GOWORK=off, or unset it."
+    fi
+  elif [ "${GOWORK:-}" != "off" ] && doctor_gowork_found=$(_gos_find_go_work "$PWD" 2>/dev/null); then
+    doctor_gowork_file="${doctor_gowork_found#*|}"
+    if [ ! -r "$doctor_gowork_file" ]; then
+      _gos_doctor_check "warn" "gowork" "${doctor_gowork_file} is not readable" "Fix file permissions on ${doctor_gowork_file} or set GOWORK=off."
     fi
   fi
 
