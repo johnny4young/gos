@@ -36,10 +36,14 @@ cat >"${fake_bin}/sw_vers" <<'FAKE_SW_VERS'
 set -euo pipefail
 
 if [ -n "${GOS_TEST_SW_VERS_LOG:-}" ]; then
-  printf '%s\n' "$*" >>"$GOS_TEST_SW_VERS_LOG"
+  printf 'compat=%s %s\n' "${SYSTEM_VERSION_COMPAT:-unset}" "$*" >>"$GOS_TEST_SW_VERS_LOG"
 fi
 if [ -z "${GOS_TEST_MACOS_VERSION:-}" ]; then
   exit 1
+fi
+if [ "${SYSTEM_VERSION_COMPAT:-0}" = "1" ]; then
+  printf '10.16\n'
+  exit 0
 fi
 printf '%s\n' "$GOS_TEST_MACOS_VERSION"
 FAKE_SW_VERS
@@ -162,6 +166,13 @@ GOS_TEST_SW_VERS_LOG="$test_root/sw_vers.log" GOS_TEST_MACOS_VERSION="" \
   PATH="$fake_bin:$original_path" \
   bash -c '. "$1"; _gos_init_macos_version; for i in 1 2 3 4; do value=$(_gos_macos_version); [ -z "$value" ] || exit 1; done' _ "$test_root/functions.bash"
 [ "$(wc -l <"$test_root/sw_vers.log" | tr -d ' ')" -eq 1 ] || fail "failing sw_vers should be memoized and not re-run"
+
+: >"$test_root/sw_vers.log"
+SYSTEM_VERSION_COMPAT=1 GOS_TEST_SW_VERS_LOG="$test_root/sw_vers.log" GOS_TEST_MACOS_VERSION=$'12.7\r' \
+  PATH="$fake_bin:$original_path" \
+  bash -c '. "$1"; value=$(_gos_detect_macos_version); [ "$value" = "12.7" ]' _ "$test_root/functions.bash"
+assert_file_contains "$test_root/sw_vers.log" "compat=0 -productVersion"
+pass "macOS version detection passes SYSTEM_VERSION_COMPAT=0 and strips trailing CR"
 
 cat >"$fake_bin/uname" <<'LINUX_UNAME'
 #!/usr/bin/env bash

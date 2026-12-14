@@ -233,6 +233,75 @@ assert_contains "$output" '"latest":"go1.26.12"' "check --json resolves compatib
 assert_contains "$output" '"up_to_date":true' "check --json sees 1.26.12 as up to date on macOS 12.7"
 assert_contains "$(cat "${case_dir}/stderr")" "skipping go1.27.5" "check --json sends skip diagnostic to stderr"
 
+# When the default feed has no compatible stable release, latest and check fall
+# back to include=all and select the newest compatible stable version.
+feed_all_with_legacy="${test_root}/feed-all-legacy.json"
+cat >"$feed_all_with_legacy" <<'JSON'
+[
+  {
+    "version": "go1.28beta1",
+    "files": [
+      {"filename": "go1.28beta1.darwin-arm64.tar.gz", "os": "darwin", "arch": "arm64", "kind": "archive", "sha256": "expectedsha"}
+    ]
+  },
+  {
+    "version": "go1.27.5",
+    "files": [
+      {"filename": "go1.27.5.darwin-arm64.tar.gz", "os": "darwin", "arch": "arm64", "kind": "archive", "sha256": "expectedsha"}
+    ]
+  },
+  {
+    "version": "go1.26.12",
+    "files": [
+      {"filename": "go1.26.12.darwin-arm64.tar.gz", "os": "darwin", "arch": "arm64", "kind": "archive", "sha256": "expectedsha"}
+    ]
+  },
+  {
+    "version": "go1.24.9",
+    "files": [
+      {"filename": "go1.24.9.darwin-arm64.tar.gz", "os": "darwin", "arch": "arm64", "kind": "archive", "sha256": "expectedsha"}
+    ]
+  }
+]
+JSON
+
+case_dir="${test_root}/latest-macos11-fallback"
+GOS_TEST_MACOS_VERSION="11.7" \
+  GOS_TEST_FEED_DEFAULT_FILE="$feed_default" \
+  GOS_TEST_FEED_ALL_FILE="$feed_all_with_legacy" \
+  GOS_TEST_STDERR_FILE="${case_dir}/stderr" \
+  run_gos "$case_dir" bash "$script" latest
+[ "$status" -eq 0 ] || fail "macOS 11.7 latest include=all fallback failed: ${output} $(cat "${case_dir}/stderr")"
+assert_contains "$output" "Latest: go1.24.9" "macOS 11.7 latest falls back to include=all 1.24.9"
+[ "$(<"${case_dir}/go/VERSION_MARKER")" = "new-1.24.9" ] || fail "macOS 11.7 latest did not install 1.24.9"
+fallback_stderr=$(<"${case_dir}/stderr")
+assert_contains "$fallback_stderr" "skipping go1.27.5 (requires macOS 13 or later; this machine runs macOS 11.7)" "fallback latest explains skipped newest release"
+assert_contains "$fallback_stderr" "using latest compatible go1.24.9" "fallback latest names compatible release"
+assert_file_contains "${case_dir}/urls.log" "include=all"
+
+case_dir="${test_root}/check-json-macos11-fallback"
+GOS_TEST_MACOS_VERSION="11.7" \
+  GOS_TEST_GO_VERSION="1.24.9" \
+  GOS_TEST_FEED_DEFAULT_FILE="$feed_default" \
+  GOS_TEST_FEED_ALL_FILE="$feed_all_with_legacy" \
+  GOS_TEST_STDERR_FILE="${case_dir}/stderr" \
+  run_gos "$case_dir" bash "$script" check --json
+[ "$status" -eq 0 ] || fail "macOS 11.7 check --json include=all fallback failed: ${output} $(cat "${case_dir}/stderr")"
+assert_json "$output" "macOS 11.7 check --json fallback stays valid JSON"
+assert_contains "$output" '"latest":"go1.24.9"' "check --json falls back to include=all 1.24.9"
+assert_contains "$output" '"up_to_date":true' "check --json sees 1.24.9 as up to date on macOS 11.7"
+assert_contains "$(cat "${case_dir}/stderr")" "skipping go1.27.5" "check --json fallback explains skipped release on stderr"
+
+# Inherited SYSTEM_VERSION_COMPAT=1 and CRLF sw_vers output must still detect 12.7.
+case_dir="${test_root}/compat-crlf-macos12"
+SYSTEM_VERSION_COMPAT=1 \
+  GOS_TEST_MACOS_VERSION=$'12.7\r' \
+  GOS_TEST_FEED_DEFAULT_FILE="$feed_default" \
+  GOS_TEST_FEED_ALL_FILE="$feed_all" \
+  run_gos "$case_dir" bash "$script" install 1.27.5
+assert_status 2 "$status" "SYSTEM_VERSION_COMPAT=1 + CRLF install exit code" "$output"
+assert_contains "$output" "go1.27.5 requires macOS 13 or later; this machine runs macOS 12.7." "SYSTEM_VERSION_COMPAT=1 + CRLF detects real 12.7"
+
 # When no version in the feed is compatible, latest and check --json fail clearly with exit 2.
 case_dir="${test_root}/latest-no-compatible"
 GOS_TEST_MACOS_VERSION="11.7" \

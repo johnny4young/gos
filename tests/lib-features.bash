@@ -83,6 +83,10 @@ set -euo pipefail
 if [ "${GOS_TEST_MACOS_VERSION:-15.0}" = "fail" ]; then
   exit 1
 fi
+if [ "${SYSTEM_VERSION_COMPAT:-0}" = "1" ]; then
+  printf '10.16\n'
+  exit 0
+fi
 case "${1:-}" in
   -productVersion) printf '%s\n' "${GOS_TEST_MACOS_VERSION:-15.0}" ;;
   *) printf 'ProductVersion:\t%s\n' "${GOS_TEST_MACOS_VERSION:-15.0}" ;;

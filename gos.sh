@@ -294,6 +294,7 @@ _GOS_OS_CACHE=""
 _GOS_MACOS_VERSION_CACHE=""
 _GOS_MACOS_VERSION_PROBED=0
 _GOS_REQUIRED_MACOS=""
+_GOS_MIN_MACOS_RESULT=""
 
 # Warm OS detection lazily in the parent shell so subshells inherit it without
 # paying for `uname -s` on commands that never inspect the host OS.
@@ -325,22 +326,23 @@ _gos_macos_version() {
 }
 
 _gos_detect_macos_version() {
-  local version pattern='^[0-9]+(\.[0-9]+)*$'
+  local version cr=$'\r' pattern='^[0-9]+(\.[0-9]+)*$'
   local LC_ALL=C
   [ "$(_gos_os)" = "darwin" ] || return 0
-  version=$(sw_vers -productVersion 2>/dev/null) || return 0
-  version="${version%$'\r'}"
+  version=$(SYSTEM_VERSION_COMPAT=0 sw_vers -productVersion 2>/dev/null) || return 0
+  version="${version%"$cr"}"
   if [[ "$version" =~ $pattern ]]; then
     printf '%s\n' "$version"
   fi
 }
 
-# Minimum macOS version documented in the Go release notes for each Go minor.
-# Prints nothing when no floor is enforced (Go < 1.15 or unrecognized strings).
-_gos_min_macos_for_go() {
+# Compute the minimum macOS version documented in Go release notes for each Go
+# minor and store it in _GOS_MIN_MACOS_RESULT (empty when no floor applies).
+_gos_min_macos_for_go_into() {
   local version="${1#go}" major="" minor=""
   local LC_ALL=C
   local pattern='^([0-9]+)\.([0-9]+)'
+  _GOS_MIN_MACOS_RESULT=""
   [[ "$version" =~ $pattern ]] || return 0
   major="${BASH_REMATCH[1]}"
   minor="${BASH_REMATCH[2]}"
@@ -351,22 +353,31 @@ _gos_min_macos_for_go() {
     minor="${minor#0}"
   done
   if [ "${#major}" -gt 1 ] || [ "$major" -gt 1 ]; then
-    printf '13\n'
+    _GOS_MIN_MACOS_RESULT="13"
     return 0
   fi
   [ "$major" -eq 1 ] || return 0
   if [ "${#minor}" -gt 2 ] || [ "$minor" -ge 27 ]; then
-    printf '13\n'
+    _GOS_MIN_MACOS_RESULT="13"
   elif [ "$minor" -ge 25 ]; then
-    printf '12\n'
+    _GOS_MIN_MACOS_RESULT="12"
   elif [ "$minor" -ge 23 ]; then
-    printf '11\n'
+    _GOS_MIN_MACOS_RESULT="11"
   elif [ "$minor" -ge 21 ]; then
-    printf '10.15\n'
+    _GOS_MIN_MACOS_RESULT="10.15"
   elif [ "$minor" -ge 17 ]; then
-    printf '10.13\n'
+    _GOS_MIN_MACOS_RESULT="10.13"
   elif [ "$minor" -ge 15 ]; then
-    printf '10.12\n'
+    _GOS_MIN_MACOS_RESULT="10.12"
+  fi
+}
+
+# Minimum macOS version documented in the Go release notes for each Go minor.
+# Prints nothing when no floor is enforced (Go < 1.15 or unrecognized strings).
+_gos_min_macos_for_go() {
+  _gos_min_macos_for_go_into "$1"
+  if [ -n "$_GOS_MIN_MACOS_RESULT" ]; then
+    printf '%s\n' "$_GOS_MIN_MACOS_RESULT"
   fi
 }
 
@@ -409,7 +420,8 @@ _gos_platform_supports() {
   [ "$_GOS_OS_CACHE" = "darwin" ] || return 0
   host_macos="$_GOS_MACOS_VERSION_CACHE"
   [ -n "$host_macos" ] || return 0
-  min_macos=$(_gos_min_macos_for_go "$version")
+  _gos_min_macos_for_go_into "$version"
+  min_macos="$_GOS_MIN_MACOS_RESULT"
   [ -n "$min_macos" ] || return 0
   _GOS_REQUIRED_MACOS="$min_macos"
   _gos_macos_version_at_least "$host_macos" "$min_macos"
@@ -1240,17 +1252,8 @@ _gos_fetch_latest() {
     | tail -1
 }
 
-_gos_fetch_latest_pre() {
-  local allow_disk_cache="${1:-false}"
-  local json
-  json=$(_gos_feed_json true "$allow_disk_cache") || return 1
-  _gos_feed_versions "$json" \
-    | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$' \
-    | _gos_sort_versions \
-    | tail -1
-}
-
 _gos_resolved_latest=""
+_gos_resolved_latest_from_all="false"
 
 # Resolve the newest Go release from the feed that supports the host OS version.
 # Runs in the parent shell so feed memoization and classified errors survive.
@@ -1259,6 +1262,7 @@ _gos_resolve_latest() {
   local json versions pattern v newest_overall="" latest_compatible=""
   local skipped_newest="" skipped_min_macos="" filter_platform="false"
   _gos_resolved_latest=""
+  _gos_resolved_latest_from_all="false"
 
   _gos_validate_platform_policy || return 1
   _gos_init_macos_version
@@ -1271,6 +1275,7 @@ _gos_resolve_latest() {
   if [ "$include_pre" = "true" ]; then
     json="$GOS_FEED_JSON_ALL"
     pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
+    _gos_resolved_latest_from_all="true"
   else
     json="$GOS_FEED_JSON_DEFAULT"
     pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?$'
@@ -1306,6 +1311,32 @@ _gos_resolve_latest() {
   done <<EOF
 $versions
 EOF
+
+  # The default feed only lists the two active minors; fall back to include=all
+  # when neither supports the host macOS so older machines still resolve the
+  # newest compatible stable release.
+  if [ -z "$latest_compatible" ] && [ "$filter_platform" = "true" ] && [ "$include_pre" != "true" ]; then
+    if ! _gos_feed_json true "$allow_disk_cache" >/dev/null; then
+      [ -n "$GOS_EXIT_CODE" ] || _gos_fail network "could not fetch latest version. Check your internet connection."
+      return 1
+    fi
+    versions=$(
+      _gos_feed_versions "$GOS_FEED_JSON_ALL" \
+        | grep -E "$pattern" \
+        | _gos_sort_versions
+    ) || versions=""
+    while IFS= read -r v; do
+      [ -n "$v" ] || continue
+      if _gos_platform_supports "$v"; then
+        latest_compatible="$v"
+      fi
+    done <<EOF
+$versions
+EOF
+    if [ -n "$latest_compatible" ]; then
+      _gos_resolved_latest_from_all="true"
+    fi
+  fi
 
   if [ -z "$latest_compatible" ]; then
     _gos_fail usage "no Go release in the downloads feed supports macOS ${_GOS_MACOS_VERSION_CACHE} (newest available is go${skipped_newest}, which requires macOS ${skipped_min_macos} or later). Set GOS_ALLOW_UNSUPPORTED_OS=1 to allow unsupported releases."
@@ -1579,14 +1610,6 @@ _gos_check_go_version() {
   return 1
 }
 
-# Extract the bare version (e.g. 1.22.0, 1.23rc1) that a `go` binary reports.
-# Identify the bundled binary, independent of project directives or the caller's
-# GOTOOLCHAIN. Probing installed versions must not download or run another Go.
-# The parse lives here once so the rc/beta regex cannot drift between callers.
-# An empty GOROOT lets the binary locate its own tree (a stale exported GOROOT
-# would make a healthy go exit 2), and stdin is closed so a probe inside a
-# `while read` loop can never consume the loop's input. A nonzero exit or
-# output activation would reject yields no version.
 _gos_go_version_from_output() {
   local LC_ALL=C
   local pattern='^go version go([0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?)'
@@ -1597,6 +1620,14 @@ _gos_go_version_from_output() {
   return 1
 }
 
+# Extract the bare version (e.g. 1.22.0, 1.23rc1) that a `go` binary reports.
+# Identify the bundled binary, independent of project directives or the caller's
+# GOTOOLCHAIN. Probing installed versions must not download or run another Go.
+# The parse lives here once so the rc/beta regex cannot drift between callers.
+# An empty GOROOT lets the binary locate its own tree (a stale exported GOROOT
+# would make a healthy go exit 2), and stdin is closed so a probe inside a
+# `while read` loop can never consume the loop's input. A nonzero exit or
+# output activation would reject yields no version.
 _gos_go_version_of() {
   _gos_check_go_version "$1" 2>/dev/null || return 1
   local LC_ALL=C
@@ -3290,7 +3321,7 @@ cmd_latest() {
   else
     echo "Current: go${current} -> go${latest}"
   fi
-  _gos_install_version "$latest" "$include_pre"
+  _gos_install_version "$latest" "$_gos_resolved_latest_from_all"
 }
 
 cmd_check() {
