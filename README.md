@@ -148,7 +148,7 @@ Done. That's the whole setup.
 - **One command to latest Go** — `gos latest` fetches and installs the newest stable release (add `--pre` for betas and RCs)
 - **Pin any version** — `gos install 1.21.6` gets exactly what you need; `gos install 1.21` resolves to the newest patch release; `gos install latest` delegates to `gos latest`
 - **Run without switching** — `gos run 1.21 go test ./...` runs a command with a side-by-side Go version without changing the active one; `gos run -- go test ./...` uses the project's pinned version
-- **Project-aware switching** — `gos use` reads `.go-version`, `.tool-versions`, `toolchain`, or `go` directives (or switches directly with `gos use 1.24.1` / `gos use latest`); `gos use --print` resolves without installing and `gos pin` records the active version
+- **Project-aware switching** — `gos use` reads `.go-version`, `.tool-versions`, `go.work` (honoring `GOWORK`), and `go.mod` (the newer of `toolchain` and `go`) (or switches directly with `gos use 1.24.1` / `gos use latest`); `gos use --print` resolves without installing and `gos pin` records the active version
 - **Update checks** — `gos check` reports whether newer stable Go or `gos` releases are available without installing anything, and flags Go minors that no longer receive security patches
 - **Doctor diagnostics** — `gos doctor` checks Go, support status (using cached feed metadata offline), PATH, permissions, checksum tools, and extraction tools; `gos doctor --fix` applies only safe, non-destructive fixes
 - **Offline status dashboard** — `gos status` summarizes the active Go, support status (when feed metadata is cached), project manifest, rollback (and its version), cache size, crash residue, and lock state without network access
@@ -300,14 +300,14 @@ export PATH="$HOME/.gos:$PATH"
 ```yaml
 steps:
   - uses: actions/checkout@v7
-  - uses: johnny4young/gos@v1 # reads .go-version, .tool-versions, or go.mod
+  - uses: johnny4young/gos@v1 # reads .go-version, .tool-versions, go.work, or go.mod
   - run: go test ./...
 ```
 
 | Input | Default | What it does |
 |---|---|---|
 | `go-version` | *(project file)* | Exact version (`1.26.1`), a minor (`1.26` installs its newest patch), or `latest`. |
-| `project-dir` | `.` | Where `.go-version`, `.tool-versions`, or `go.mod` is read when `go-version` is empty. |
+| `project-dir` | `.` | Where `.go-version`, `.tool-versions`, `go.work`, or `go.mod` is read when `go-version` is empty. |
 | `install-dir` | `~/.gos/go` | Installation directory (GOROOT); its basename must contain `go`. |
 | `cache` | `true` | Cache the verified archive in `~/.cache/gos` with `actions/cache`, keyed by version, OS, and architecture. |
 | `cache-go` | `false` | Also cache Go's `GOMODCACHE` and `GOCACHE` with `actions/cache`, keyed by `cache-dependency-path`. |
@@ -383,7 +383,7 @@ Bare `gos` prints a three-line status (active Go, project version or no manifest
 | `gos install <version> [--from-file <archive> [--sha256 <hex>]]` | Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest |
 | `gos rollback [--dry-run]` | Restore the previous Go installation, if available; `--dry-run` only previews the swap |
 | `gos uninstall <version or --inactive> [--dry-run]` | Remove an installed version (side-by-side mode); `--inactive` removes all but the active and rollback |
-| `gos use [--print [--json]] [version or path]` | Switch to a version or install the Go version from `.go-version`, `.tool-versions`, or `go.mod`; `--print` only resolves it |
+| `gos use [--print [--json]] [version or path]` | Switch to a version or install the Go version from `.go-version`, `.tool-versions`, `go.work`, or `go.mod`; `--print` only resolves it |
 | `gos pin [version]` | Write `.go-version` in the current directory (active version by default) |
 | `gos run [version] [--] <command> [args...]` | Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version |
 | `gos each [--toolchain <local/inherit>] <v1,v2,...> [--] <command> [args...]` | Run a command against several side-by-side Go versions and report a pass/fail summary (defaults to GOTOOLCHAIN=local) |
@@ -495,12 +495,33 @@ gos updated: v1.9.0 -> v1.10.0
 
 ### Project-aware versions
 
-`gos use` searches from the current directory upward. At each directory level it
-prefers `.go-version`, then `.tool-versions` entries named `golang` or `go`,
-then a `toolchain goX.Y.Z` directive in `go.mod`, then the `go X.Y` directive. A
-`.tool-versions` file that only lists other languages is skipped, so `go.mod`
-and parent Go pins still apply. An explicit Go entry with a missing version
-fails instead of silently selecting a different toolchain.
+`gos use`, `gos use --print`, `gos run --`, `gos status`, `gos doctor`, the
+GitHub Action, and the auto-switch hooks search from the project directory
+upward using the following precedence:
+
+| Priority | Source | Notes |
+|---|---|---|
+| 1 | `.go-version` | Nearest file at or closer than `go.work` / `go.mod`. An explicit `GOWORK` file limits which pins count (see below). |
+| 2 | `.tool-versions` | Entries named `golang` or `go`; files that only list other languages are skipped. Same reach as `.go-version`. |
+| 3 | `go.work` (`GOWORK`) | The newer of `toolchain goX.Y.Z` and `go X.Y`, as in `go`; wins over child `go.mod` when a workspace applies. |
+| 4 | `go.mod` | The newer of `toolchain goX.Y.Z` and `go X.Y`, as in `go`; also used as fallback when `go.work` has no version directive. |
+
+An explicit Go entry with a missing version fails instead of silently selecting
+a different toolchain.
+
+**`GOWORK` handling** matches `go` workspace discovery:
+
+- `GOWORK=off` disables workspace lookup so resolution falls back to `go.mod` (or closer pins).
+- Unset, empty, or `GOWORK=auto` walks upward from the project directory for `go.work`.
+- Any other value must be an absolute path to a workspace file and is used when readable; `go` rejects relative values, so `gos` ignores them.
+
+When `GOWORK` names a workspace file that provides a version, a pin (`.go-version`,
+or a Go entry in `.tool-versions`) wins over it only from these directories:
+
+| Project | Pins that win over `GOWORK` |
+|---|---|
+| Has a `go.mod` in this directory or above | Pins at or below the nearest `go.mod`, up to the workspace file's directory when the project is inside it. |
+| No `go.mod` | Pins in the current directory only; a pin in a parent directory loses to `GOWORK`. |
 
 ```bash
 gos pin 1.24.1   # writes .go-version
@@ -556,6 +577,7 @@ With `--json`, a failed command prints one `{"error":{"code":"usage|network|veri
 | `NO_COLOR` | `gos` | unset | The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS\_NO\_COLOR=1). |
 | `TERM` | `gos` | from the terminal | TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json. |
 | `GOTOOLCHAIN` | `gos` | unset | Read by gos doctor (which also probes go env GOTOOLCHAIN when unset) and by gos each/bisect (which default to GOTOOLCHAIN=local unless GOTOOLCHAIN is explicitly exported non-local or --toolchain=inherit is passed). |
+| `GOWORK` | `gos` | `auto` | Controls go.work discovery during project version resolution and auto-switching (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them). |
 | `XDG_CACHE_HOME` | `gos` | `$HOME/.cache` | Base of the default GOS\_CACHE\_DIR. |
 | `XDG_DATA_HOME` | `gos` | `$HOME/.local/share` | Where gos completions bash --install and zsh --install write their files (bash-completion/completions/gos, zsh/site-functions/\_gos). |
 | `XDG_CONFIG_HOME` | `gos` | `$HOME/.config` | Where gos completions fish --install writes fish/completions/gos.fish. |
@@ -598,7 +620,7 @@ gos env --auto --fish | source  # fish
 The hook is offline and only changes the current shell's `PATH` when the
 project version is already installed under `GOS_VERSIONS_DIR` (or
 `$GOS_HOME/versions`). A bare minor
-such as `go 1.24` in `go.mod` is satisfied by the installed `go1.24.x` (when
+such as `go 1.24` in `go.mod` or `go.work` is satisfied by the installed `go1.24.x` (when
 exactly one is installed). If the version is missing, it prints a one-line
 hint to run `gos use`; it never edits shell startup files or repoints the
 global `GOS_INSTALL_DIR` symlink.
@@ -804,10 +826,9 @@ Local commands avoid unnecessary subprocesses and network calls. Reproduce these
 
 ## Troubleshooting
 
-`gos doctor` checks local platform, paths, tools, checksum policy and install
-state, with suggested fixes; `gos doctor --json` exposes those diagnostics to
-scripts. It does not test network reachability, project-manifest resolution or
-the Windows launcher. Use the symptom-specific checks below for those cases.
+`gos doctor` checks local platform, paths, tools, checksum policy, install
+state, and active project manifest resolution, with suggested fixes; `gos doctor --json` exposes those diagnostics to
+scripts. It does not test network reachability or the Windows launcher. Use the symptom-specific checks below for those cases.
 
 | Symptom | Cause | Fix |
 |---|---|---|
@@ -820,7 +841,7 @@ the Windows launcher. Use the symptom-specific checks below for those cases.
 | `could not fetch ...` (exit 3) | go.dev, the mirror, or a proxy is unreachable | Check `HTTPS_PROXY`; `GOS_DOWNLOAD_MIRROR` moves only archive downloads, metadata always comes from go.dev |
 | No network at all | Air-gapped host | Copy the archive over and run `gos install <version> --from-file <archive> --sha256 <digest>` (see [Air-gapped installs](#air-gapped-installs)) |
 | `gos requires Git Bash` on Windows | Only the WSL launcher `bash.exe` is installed | Install Git for Windows, or run gos inside WSL |
-| `go 1.24` in `go.mod` but the hook says it is not installed | No `go1.24.x` is installed, or several are | `gos use` installs one; with several installed, pin an exact version with `gos pin` |
+| `go 1.24` in `go.mod` or `go.work` but the hook says it is not installed | No `go1.24.x` is installed, or several are | `gos use` installs one; with several installed, pin an exact version with `gos pin` |
 | `GOTOOLCHAIN` warning in `gos doctor` | The Go toolchain may run a per-module version instead of the one on `PATH` | Expected; set `GOTOOLCHAIN=local` to always use the managed Go |
 | `go1.27.5 requires macOS 13 or later` (exit 2) | The requested Go release dropped support for your macOS version | Upgrade macOS, run `gos latest` to pick the newest compatible Go release, or set `GOS_ALLOW_UNSUPPORTED_OS=1` to force installation |
 

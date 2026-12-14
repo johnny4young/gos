@@ -2990,31 +2990,106 @@ _gos_read_tool_versions_file() {
   return 1
 }
 
-# Resolve the Go version requested by a go.mod. Precedence mirrors the Go
-# toolchain itself: an explicit `toolchain goX.Y.Z` directive wins over the
-# `go X.Y` language directive; only the first `go` directive is considered.
+# True when the `go` line $1 needs a newer Go than the `toolchain` line $2. A
+# bare X.Y on either side is met by any release of that minor, rc included, so
+# within one minor the line that names an exact version wins.
+_gos_go_line_outranks_toolchain() {
+  local go_version="$1" toolchain="${2%%-*}" LC_ALL=C
+  local pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
+
+  [[ "$go_version" =~ $pattern && "$toolchain" =~ $pattern ]] || return 1
+  if [ "$(_gos_go_version_major_minor "$go_version")" = "$(_gos_go_version_major_minor "$toolchain")" ]; then
+    ! _gos_version_is_bare_minor "$go_version" || return 1
+    ! _gos_version_is_bare_minor "$toolchain" || return 0
+  fi
+  _gos_go_version_is_newer "$go_version" "$toolchain"
+}
+
+# Resolve the Go version requested by a go.mod or go.work file. Like the Go
+# toolchain itself, use the newer of the `toolchain goX.Y.Z` and `go X.Y`
+# directives; only the first `go` directive is considered. Handles inline `//` comments, optional quotes, and CRLF endings.
 # When $2 is "go-only", ignore `toolchain` and return only the `go` directive.
 _gos_read_go_mod_version() {
-  local file="$1" mode="${2:-default}"
-  awk -v mode="$mode" '
-    { sub(/\r$/, "") }
-    mode != "go-only" && $1 == "toolchain" && $2 ~ /^go[0-9]+\.[0-9]+/ {
-      sub(/^go/, "", $2)
-      toolchain = $2
+  local file="$1" mode="${2:-default}" directives go_version toolchain
+  directives=$(awk -v mode="$mode" '
+    {
+      sub(/\r$/, "")
+      sub(/\/\/.*/, "")
     }
-    $1 == "go" && $2 ~ /^[0-9]+\.[0-9]+/ && go_version == "" {
-      go_version = $2
-    }
-    END {
-      if (toolchain != "") {
-        print toolchain
-      } else if (go_version != "") {
-        print go_version
-      } else {
-        exit 1
+    NF == 2 {
+      v = $2
+      if ((v ~ /^".*"$/) || (v ~ /^`.*`$/)) {
+        v = substr(v, 2, length(v) - 2)
+      }
+      if (mode != "go-only" && $1 == "toolchain" && v ~ /^go[0-9]+\.[0-9]+/) {
+        sub(/^go/, "", v)
+        toolchain = v
+      } else if ($1 == "go" && v ~ /^[0-9]+\.[0-9]+/ && go_version == "") {
+        go_version = v
       }
     }
-  ' "$file"
+    END {
+      if (toolchain == "" && go_version == "") {
+        exit 1
+      }
+      print go_version " " toolchain
+    }
+  ' "$file") || return 1
+  go_version="${directives%% *}"
+  toolchain="${directives#* }"
+
+  if [ -z "$toolchain" ] || { [ -n "$go_version" ] && _gos_go_line_outranks_toolchain "$go_version" "$toolchain"; }; then
+    printf '%s\n' "$go_version"
+  else
+    printf '%s\n' "$toolchain"
+  fi
+}
+
+# Locate go.work the way `go` does: GOWORK=off disables it, unset/empty/auto
+# walks upward from start_dir, and anything else must be an absolute path to a
+# readable file (`go` rejects relative values). Prints "<auto|env>|<path>".
+_gos_find_go_work() {
+  local dir="$1" gowork="${GOWORK:-}"
+
+  case "$gowork" in
+    off)
+      return 1
+      ;;
+    "" | auto)
+      while :; do
+        if [ -f "${dir%/}/go.work" ]; then
+          printf 'auto|%s\n' "${dir%/}/go.work"
+          return 0
+        fi
+        [ "$dir" = "/" ] && break
+        dir="${dir%/*}"
+        [ -n "$dir" ] || dir="/"
+      done
+      return 1
+      ;;
+    /* | [A-Za-z]:/* | [A-Za-z]:\\* | \\\\*)
+      if [ -f "$gowork" ] && [ -r "$gowork" ]; then
+        printf 'env|%s\n' "$gowork"
+        return 0
+      fi
+      return 1
+      ;;
+  esac
+  return 1
+}
+
+# Print the nearest go.mod walking upward from the absolute directory $1.
+_gos_find_go_mod() {
+  local dir="$1"
+  while :; do
+    if [ -f "${dir%/}/go.mod" ]; then
+      printf '%s\n' "${dir%/}/go.mod"
+      return 0
+    fi
+    [ "$dir" = "/" ] && return 1
+    dir="${dir%/*}"
+    [ -n "$dir" ] || dir="/"
+  done
 }
 
 # Return the `go` directive from the nearest go.mod (walking upward from $1),
@@ -3025,21 +3100,10 @@ _gos_find_go_mod_min_version() {
   local pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
 
   dir=$(CDPATH='' cd -- "$start_dir" 2>/dev/null && pwd) || return 1
-
-  while :; do
-    candidate="${dir%/}/go.mod"
-    if [ -f "$candidate" ]; then
-      version=$(_gos_read_go_mod_version "$candidate" go-only 2>/dev/null) || return 1
-      [[ "$version" =~ $pattern ]] || return 1
-      printf '%s\n' "$version"
-      return 0
-    fi
-    [ "$dir" = "/" ] && break
-    dir="${dir%/*}"
-    [ -n "$dir" ] || dir="/"
-  done
-
-  return 1
+  candidate=$(_gos_find_go_mod "$dir") || return 1
+  version=$(_gos_read_go_mod_version "$candidate" go-only 2>/dev/null) || return 1
+  [[ "$version" =~ $pattern ]] || return 1
+  printf '%s\n' "$version"
 }
 
 _gos_go_version_major_minor() {
@@ -3069,8 +3133,29 @@ _gos_version_below_go_mod() {
 # the manifest path on stdout when the nearest one declares no usable version.
 _gos_resolve_project_version() {
   local start_dir="$1" dir candidate version
+  local gowork_found="" gowork_mode="" gowork_file="" gowork_dir="" gowork_norm=""
+  local gowork_version="" gowork_unreadable="false" gowork_over_ancestors="false"
 
-  dir=$(cd "$start_dir" 2>/dev/null && pwd) || return 1
+  dir=$(CDPATH='' cd -- "$start_dir" 2>/dev/null && pwd) || return 1
+
+  if gowork_found=$(_gos_find_go_work "$dir"); then
+    gowork_mode="${gowork_found%%|*}"
+    gowork_file="${gowork_found#*|}"
+    gowork_norm="${gowork_file//\\//}"
+    gowork_dir="${gowork_norm%/*}"
+    [ -n "$gowork_dir" ] || gowork_dir="/"
+    if [ ! -r "$gowork_file" ]; then
+      gowork_unreadable="true"
+    else
+      gowork_version=$(_gos_read_go_mod_version "$gowork_file" 2>/dev/null) || gowork_version=""
+    fi
+    # Without a go.mod to bound the project, an ancestor pin (say, in $HOME) is
+    # less specific than an explicit GOWORK; only a pin in start_dir beats it.
+    if [ "$gowork_mode" = "env" ] && [ -n "$gowork_version" ] \
+      && ! _gos_find_go_mod "$dir" >/dev/null; then
+      gowork_over_ancestors="true"
+    fi
+  fi
 
   while :; do
     candidate="${dir%/}/.go-version"
@@ -3089,7 +3174,7 @@ _gos_resolve_project_version() {
         printf '%s|%s\n' "$version" "$candidate"
         return 0
       else
-        # Status 1 means no Go entry: keep looking in go.mod and parents.
+        # Status 1 means no Go entry: keep looking in go.work, go.mod, and parents.
         # An unreadable file or explicit incomplete Go entry must still fail.
         if [ "$?" -ne 1 ]; then
           printf '%s\n' "$candidate"
@@ -3098,20 +3183,64 @@ _gos_resolve_project_version() {
       fi
     fi
 
+    if [ "$gowork_over_ancestors" = "true" ]; then
+      printf '%s|%s\n' "$gowork_version" "$gowork_file"
+      return 0
+    fi
+
+    if [ -n "$gowork_dir" ] && { [ "$dir" = "$gowork_dir" ] || [ "$dir" -ef "$gowork_dir" ]; }; then
+      if [ "$gowork_unreadable" = "true" ]; then
+        printf '%s\n' "$gowork_file"
+        return 2
+      fi
+      if [ -n "$gowork_version" ]; then
+        printf '%s|%s\n' "$gowork_version" "$gowork_file"
+        return 0
+      fi
+    fi
+
     candidate="${dir%/}/go.mod"
     if [ -f "$candidate" ]; then
-      version=$(_gos_read_go_mod_version "$candidate") || {
-        printf '%s\n' "$candidate"
-        return 2
-      }
-      printf '%s|%s\n' "$version" "$candidate"
-      return 0
+      if [ "$gowork_unreadable" = "true" ]; then
+        # Fail closed on an unreadable auto-discovered go.work rather than
+        # silently falling back to a child go.mod; keep walking so a closer
+        # .go-version or .tool-versions in the workspace root still wins.
+        :
+      elif [ -n "$gowork_version" ]; then
+        if [ "$gowork_mode" = "env" ]; then
+          printf '%s|%s\n' "$gowork_version" "$gowork_file"
+          return 0
+        fi
+        # Auto-discovered go.work lives in an ancestor directory; keep walking
+        # so a .go-version or .tool-versions closer to (or alongside) go.work
+        # still takes precedence before go.work is selected.
+      else
+        version=$(_gos_read_go_mod_version "$candidate") || {
+          printf '%s\n' "$candidate"
+          return 2
+        }
+        printf '%s|%s\n' "$version" "$candidate"
+        return 0
+      fi
     fi
 
     [ "$dir" = "/" ] && break
     dir="${dir%/*}"
     [ -n "$dir" ] || dir="/"
   done
+
+  if [ "$gowork_unreadable" = "true" ]; then
+    printf '%s\n' "$gowork_file"
+    return 2
+  fi
+  if [ -n "$gowork_version" ]; then
+    printf '%s|%s\n' "$gowork_version" "$gowork_file"
+    return 0
+  fi
+  if [ -n "$gowork_file" ]; then
+    printf '%s\n' "$gowork_file"
+    return 2
+  fi
 
   return 1
 }
@@ -3784,7 +3913,7 @@ cmd_run() {
       _gos_error "could not read a Go version from ${project_resolved}."
       return 1
     else
-      _gos_error "no version given and no .go-version or go.mod found from ${PWD} upward."
+      _gos_error "no version given and no .go-version, .tool-versions, go.work, or go.mod found from ${PWD} upward."
       _gos_usage run
       return 1
     fi
@@ -5294,7 +5423,7 @@ cmd_use() {
     _gos_error "could not read a Go version from ${resolved}."
     return 1
   else
-    _gos_error "no .go-version or go.mod found from ${start_dir} upward."
+    _gos_error "no .go-version, .tool-versions, go.work, or go.mod found from ${start_dir} upward."
     return 1
   fi
 
@@ -5571,52 +5700,124 @@ __gos_auto_switch() {
     setopt local_options nonomatch
   fi
 
-  # Pure-shell snapshot of the nearest manifest so an unchanged prompt avoids
-  # spawning gos, while `gos pin`, an editor save, or a Git branch switch in
-  # the same directory still invalidates the cached PATH decision.
+  # Pure-shell snapshot of GOWORK, go.work, and the nearest manifest so an
+  # unchanged prompt avoids spawning gos, while `gos pin`, an editor save, a
+  # Git branch switch, or changing GOWORK still invalidates the cached PATH.
   local gos_version gos_bin gos_key gos_manifest="" gos_manifest_line gos_trimmed
   local gos_dir="$PWD" gos_candidate gos_installed="$gos_versions_dir"
-  local gos_has_pin gos_is_mod gos_p
+  local gos_has_pin gos_pin_found gos_p
+  local gos_gowork="" gos_gowork_file="" gos_gowork_is_auto=false gos_wdir gos_decl
+  # Only an exported GOWORK reaches gos and go; the fork runs only when it is set.
+  if [ -n "${GOWORK+x}" ]; then
+    gos_decl=$(declare -p GOWORK 2>/dev/null)
+    case "${gos_decl%% GOWORK=*}" in
+      export | *-*x*) gos_gowork="$GOWORK" ;;
+    esac
+  fi
+  gos_manifest="GOWORK=${gos_gowork}"$'\n'
+  case "$gos_gowork" in
+    off) ;;
+    "" | auto)
+      gos_wdir="$PWD"
+      while :; do
+        gos_candidate="${gos_wdir%/}/go.work"
+        if [ -f "$gos_candidate" ]; then
+          gos_gowork_file="$gos_candidate"
+          gos_gowork_is_auto=true
+          break
+        fi
+        [ "$gos_wdir" = "/" ] && break
+        gos_wdir="${gos_wdir%/*}"
+        [ -n "$gos_wdir" ] || gos_wdir="/"
+      done
+      ;;
+    /* | [A-Za-z]:/* | [A-Za-z]:\\* | \\\\*)
+      if [ -f "$gos_gowork" ] && [ -r "$gos_gowork" ]; then
+        gos_gowork_file="$gos_gowork"
+      fi
+      ;;
+  esac
+  if [ -n "$gos_gowork_file" ]; then
+    gos_manifest+="gowork:${gos_gowork_file}"$'\n'
+    if {
+      while IFS= read -r gos_manifest_line || [ -n "$gos_manifest_line" ]; do
+        case "$gos_manifest_line" in
+          go[[:space:]]* | toolchain[[:space:]]* | [[:space:]]*go[[:space:]]* | [[:space:]]*toolchain[[:space:]]*)
+            gos_trimmed="${gos_manifest_line#"${gos_manifest_line%%[![:space:]]*}"}"
+            case "$gos_trimmed" in
+              go[[:space:]]* | toolchain[[:space:]]*)
+                gos_manifest+="${gos_trimmed}"$'\n'
+                ;;
+            esac
+            ;;
+        esac
+      done <"$gos_gowork_file"
+    } 2>/dev/null; then
+      :
+    else
+      gos_manifest+="unreadable:${gos_gowork_file}"$'\n'
+    fi
+  fi
+
   while :; do
-    for gos_candidate in "${gos_dir%/}/.go-version" "${gos_dir%/}/.tool-versions" "${gos_dir%/}/go.mod"; do
+    gos_pin_found=false
+    for gos_candidate in "${gos_dir%/}/.go-version" "${gos_dir%/}/.tool-versions"; do
       if [ -f "$gos_candidate" ]; then
         gos_manifest+="${gos_candidate}"$'\n'
         gos_has_pin=true
-        gos_is_mod=false
         case "${gos_candidate##*/}" in
           .tool-versions) gos_has_pin=false ;;
-          go.mod) gos_is_mod=true ;;
         esac
         if {
           while IFS= read -r gos_manifest_line || [ -n "$gos_manifest_line" ]; do
-            if [ "$gos_is_mod" = true ]; then
-              # Only go/toolchain directives affect the selected version; skip
-              # large require blocks so prompts stay fast in big modules.
-              case "$gos_manifest_line" in
-                go[[:space:]]* | toolchain[[:space:]]* | [[:space:]]*go[[:space:]]* | [[:space:]]*toolchain[[:space:]]*)
-                  gos_trimmed="${gos_manifest_line#"${gos_manifest_line%%[![:space:]]*}"}"
-                  case "$gos_trimmed" in
-                    go[[:space:]]* | toolchain[[:space:]]*) gos_manifest+="${gos_trimmed}"$'\n' ;;
-                  esac
-                  ;;
+            gos_manifest+="${gos_manifest_line}"$'\n'
+            if [ "$gos_has_pin" = false ]; then
+              case "${gos_manifest_line#"${gos_manifest_line%%[![:space:]]*}"}" in
+                go | golang | go[[:space:]]* | golang[[:space:]]*) gos_has_pin=true ;;
               esac
-            else
-              gos_manifest+="${gos_manifest_line}"$'\n'
-              if [ "$gos_has_pin" = false ]; then
-                case "${gos_manifest_line#"${gos_manifest_line%%[![:space:]]*}"}" in
-                  go | golang | go[[:space:]]* | golang[[:space:]]*) gos_has_pin=true ;;
-                esac
-              fi
             fi
           done <"$gos_candidate"
         } 2>/dev/null; then
-          [ "$gos_has_pin" = false ] || break 2
+          gos_pin_found="$gos_has_pin"
         else
           gos_manifest+="unreadable:${gos_candidate}"
-          break 2
+          gos_pin_found=true
         fi
+        [ "$gos_pin_found" = false ] || break
       fi
     done
+    # Under an explicit GOWORK an ancestor pin counts only when a go.mod exists
+    # at or above it, so keep walking until that go.mod is in the key.
+    if [ "$gos_pin_found" = true ]; then
+      if [ -z "$gos_gowork_file" ] || [ "$gos_gowork_is_auto" = true ] || [ "$gos_dir" = "$PWD" ]; then
+        break
+      fi
+    fi
+    gos_candidate="${gos_dir%/}/go.mod"
+    if [ -f "$gos_candidate" ]; then
+      gos_manifest+="${gos_candidate}"$'\n'
+      if {
+        while IFS= read -r gos_manifest_line || [ -n "$gos_manifest_line" ]; do
+          # Only go/toolchain directives affect the selected version; skip
+          # large require blocks so prompts stay fast in big modules.
+          case "$gos_manifest_line" in
+            go[[:space:]]* | toolchain[[:space:]]* | [[:space:]]*go[[:space:]]* | [[:space:]]*toolchain[[:space:]]*)
+              gos_trimmed="${gos_manifest_line#"${gos_manifest_line%%[![:space:]]*}"}"
+              case "$gos_trimmed" in
+                go[[:space:]]* | toolchain[[:space:]]*) gos_manifest+="${gos_trimmed}"$'\n' ;;
+              esac
+              ;;
+          esac
+        done <"$gos_candidate"
+      } 2>/dev/null; then
+        :
+      else
+        gos_manifest+="unreadable:${gos_candidate}"
+      fi
+      # Under an auto-discovered go.work the resolver may look past go.mod and
+      # past the workspace root, so keep walking; extra entries only widen the key.
+      [ "$gos_gowork_is_auto" = true ] || break
+    fi
     [ "$gos_dir" = "/" ] && break
     gos_dir="${gos_dir%/*}"
     [ -n "$gos_dir" ] || gos_dir="/"
@@ -5720,11 +5921,52 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
   end
   test -n "$gos_versions_dir"; or return 0
 
-  set -l gos_manifest ""
+  set -l gos_gowork ""
+  # Only an exported GOWORK reaches gos and go.
+  if set -qx GOWORK
+    set gos_gowork "$GOWORK"
+  end
+  set -l gos_manifest "GOWORK=$gos_gowork"\n
+  set -l gos_gowork_file ""
+  set -l gos_gowork_is_auto 0
+  if test "$gos_gowork" != off
+    if test -z "$gos_gowork"; or test "$gos_gowork" = auto
+      set -l gos_wdir "$PWD"
+      while true
+        set -l gos_wcandidate (string trim -r -c / -- "$gos_wdir")"/go.work"
+        if test -f "$gos_wcandidate"
+          set gos_gowork_file "$gos_wcandidate"
+          set gos_gowork_is_auto 1
+          break
+        end
+        test "$gos_wdir" = /; and break
+        set gos_wdir (string replace -r '/[^/]*$' '' -- "$gos_wdir")
+        test -n "$gos_wdir"; or set gos_wdir /
+      end
+    else
+      if string match -qr '^(/|[A-Za-z]:[\\\\/]|\\\\\\\\)' -- "$gos_gowork"; and test -f "$gos_gowork"; and test -r "$gos_gowork"
+        set gos_gowork_file "$gos_gowork"
+      end
+    end
+  end
+  if test -n "$gos_gowork_file"
+    set gos_manifest "$gos_manifest""gowork:$gos_gowork_file"\n
+    if test -r "$gos_gowork_file"
+      while read -l gos_line
+        set -l gos_trim (string trim -l -- "$gos_line")
+        if string match -qr '^(go|toolchain)[[:space:]]' -- "$gos_trim"
+          set gos_manifest "$gos_manifest$gos_trim"\n
+        end
+      end <"$gos_gowork_file"
+    else
+      set gos_manifest "$gos_manifest""unreadable:$gos_gowork_file"\n
+    end
+  end
+
   set -l gos_dir "$PWD"
-  set -l gos_found 0
   while true
-    for gos_name in .go-version .tool-versions go.mod
+    set -l gos_found 0
+    for gos_name in .go-version .tool-versions
       set -l gos_candidate (string trim -r -c / -- "$gos_dir")"/$gos_name"
       if test -f "$gos_candidate"
         set gos_manifest "$gos_manifest$gos_candidate"\n
@@ -5732,17 +5974,10 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
         test "$gos_name" = .tool-versions; and set gos_has_pin 0
         if test -r "$gos_candidate"
           while read -l gos_line
-            if test "$gos_name" = go.mod
-              set -l gos_trim (string trim -l -- "$gos_line")
-              if string match -qr '^(go|toolchain)[[:space:]]' -- "$gos_trim"
-                set gos_manifest "$gos_manifest$gos_trim"\n
-              end
-            else
-              set gos_manifest "$gos_manifest$gos_line"\n
-              if test "$gos_has_pin" -eq 0
-                if string match -qr '^[[:space:]]*(go|golang)([[:space:]]|$)' -- "$gos_line"
-                  set gos_has_pin 1
-                end
+            set gos_manifest "$gos_manifest$gos_line"\n
+            if test "$gos_has_pin" -eq 0
+              if string match -qr '^[[:space:]]*(go|golang)([[:space:]]|$)' -- "$gos_line"
+                set gos_has_pin 1
               end
             end
           end <"$gos_candidate"
@@ -5757,7 +5992,30 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
         end
       end
     end
-    test "$gos_found" -eq 1; and break
+    # Under an explicit GOWORK an ancestor pin counts only when a go.mod exists
+    # at or above it, so keep walking until that go.mod is in the key.
+    if test "$gos_found" -eq 1
+      if test -z "$gos_gowork_file"; or test "$gos_gowork_is_auto" -eq 1; or test "$gos_dir" = "$PWD"
+        break
+      end
+    end
+    set -l gos_mod_candidate (string trim -r -c / -- "$gos_dir")"/go.mod"
+    if test -f "$gos_mod_candidate"
+      set gos_manifest "$gos_manifest$gos_mod_candidate"\n
+      if test -r "$gos_mod_candidate"
+        while read -l gos_line
+          set -l gos_trim (string trim -l -- "$gos_line")
+          if string match -qr '^(go|toolchain)[[:space:]]' -- "$gos_trim"
+            set gos_manifest "$gos_manifest$gos_trim"\n
+          end
+        end <"$gos_mod_candidate"
+      else
+        set gos_manifest "$gos_manifest""unreadable:$gos_mod_candidate"
+      end
+      # Under an auto-discovered go.work the resolver may look past go.mod and
+      # past the workspace root, so keep walking; extra entries only widen the key.
+      test "$gos_gowork_is_auto" -eq 1; or break
+    end
     test "$gos_dir" = /; and break
     set gos_dir (string replace -r '/[^/]*$' '' -- "$gos_dir")
     test -n "$gos_dir"; or set gos_dir /
@@ -6720,6 +6978,33 @@ cmd_doctor() {
     _gos_doctor_check "ok" "gotoolchain" "GOTOOLCHAIN does not override the managed go"
   fi
 
+  local doctor_gowork_found="" doctor_gowork_file=""
+  if [ -n "${GOWORK:-}" ] && [ "${GOWORK}" != "off" ] && [ "${GOWORK}" != "auto" ]; then
+    if ! _gos_find_go_work "$PWD" >/dev/null 2>&1; then
+      _gos_doctor_check "warn" "gowork" "GOWORK=${GOWORK} is not an absolute path to a readable file; workspace resolution falls back to other manifests" "Point GOWORK at a readable go.work file, set GOWORK=off, or unset it."
+    fi
+  elif [ "${GOWORK:-}" != "off" ] && doctor_gowork_found=$(_gos_find_go_work "$PWD" 2>/dev/null); then
+    doctor_gowork_file="${doctor_gowork_found#*|}"
+    if [ ! -r "$doctor_gowork_file" ]; then
+      _gos_doctor_check "warn" "gowork" "${doctor_gowork_file} is not readable" "Fix file permissions on ${doctor_gowork_file} or set GOWORK=off."
+    fi
+  fi
+
+  local doctor_project_resolved="" doctor_project_status=0 doctor_project_version="" doctor_project_source=""
+  doctor_project_resolved=$(_gos_resolve_project_version "$PWD" 2>/dev/null) || doctor_project_status=$?
+  if [ "$doctor_project_status" -eq 0 ] && [ -n "$doctor_project_resolved" ]; then
+    doctor_project_version="${doctor_project_resolved%%|*}"
+    doctor_project_source="${doctor_project_resolved#*|}"
+    doctor_project_version="${doctor_project_version#go}"
+    if _gos_version_syntax_is_valid "$doctor_project_version"; then
+      _gos_doctor_check "ok" "project" "project requests go${doctor_project_version} (from ${doctor_project_source})"
+    else
+      _gos_doctor_check "warn" "project" "project manifest ${doctor_project_source} has an unrecognized Go version '${doctor_project_version}'" "Fix the Go version in ${doctor_project_source}."
+    fi
+  elif [ "$doctor_project_status" -eq 2 ] && [ -n "$doctor_project_resolved" ]; then
+    _gos_doctor_check "warn" "project" "could not read a Go version from ${doctor_project_resolved}" "Add a valid Go version to ${doctor_project_resolved}."
+  fi
+
   if command -v curl &>/dev/null; then
     _gos_doctor_check "ok" "download" "curl is available"
   elif command -v wget &>/dev/null; then
@@ -7135,7 +7420,7 @@ _gos() {
     'install:Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest'
     'rollback:Restore the previous Go installation, if available; --dry-run only previews the swap'
     'uninstall:Remove an installed version (side-by-side mode); --inactive removes all but the active and rollback'
-    'use:Switch to a version or install the Go version from .go-version, .tool-versions, or go.mod; --print only resolves it'
+    'use:Switch to a version or install the Go version from .go-version, .tool-versions, go.work, or go.mod; --print only resolves it'
     'pin:Write .go-version in the current directory (active version by default)'
     'run:Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version'
     'each:Run a command against several side-by-side Go versions and report a pass/fail summary (defaults to GOTOOLCHAIN=local)'
@@ -7418,7 +7703,7 @@ complete -c gos -n '__gos_needs_command' -a 'latest' -d 'Install the latest stab
 complete -c gos -n '__gos_needs_command' -a 'install' -d 'Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest'
 complete -c gos -n '__gos_needs_command' -a 'rollback' -d 'Restore the previous Go installation, if available; --dry-run only previews the swap'
 complete -c gos -n '__gos_needs_command' -a 'uninstall' -d 'Remove an installed version (side-by-side mode); --inactive removes all but the active and rollback'
-complete -c gos -n '__gos_needs_command' -a 'use' -d 'Switch to a version or install the Go version from .go-version, .tool-versions, or go.mod; --print only resolves it'
+complete -c gos -n '__gos_needs_command' -a 'use' -d 'Switch to a version or install the Go version from .go-version, .tool-versions, go.work, or go.mod; --print only resolves it'
 complete -c gos -n '__gos_needs_command' -a 'pin' -d 'Write .go-version in the current directory (active version by default)'
 complete -c gos -n '__gos_needs_command' -a 'run' -d 'Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version'
 complete -c gos -n '__gos_needs_command' -a 'each' -d 'Run a command against several side-by-side Go versions and report a pass/fail summary (defaults to GOTOOLCHAIN=local)'
@@ -7573,7 +7858,7 @@ latest|latest [--pre]|Install the latest stable Go version (or newest pre-releas
 install|install <version> [--from-file <archive> [--sha256 <hex>]]|Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest|Install & switch
 rollback|rollback [--dry-run]|Restore the previous Go installation, if available; --dry-run only previews the swap|Install & switch
 uninstall|uninstall <version or --inactive> [--dry-run]|Remove an installed version (side-by-side mode); --inactive removes all but the active and rollback|Install & switch
-use|use [--print [--json]] [version or path]|Switch to a version or install the Go version from .go-version, .tool-versions, or go.mod; --print only resolves it|Project
+use|use [--print [--json]] [version or path]|Switch to a version or install the Go version from .go-version, .tool-versions, go.work, or go.mod; --print only resolves it|Project
 pin|pin [version]|Write .go-version in the current directory (active version by default)|Project
 run|run [version] [--] <command> [args...]|Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version|Project
 each|each [--toolchain <local/inherit>] <v1,v2,...> [--] <command> [args...]|Run a command against several side-by-side Go versions and report a pass/fail summary (defaults to GOTOOLCHAIN=local)|Project
@@ -7638,6 +7923,7 @@ GOS_NO_COLOR|gos|unset|Set to 1 to disable interactive color and symbol styling.
 NO_COLOR|gos|unset|The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS_NO_COLOR=1).
 TERM|gos|from the terminal|TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json.
 GOTOOLCHAIN|gos|unset|Read by gos doctor (which also probes go env GOTOOLCHAIN when unset) and by gos each/bisect (which default to GOTOOLCHAIN=local unless GOTOOLCHAIN is explicitly exported non-local or --toolchain=inherit is passed).
+GOWORK|gos|auto|Controls go.work discovery during project version resolution and auto-switching (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them).
 XDG_CACHE_HOME|gos|$HOME/.cache|Base of the default GOS_CACHE_DIR.
 XDG_DATA_HOME|gos|$HOME/.local/share|Where gos completions bash --install and zsh --install write their files (bash-completion/completions/gos, zsh/site-functions/_gos).
 XDG_CONFIG_HOME|gos|$HOME/.config|Where gos completions fish --install writes fish/completions/gos.fish.

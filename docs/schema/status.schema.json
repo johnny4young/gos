@@ -62,7 +62,7 @@
         "object",
         "null"
       ],
-      "description": "Go version requested by the nearest .go-version, .tool-versions, or go.mod; null when none.",
+      "description": "Go version requested by the nearest .go-version, .tool-versions, go.work (honoring GOWORK), or go.mod; null when none.",
       "additionalProperties": false,
       "required": [
         "version",
