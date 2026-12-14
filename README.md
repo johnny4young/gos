@@ -465,7 +465,7 @@ go1.24rc1
 go1.24.1
 
 $ gos doctor --fix
-ok - platform: detected darwin/arm64 from Darwin/arm64
+ok - platform: detected darwin/arm64 (macOS 15.3) from Darwin/arm64
 ok - install-dir: /usr/local/go can be created or updated
 ok - go: /usr/local/go/bin/go reports: go version go1.24.1 darwin/arm64
 ...
@@ -531,7 +531,7 @@ Every failure exits non-zero; the code tells scripts what kind:
 |---|---|
 | `0` | Success |
 | `1` | Generic failure (installation, activation, or an unexpected state) |
-| `2` | Invalid arguments or configuration (unknown option, bad version, unsafe `GOS_*` value) |
+| `2` | Invalid arguments or configuration (unknown option, bad version, unsafe `GOS_*` value, or Go release requiring a newer macOS version without `GOS_ALLOW_UNSUPPORTED_OS=1`) |
 | `3` | A download or feed fetch failed (network, go.dev, or the mirror unavailable) |
 | `4` | A checksum or release could not be verified (mismatch, missing checksum metadata or SHA256 tool without `GOS_ALLOW_UNVERIFIED=1`, unverifiable self-update) |
 | `5` | Another gos holds the mutation lock |
@@ -552,6 +552,7 @@ With `--json`, a failed command prints one `{"error":{"code":"usage|network|veri
 | `GOS_VERIFY` | `gos` | unset | Optional independent toolchain verification mode for Go 1.21+. Set to sumdb to fetch the h1: dirhash over HTTPS from sum.golang.org and verify the proxy.golang.org toolchain module zip and extracted files byte-for-byte before activation and during gos verify (does not verify Ed25519 tree-head signatures or Merkle inclusion proofs). Fails closed with exit 4 on any mismatch or fetch error. |
 | `GOS_SUMDB_URL` | `gos` | `https://sum.golang.org` | HTTPS base URL for the Go checksum database queried when GOS\_VERIFY=sumdb. |
 | `GOS_GOPROXY_URL` | `gos` | `https://proxy.golang.org` | HTTPS base URL for the Go module proxy used to download golang.org/toolchain module zips when GOS\_VERIFY=sumdb (unaffected by GOS\_DOWNLOAD\_MIRROR). |
+| `GOS_ALLOW_UNSUPPORTED_OS` | `gos` | unset | Set to 1 to bypass macOS minimum-version checks when resolving latest or installing Go releases that require a newer macOS version. Set to 0 or leave unset to enforce them. |
 | `GOS_REQUIRE_ATTESTATION` | `gos` | unset | Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update and gos self-verify. When unset or 0, unavailable attestation verification warns during self-update and reports unavailable in self-verify; an explicit verification failure always aborts with exit 4. |
 | `GOS_FEED_TTL` | `gos` | `600` | Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata. |
 | `GOS_NO_COLOR` | `gos` | unset | Set to 1 to disable interactive color and symbol styling. |
@@ -824,6 +825,7 @@ the Windows launcher. Use the symptom-specific checks below for those cases.
 | `gos requires Git Bash` on Windows | Only the WSL launcher `bash.exe` is installed | Install Git for Windows, or run gos inside WSL |
 | `go 1.24` in `go.mod` but the hook says it is not installed | No `go1.24.x` is installed, or several are | `gos use` installs one; with several installed, pin an exact version with `gos pin` |
 | `GOTOOLCHAIN` warning in `gos doctor` | The Go toolchain may run a per-module version instead of the one on `PATH` | Expected; set `GOTOOLCHAIN=local` to always use the managed Go |
+| `go1.27.5 requires macOS 13 or later` (exit 2) | The requested Go release dropped support for your macOS version | Upgrade macOS, run `gos latest` to pick the newest compatible Go release, or set `GOS_ALLOW_UNSUPPORTED_OS=1` to force installation |
 
 ## Security
 

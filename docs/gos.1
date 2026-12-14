@@ -115,6 +115,9 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .B GOS_GOPROXY_URL
 \&HTTPS base URL for the Go module proxy used to download golang.org/toolchain module zips when GOS_VERIFY=sumdb (unaffected by GOS_DOWNLOAD_MIRROR). Default: https://proxy.golang.org.
 .TP
+.B GOS_ALLOW_UNSUPPORTED_OS
+\&Set to 1 to bypass macOS minimum-version checks when resolving latest or installing Go releases that require a newer macOS version. Set to 0 or leave unset to enforce them. Default: unset.
+.TP
 .B GOS_REQUIRE_ATTESTATION
 \&Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update and gos self-verify. When unset or 0, unavailable attestation verification warns during self-update and reports unavailable in self-verify; an explicit verification failure always aborts with exit 4. Default: unset.
 .TP
