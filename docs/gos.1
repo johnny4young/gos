@@ -122,7 +122,7 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 \&Read only by gos doctor, which explains how a per-module toolchain composes with the go gos manages on PATH. Default: unset.
 .TP
 .B GOWORK
-\&Controls go.work discovery during project version resolution and auto-switching (off disables workspaces, unset or auto walks upward for go.work, a file path selects that workspace file when readable; relative paths resolve from the current working directory). Default: auto.
+\&Controls go.work discovery during project version resolution and auto-switching (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them). Default: auto.
 .TP
 .B XDG_CACHE_HOME
 \&Base of the default GOS_CACHE_DIR. Default: $HOME/.cache.

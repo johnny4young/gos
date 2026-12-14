@@ -493,7 +493,7 @@ a different toolchain.
 
 - `GOWORK=off` disables workspace lookup so resolution falls back to `go.mod` (or closer pins).
 - Unset, empty, or `GOWORK=auto` walks upward from the project directory for `go.work`.
-- Any other value is treated as a path to a workspace file (relative paths resolve from the current working directory) and is used when readable.
+- Any other value must be an absolute path to a workspace file and is used when readable; `go` rejects relative values, so `gos` ignores them.
 
 ```bash
 gos pin 1.24.1   # writes .go-version
@@ -547,7 +547,7 @@ With `--json`, a failed command prints one `{"error":{"code":"usage|network|veri
 | `NO_COLOR` | `gos` | unset | The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS\_NO\_COLOR=1). |
 | `TERM` | `gos` | from the terminal | TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json. |
 | `GOTOOLCHAIN` | `gos` | unset | Read only by gos doctor, which explains how a per-module toolchain composes with the go gos manages on PATH. |
-| `GOWORK` | `gos` | `auto` | Controls go.work discovery during project version resolution and auto-switching (off disables workspaces, unset or auto walks upward for go.work, a file path selects that workspace file when readable; relative paths resolve from the current working directory). |
+| `GOWORK` | `gos` | `auto` | Controls go.work discovery during project version resolution and auto-switching (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them). |
 | `XDG_CACHE_HOME` | `gos` | `$HOME/.cache` | Base of the default GOS\_CACHE\_DIR. |
 | `XDG_DATA_HOME` | `gos` | `$HOME/.local/share` | Where gos completions bash --install and zsh --install write their files (bash-completion/completions/gos, zsh/site-functions/\_gos). |
 | `XDG_CONFIG_HOME` | `gos` | `$HOME/.config` | Where gos completions fish --install writes fish/completions/gos.fish. |

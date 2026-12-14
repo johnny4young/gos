@@ -2708,38 +2708,20 @@ _gos_read_go_mod_version() {
   ' "$file"
 }
 
-# Resolve a directory safely (immune to CDPATH and leading `-`), matching
-# physical symlink traversal while preserving the caller's logical prefix when
-# both refer to the same directory (e.g. macOS /var -> /private/var).
-_gos_resolve_dir() {
-  local target="$1" phys log
-  case "$target" in
-    -*) target="./${target}" ;;
-  esac
-  phys=$(CDPATH='' cd -P -- "$target" 2>/dev/null && pwd -P) || return 1
-  log=$(CDPATH='' cd -- "$target" 2>/dev/null && pwd) || log=""
-  if [ -n "$log" ] && [ "$log" -ef "$phys" ]; then
-    printf '%s\n' "$log"
-  else
-    printf '%s\n' "$phys"
-  fi
-}
-
-# Locate go.work honoring GOWORK (off, empty/auto upward walk, or readable
-# path relative to $PWD). Prints "<auto|env>|<path>" or returns 1.
+# Locate go.work the way `go` does: GOWORK=off disables it, unset/empty/auto
+# walks upward from start_dir, and anything else must be an absolute path to a
+# readable file (`go` rejects relative values). Prints "<auto|env>|<path>".
 _gos_find_go_work() {
-  local start_dir="$1" gowork="${GOWORK:-}" dir candidate gowork_norm gowork_dir gowork_base
+  local dir="$1" gowork="${GOWORK:-}"
 
   case "$gowork" in
     off)
       return 1
       ;;
     "" | auto)
-      dir=$(_gos_resolve_dir "$start_dir") || return 1
       while :; do
-        candidate="${dir%/}/go.work"
-        if [ -f "$candidate" ]; then
-          printf 'auto|%s\n' "$candidate"
+        if [ -f "${dir%/}/go.work" ]; then
+          printf 'auto|%s\n' "${dir%/}/go.work"
           return 0
         fi
         [ "$dir" = "/" ] && break
@@ -2748,58 +2730,32 @@ _gos_find_go_work() {
       done
       return 1
       ;;
-    *)
-      case "$gowork" in
-        /* | [A-Za-z]:/* | [A-Za-z]:\\* | \\\\*)
-          candidate="$gowork"
-          ;;
-        *)
-          gowork_norm="${gowork//\\//}"
-          case "$gowork_norm" in
-            */*)
-              gowork_dir="${gowork_norm%/*}"
-              gowork_base="${gowork_norm##*/}"
-              gowork_dir=$(_gos_resolve_dir "${gowork_dir:-/}") || return 1
-              ;;
-            *)
-              gowork_dir="$PWD"
-              gowork_base="$gowork_norm"
-              ;;
-          esac
-          candidate="${gowork_dir%/}/${gowork_base}"
-          ;;
-      esac
-      if [ -f "$candidate" ] && [ -r "$candidate" ]; then
-        printf 'env|%s\n' "$candidate"
+    /* | [A-Za-z]:/* | [A-Za-z]:\\* | \\\\*)
+      if [ -f "$gowork" ] && [ -r "$gowork" ]; then
+        printf 'env|%s\n' "$gowork"
         return 0
       fi
       return 1
       ;;
   esac
+  return 1
 }
 
 # Prints "<version>|<manifest>". Returns 1 when no manifest exists, or 2 with
 # the manifest path on stdout when the nearest one declares no usable version.
 _gos_resolve_project_version() {
   local start_dir="$1" dir candidate version
-  local gowork_found="" gowork_mode="" gowork_file="" gowork_dir="" gowork_norm="" gowork_dir_resolved=""
+  local gowork_found="" gowork_mode="" gowork_file="" gowork_dir="" gowork_norm=""
   local gowork_version="" gowork_unreadable="false"
 
-  dir=$(_gos_resolve_dir "$start_dir") || return 1
+  dir=$(CDPATH='' cd -- "$start_dir" 2>/dev/null && pwd) || return 1
 
   if gowork_found=$(_gos_find_go_work "$dir"); then
     gowork_mode="${gowork_found%%|*}"
     gowork_file="${gowork_found#*|}"
     gowork_norm="${gowork_file//\\//}"
     gowork_dir="${gowork_norm%/*}"
-    if [ "$gowork_dir" = "$gowork_norm" ]; then
-      gowork_dir=""
-    else
-      [ -n "$gowork_dir" ] || gowork_dir="/"
-      if [ "$gowork_mode" = "env" ] && gowork_dir_resolved=$(_gos_resolve_dir "$gowork_dir"); then
-        gowork_dir="$gowork_dir_resolved"
-      fi
-    fi
+    [ -n "$gowork_dir" ] || gowork_dir="/"
     if [ ! -r "$gowork_file" ]; then
       gowork_unreadable="true"
     else
@@ -5173,7 +5129,7 @@ __gos_auto_switch() {
   # Git branch switch, or changing GOWORK still invalidates the cached PATH.
   local gos_version gos_bin gos_key gos_manifest="" gos_manifest_line gos_trimmed
   local gos_dir="$PWD" gos_candidate gos_installed="$gos_versions_dir"
-  local gos_has_pin gos_p gos_rest
+  local gos_has_pin gos_p
   local gos_gowork="${GOWORK:-}" gos_gowork_file="" gos_gowork_dir=""
   local gos_gowork_is_auto=false gos_gowork_active=false gos_wdir
   gos_manifest="GOWORK=${gos_gowork}"$'\n'
@@ -5194,14 +5150,10 @@ __gos_auto_switch() {
         [ -n "$gos_wdir" ] || gos_wdir="/"
       done
       ;;
-    *)
-      case "$gos_gowork" in
-        /* | [A-Za-z]:/* | [A-Za-z]:\\* | \\\\*) gos_candidate="$gos_gowork" ;;
-        *) gos_candidate="${PWD%/}/${gos_gowork}" ;;
-      esac
-      if [ -f "$gos_candidate" ] && [ -r "$gos_candidate" ]; then
-        gos_gowork_file="$gos_candidate"
-        gos_wdir="${gos_candidate//\\//}"
+    /* | [A-Za-z]:/* | [A-Za-z]:\\* | \\\\*)
+      if [ -f "$gos_gowork" ] && [ -r "$gos_gowork" ]; then
+        gos_gowork_file="$gos_gowork"
+        gos_wdir="${gos_gowork//\\//}"
         gos_wdir="${gos_wdir%/*}"
         [ -n "$gos_wdir" ] || gos_wdir="/"
         gos_gowork_dir="$gos_wdir"
@@ -5218,31 +5170,7 @@ __gos_auto_switch() {
             case "$gos_trimmed" in
               go[[:space:]]* | toolchain[[:space:]]*)
                 gos_manifest+="${gos_trimmed}"$'\n'
-                gos_rest="${gos_trimmed%$'\r'}"
-                gos_rest="${gos_rest%%//*}"
-                gos_rest="${gos_rest%"${gos_rest##*[![:space:]]}"}"
-                case "$gos_rest" in
-                  go[[:space:]]*)
-                    gos_rest="${gos_rest#go}"
-                    gos_rest="${gos_rest#"${gos_rest%%[![:space:]]*}"}"
-                    case "$gos_rest" in
-                      *[[:space:]]*) ;;
-                      \"[0-9]*.[0-9]*\" | \`[0-9]*.[0-9]*\` | [0-9]*.[0-9]*)
-                        gos_gowork_active=true
-                        ;;
-                    esac
-                    ;;
-                  toolchain[[:space:]]*)
-                    gos_rest="${gos_rest#toolchain}"
-                    gos_rest="${gos_rest#"${gos_rest%%[![:space:]]*}"}"
-                    case "$gos_rest" in
-                      *[[:space:]]*) ;;
-                      \"go[0-9]*.[0-9]*\" | \`go[0-9]*.[0-9]*\` | go[0-9]*.[0-9]*)
-                        gos_gowork_active=true
-                        ;;
-                    esac
-                    ;;
-                esac
+                gos_gowork_active=true
                 ;;
             esac
             ;;
@@ -5439,13 +5367,9 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
         test -n "$gos_wdir"; or set gos_wdir /
       end
     else
-      set -l gos_wcandidate "$gos_gowork"
-      if not string match -qr '^(/|[A-Za-z]:[\\\\/]|\\\\\\\\)' -- "$gos_gowork"
-        set gos_wcandidate (string trim -r -c / -- "$PWD")"/$gos_gowork"
-      end
-      if test -f "$gos_wcandidate"; and test -r "$gos_wcandidate"
-        set gos_gowork_file "$gos_wcandidate"
-        set -l gos_wnorm (string replace -a '\\' / -- "$gos_wcandidate")
+      if string match -qr '^(/|[A-Za-z]:[\\\\/]|\\\\\\\\)' -- "$gos_gowork"; and test -f "$gos_gowork"; and test -r "$gos_gowork"
+        set gos_gowork_file "$gos_gowork"
+        set -l gos_wnorm (string replace -a '\\' / -- "$gos_gowork")
         set gos_gowork_dir (string replace -r '/[^/]*$' '' -- "$gos_wnorm")
         test -n "$gos_gowork_dir"; or set gos_gowork_dir /
       end
@@ -5458,12 +5382,7 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
         set -l gos_trim (string trim -l -- "$gos_line")
         if string match -qr '^(go|toolchain)[[:space:]]' -- "$gos_trim"
           set gos_manifest "$gos_manifest$gos_trim"\n
-          set -l gos_clean (string replace -r '\r$' '' -- "$gos_trim")
-          set gos_clean (string replace -r '//.*$' '' -- "$gos_clean")
-          set gos_clean (string trim -r -- "$gos_clean")
-          if string match -qr '^go[[:space:]]+(("[0-9]+\.[0-9][^[:space:]"]*")|(`[0-9]+\.[0-9][^[:space:]`]*`)|([0-9]+\.[0-9][^[:space:]"`]*))$' -- "$gos_clean"; or string match -qr '^toolchain[[:space:]]+(("go[0-9]+\.[0-9][^[:space:]"]*")|(`go[0-9]+\.[0-9][^[:space:]`]*`)|(go[0-9]+\.[0-9][^[:space:]"`]*))$' -- "$gos_clean"
-            set gos_gowork_active 1
-          end
+          set gos_gowork_active 1
         end
       end <"$gos_gowork_file"
     else
@@ -6407,7 +6326,7 @@ cmd_doctor() {
   local doctor_gowork_found="" doctor_gowork_file=""
   if [ -n "${GOWORK:-}" ] && [ "${GOWORK}" != "off" ] && [ "${GOWORK}" != "auto" ]; then
     if ! _gos_find_go_work "$PWD" >/dev/null 2>&1; then
-      _gos_doctor_check "warn" "gowork" "GOWORK=${GOWORK} is not a readable file; workspace resolution falls back to other manifests" "Point GOWORK at a readable go.work file, set GOWORK=off, or unset it."
+      _gos_doctor_check "warn" "gowork" "GOWORK=${GOWORK} is not an absolute path to a readable file; workspace resolution falls back to other manifests" "Point GOWORK at a readable go.work file, set GOWORK=off, or unset it."
     fi
   elif [ "${GOWORK:-}" != "off" ] && doctor_gowork_found=$(_gos_find_go_work "$PWD" 2>/dev/null); then
     doctor_gowork_file="${doctor_gowork_found#*|}"
@@ -7215,7 +7134,7 @@ GOS_NO_COLOR|gos|unset|Set to 1 to disable interactive color and symbol styling.
 NO_COLOR|gos|unset|The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS_NO_COLOR=1).
 TERM|gos|from the terminal|TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json.
 GOTOOLCHAIN|gos|unset|Read only by gos doctor, which explains how a per-module toolchain composes with the go gos manages on PATH.
-GOWORK|gos|auto|Controls go.work discovery during project version resolution and auto-switching (off disables workspaces, unset or auto walks upward for go.work, a file path selects that workspace file when readable; relative paths resolve from the current working directory).
+GOWORK|gos|auto|Controls go.work discovery during project version resolution and auto-switching (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them).
 XDG_CACHE_HOME|gos|$HOME/.cache|Base of the default GOS_CACHE_DIR.
 XDG_DATA_HOME|gos|$HOME/.local/share|Where gos completions bash --install and zsh --install write their files (bash-completion/completions/gos, zsh/site-functions/_gos).
 XDG_CONFIG_HOME|gos|$HOME/.config|Where gos completions fish --install writes fish/completions/gos.fish.

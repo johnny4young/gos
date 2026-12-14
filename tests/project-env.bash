@@ -527,11 +527,15 @@ GOWORK="${case_dir}/external/other.work" run_gos "$case_dir" bash "$script" doct
 assert_status 0 "$status" "doctor --json with explicit GOWORK" "$output"
 assert_contains "$output" 'project requests go1.26.2 (from '"${case_dir}/external/other.work"')' "doctor --json with explicit GOWORK"
 
-# Relative GOWORK resolves from the current working directory.
+# `go` rejects a relative GOWORK, so gos ignores it and doctor warns.
 GOWORK="../../../../external/other.work" run_gos "$case_dir" bash "$script" use --print --json
 assert_status 0 "$status" "use --print --json with relative GOWORK" "$output"
-assert_contains "$output" '"version":"go1.26.2"' "relative GOWORK version"
-assert_contains "$output" "\"source\":\"${case_dir}/external/other.work\"" "relative GOWORK normalized source"
+assert_contains "$output" '"version":"go1.25"' "relative GOWORK ignored"
+assert_contains "$output" "\"source\":\"${case_dir}/above/ws/child/go.mod\"" "relative GOWORK falls back to go.mod"
+
+GOWORK="../../../../external/other.work" run_gos "$case_dir" bash "$script" doctor --json
+assert_status 0 "$status" "doctor with relative GOWORK" "$output"
+assert_contains "$output" '"name":"gowork","status":"warn"' "doctor warns on relative GOWORK"
 
 # Unreadable/missing explicit GOWORK falls back to go.mod and warns in doctor.
 GOWORK="${case_dir}/external/missing.work" run_gos "$case_dir" bash "$script" use --print --json
@@ -744,37 +748,6 @@ for check_dir in "${parity_dir}/ws" "${parity_dir}/ws/sub"; do
   assert_contains "$output" "\"source\":\"${parity_dir}/ws/go.work\"" "explicit GOWORK parity source"
 done
 pass "explicit GOWORK=/ws/go.work matches auto-discovery parity with ancestor .go-version"
-
-# Relative GOWORK survives exported CDPATH, leading-dash directory names, and
-# symlinked working directories (physical `..` traversal).
-cdpath_dir="${case_dir}/cdpath-test"
-mkdir -p "${cdpath_dir}/decoy/external" "${cdpath_dir}/real/ws/mod" "${cdpath_dir}/real/ws/-P"
-printf 'go 1.19.0\n' >"${cdpath_dir}/decoy/external/other.work"
-printf 'go 1.26.2\n' >"${cdpath_dir}/real/ws/go.work"
-printf 'go 1.26.5\n' >"${cdpath_dir}/real/ws/-P/dash.work"
-ln -s "${cdpath_dir}/real/ws/mod" "${cdpath_dir}/mod-link"
-
-pushd "${case_dir}/above/ws/child/nested" >/dev/null
-CDPATH="${cdpath_dir}/decoy" GOWORK="../../../../external/other.work" \
-  run_gos "$case_dir" bash "$script" use --print --json
-assert_status 0 "$status" "relative GOWORK with CDPATH exported" "$output"
-assert_contains "$output" '"version":"go1.26.2"' "relative GOWORK ignores CDPATH decoy"
-assert_contains "$output" "\"source\":\"${case_dir}/external/other.work\"" "relative GOWORK source unaffected by CDPATH"
-popd >/dev/null
-
-pushd "${cdpath_dir}/real/ws" >/dev/null
-CDPATH="${cdpath_dir}/decoy" GOWORK="-P/dash.work" \
-  run_gos "$case_dir" bash "$script" use --print --json
-assert_status 0 "$status" "relative GOWORK with leading-dash dir" "$output"
-assert_contains "$output" '"version":"go1.26.5"' "leading-dash GOWORK dir version"
-popd >/dev/null
-
-pushd "${cdpath_dir}/mod-link" >/dev/null
-GOWORK="../go.work" run_gos "$case_dir" bash "$script" use --print --json
-assert_status 0 "$status" "relative GOWORK through symlinked PWD" "$output"
-assert_contains "$output" '"version":"go1.26.2"' "symlinked PWD relative GOWORK version"
-popd >/dev/null
-pass "relative GOWORK resists CDPATH pollution, leading-dash dirs, and symlinked PWD"
 
 # Auto-discovered unreadable go.work fails closed instead of silently falling
 # back to child go.mod, while a closer .go-version still wins and doctor warns.
