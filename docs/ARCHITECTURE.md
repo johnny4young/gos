@@ -188,12 +188,16 @@ into a `sudo sh -c`.
   in-memory copy came from disk, it is re-downloaded first.
 - The `.sha256` companion file lives on the same host as the archive, so it is
   a weaker source than the feed; `GOS_REQUIRE_CHECKSUM=feed` rejects it.
-- `gos self-update` always fails closed: the release `checksums.txt` must
-  contain exactly one digest for `gos.sh`, the download must hash to it, parse
-  with `bash -n`, carry exactly one `GOS_VERSION`, and be newer than the running
-  script. Both `install.sh` and `gos self-update` stage the replacement via
-  `O_EXCL` `mktemp` in the destination directory with explicit `0755` permissions
-  before atomic `mv`.
+- `gos self-update` always fails closed on checksum and attestation errors: the
+  release `checksums.txt` must contain exactly one digest for `gos.sh`, the
+  download must hash to it, pass `_gos_verify_release_attestation` (`gh
+  attestation verify` pinned to
+  `johnny4young/gos/.github/workflows/release.yml`; unavailable `gh`/session
+  warns by default and aborts with exit `4` when `GOS_REQUIRE_ATTESTATION=1`),
+  parse with `bash -n`, carry exactly one `GOS_VERSION`, and be newer than the
+  running script. Both `install.sh` and `gos self-update` stage the replacement
+  via `O_EXCL` `mktemp` in the destination directory with explicit `0755`
+  permissions before atomic `mv`.
 - `gos self-uninstall` never removes files inside a git checkout (walking upward
   for `.git`), symlinks, Homebrew-managed paths, or system/package-managed
   directories, scopes cache cleanup to `go[0-9]*.*` while respecting active
@@ -218,8 +222,10 @@ into a `sudo sh -c`.
   Like installs, it snapshots cached archives before hashing; it downloads
   privately without writing shared cache entries or resumable partials
   (verification takes no mutation lock). `gos self-verify`
-  fetches the `checksums.txt` of the running version's own release tag and,
-  when `gh` can, its build attestation.
+  fetches the `checksums.txt` of the running version's own release tag and uses
+  the same `_gos_verify_release_attestation` helper (pinned to
+  `johnny4young/gos/.github/workflows/release.yml`, honoring
+  `GOS_REQUIRE_ATTESTATION=1`).
 - All downloads are HTTPS-only across redirects with a TLS 1.2 floor and are
   bounded (`--max-time` for metadata, stall detection for archives).
 - The PowerShell bootstrap's `-PackagePath` follows the same snapshot rule for
@@ -235,9 +241,13 @@ The shared `_gos_go_version_of` probe clears `GOROOT` (so a stale export
 cannot make a healthy binary fail), closes stdin, and applies activation's
 `_gos_check_go_version`: a nonzero exit or malformed output yields no version. Activation,
 rollback, local-archive identity checks, and `doctor` also share the
-`_gos_run_go_version` boundary that clears `GOROOT` and closes stdin.
-The override is scoped to each probe: `gos run` and `gos each` preserve the
-caller's toolchain policy for the user command.
+`_gos_run_go_version` boundary that clears `GOROOT` and closes stdin. When
+`GOTOOLCHAIN` is unset in the environment, `doctor` also probes the managed
+`go` with `_gos_run_go_env_gotoolchain` (`GOROOT='' GOTOOLCHAIN='' go env GOTOOLCHAIN </dev/null`)
+so effective `go.env` / `go env -w` values like `auto` or `path` surface as a
+warning. The probe override is scoped to each probe: `gos run` preserves the
+caller's `GOTOOLCHAIN` setting unchanged, while `gos each` and `gos bisect`
+default to `GOTOOLCHAIN=local` via `--toolchain <local/inherit>`.
 
 ## User-command execution
 
@@ -245,9 +255,15 @@ caller's toolchain policy for the user command.
 `gos each`, and `gos bisect`. It takes an already resolved version directory and
 the command's original arguments, unsets `GOROOT`, prepends that directory's
 `bin` to `PATH`, restores exported caller `SHELLOPTS` (`errexit`, `nounset`,
-`pipefail`) before `exec` when `SHELLOPTS` was exported, and uses `exec`. It
-leaves `GOTOOLCHAIN` and other caller settings alone. It does not resolve
-versions, install Go, parse child arguments, print progress, or own locks.
+`pipefail`) before `exec` when `SHELLOPTS` was exported, and uses `exec`. By
+default it leaves `GOTOOLCHAIN` and other caller settings alone; `cmd_each` and
+`cmd_bisect` opt into exporting `GOTOOLCHAIN=local` after caller-env restoration
+via `_GOS_EXEC_FORCE_LOCAL_TOOLCHAIN=1`, set by `_gos_resolve_toolchain_policy`, when
+their effective toolchain policy is `local` (default when `GOTOOLCHAIN` is
+unset/local, or forced with `--toolchain=local`; an exported non-local
+`GOTOOLCHAIN` with no flag is honored with a one-time stderr warning, and
+`--toolchain=inherit` keeps the caller's environment untouched). It does not
+resolve versions, install Go, parse child arguments, print progress, or own locks.
 
 Process ownership stays with the callers:
 
@@ -256,11 +272,16 @@ Process ownership stays with the callers:
   extra wrapper process, owns stdout, and supplies the final exit status.
 - `cmd_each` calls the same helper inside a separate subshell for each
   version. Its parent retains the original environment, collects the child's
-  real exit status, continues after failures, and prints the summary. Any
-  failed version makes the aggregate exit status `1`.
+  real exit status, continues after failures, and prints the summary. Under
+  effective `local` toolchain policy, Go 1.21+ versions strictly older than the nearest
+  `go.mod` `go` directive (ignoring `toolchain`) are skipped; any failed
+  version or an all-skipped run (zero commands executed) makes the aggregate
+  exit status `1`.
 - `cmd_bisect` calls the same helper inside a separate subshell for each probed
   version across an ordered range, interpreting exit `0` as good, `125` as
-  skip, `>= 126` as abort, and other non-zero codes as bad.
+  skip, `>= 126` as abort, and other non-zero codes as bad. Under effective
+  `local` toolchain policy, a `--good` version older than the nearest `go.mod`
+  `go` directive fails fast; every later candidate is newer.
 
 Keep the helper a normal function, rather than a subshell function: moving
 the process boundary into it would change `run`'s replacement semantics. Bash

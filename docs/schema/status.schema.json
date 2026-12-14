@@ -14,6 +14,13 @@
       "pattern": "^go[0-9]+\\.[0-9]+(\\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$",
       "description": "Active Go version, or null when no go binary is on PATH."
     },
+    "supported": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "Whether the active Go minor still receives security patches according to cached go.dev feed metadata; null when unknown or no Go is active."
+    },
     "source": {
       "type": "string",
       "enum": [
@@ -177,6 +184,7 @@
   },
   "required": [
     "active",
+    "supported",
     "source",
     "go_path",
     "install_dir",

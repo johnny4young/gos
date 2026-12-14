@@ -36,7 +36,7 @@ tools_bin="${test_root}/tools-bin"
 parser_jq_bin="${test_root}/parser-jq"
 parser_python3_bin="${test_root}/parser-python3"
 mkdir -p "$tools_bin" "$parser_jq_bin" "$parser_python3_bin"
-for tool in bash sh env uname grep sed awk sort cut tr head tail wc mktemp tar mkdir rm mv cp ln readlink dirname basename date stat cat du uniq realpath chmod touch id find cmp xargs paste cksum; do
+for tool in bash sh env uname grep sed awk sort cut tr head tail wc mktemp tar mkdir rm mv cp ln readlink dirname basename date stat cat du uniq realpath chmod touch id find cmp xargs paste cksum sleep; do
   tool_path="$(command -v "$tool" 2>/dev/null)" || continue
   case "$tool_path" in /*) ln -s "$tool_path" "${tools_bin}/${tool}" ;; esac
 done
@@ -459,6 +459,31 @@ for fake in "${fake_bin}"/*; do
   ln -s "$fake" "${fake_bin_no_curl}/${fake##*/}"
 done
 
+# Fake gh for release attestation outcomes, kept off fake_bin so cases without
+# it on PATH still see gh as missing.
+gh_bin="${test_root}/gh-bin"
+mkdir -p "$gh_bin"
+cat >"${gh_bin}/gh" <<'FAKE_GH'
+#!/usr/bin/env bash
+# Messages copy what gh 2.107 prints when its output is captured.
+printf 'GH_HOST=%s %s\n' "${GH_HOST:-}" "$*" >>"$GOS_TEST_GH_LOG"
+api='https://api.github.com/repos/johnny4young/gos/attestations/sha256:aaaa'
+case "${GOS_TEST_GH_MODE:-verified}" in
+  verified) exit 0 ;;
+  failed) printf '\nError: HTTP 404: Not Found (%s)\n' "$api" >&2; exit 1 ;;
+  wrong-signer) printf '\nError: verifying with issuer "sigstore.dev"\n' >&2; exit 1 ;;
+  crlf-failed) printf '\r\nError: verifying with issuer "sigstore.dev"\r\n\r\n' >&2; exit 1 ;;
+  unknown) echo "Error: unexpected stuff from the rate service" >&2; exit 1 ;;
+  unsupported) echo 'unknown command "attestation" for "gh"' >&2; exit 1 ;;
+  unknown-flag) echo "unknown flag: --deny-self-hosted-runners" >&2; exit 1 ;;
+  unauthenticated) echo "To get started with GitHub CLI, please run:  gh auth login" >&2; exit 4 ;;
+  network) printf 'Error: Get "%s": proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused\n' "$api" >&2; exit 1 ;;
+  offline) printf 'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n' >&2; exit 1 ;;
+  tls) printf 'Error: Get "%s": tls: failed to verify certificate: x509: certificate signed by unknown authority\n' "$api" >&2; exit 1 ;;
+esac
+FAKE_GH
+chmod +x "${gh_bin}/gh"
+
 run_gos() {
   local case_dir="$1"
   shift
@@ -525,6 +550,7 @@ run_gos() {
       GOS_VERIFY="${GOS_TEST_VERIFY:-}" \
       GOS_SUMDB_URL="${GOS_TEST_SUMDB_URL:-}" \
       GOS_GOPROXY_URL="${GOS_TEST_GOPROXY_URL:-}" \
+      GOS_REQUIRE_ATTESTATION="${GOS_TEST_REQUIRE_ATTESTATION:-}" \
       GOS_FEED_TTL="${GOS_TEST_FEED_TTL:-}" \
       "$@" 2>&3
   )"

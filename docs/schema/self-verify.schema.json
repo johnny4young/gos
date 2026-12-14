@@ -34,7 +34,7 @@
     },
     "attestation": {
       "type": "string",
-      "description": "verified by gh attestation, failed, or unavailable (no gh, not authenticated, or checksum mismatch).",
+      "description": "verified by gh attestation (pinned to the release signer workflow), failed, or unavailable (no gh, not authenticated, or checksum mismatch).",
       "enum": [
         "verified",
         "failed",
@@ -47,7 +47,7 @@
     },
     "ok": {
       "type": "boolean",
-      "description": "True when the checksum matches and the attestation did not fail."
+      "description": "True when the checksum matches and the attestation is verified (or unavailable when GOS_REQUIRE_ATTESTATION is not 1)."
     }
   },
   "required": [

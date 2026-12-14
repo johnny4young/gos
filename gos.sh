@@ -145,7 +145,9 @@ GOS_VERSIONS_DIR="${GOS_VERSIONS_DIR:-}"
 while [ -n "$GOS_VERSIONS_DIR" ] && [ "$GOS_VERSIONS_DIR" != "/" ] && [ "$GOS_VERSIONS_DIR" != "${GOS_VERSIONS_DIR%/}" ]; do
   GOS_VERSIONS_DIR="${GOS_VERSIONS_DIR%/}"
 done
-GOS_RELEASE_BASE_URL="https://github.com/johnny4young/gos/releases/latest/download"
+GOS_RELEASE_REPO="johnny4young/gos"
+GOS_RELEASE_BASE_URL="https://github.com/${GOS_RELEASE_REPO}/releases/latest/download"
+GOS_RELEASE_SIGNER_WORKFLOW="${GOS_RELEASE_REPO}/.github/workflows/release.yml"
 GOS_OUTPUT_JSON=0
 GOS_JSON_REPORT_EMITTED=0
 GOS_TMP_DIR=""
@@ -155,6 +157,7 @@ GOS_ARCHIVE_FROM_FILE=""
 GOS_ARCHIVE_SHA256=""
 GOS_LOCK_DIR=""
 _GOS_PARTIAL_LOCK_DIR=""
+unset _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -168,6 +171,8 @@ GOS_SUDO_TARGET=""
 _GOS_SUDO_ERR_FILE=""
 _GOS_SELF_UPDATE_STAGED=""
 _GOS_SELF_UPDATE_SUDO="false"
+_GOS_ATTESTATION_STATE=""
+_GOS_ATTESTATION_DETAIL=""
 
 _gos_reclaim_stale_partial_lock() {
   local lock_dir="$1" reclaim_dir="${1}.reclaim"
@@ -1089,14 +1094,20 @@ _gos_feed_versions() {
   printf '%s\n' "$1" | _gos_feed_query versions
 }
 
-_gos_fetch_latest() {
-  local allow_disk_cache="${1:-false}"
-  local json
-  json=$(_gos_feed_json false "$allow_disk_cache") || return 1
+_gos_latest_from_json() {
+  local json="$1"
+  [ -n "$json" ] || return 1
   _gos_feed_versions "$json" \
     | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?$' \
     | _gos_sort_versions \
     | tail -1
+}
+
+_gos_fetch_latest() {
+  local allow_disk_cache="${1:-false}"
+  local json
+  json=$(_gos_feed_json false "$allow_disk_cache") || return 1
+  _gos_latest_from_json "$json"
 }
 
 _gos_fetch_latest_pre() {
@@ -1149,6 +1160,106 @@ _gos_resolve_bare_minor() {
   else
     printf '%s\n' "$version"
   fi
+}
+
+_gos_version_minor_line() {
+  local version="${1#go}" core v_major v_minor
+  core="${version%%beta*}"
+  core="${core%%rc*}"
+  IFS=. read -r v_major v_minor _ <<<"$core"
+  printf '%s.%s\n' "$v_major" "$v_minor"
+}
+
+_gos_supported_minors_from_json() {
+  local lines newest older
+  lines=$(
+    _gos_feed_versions "$1" 2>/dev/null \
+      | tr -d '\r' \
+      | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?$' \
+      | awk -F. '{ printf "%s.%s\n", $1, $2 }' \
+      | _gos_sort_versions \
+      | uniq \
+      | tail -n 2
+  ) || return 1
+  newest="${lines##*$'\n'}"
+  older="${lines%%$'\n'*}"
+  [ -n "$older" ] && [ "$older" != "$newest" ] || return 1
+  printf '%s|%s\n' "$newest" "$older"
+}
+
+# Print "<newest>|<older>" for the two supported stable Go major.minor lines,
+# with a "|stale" suffix when read from a disk cache older than GOS_FEED_TTL.
+# Reads only in-memory feed data or existing on-disk discovery caches; never
+# contacts the network or mutates parent error state.
+_gos_supported_minors() {
+  local json file window
+  for json in "${GOS_FEED_JSON_DEFAULT:-}" "${GOS_FEED_JSON_ALL:-}"; do
+    [ -n "$json" ] && _gos_supported_minors_from_json "$json" && return 0
+  done
+
+  (_gos_validate_cache_dir >/dev/null 2>&1) || return 1
+  (_gos_feed_cache_enabled >/dev/null 2>&1) || return 1
+  # Prefer the small default feed (~20 KB) over the full history feed (~2 MB).
+  for file in "$(_gos_feed_cache_path false)" "$(_gos_feed_cache_path true)"; do
+    [ -f "$file" ] && [ -r "$file" ] || continue
+    json=$(cat "$file" 2>/dev/null) && [ -n "$json" ] || continue
+    window=$(_gos_supported_minors_from_json "$json") || continue
+    (_gos_feed_cache_fresh "$file") || window="${window}|stale"
+    printf '%s\n' "$window"
+    return 0
+  done
+  return 1
+}
+
+# Report whether a Go version falls within the two supported stable release
+# lines ("supported", "unsupported", or "unknown"). Offline-safe.
+_gos_version_support() {
+  local version="${1:-}" supported_minors="${2:-}"
+  local v_line newest older stale=false
+  version="${version#go}"
+
+  if [ -z "$version" ] || [ "$version" = "none" ] || ! _gos_version_syntax_is_valid "$version"; then
+    printf 'unknown\n'
+    return 0
+  fi
+
+  if [ "$#" -lt 2 ]; then
+    supported_minors=$(_gos_supported_minors) || {
+      printf 'unknown\n'
+      return 0
+    }
+  elif [ -z "$supported_minors" ]; then
+    printf 'unknown\n'
+    return 0
+  fi
+
+  newest="${supported_minors%%|*}"
+  older="${supported_minors#*|}"
+  case "$older" in *'|stale') stale=true older="${older%|stale}" ;; esac
+  if [ -z "$newest" ] || [ -z "$older" ] || [ "$newest" = "$supported_minors" ]; then
+    printf 'unknown\n'
+    return 0
+  fi
+
+  v_line=$(_gos_version_minor_line "$version")
+  if [ "$v_line" = "$newest" ] || [ "$v_line" = "$older" ] || _gos_go_version_is_newer "$v_line" "$newest"; then
+    # Newer minors may have shipped since a stale feed was cached.
+    if [ "$stale" = true ]; then
+      printf 'unknown\n'
+    else
+      printf 'supported\n'
+    fi
+  else
+    printf 'unsupported\n'
+  fi
+}
+
+_gos_support_json_value() {
+  case "${1:-}" in
+    supported) printf 'true' ;;
+    unsupported) printf 'false' ;;
+    *) printf 'null' ;;
+  esac
 }
 
 # Resolve the first working SHA256 command across Linux (sha256sum), macOS
@@ -1344,6 +1455,20 @@ _gos_require_feed_checksum() {
   [ "${GOS_REQUIRE_CHECKSUM:-}" = "feed" ]
 }
 
+_gos_validate_attestation_policy() {
+  case "${GOS_REQUIRE_ATTESTATION:-}" in
+    '' | 0 | 1) ;;
+    *)
+      _gos_fail usage "GOS_REQUIRE_ATTESTATION='${GOS_REQUIRE_ATTESTATION}' must be unset, '0', or '1'."
+      return 1
+      ;;
+  esac
+}
+
+_gos_require_attestation() {
+  [ "${GOS_REQUIRE_ATTESTATION:-}" = "1" ]
+}
+
 _gos_checksum_unavailable() {
   local reason="$1"
 
@@ -1407,6 +1532,26 @@ _gos_run_go_version() {
   GOROOT='' GOTOOLCHAIN=local "$1" version </dev/null
 }
 
+# Probe the effective GOTOOLCHAIN configured in go.env or `go env -w`, isolated
+# from stale GOROOT, caller GOTOOLCHAIN, stdin, and any $PWD/go.mod.
+_gos_run_go_env_gotoolchain() {
+  local go_bin="$1"
+  (
+    case "$go_bin" in
+      /* | [A-Za-z]:/* | [A-Za-z]:\\*) CDPATH='' cd / 2>/dev/null || true ;;
+    esac
+    GOROOT='' GOTOOLCHAIN='' "$go_bin" env GOTOOLCHAIN </dev/null
+  )
+}
+
+# True when an effective GOTOOLCHAIN value may select or download a different
+# toolchain than the managed `go` binary on PATH.
+_gos_gotoolchain_is_overriding() {
+  local LC_ALL=C
+  local pattern='^(auto|path|go[0-9][A-Za-z0-9._-]*|(local|go[0-9][A-Za-z0-9._-]*)\+(auto|path))$'
+  [[ "$1" =~ $pattern ]]
+}
+
 # Identify a toolchain: it must exit 0 and print output doctor accepts. Stderr
 # is left to the caller. Sets _gos_checked_version on success, _gos_check_problem
 # otherwise. Usage: _gos_check_go_version <go-binary>
@@ -1432,15 +1577,19 @@ _gos_check_go_version() {
 # would make a healthy go exit 2), and stdin is closed so a probe inside a
 # `while read` loop can never consume the loop's input. A nonzero exit or
 # output activation would reject yields no version.
-_gos_go_version_of() {
-  _gos_check_go_version "$1" 2>/dev/null || return 1
+_gos_extract_go_version() {
   local LC_ALL=C
   local pattern='go([0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?)'
-  if [[ "$_gos_checked_version" =~ $pattern ]]; then
+  if [[ "$1" =~ $pattern ]]; then
     printf '%s\n' "${BASH_REMATCH[1]}"
     return 0
   fi
   return 1
+}
+
+_gos_go_version_of() {
+  _gos_check_go_version "$1" 2>/dev/null || return 1
+  _gos_extract_go_version "$_gos_checked_version"
 }
 
 _gos_current() {
@@ -3175,10 +3324,12 @@ _gos_read_tool_versions_file() {
 # Resolve the Go version requested by a go.mod. Precedence mirrors the Go
 # toolchain itself: an explicit `toolchain goX.Y.Z` directive wins over the
 # `go X.Y` language directive; only the first `go` directive is considered.
+# When $2 is "go-only", ignore `toolchain` and return only the `go` directive.
 _gos_read_go_mod_version() {
-  local file="$1"
-  awk '
-    $1 == "toolchain" && $2 ~ /^go[0-9]+\.[0-9]+/ {
+  local file="$1" mode="${2:-default}"
+  awk -v mode="$mode" '
+    { sub(/\r$/, "") }
+    mode != "go-only" && $1 == "toolchain" && $2 ~ /^go[0-9]+\.[0-9]+/ {
       sub(/^go/, "", $2)
       toolchain = $2
     }
@@ -3195,6 +3346,54 @@ _gos_read_go_mod_version() {
       }
     }
   ' "$file"
+}
+
+# Return the `go` directive from the nearest go.mod (walking upward from $1),
+# ignoring any `toolchain` directive. Returns 1 when absent or unrecognized.
+_gos_find_go_mod_min_version() {
+  local start_dir="${1:-$PWD}" dir candidate version
+  local LC_ALL=C
+  local pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
+
+  dir=$(CDPATH='' cd -- "$start_dir" 2>/dev/null && pwd) || return 1
+
+  while :; do
+    candidate="${dir%/}/go.mod"
+    if [ -f "$candidate" ]; then
+      version=$(_gos_read_go_mod_version "$candidate" go-only 2>/dev/null) || return 1
+      [[ "$version" =~ $pattern ]] || return 1
+      printf '%s\n' "$version"
+      return 0
+    fi
+    [ "$dir" = "/" ] && break
+    dir="${dir%/*}"
+    [ -n "$dir" ] || dir="/"
+  done
+
+  return 1
+}
+
+_gos_go_version_major_minor() {
+  local core="${1%%beta*}"
+  core="${core%%rc*}"
+  local major minor _rest
+  IFS=. read -r major minor _rest <<<"$core"
+  printf '%s.%s\n' "$major" "$minor"
+}
+
+# True when <version> would refuse the go.mod minimum <min>. Go 1.20 and older
+# treat the go line as advisory, so they never qualify. A bare X.Y on either
+# side names a whole minor (Go orders 1.21 before 1.21rc1), so only
+# major.minor is compared then.
+_gos_version_below_go_mod() {
+  local min="$1" version="$2" version_minor
+  version_minor=$(_gos_go_version_major_minor "$version")
+  ! _gos_go_version_is_newer 1.21 "$version_minor" || return 1
+  if _gos_version_is_bare_minor "$min" || _gos_version_is_bare_minor "$version"; then
+    min=$(_gos_go_version_major_minor "$min")
+    version="$version_minor"
+  fi
+  _gos_go_version_is_newer "$min" "$version"
 }
 
 # Prints "<version>|<manifest>". Returns 1 when no manifest exists, or 2 with
@@ -3575,6 +3774,7 @@ cmd_latest() {
 
 cmd_check() {
   local latest current up_to_date ahead_of_latest="false" gos_latest="" gos_up_to_date="null"
+  local supported_minors="" support_status="unknown" supported_json="null" support_newest="" support_older="" support_minor=""
   _gos_set_json_from_args "$@" || return 1
   _gos_validate_feed_ttl || return 1
 
@@ -3582,7 +3782,13 @@ cmd_check() {
     echo "Checking for Go updates..."
   fi
 
-  latest=$(_gos_fetch_latest true) || latest=""
+  # Warm the default feed in the parent shell so latest and support checks reuse
+  # a single fetch even when GOS_FEED_TTL=0 disables on-disk caching.
+  if ! _gos_feed_json false true >/dev/null; then
+    _gos_fail network "could not fetch latest version. Check your internet connection."
+    return 1
+  fi
+  latest=$(_gos_latest_from_json "${GOS_FEED_JSON_DEFAULT:-}") || latest=""
   if [ -z "$latest" ]; then
     _gos_fail network "could not fetch latest version. Check your internet connection."
     return 1
@@ -3596,6 +3802,12 @@ cmd_check() {
     ahead_of_latest="true"
   else
     up_to_date="false"
+  fi
+
+  if [ "$current" != "none" ]; then
+    supported_minors=$(_gos_supported_minors) || supported_minors=""
+    support_status=$(_gos_version_support "$current" "$supported_minors")
+    supported_json=$(_gos_support_json_value "$support_status")
   fi
 
   gos_latest=$(_gos_fetch_latest_gos_release 2>/dev/null) || gos_latest=""
@@ -3616,7 +3828,7 @@ cmd_check() {
     fi
     printf ',"latest":'
     _gos_json_string "go${latest}"
-    printf ',"up_to_date":%s,"gos":{"current":' "$up_to_date"
+    printf ',"up_to_date":%s,"supported":%s,"gos":{"current":' "$up_to_date" "$supported_json"
     _gos_json_string "v${GOS_VERSION}"
     printf ',"latest":'
     if [ -n "$gos_latest" ]; then
@@ -3641,6 +3853,13 @@ cmd_check() {
   else
     echo "Current: go${current}"
     _gos_print_styled_value 33 '' 'Update available. Install it with: gos latest'
+  fi
+
+  if [ "$support_status" = "unsupported" ]; then
+    support_newest="${supported_minors%%|*}"
+    support_older="${supported_minors#*|}"
+    support_minor=$(_gos_version_minor_line "$current")
+    _gos_print_styled_value 33 '' "Go ${support_minor} no longer receives security patches (supported: ${support_newest}, ${support_older})."
   fi
 
   if [ -n "$gos_latest" ] && [ "$gos_up_to_date" = "false" ]; then
@@ -3827,11 +4046,39 @@ _gos_ensure_version_dir() {
   _gos_ensured_version="$version"
 }
 
+_gos_validate_toolchain_arg() {
+  case "$2" in
+    local | inherit) return 0 ;;
+    "") _gos_fail usage "--toolchain requires 'local' or 'inherit'." ;;
+    *) _gos_fail usage "invalid --toolchain value '${2}' (expected 'local' or 'inherit')." ;;
+  esac
+  _gos_usage "$1"
+  return 1
+}
+
+# Resolve the each/bisect GOTOOLCHAIN policy: an explicit --toolchain wins;
+# otherwise force local unless the caller exported a non-local GOTOOLCHAIN,
+# which is honored with a warning. Under local, _gos_go_mod_min holds the
+# nearest go.mod `go` directive, if any.
+_gos_resolve_toolchain_policy() {
+  local cmd_name="$1" policy="${2:-local}"
+  if [ -z "${2:-}" ] && [ -n "${GOTOOLCHAIN:-}" ] && [ "$GOTOOLCHAIN" != "local" ]; then
+    policy="inherit"
+    _gos_warning "GOTOOLCHAIN=${GOTOOLCHAIN} is exported; gos ${cmd_name} may run a different Go version than requested (pass --toolchain=local to force GOTOOLCHAIN=local or --toolchain=inherit to silence this warning)."
+  fi
+  _gos_go_mod_min=""
+  if [ "$policy" = "local" ]; then
+    _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN=1
+    _gos_go_mod_min=$(_gos_find_go_mod_min_version "$PWD") || _gos_go_mod_min=""
+  fi
+}
+
 # Execute a user command with one resolved version. This must stay a normal
-# function: run replaces gos itself, while each owns its per-version subshell.
-# Probe-only GOTOOLCHAIN=local must never leak into the user's command. The
-# helper declares no locals: bash exports a local that shadows a variable the
-# caller exported, so a named local would rewrite that variable for the child.
+# function: run replaces gos itself, while each/bisect own per-version
+# subshells. Probe-only GOTOOLCHAIN=local must never leak into run; each and
+# bisect opt into forcing GOTOOLCHAIN=local via _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN.
+# The helper declares no locals: bash exports a local that shadows a variable
+# the caller exported, so a named local would rewrite that variable for the child.
 _gos_exec_version_command() {
   if [ "${_GOS_CHILD_ENV_CAPTURE_FAILED:-0}" -eq 1 ]; then
     _gos_error "could not snapshot caller environment before running child command."
@@ -3847,6 +4094,9 @@ _gos_exec_version_command() {
     export "${_GOS_CHILD_ENV_NAME}=${_GOS_CHILD_ENV_VALUES[$_GOS_CHILD_ENV_INDEX]}"
   done
   unset GOROOT
+  if [ "${_GOS_EXEC_FORCE_LOCAL_TOOLCHAIN:-0}" -eq 1 ]; then
+    export GOTOOLCHAIN=local
+  fi
   [ "${_GOS_CALLER_SET_E:-0}" -eq 1 ] || set +e
   [ "${_GOS_CALLER_SET_U:-0}" -eq 1 ] || set +u
   [ "${_GOS_CALLER_PIPEFAIL:-0}" -eq 1 ] || set +o pipefail
@@ -3911,12 +4161,12 @@ cmd_run() {
 }
 
 cmd_each() {
-  local versions_arg="" arg saw_versions="false"
+  local versions_arg="" toolchain_arg="" arg saw_versions="false"
   local -a command=()
 
-  # gos each <v1,v2,...> [--] <command...>. The first bare token is the
-  # comma-separated version list; everything after it (past an optional --)
-  # is the command to run against each version.
+  # gos each [--toolchain <local/inherit>] <v1,v2,...> [--] <command...>.
+  # Leading options precede the comma-separated version list; everything after
+  # the version list (past an optional --) is the command to run.
   while [ "$#" -gt 0 ]; do
     arg="$1"
     if [ "$saw_versions" != "true" ]; then
@@ -3925,8 +4175,25 @@ cmd_each() {
           _gos_fail usage "gos each does not support --json."
           return 1
           ;;
+        --toolchain)
+          _gos_validate_toolchain_arg each "${2:-}" || return 1
+          toolchain_arg="$2"
+          shift 2
+          continue
+          ;;
+        --toolchain=*)
+          _gos_validate_toolchain_arg each "${arg#--toolchain=}" || return 1
+          toolchain_arg="${arg#--toolchain=}"
+          shift
+          continue
+          ;;
         --)
           _gos_fail usage "gos each needs a comma-separated version list before --."
+          _gos_usage each
+          return 1
+          ;;
+        -*)
+          _gos_fail usage "unknown option for gos each: ${arg}"
           _gos_usage each
           return 1
           ;;
@@ -3959,7 +4226,7 @@ cmd_each() {
 
   # Split literally, with no pathname expansion. Validate the whole list before
   # any install or child command, including empty entries and line breaks.
-  local raw_version version rc failures=0 total=0
+  local raw_version version skip_version rc failures=0 skipped=0 passed=0 total=0
   # Parallel result arrays kept as raw data (never pre-colored, since coloring
   # inside a command substitution always disables itself); the summary is
   # styled at top level below.
@@ -3976,11 +4243,17 @@ cmd_each() {
     _gos_validate_version "${raw_version#go}" || return 1
   done
 
+  _gos_resolve_toolchain_policy each "$toolchain_arg"
+
   for raw_version in "${requested[@]}"; do
     version="${raw_version#go}"
     total=$((total + 1))
     _gos_print_styled_value 36 '' "=== go${version} ==="
-    if ! _gos_ensure_version_dir "$version"; then
+    # Check before installing, then again once a bare minor resolves to a patch.
+    skip_version=""
+    if [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "$version"; then
+      skip_version="$version"
+    elif ! _gos_ensure_version_dir "$version"; then
       # The summary's exit status means "some version failed", whatever the
       # cause; do not let the install's classification override it.
       GOS_EXIT_CODE=""
@@ -3989,10 +4262,23 @@ cmd_each() {
       result_label+=("go${version}: could not install")
       result_ok+=("no")
       continue
+    elif [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "$_gos_ensured_version"; then
+      skip_version="$_gos_ensured_version"
     fi
-    # Run in a subshell so PATH/GOROOT changes never leak into the next
-    # iteration, and capture the command's real exit code. `|| rc=$?` keeps a
-    # non-zero command from tripping set -e and aborting the whole run.
+    if [ -n "$skip_version" ]; then
+      if [ "$skip_version" != "$version" ]; then
+        _gos_print_styled_value 33 '' "skipped: module requires go${_gos_go_mod_min} (go${version} resolved to go${skip_version}; request go${_gos_go_mod_min} or newer)"
+      else
+        _gos_print_styled_value 33 '' "skipped: module requires go${_gos_go_mod_min}"
+      fi
+      skipped=$((skipped + 1))
+      result_label+=("go${skip_version} (skipped: module requires go${_gos_go_mod_min})")
+      result_ok+=("skip")
+      continue
+    fi
+    # Run in a subshell so PATH/GOROOT/GOTOOLCHAIN changes never leak into the
+    # next iteration, and capture the command's real exit code. `|| rc=$?` keeps
+    # a non-zero command from tripping set -e and aborting the whole run.
     rc=0
     (
       _gos_exec_version_command "$_gos_ensured_dir" "${command[@]}"
@@ -4011,21 +4297,34 @@ cmd_each() {
   _gos_print_styled_value 36 '' "=== summary ==="
   local i
   for i in "${!result_label[@]}"; do
-    if [ "${result_ok[$i]}" = "yes" ]; then
-      _gos_print_styled_value 32 '' "✓ ${result_label[$i]}"
-    else
-      _gos_print_styled_value 31 '' "✗ ${result_label[$i]}"
-    fi
+    case "${result_ok[$i]}" in
+      yes) _gos_print_styled_value 32 '' "✓ ${result_label[$i]}" ;;
+      skip) _gos_print_styled_value 33 '' "- ${result_label[$i]}" ;;
+      *) _gos_print_styled_value 31 '' "✗ ${result_label[$i]}" ;;
+    esac
   done
   if [ "$failures" -gt 0 ]; then
-    _gos_print_styled_value 31 '' "${failures}/${total} version(s) failed."
+    if [ "$skipped" -gt 0 ]; then
+      _gos_print_styled_value 31 '' "${failures}/${total} version(s) failed (${skipped} skipped)."
+    else
+      _gos_print_styled_value 31 '' "${failures}/${total} version(s) failed."
+    fi
     return 1
+  fi
+  if [ "$skipped" -gt 0 ]; then
+    passed=$((total - skipped))
+    if [ "$passed" -eq 0 ]; then
+      _gos_print_styled_value 33 '' "all ${total} version(s) skipped."
+      return 1
+    fi
+    _gos_print_styled_value 32 '' "${passed}/${total} version(s) passed (${skipped} skipped)."
+    return 0
   fi
   _gos_print_styled_value 32 '' "all ${total} version(s) passed."
 }
 
 cmd_bisect() {
-  local good_arg="" bad_arg="" include_pre="false" arg saw_cmd="false"
+  local good_arg="" bad_arg="" toolchain_arg="" include_pre="false" arg saw_cmd="false"
   local -a command=()
 
   while [ "$#" -gt 0 ]; do
@@ -4058,6 +4357,18 @@ cmd_bisect() {
           ;;
         --pre)
           include_pre="true"
+          shift
+          continue
+          ;;
+        --toolchain)
+          _gos_validate_toolchain_arg bisect "${2:-}" || return 1
+          toolchain_arg="$2"
+          shift 2
+          continue
+          ;;
+        --toolchain=*)
+          _gos_validate_toolchain_arg bisect "${arg#--toolchain=}" || return 1
+          toolchain_arg="${arg#--toolchain=}"
           shift
           continue
           ;;
@@ -4157,12 +4468,20 @@ cmd_bisect() {
     return 1
   fi
 
+  _gos_resolve_toolchain_policy bisect "$toolchain_arg"
+
   echo "Bisecting ${count} Go versions from go${good} (good) to go${bad} (bad)..." >&2
 
   local low=0 high=$((count - 1)) mid rc probe_idx offset all_skipped="false"
   local -a skipped=()
 
   # Verify endpoints before searching so inverted or non-reproducing commands fail clearly.
+  # Candidates ascend from --good, so only --good can fall below go.mod's minimum.
+  if [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "${candidates[$low]}"; then
+    _gos_print_styled_value 33 '' "[bisect] go${candidates[$low]} -> skip (module requires go${_gos_go_mod_min})" >&2
+    _gos_error "expected --good version go${candidates[$low]} to pass, but it was skipped because go.mod requires go${_gos_go_mod_min} (raise --good to at least go${_gos_go_mod_min})."
+    return 1
+  fi
   _gos_ensure_version_dir "${candidates[$low]}" true || return 1
   rc=0
   (_gos_exec_version_command "$_gos_ensured_dir" "${command[@]}") || rc=$?
@@ -4267,18 +4586,20 @@ cmd___project_version() {
 }
 
 cmd_current() {
-  local current
+  local current support_status="unknown" supported_json="null"
   _gos_set_json_from_args "$@" || return 1
   current=$(_gos_current)
   if _gos_json_enabled; then
     if [ "$current" = "none" ]; then
-      printf '{"found":false,"version":null,"current":null}\n'
+      printf '{"found":false,"version":null,"current":null,"supported":null}\n'
     else
+      support_status=$(_gos_version_support "$current")
+      supported_json=$(_gos_support_json_value "$support_status")
       printf '{"found":true,"version":'
       _gos_json_string "$current"
       printf ',"current":'
       _gos_json_string "go${current}"
-      printf '}\n'
+      printf ',"supported":%s}\n' "$supported_json"
     fi
     return 0
   fi
@@ -4878,13 +5199,55 @@ _gos_release_asset_url() {
   printf '%s/download/%s/%s\n' "${GOS_RELEASE_BASE_URL%/latest/download}" "$tag" "$asset"
 }
 
+# Verify a gos script's release attestation pinned to GOS_RELEASE_SIGNER_WORKFLOW.
+# Populates _GOS_ATTESTATION_STATE (verified|unavailable|failed) and _GOS_ATTESTATION_DETAIL.
+_gos_verify_release_attestation() {
+  local target_file="$1" gh_output="" gh_diag=""
+
+  _GOS_ATTESTATION_STATE="unavailable"
+  _GOS_ATTESTATION_DETAIL=""
+
+  if ! command -v gh &>/dev/null; then
+    return 0
+  fi
+
+  if gh_output=$(GH_HOST=github.com gh attestation verify --repo "$GOS_RELEASE_REPO" --signer-workflow "$GOS_RELEASE_SIGNER_WORKFLOW" --deny-self-hosted-runners -- "$target_file" </dev/null 2>&1); then
+    _GOS_ATTESTATION_STATE="verified"
+    return 0
+  fi
+
+  gh_output=$(printf '%s\n' "$gh_output" | tr -d '\r') || gh_output=""
+  _GOS_ATTESTATION_DETAIL=$(printf '%s\n' "$gh_output" | sed '/^$/d' | tail -1) || _GOS_ATTESTATION_DETAIL=""
+  gh_diag=$(printf '%s\n' "$gh_output" | LC_ALL=C tr '[:upper:]' '[:lower:]') || gh_diag=""
+
+  # Failure markers win; only known gh, auth, and network errors count as
+  # unavailable, so any other output fails closed.
+  case "$gh_diag" in
+    *"verifying with issuer"* | *"http 404"* | *"no attestations"* | *"verification failed"* | *"certificate identity"*)
+      _GOS_ATTESTATION_STATE="failed"
+      ;;
+    *'unknown command "attestation"'* | *'unknown command "verify" for "gh attestation"'* | *"unknown flag: --"* | \
+      *"gh auth login"* | *"http 401"* | \
+      *"error connecting to"* | *"proxyconnect"* | *"dial tcp"* | *"no such host"* | *"connection reset"* | \
+      *"i/o timeout"* | *"context deadline exceeded"* | *"client.timeout"* | *"tls: "* | *"x509: "* | \
+      *"http 5"[0-9][0-9]* | *"rate limit exceeded"*)
+      _GOS_ATTESTATION_STATE="unavailable"
+      ;;
+    *)
+      _GOS_ATTESTATION_STATE="failed"
+      ;;
+  esac
+  return 0
+}
+
 # Verify the running script against the checksums published with its own
 # release, and, when the GitHub CLI can do it, against the release's build
-# attestation. A checksum mismatch or a failed attestation exits 4; a missing
-# or unauthenticated gh only downgrades the attestation to "unavailable".
+# attestation pinned to the release workflow. A checksum mismatch or a failed
+# attestation exits 4; an unavailable gh downgrades to "unavailable" unless
+# GOS_REQUIRE_ATTESTATION=1 is set.
 cmd_self_verify() {
   local arg script_path tmp_dir checksums release_url expected_candidates expected_count expected actual
-  local checksum_state attestation="unavailable" attestation_detail="" gh_output ok="true"
+  local checksum_state attestation="unavailable" attestation_detail="" ok="true"
 
   for arg in "$@"; do
     case "$arg" in
@@ -4944,20 +5307,14 @@ cmd_self_verify() {
   fi
 
   # Provenance: only meaningful once the bytes are the released ones.
-  if [ "$checksum_state" = "match" ] && command -v gh &>/dev/null; then
-    if gh_output=$(gh attestation verify "$script_path" --repo johnny4young/gos 2>&1); then
-      attestation="verified"
-    else
-      attestation_detail=$(printf '%s\n' "$gh_output" | sed '/^$/d' | tail -1)
-      case "$gh_output" in
-        *'unknown command "attestation"'* | *'unknown command "verify" for "gh attestation"'* | *"auth login"* | *"GH_TOKEN"* | *"not logged in"* | *"authentication"* | *"could not resolve host"* | *"connect"*)
-          attestation="unavailable"
-          ;;
-        *)
-          attestation="failed"
-          ok="false"
-          ;;
-      esac
+  if [ "$checksum_state" = "match" ]; then
+    _gos_verify_release_attestation "$script_path"
+    attestation="$_GOS_ATTESTATION_STATE"
+    attestation_detail="$_GOS_ATTESTATION_DETAIL"
+    if [ "$attestation" = "failed" ]; then
+      ok="false"
+    elif [ "$attestation" = "unavailable" ] && _gos_require_attestation; then
+      ok="false"
     fi
   fi
 
@@ -4993,7 +5350,7 @@ cmd_self_verify() {
     printf 'Checksum:    MISMATCH (expected %s, got %s)\n' "$expected" "$actual"
   fi
   case "$attestation" in
-    verified) printf 'Attestation: verified by gh attestation (johnny4young/gos)\n' ;;
+    verified) printf 'Attestation: verified by gh attestation (%s)\n' "$GOS_RELEASE_SIGNER_WORKFLOW" ;;
     failed) printf 'Attestation: FAILED (%s)\n' "$attestation_detail" ;;
     *)
       if [ "$checksum_state" != "match" ]; then
@@ -5001,7 +5358,7 @@ cmd_self_verify() {
       elif command -v gh &>/dev/null; then
         printf 'Attestation: not checked (%s)\n' "${attestation_detail:-gh could not verify}"
       else
-        printf 'Attestation: not checked (install the GitHub CLI and run: gh attestation verify %s --repo johnny4young/gos)\n' "$script_path"
+        printf 'Attestation: not checked (install the GitHub CLI and run: gh attestation verify %s --repo %s --signer-workflow %s)\n' "$script_path" "$GOS_RELEASE_REPO" "$GOS_RELEASE_SIGNER_WORKFLOW"
       fi
       ;;
   esac
@@ -5016,6 +5373,8 @@ cmd_self_verify() {
   if [ "$checksum_state" != "match" ]; then
     _gos_fail verification "the running gos does not match release v${GOS_VERSION}."
     echo "A git checkout or a locally edited script differs on purpose; otherwise reinstall with the installer or 'gos self-update'." >&2
+  elif [ "$attestation" = "unavailable" ] && _gos_require_attestation; then
+    _gos_fail verification "GOS_REQUIRE_ATTESTATION=1 but the build attestation of gos v${GOS_VERSION} is unavailable."
   else
     _gos_fail verification "the build attestation of gos v${GOS_VERSION} could not be verified."
   fi
@@ -5026,6 +5385,8 @@ cmd_status() {
   local active go_path source layout layout_target resolved project_version project_source project_resolved
   local project_matches="null" rollback_available="false" rollback_version="" rollback_state rollback_target stats cache_count cache_bytes
   local orphan orphaned_backups=0 lock_dir lock_pid="" lock_state="none"
+  local supported_minors="" active_support="unknown" active_supported_json="null" project_support="unknown"
+  local support_newest="" support_older="" active_minor="" project_minor=""
 
   _gos_set_json_from_args "$@" || return 1
 
@@ -5095,6 +5456,22 @@ cmd_status() {
   cache_count="${stats%%|*}"
   cache_bytes="${stats#*|}"
 
+  if [ "$active" != "none" ] || [ -n "$project_version" ]; then
+    supported_minors=$(_gos_supported_minors) || supported_minors=""
+    if [ -n "$supported_minors" ]; then
+      support_newest="${supported_minors%%|*}"
+      support_older="${supported_minors#*|}"
+      support_older="${support_older%|stale}"
+    fi
+    if [ "$active" != "none" ]; then
+      active_support=$(_gos_version_support "$active" "$supported_minors")
+      active_supported_json=$(_gos_support_json_value "$active_support")
+    fi
+    if [ -n "$project_version" ]; then
+      project_support=$(_gos_version_support "$project_version" "$supported_minors")
+    fi
+  fi
+
   if _gos_json_enabled; then
     printf '{"active":'
     if [ "$active" = "none" ]; then
@@ -5102,6 +5479,7 @@ cmd_status() {
     else
       _gos_json_string "go${active}"
     fi
+    printf ',"supported":%s' "$active_supported_json"
     printf ',"source":'
     _gos_json_string "$source"
     printf ',"go_path":'
@@ -5157,6 +5535,20 @@ cmd_status() {
     _gos_print_styled_value 33 'Active:       ' 'none'
   else
     _gos_print_styled_value 32 'Active:       ' "go${active}"
+  fi
+  if [ "$active_support" = "unsupported" ]; then
+    active_minor=$(_gos_version_minor_line "$active")
+    if [ "$project_support" = "unsupported" ]; then
+      project_minor=$(_gos_version_minor_line "$project_version")
+    fi
+    if [ -n "$project_minor" ] && [ "$project_minor" != "$active_minor" ]; then
+      _gos_print_styled_value 33 'Support:      ' 'unsupported' " (Go ${active_minor} and project Go ${project_minor} no longer receive security patches; supported: ${support_newest}, ${support_older})"
+    else
+      _gos_print_styled_value 33 'Support:      ' 'unsupported' " (Go ${active_minor} no longer receives security patches; supported: ${support_newest}, ${support_older})"
+    fi
+  elif [ "$project_support" = "unsupported" ]; then
+    project_minor=$(_gos_version_minor_line "$project_version")
+    _gos_print_styled_value 33 'Support:      ' 'project unsupported' " (project Go ${project_minor} no longer receives security patches; supported: ${support_newest}, ${support_older})"
   fi
   if [ -n "$go_path" ]; then
     printf 'Go path:      %s (%s)\n' "$go_path" "$source"
@@ -5970,6 +6362,34 @@ cmd_self_update() {
   fi
   echo "Checksum verified."
 
+  # Verify the release build attestation pinned to the release workflow so
+  # self-update does not rely solely on checksums.txt from the same release.
+  _gos_verify_release_attestation "$new_script"
+  case "$_GOS_ATTESTATION_STATE" in
+    verified)
+      echo "Attestation verified (${GOS_RELEASE_SIGNER_WORKFLOW})."
+      ;;
+    failed)
+      _gos_fail verification "release attestation verification failed for gos v${new_version}${_GOS_ATTESTATION_DETAIL:+ (${_GOS_ATTESTATION_DETAIL})}. Aborting."
+      return 1
+      ;;
+    *)
+      if _gos_require_attestation; then
+        if command -v gh &>/dev/null; then
+          _gos_fail verification "GOS_REQUIRE_ATTESTATION=1 but build attestation could not be verified (${_GOS_ATTESTATION_DETAIL:-gh could not verify}). Aborting."
+        else
+          _gos_fail verification "GOS_REQUIRE_ATTESTATION=1 but the GitHub CLI (gh) is not installed. Aborting."
+        fi
+        return 1
+      fi
+      if command -v gh &>/dev/null; then
+        _gos_warning "release attestation not verified (${_GOS_ATTESTATION_DETAIL:-gh could not verify}); proceeding based on release checksum."
+      else
+        _gos_warning "release attestation not verified (gh CLI not installed); proceeding based on release checksum. Set GOS_REQUIRE_ATTESTATION=1 to require it."
+      fi
+      ;;
+  esac
+
   # A syntax check catches truncated or mangled downloads before activation.
   if ! bash -n "$new_script" 2>/dev/null; then
     _gos_fail verification "the downloaded gos release failed a syntax check. Aborting."
@@ -6581,6 +7001,7 @@ cmd_doctor() {
     _gos_doctor_check "problem" "install-dir" "$install_error" "Set GOS_INSTALL_DIR to a safe path whose basename contains go."
   fi
 
+  local active_go_ver=""
   if go_path=$(command -v go 2>/dev/null); then
     # Probe only the runtime on PATH, without Go's automatic toolchain download.
     # Finding an executable is not evidence that it can actually run.
@@ -6594,9 +7015,33 @@ cmd_doctor() {
       _gos_doctor_check "problem" "go" "${go_path}: unrecognized go version output" "Check PATH and repair or reinstall the Go runtime at ${go_path}; then rerun gos doctor."
     else
       _gos_doctor_check "ok" "go" "${go_path} reports: ${go_version}"
+      active_go_ver=$(_gos_extract_go_version "$go_version") || active_go_ver=""
     fi
   else
     _gos_doctor_check "problem" "go" "go is not on PATH" "Run gos latest or add ${GOS_INSTALL_DIR}/bin to PATH after installing Go."
+  fi
+
+  if [ -n "$active_go_ver" ]; then
+    local support_minors="" support_status="unknown" support_newest="" support_older="" support_minor=""
+    support_minors=$(_gos_supported_minors) || support_minors=""
+    support_status=$(_gos_version_support "$active_go_ver" "$support_minors")
+    if [ "$support_status" = "unsupported" ]; then
+      support_newest="${support_minors%%|*}"
+      support_older="${support_minors#*|}"
+      support_older="${support_older%|stale}"
+      support_minor=$(_gos_version_minor_line "$active_go_ver")
+      _gos_doctor_check "warn" "support" \
+        "Go ${support_minor} (active: go${active_go_ver}) no longer receives security patches (supported: ${support_newest}, ${support_older})" \
+        "Upgrade with: gos latest (or gos install ${support_older})"
+    elif [ "$support_status" = "supported" ]; then
+      support_newest="${support_minors%%|*}"
+      support_older="${support_minors#*|}"
+      _gos_doctor_check "ok" "support" \
+        "go${active_go_ver} receives security patches (supported: ${support_newest}, ${support_older})"
+    else
+      _gos_doctor_check "ok" "support" \
+        "support status unknown (no fresh feed metadata; run 'gos check' or 'gos list' to refresh)"
+    fi
   fi
 
   go_bin="${GOS_INSTALL_DIR}/bin"
@@ -6615,12 +7060,30 @@ cmd_doctor() {
     _gos_doctor_check "warn" "path-order" "${go_bin} does not exist yet"
   fi
 
-  # Informational: since Go 1.21, GOTOOLCHAIN can make `go` run a different
-  # toolchain per module than the one gos manages on PATH. That is not a
-  # problem — the two compose — but surfacing it explains a surprising
-  # `go version` and reassures users the interaction is understood.
+  # Informational: since Go 1.21, GOTOOLCHAIN (from the env, go.env, or
+  # `go env -w`) can make `go` run a different toolchain per module than the one
+  # gos manages on PATH. Surfacing both env and effective config explains a
+  # surprising `go version` and shows how to pin GOTOOLCHAIN=local.
   if [ -n "${GOTOOLCHAIN:-}" ] && [ "${GOTOOLCHAIN}" != "local" ]; then
     _gos_doctor_check "warn" "gotoolchain" "GOTOOLCHAIN=${GOTOOLCHAIN} may run a per-module toolchain instead of the go on PATH" "This composes with gos; set GOTOOLCHAIN=local to always use the managed go, or leave it for automatic per-module switching."
+  elif [ -z "${GOTOOLCHAIN:-}" ]; then
+    local probe_go="" effective_toolchain=""
+    if [ -x "${go_bin}/go" ]; then
+      probe_go="${go_bin}/go"
+    elif [ -x "${go_bin}/go.exe" ]; then
+      probe_go="${go_bin}/go.exe"
+    elif [ -n "${go_path:-}" ] && [ -x "$go_path" ]; then
+      probe_go="$go_path"
+    fi
+    if [ -n "$probe_go" ]; then
+      effective_toolchain=$(_gos_run_go_env_gotoolchain "$probe_go" 2>/dev/null) || effective_toolchain=""
+      effective_toolchain="${effective_toolchain%$'\r'}"
+    fi
+    if _gos_gotoolchain_is_overriding "$effective_toolchain"; then
+      _gos_doctor_check "warn" "gotoolchain" "effective GOTOOLCHAIN=${effective_toolchain} (from go.env or go env -w) may run a per-module toolchain instead of the go on PATH" "This composes with gos; export GOTOOLCHAIN=local (or run 'go env -w GOTOOLCHAIN=local') to always use the managed go, or leave it for automatic per-module switching."
+    else
+      _gos_doctor_check "ok" "gotoolchain" "GOTOOLCHAIN does not override the managed go"
+    fi
   else
     _gos_doctor_check "ok" "gotoolchain" "GOTOOLCHAIN does not override the managed go"
   fi
@@ -6727,6 +7190,13 @@ cmd_doctor() {
     fi
   else
     _gos_doctor_check "problem" "checksum-policy" "$checksum_policy_error" "Unset GOS_REQUIRE_CHECKSUM or set it to 1 or feed (and do not combine it with GOS_ALLOW_UNVERIFIED=1)."
+  fi
+
+  local attestation_policy_error
+  if attestation_policy_error=$(_gos_validate_attestation_policy 2>&1); then
+    _gos_doctor_check "ok" "attestation-policy" "GOS_REQUIRE_ATTESTATION is valid"
+  else
+    _gos_doctor_check "problem" "attestation-policy" "$attestation_policy_error" "Unset GOS_REQUIRE_ATTESTATION or set it to 0 or 1."
   fi
 
   # Actually hash a throwaway file (not "$0", which is "bash" under curl | bash),
@@ -6863,8 +7333,15 @@ _gos_completions() {
             versions=$(gos __versions --remote-cached 2>/dev/null || true)
           fi
           words="$versions"
+        elif [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "--toolchain" ]; then
+          words="local inherit"
+          [ "$cur" != "=" ] || cur=""
+        elif [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "=" ] && [ "${COMP_WORDS[$((COMP_CWORD - 2))]:-}" = "--toolchain" ]; then
+          words="local inherit"
+        elif [[ "$cur" == --toolchain=* ]]; then
+          words="--toolchain=local --toolchain=inherit"
         else
-          words="--good --bad --pre --"
+          words="--good --bad --pre --toolchain --"
         fi
         ;;
       install | platforms)
@@ -6876,15 +7353,43 @@ _gos_completions() {
         ;;
       run | each)
         # Slot after the command is the version (or a bare -- for run's
-        # project mode); the slot after that (past an optional --) is the
-        # command to run, then its arguments as files.
+        # project mode); for each, leading --toolchain options may precede it.
+        # The slot after that (past an optional --) is the command to run,
+        # then its arguments as files.
         slot=$((cmd_index + 1))
-        if [ "$COMP_CWORD" -eq "$slot" ]; then
-          if command -v gos >/dev/null 2>&1; then
-            versions=$(gos __versions --remote-cached 2>/dev/null || true)
+        if [ "$cmd" = "each" ]; then
+          while [ "$slot" -lt "$COMP_CWORD" ]; do
+            if [ "${COMP_WORDS[$slot]:-}" = "--toolchain" ]; then
+              if [ "${COMP_WORDS[$((slot + 1))]:-}" = "=" ]; then
+                slot=$((slot + 3))
+              else
+                slot=$((slot + 2))
+              fi
+            elif [[ "${COMP_WORDS[$slot]:-}" == --toolchain=* ]]; then
+              slot=$((slot + 1))
+            else
+              break
+            fi
+          done
+        fi
+        if [ "$cmd" = "each" ] && [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "--toolchain" ] && { [ "$COMP_CWORD" -eq "$((slot - 1))" ] || { [ "$cur" = "=" ] && [ "$COMP_CWORD" -eq "$((slot - 2))" ]; }; }; then
+          words="local inherit"
+          [ "$cur" != "=" ] || cur=""
+        elif [ "$cmd" = "each" ] && [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "=" ] && [ "${COMP_WORDS[$((COMP_CWORD - 2))]:-}" = "--toolchain" ] && [ "$COMP_CWORD" -eq "$((slot - 1))" ]; then
+          words="local inherit"
+        elif [ "$COMP_CWORD" -eq "$slot" ]; then
+          if [ "$cmd" = "each" ] && [[ "$cur" == --toolchain=* ]]; then
+            words="--toolchain=local --toolchain=inherit"
+          elif [ "$cmd" = "each" ] && [[ "$cur" == -* ]]; then
+            words="--toolchain"
+          else
+            if command -v gos >/dev/null 2>&1; then
+              versions=$(gos __versions --remote-cached 2>/dev/null || true)
+            fi
+            words="$versions"
+            [ "$cmd" != "run" ] || words="-- $words"
+            [ "$cmd" != "each" ] || words="--toolchain $words"
           fi
-          words="$versions"
-          [ "$cmd" != "run" ] || words="-- $words"
         else
           [ "${COMP_WORDS[$slot]:-}" = "--" ] || slot=$((slot + 1))
           [ "${COMP_WORDS[$slot]:-}" != "--" ] || slot=$((slot + 1))
@@ -6990,8 +7495,8 @@ _gos() {
     'use:Switch to a version or install the Go version from .go-version, .tool-versions, or go.mod; --print only resolves it'
     'pin:Write .go-version in the current directory (active version by default)'
     'run:Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version'
-    'each:Run a command against several side-by-side Go versions and report a pass/fail summary'
-    'bisect:Binary search Go versions in side-by-side mode to find the first release where a command fails'
+    'each:Run a command against several side-by-side Go versions and report a pass/fail summary (defaults to GOTOOLCHAIN=local)'
+    'bisect:Binary search Go versions in side-by-side mode to find the first release where a command fails (defaults to GOTOOLCHAIN=local)'
     'check:Check whether newer stable Go or gos releases are available (no install)'
     'current:Show the currently active Go version'
     'list:List available Go versions (or locally installed ones); --minor keeps the newest per minor'
@@ -7035,7 +7540,8 @@ _gos() {
           fi
           _arguments "--good[Known-good older Go version]:version:(${versions[*]})" \
             "--bad[Known-bad newer Go version]:version:(${versions[*]})" \
-            '--pre[Include pre-release versions in the range]'
+            '--pre[Include pre-release versions in the range]' \
+            '--toolchain=[Toolchain policy for each probe (default: local)]:mode:(local inherit)'
           ;;
         install)
           versions=(latest)
@@ -7052,17 +7558,43 @@ _gos() {
           # state. Count the version/optional separator explicitly: -- is a
           # real version-slot value for run, not an _arguments option marker.
           cmd="${line[1]}"
-          if ((CURRENT == 2)); then
+          slot=2
+          if [ "$cmd" = "each" ]; then
+            while ((slot < CURRENT)); do
+              if [ "${words[$slot]}" = "--toolchain" ]; then
+                ((slot += 2))
+              elif [[ "${words[$slot]}" == --toolchain=* ]]; then
+                ((slot += 1))
+              else
+                break
+              fi
+            done
+          fi
+          if [ "$cmd" = "each" ] && [ "${words[$((CURRENT - 1))]}" = "--toolchain" ] && ((CURRENT == slot - 1)); then
+            _values 'Toolchain policy' local inherit
+          elif ((CURRENT == slot)); then
             versions=()
             if command -v gos >/dev/null 2>&1; then
               versions=(${(f)"$(gos __versions --remote-cached 2>/dev/null)"})
             fi
-            [ "$cmd" != "run" ] || versions=(-- "${versions[@]}")
-            compadd -- "${versions[@]}"
+            if [ "$cmd" = "each" ]; then
+              if [[ "${words[$CURRENT]}" == --toolchain=* ]]; then
+                compadd -- --toolchain=local --toolchain=inherit
+              elif [[ "${words[$CURRENT]}" == -* ]]; then
+                _arguments '--toolchain[Toolchain policy for each version (default: local)]:mode:(local inherit)'
+              else
+                compadd -- "${versions[@]}"
+              fi
+            else
+              versions=(-- "${versions[@]}")
+              compadd -- "${versions[@]}"
+            fi
           else
-            slot=3
-            if [ "$cmd" != "run" ] || [ "${words[2]}" != "--" ]; then
-              [ "${words[3]}" != "--" ] || slot=4
+            if [ "$cmd" != "run" ] || [ "${words[$slot]}" != "--" ]; then
+              ((slot += 1))
+              [ "${words[$slot]}" != "--" ] || ((slot += 1))
+            else
+              ((slot += 1))
             fi
             # Give _normal the nested command as words[1], preserving its
             # arguments and their own -- terminators verbatim.
@@ -7154,15 +7686,50 @@ function __gos_needs_command
   return 0
 end
 
-# True while run/each still expect their version slot (nothing typed after
-# the command yet); afterwards the rest of the line is the command to run.
+# True while run/each still expect their version slot; for each, leading
+# --toolchain options may precede the version list.
 function __gos_wants_version
   set -l tokens (commandline -opc)
   set -e tokens[1]
   if test "$tokens[1]" = --json
     set -e tokens[1]
   end
+  if test "$tokens[1]" = each
+    set -l i 2
+    while test $i -le (count $tokens)
+      if test "$tokens[$i]" = --toolchain
+        set i (math $i + 2)
+      else if string match -q -- '--toolchain=*' "$tokens[$i]"
+        set i (math $i + 1)
+      else
+        return 1
+      end
+    end
+    test $i -eq (math (count $tokens) + 1)
+    return
+  end
   test (count $tokens) -eq 1
+end
+
+# True for `each` before its version list, including right after `--toolchain`.
+function __gos_each_before_version
+  set -l tokens (commandline -opc)
+  set -e tokens[1]
+  if test "$tokens[1]" = --json
+    set -e tokens[1]
+  end
+  test "$tokens[1]" = each; or return 1
+  set -l i 2
+  while test $i -le (count $tokens)
+    if test "$tokens[$i]" = --toolchain
+      set i (math $i + 2)
+    else if string match -q -- '--toolchain=*' "$tokens[$i]"
+      set i (math $i + 1)
+    else
+      return 1
+    end
+  end
+  return 0
 end
 
 # Match the actual gos command, never a word inside run/each's nested argv.
@@ -7184,6 +7751,20 @@ function __gos_complete_command
   # Fish skips non-option tokens, so bare -- does not occupy the version slot.
   if test "$tokens[1]" = run; and test "$tokens[2]" = --
     __fish_complete_subcommand --fcs-skip=2
+  else if test "$tokens[1]" = each
+    set -l skip 3
+    set -l i 2
+    while test $i -le (count $tokens)
+      if test "$tokens[$i]" = --toolchain
+        set skip (math $skip + 1)
+        set i (math $i + 2)
+      else if string match -q -- '--toolchain=*' "$tokens[$i]"
+        set i (math $i + 1)
+      else
+        break
+      end
+    end
+    __fish_complete_subcommand --fcs-skip=$skip
   else
     __fish_complete_subcommand --fcs-skip=3
   end
@@ -7197,8 +7778,8 @@ complete -c gos -n '__gos_needs_command' -a 'uninstall' -d 'Remove an installed 
 complete -c gos -n '__gos_needs_command' -a 'use' -d 'Switch to a version or install the Go version from .go-version, .tool-versions, or go.mod; --print only resolves it'
 complete -c gos -n '__gos_needs_command' -a 'pin' -d 'Write .go-version in the current directory (active version by default)'
 complete -c gos -n '__gos_needs_command' -a 'run' -d 'Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version'
-complete -c gos -n '__gos_needs_command' -a 'each' -d 'Run a command against several side-by-side Go versions and report a pass/fail summary'
-complete -c gos -n '__gos_needs_command' -a 'bisect' -d 'Binary search Go versions in side-by-side mode to find the first release where a command fails'
+complete -c gos -n '__gos_needs_command' -a 'each' -d 'Run a command against several side-by-side Go versions and report a pass/fail summary (defaults to GOTOOLCHAIN=local)'
+complete -c gos -n '__gos_needs_command' -a 'bisect' -d 'Binary search Go versions in side-by-side mode to find the first release where a command fails (defaults to GOTOOLCHAIN=local)'
 complete -c gos -n '__gos_needs_command' -a 'check' -d 'Check whether newer stable Go or gos releases are available (no install)'
 complete -c gos -n '__gos_needs_command' -a 'current' -d 'Show the currently active Go version'
 complete -c gos -n '__gos_needs_command' -a 'list' -d 'List available Go versions (or locally installed ones); --minor keeps the newest per minor'
@@ -7225,6 +7806,8 @@ complete -c gos -n '__gos_using_command self-uninstall' -l all -d 'Also remove m
 complete -c gos -n '__gos_using_command bisect' -l good -r -a '(gos __versions --remote-cached 2>/dev/null)' -d 'Known-good older Go version'
 complete -c gos -n '__gos_using_command bisect' -l bad -r -a '(gos __versions --remote-cached 2>/dev/null)' -d 'Known-bad newer Go version'
 complete -c gos -n '__gos_using_command bisect' -l pre -d 'Include pre-release versions in the range'
+complete -c gos -n '__gos_using_command bisect' -l toolchain -r -a 'local inherit' -d 'Toolchain policy for each probe (default: local)'
+complete -c gos -n '__gos_each_before_version; and __gos_using_command each' -l toolchain -r -a 'local inherit' -d 'Toolchain policy for each version (default: local)'
 complete -c gos -n '__gos_using_command prune' -l rollback -d 'Also remove the rollback installation'
 complete -c gos -n '__gos_using_command prune' -l dry-run -d 'Preview removals without deleting'
 complete -c gos -n '__gos_using_command rollback' -l dry-run -d 'Preview the rollback without switching'
@@ -7241,7 +7824,8 @@ complete -c gos -n '__gos_using_command install' -l sha256 -r -d 'Expected SHA25
 complete -c gos -n '__gos_using_command install' -l pre -d 'With latest, include pre-release (rc/beta) versions'
 complete -c gos -n '__gos_using_command run each; and __gos_wants_version' -a '(gos __versions --remote-cached 2>/dev/null)' -d 'Go version'
 complete -c gos -n '__gos_using_command run; and __gos_wants_version' -a -- -d 'Use the project Go version'
-complete -c gos -n '__gos_using_command run each; and not __gos_wants_version' -a '(__gos_complete_command)'
+complete -c gos -n '__gos_using_command run; and not __gos_wants_version' -a '(__gos_complete_command)'
+complete -c gos -n '__gos_using_command each; and not __gos_each_before_version' -a '(__gos_complete_command)'
 complete -c gos -n '__gos_using_command pin' -a '(gos __versions 2>/dev/null)' -d 'Installed Go version'
 complete -c gos -n '__gos_using_command uninstall which verify' -a '(gos __versions 2>/dev/null)' -d 'Installed Go version'
 complete -c gos -n '__gos_using_command uninstall' -l inactive -d 'Remove all inactive versions'
@@ -7349,8 +7933,8 @@ uninstall|uninstall <version or --inactive> [--dry-run]|Remove an installed vers
 use|use [--print [--json]] [version or path]|Switch to a version or install the Go version from .go-version, .tool-versions, or go.mod; --print only resolves it|Project
 pin|pin [version]|Write .go-version in the current directory (active version by default)|Project
 run|run [version] [--] <command> [args...]|Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version|Project
-each|each <v1,v2,...> [--] <command> [args...]|Run a command against several side-by-side Go versions and report a pass/fail summary|Project
-bisect|bisect --good <v1> --bad <v2> [--pre] [--] <command> [args...]|Binary search Go versions in side-by-side mode to find the first release where a command fails|Project
+each|each [--toolchain <local/inherit>] <v1,v2,...> [--] <command> [args...]|Run a command against several side-by-side Go versions and report a pass/fail summary (defaults to GOTOOLCHAIN=local)|Project
+bisect|bisect --good <v1> --bad <v2> [--pre] [--toolchain <local/inherit>] [--] <command> [args...]|Binary search Go versions in side-by-side mode to find the first release where a command fails (defaults to GOTOOLCHAIN=local)|Project
 check|check|Check whether newer stable Go or gos releases are available (no install)|Inspect
 current|current|Show the currently active Go version|Inspect
 list|list [--installed] [--minor]|List available Go versions (or locally installed ones); --minor keeps the newest per minor|Inspect
@@ -7407,11 +7991,12 @@ GOS_ALLOW_UNVERIFIED|gos|unset|Set to 1 to allow installing an archive when chec
 GOS_VERIFY|gos|unset|Optional independent toolchain verification mode for Go 1.21+. Set to sumdb to fetch the h1: dirhash over HTTPS from sum.golang.org and verify the proxy.golang.org toolchain module zip and extracted files byte-for-byte before activation and during gos verify (does not verify Ed25519 tree-head signatures or Merkle inclusion proofs). Fails closed with exit 4 on any mismatch or fetch error.
 GOS_SUMDB_URL|gos|https://sum.golang.org|HTTPS base URL for the Go checksum database queried when GOS_VERIFY=sumdb.
 GOS_GOPROXY_URL|gos|https://proxy.golang.org|HTTPS base URL for the Go module proxy used to download golang.org/toolchain module zips when GOS_VERIFY=sumdb (unaffected by GOS_DOWNLOAD_MIRROR).
+GOS_REQUIRE_ATTESTATION|gos|unset|Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update and gos self-verify. When unset or 0, unavailable attestation verification warns during self-update and reports unavailable in self-verify; an explicit verification failure always aborts with exit 4.
 GOS_FEED_TTL|gos|600|Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata.
 GOS_NO_COLOR|gos|unset|Set to 1 to disable interactive color and symbol styling.
 NO_COLOR|gos|unset|The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS_NO_COLOR=1).
 TERM|gos|from the terminal|TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json.
-GOTOOLCHAIN|gos|unset|Read only by gos doctor, which explains how a per-module toolchain composes with the go gos manages on PATH.
+GOTOOLCHAIN|gos|unset|Read by gos doctor (which also probes go env GOTOOLCHAIN when unset) and by gos each/bisect (which default to GOTOOLCHAIN=local unless GOTOOLCHAIN is explicitly exported non-local or --toolchain=inherit is passed).
 XDG_CACHE_HOME|gos|$HOME/.cache|Base of the default GOS_CACHE_DIR.
 XDG_DATA_HOME|gos|$HOME/.local/share|Where gos completions bash --install and zsh --install write their files (bash-completion/completions/gos, zsh/site-functions/_gos).
 XDG_CONFIG_HOME|gos|$HOME/.config|Where gos completions fish --install writes fish/completions/gos.fish.
@@ -7740,6 +8325,7 @@ _gos_preflight() {
   for check in "$@"; do
     case "$check" in
       checksum-policy) _gos_validate_checksum_policy || return 1 ;;
+      attestation-policy) _gos_validate_attestation_policy || return 1 ;;
       install-dir) _gos_validate_install_dir "$GOS_INSTALL_DIR" || return 1 ;;
       cache-dir) _gos_validate_cache_dir || return 1 ;;
       versions-dir) _gos_validate_versions_dir || return 1 ;;
@@ -7809,16 +8395,16 @@ main() {
   shift || true
 
   # Support `<command> --help` / `-h` before preflight/locks; never scan
-  # child-command arguments after `run` or `each`'s first slot.
+  # child-command arguments after `run`, `each`, or `bisect`'s command slot.
   case "$cmd" in
-    run | each)
+    run)
       if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
         GOS_OUTPUT_JSON=0
         cmd_help "$cmd"
         return 0
       fi
       ;;
-    latest | install | rollback | uninstall | use | pin | bisect | check | current | list | platforms | status | which | verify | prune | doctor | env | completions | self-update | selfupdate | self-verify | selfverify | self-uninstall | selfuninstall | version | help)
+    latest | install | rollback | uninstall | use | pin | each | bisect | check | current | list | platforms | status | which | verify | prune | doctor | env | completions | self-update | selfupdate | self-verify | selfverify | self-uninstall | selfuninstall | version | help)
       local help_arg help_skip="false" help_topic="$cmd"
       [ "$help_topic" = "selfupdate" ] && help_topic="self-update"
       [ "$help_topic" = "selfverify" ] && help_topic="self-verify"
@@ -7830,15 +8416,18 @@ main() {
         fi
         case "$help_arg" in
           --) break ;;
-          --from-file | --sha256 | --good | --bad) help_skip="true" ;;
+          --from-file | --sha256 | --good | --bad | --toolchain) help_skip="true" ;;
           --help | -h)
             GOS_OUTPUT_JSON=0
             cmd_help "$help_topic"
             return 0
             ;;
           *)
-            # For bisect, the first bare token starts the child command.
-            [ "$cmd" = "bisect" ] && [ "$help_arg" = "${help_arg#-}" ] && break
+            # For each and bisect, the first bare token starts the version list
+            # or child command; never scan past it for --help/-h.
+            if [ "$cmd" = "each" ] || [ "$cmd" = "bisect" ]; then
+              [ "$help_arg" = "${help_arg#-}" ] && break
+            fi
             ;;
         esac
       done
@@ -7923,6 +8512,7 @@ main() {
     self-update | selfupdate)
       # cmd_self_update resolves the running file and locks that exact path;
       # GOS_INSTALL_DIR is unrelated to the script being replaced.
+      _gos_preflight attestation-policy || return 1
       cmd_self_update "$@"
       ;;
     self-uninstall | selfuninstall)
@@ -7956,7 +8546,10 @@ main() {
       _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
       cmd_verify "$@"
       ;;
-    self-verify | selfverify) cmd_self_verify "$@" ;;
+    self-verify | selfverify)
+      _gos_preflight attestation-policy || return 1
+      cmd_self_verify "$@"
+      ;;
     __versions) cmd___versions "$@" ;;
     doctor) cmd_doctor "$@" ;;
     version | --version | -V | -v) cmd_version "$@" ;;
