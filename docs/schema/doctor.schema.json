@@ -38,7 +38,7 @@
         "properties": {
           "name": {
             "type": "string",
-            "description": "Check identifier (platform, install-dir, go, path-order, gotoolchain, download, proxy, ...)."
+            "description": "Check identifier (platform, install-dir, go, support, path-order, gotoolchain, download, proxy, ...)."
           },
           "status": {
             "type": "string",

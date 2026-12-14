@@ -15,8 +15,8 @@ _gos() {
     'use:Switch to a version or install the Go version from .go-version, .tool-versions, or go.mod; --print only resolves it'
     'pin:Write .go-version in the current directory (active version by default)'
     'run:Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version'
-    'each:Run a command against several side-by-side Go versions and report a pass/fail summary'
-    'bisect:Binary search Go versions in side-by-side mode to find the first release where a command fails'
+    'each:Run a command against several side-by-side Go versions and report a pass/fail summary (defaults to GOTOOLCHAIN=local)'
+    'bisect:Binary search Go versions in side-by-side mode to find the first release where a command fails (defaults to GOTOOLCHAIN=local)'
     'check:Check whether newer stable Go or gos releases are available (no install)'
     'current:Show the currently active Go version'
     'list:List available Go versions (or locally installed ones); --minor keeps the newest per minor'
@@ -60,7 +60,8 @@ _gos() {
           fi
           _arguments "--good[Known-good older Go version]:version:(${versions[*]})" \
             "--bad[Known-bad newer Go version]:version:(${versions[*]})" \
-            '--pre[Include pre-release versions in the range]'
+            '--pre[Include pre-release versions in the range]' \
+            '--toolchain=[Toolchain policy for each probe (default: local)]:mode:(local inherit)'
           ;;
         install)
           versions=(latest)
@@ -77,17 +78,43 @@ _gos() {
           # state. Count the version/optional separator explicitly: -- is a
           # real version-slot value for run, not an _arguments option marker.
           cmd="${line[1]}"
-          if ((CURRENT == 2)); then
+          slot=2
+          if [ "$cmd" = "each" ]; then
+            while ((slot < CURRENT)); do
+              if [ "${words[$slot]}" = "--toolchain" ]; then
+                ((slot += 2))
+              elif [[ "${words[$slot]}" == --toolchain=* ]]; then
+                ((slot += 1))
+              else
+                break
+              fi
+            done
+          fi
+          if [ "$cmd" = "each" ] && [ "${words[$((CURRENT - 1))]}" = "--toolchain" ] && ((CURRENT == slot - 1)); then
+            _values 'Toolchain policy' local inherit
+          elif ((CURRENT == slot)); then
             versions=()
             if command -v gos >/dev/null 2>&1; then
               versions=(${(f)"$(gos __versions --remote-cached 2>/dev/null)"})
             fi
-            [ "$cmd" != "run" ] || versions=(-- "${versions[@]}")
-            compadd -- "${versions[@]}"
+            if [ "$cmd" = "each" ]; then
+              if [[ "${words[$CURRENT]}" == --toolchain=* ]]; then
+                compadd -- --toolchain=local --toolchain=inherit
+              elif [[ "${words[$CURRENT]}" == -* ]]; then
+                _arguments '--toolchain[Toolchain policy for each version (default: local)]:mode:(local inherit)'
+              else
+                compadd -- "${versions[@]}"
+              fi
+            else
+              versions=(-- "${versions[@]}")
+              compadd -- "${versions[@]}"
+            fi
           else
-            slot=3
-            if [ "$cmd" != "run" ] || [ "${words[2]}" != "--" ]; then
-              [ "${words[3]}" != "--" ] || slot=4
+            if [ "$cmd" != "run" ] || [ "${words[$slot]}" != "--" ]; then
+              ((slot += 1))
+              [ "${words[$slot]}" != "--" ] || ((slot += 1))
+            else
+              ((slot += 1))
             fi
             # Give _normal the nested command as words[1], preserving its
             # arguments and their own -- terminators verbatim.

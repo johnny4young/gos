@@ -230,9 +230,13 @@ The shared `_gos_go_version_of` probe clears `GOROOT` (so a stale export
 cannot make a healthy binary fail), closes stdin, and applies activation's
 `_gos_check_go_version`: a nonzero exit or malformed output yields no version. Activation,
 rollback, local-archive identity checks, and `doctor` also share the
-`_gos_run_go_version` boundary that clears `GOROOT` and closes stdin.
-The override is scoped to each probe: `gos run` and `gos each` preserve the
-caller's toolchain policy for the user command.
+`_gos_run_go_version` boundary that clears `GOROOT` and closes stdin. When
+`GOTOOLCHAIN` is unset in the environment, `doctor` also probes the managed
+`go` with `_gos_run_go_env_gotoolchain` (`GOROOT='' GOTOOLCHAIN='' go env GOTOOLCHAIN </dev/null`)
+so effective `go.env` / `go env -w` values like `auto` or `path` surface as a
+warning. The probe override is scoped to each probe: `gos run` preserves the
+caller's `GOTOOLCHAIN` setting unchanged, while `gos each` and `gos bisect`
+default to `GOTOOLCHAIN=local` via `--toolchain <local/inherit>`.
 
 ## User-command execution
 
@@ -240,9 +244,15 @@ caller's toolchain policy for the user command.
 `gos each`, and `gos bisect`. It takes an already resolved version directory and
 the command's original arguments, unsets `GOROOT`, prepends that directory's
 `bin` to `PATH`, restores exported caller `SHELLOPTS` (`errexit`, `nounset`,
-`pipefail`) before `exec` when `SHELLOPTS` was exported, and uses `exec`. It
-leaves `GOTOOLCHAIN` and other caller settings alone. It does not resolve
-versions, install Go, parse child arguments, print progress, or own locks.
+`pipefail`) before `exec` when `SHELLOPTS` was exported, and uses `exec`. By
+default it leaves `GOTOOLCHAIN` and other caller settings alone; `cmd_each` and
+`cmd_bisect` opt into exporting `GOTOOLCHAIN=local` after caller-env restoration
+via `_GOS_EXEC_FORCE_LOCAL_TOOLCHAIN=1`, set by `_gos_resolve_toolchain_policy`, when
+their effective toolchain policy is `local` (default when `GOTOOLCHAIN` is
+unset/local, or forced with `--toolchain=local`; an exported non-local
+`GOTOOLCHAIN` with no flag is honored with a one-time stderr warning, and
+`--toolchain=inherit` keeps the caller's environment untouched). It does not
+resolve versions, install Go, parse child arguments, print progress, or own locks.
 
 Process ownership stays with the callers:
 
@@ -251,11 +261,16 @@ Process ownership stays with the callers:
   extra wrapper process, owns stdout, and supplies the final exit status.
 - `cmd_each` calls the same helper inside a separate subshell for each
   version. Its parent retains the original environment, collects the child's
-  real exit status, continues after failures, and prints the summary. Any
-  failed version makes the aggregate exit status `1`.
+  real exit status, continues after failures, and prints the summary. Under
+  effective `local` toolchain policy, Go 1.21+ versions strictly older than the nearest
+  `go.mod` `go` directive (ignoring `toolchain`) are skipped; any failed
+  version or an all-skipped run (zero commands executed) makes the aggregate
+  exit status `1`.
 - `cmd_bisect` calls the same helper inside a separate subshell for each probed
   version across an ordered range, interpreting exit `0` as good, `125` as
-  skip, `>= 126` as abort, and other non-zero codes as bad.
+  skip, `>= 126` as abort, and other non-zero codes as bad. Under effective
+  `local` toolchain policy, a `--good` version older than the nearest `go.mod`
+  `go` directive fails fast; every later candidate is newer.
 
 Keep the helper a normal function, rather than a subshell function: moving
 the process boundary into it would change `run`'s replacement semantics. Bash

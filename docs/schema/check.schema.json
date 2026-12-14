@@ -23,6 +23,13 @@
       "type": "boolean",
       "description": "True when the active Go is the latest stable release (or newer)."
     },
+    "supported": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "Whether the active Go minor still receives security patches according to the go.dev feed; null when unknown or no Go is active."
+    },
     "gos": {
       "type": "object",
       "additionalProperties": false,
@@ -59,6 +66,7 @@
     "current",
     "latest",
     "up_to_date",
+    "supported",
     "gos"
   ]
 }

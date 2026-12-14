@@ -216,6 +216,7 @@ jobs:
           GO_CACHE: ${{ steps.setup.outputs.go-cache }}
           GO_ENV_VERSION: ${{ steps.setup.outputs.go-env-version }}
           GO_TOOLCHAIN: ${{ steps.setup.outputs.go-toolchain }}
+          SUPPORTED: ${{ steps.setup.outputs.supported }}
         run: |
           case "$INSTALLED" in
             1.25.*) ;;
@@ -224,8 +225,15 @@ jobs:
               exit 1
               ;;
           esac
+          case "$SUPPORTED" in
+            true | false) ;;
+            *)
+              echo "expected supported output to be true or false, got '${SUPPORTED}'" >&2
+              exit 1
+              ;;
+          esac
           go version | grep -F "go${INSTALLED}"
-          echo "GOROOT from go: $(go env GOROOT); from the action: ${GO_ROOT}"
+          echo "GOROOT from go: $(go env GOROOT); from the action: ${GO_ROOT}; supported: ${SUPPORTED}"
           for value in "$GO_PATH" "$GO_MOD_CACHE" "$GO_CACHE" "$GO_ENV_VERSION" "$GO_TOOLCHAIN"; do
             case "$value" in
               '' | *$'\n'* | *$'\r'*)
