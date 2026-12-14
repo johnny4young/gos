@@ -149,11 +149,16 @@ manifest_out=$(sed -n 's/^manifest-file=//p' "$GITHUB_OUTPUT")
 [ "$manifest_out" = "project/.go-version" ] || fail "action resolve did not emit repo-relative manifest-file, got '${manifest_out}'"
 
 # Symlinked workspace: GITHUB_WORKSPACE via symlink must match physical manifest path.
-ln -s "$test_root" "$test_root/ws-link"
-GITHUB_WORKSPACE="$test_root/ws-link" resolve
-assert_status 0 "$status" "action resolve with symlinked workspace" "$(cat "$test_root/log")"
-manifest_out=$(sed -n 's/^manifest-file=//p' "$GITHUB_OUTPUT")
-[ "$manifest_out" = "project/.go-version" ] || fail "symlinked workspace lost manifest-file, got '${manifest_out}'"
+symlink_ws_target="${test_root}/ws-real"
+mkdir -p "${symlink_ws_target}/project"
+if ln -s "$symlink_ws_target" "$test_root/ws-link" 2>/dev/null && [ -L "$test_root/ws-link" ]; then
+  GITHUB_WORKSPACE="$test_root/ws-link" INPUT_PROJECT_DIR="${symlink_ws_target}/project" resolve
+  assert_status 0 "$status" "action resolve with symlinked workspace" "$(cat "$test_root/log")"
+  manifest_out=$(sed -n 's/^manifest-file=//p' "$GITHUB_OUTPUT")
+  [ "$manifest_out" = "project/.go-version" ] || fail "symlinked workspace lost manifest-file, got '${manifest_out}'"
+else
+  skip_assertion "symlinked workspace manifest-file check skipped: this filesystem has no real symlinks"
+fi
 
 # JSON null source must yield empty manifest-file (never literal 'None').
 GOS_TEST_SOURCE_NULL=1 resolve
