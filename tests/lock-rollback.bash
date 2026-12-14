@@ -45,7 +45,8 @@ mkdir -p "${case_dir}/app"
 cp "$script" "${case_dir}/app/gos"
 sed 's/^GOS_VERSION=.*/GOS_VERSION="9.9.9"/' "$script" >"${case_dir}/release-gos.sh"
 (
-  GOS_TEST_SELFUPDATE_GATE="${case_dir}/gate" \
+  GOS_TEST_PARSERS=none \
+    GOS_TEST_SELFUPDATE_GATE="${case_dir}/gate" \
     GOS_TEST_SELFUPDATE_SCRIPT="${case_dir}/release-gos.sh" \
     run_gos "${case_dir}/first" bash "${case_dir}/app/gos" self-update
   printf '%s\n' "$output" >"${case_dir}/first.out"

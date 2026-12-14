@@ -17,7 +17,7 @@ jobs:
       pull-requests: write
       issues: write
       id-token: write
-    uses: centinela-dev/centinela/.github/workflows/reusable-centinela-execute.yml@94d61e6d2645f1bcc768d9a864452c093223d8a5 # v1.11.2
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela-execute.yml@1f086b2118938a2665a33f7a525a0c5e323b9adf # v1.13.1
     with:
       runs-on: ubuntu-latest
     secrets: inherit

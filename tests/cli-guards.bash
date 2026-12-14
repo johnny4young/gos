@@ -170,6 +170,15 @@ assert_contains "$output" '"name":"checksum-policy"' "doctor checksum policy che
 assert_contains "$output" "GOS_REQUIRE_CHECKSUM='required' must be unset" "doctor checksum policy message"
 pass "unknown checksum policies fail closed and doctor reports them"
 
+case_dir="${test_root}/attestation-policy"
+GOS_TEST_REQUIRE_ATTESTATION=yes run_gos "$case_dir" bash "$script" doctor --json
+[ "$status" -ne 0 ] || fail "doctor should fail when attestation policy is invalid"
+assert_json "$output" "doctor invalid attestation policy"
+assert_contains "$output" '"status":"problem"' "doctor attestation policy status"
+assert_contains "$output" '"name":"attestation-policy"' "doctor attestation policy check"
+assert_contains "$output" "GOS_REQUIRE_ATTESTATION='yes' must be unset, '0', or '1'" "doctor attestation policy message"
+pass "unknown attestation policies are reported by doctor"
+
 case_dir="${test_root}/validate-install-dir"
 GOS_TEST_INSTALL_DIR="/usr" run_gos "$case_dir" bash "$script" install 1.21.6
 [ "$status" -ne 0 ] || fail "system-critical install dir should fail"
@@ -379,7 +388,7 @@ case_dir="${test_root}/current-json-none"
 GOS_TEST_GO_BROKEN=1 run_gos "$case_dir" bash "$script" current --json
 [ "$status" -eq 0 ] || fail "current --json with broken go failed: ${output}"
 assert_json "$output" "current --json none"
-assert_contains "$output" '{"found":false,"version":null,"current":null}' "current json none"
+assert_contains "$output" '{"found":false,"version":null,"current":null,"supported":null}' "current json none"
 pass "current --json reports found:false when no working Go exists"
 
 # completions --install must report a directory it cannot create instead of

@@ -196,9 +196,7 @@ CHILD
   [ -L "${case_dir}/go.gos-rollback" ] || fail "rollback link should remain as a dangling symlink after uninstalling its target"
   GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" install 1.20.0
   [ "$status" -eq 0 ] || fail "install after dangling rollback failed: ${output}"
-  if printf '%s\n' "$output" | grep -q "rollback was not saved"; then
-    fail "dangling rollback symlink should be replaced before saving a new rollback"
-  fi
+  assert_not_contains "$output" "rollback was not saved" "dangling rollback symlink should be replaced before saving a new rollback"
   [ -L "${case_dir}/go.gos-rollback" ] || fail "install after dangling rollback did not save a rollback link"
   [ "$(readlink "${case_dir}/go.gos-rollback")" = "${versions_dir}/go1.21.6" ] || fail "rollback link was not refreshed after replacing a dangling symlink"
   GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" install 1.21.6
@@ -262,10 +260,10 @@ CHILD
   assert_contains "$output" "2/2 version(s) failed." "each reports failures and exits non-zero"
   GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" each
   [ "$status" -ne 0 ] || fail "each without arguments should fail"
-  assert_contains "$output" "Usage: gos each <v1,v2,...>" "each without a version list prints usage"
+  assert_contains "$output" "Usage: gos each [--toolchain <local/inherit>] <v1,v2,...>" "each without a version list prints usage"
   GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" each 1.21.6
   [ "$status" -ne 0 ] || fail "each without a command should fail"
-  assert_contains "$output" "Usage: gos each <v1,v2,...>" "each without a command prints usage"
+  assert_contains "$output" "Usage: gos each [--toolchain <local/inherit>] <v1,v2,...>" "each without a command prints usage"
   GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" each --json -- go version
   [ "$status" -ne 0 ] || fail "each --json should fail"
   assert_contains "$output" "gos each does not support --json" "each rejects --json"

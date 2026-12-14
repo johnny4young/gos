@@ -299,18 +299,20 @@ for command_name in $json_commands use; do
 done
 parity_failures=""
 while IFS='|' read -r command_name command_usage _command_description; do
+  fish_command_lines="$(grep -E "__gos_using_command[^']* ${command_name}[ ']" <<<"$fish_completion_text" || true)"
   for flag in $(printf '%s\n' "$command_usage" | grep -oE -- '--[a-z][a-z0-9-]*' || true); do
     case "$(shell_block "$bash_completion_text" "$command_name")" in
       *"$flag"*) ;;
       *) parity_failures="${parity_failures}bash:${command_name}:${flag} " ;;
     esac
     case "$(shell_block "$zsh_completion_text" "$command_name")" in
-      *"${flag}["*) ;;
+      *"${flag}["* | *"${flag}=["*) ;;
       *) parity_failures="${parity_failures}zsh:${command_name}:${flag} " ;;
     esac
-    if ! printf '%s\n' "$fish_completion_text" | grep -E "__gos_using_command[^']* ${command_name}[ ']" | grep -q -- " -l ${flag#--} "; then
-      parity_failures="${parity_failures}fish:${command_name}:${flag} "
-    fi
+    case "$fish_command_lines" in
+      *" -l ${flag#--} "*) ;;
+      *) parity_failures="${parity_failures}fish:${command_name}:${flag} " ;;
+    esac
   done
 done <<<"$(bash "$script" __commands --details)"
 [ -z "$parity_failures" ] || fail "completion flags missing for manifest usage: ${parity_failures}"
@@ -470,7 +472,10 @@ fi
     if [ "$cmd" = run ]; then
       assert_contains "$candidates" '--' 'bash run project mode'
     else
-      assert_not_contains "$candidates" '--' 'bash each version-only mode'
+      if grep -Fxq -- '--' <<<"$candidates"; then
+        fail "bash each must not offer bare --: ${candidates}"
+      fi
+      assert_contains "$candidates" '--toolchain' 'bash each toolchain option'
     fi
     for separator in '' --; do
       args=("$cmd" 1.21.6)
@@ -481,6 +486,34 @@ fi
       [ "$candidates" = fixture-target ] || fail "bash nested files: ${candidates}"
     done
   done
+  candidates=$(complete_words each --toolchain '')
+  assert_contains "$candidates" 'local' 'bash each --toolchain local'
+  assert_contains "$candidates" 'inherit' 'bash each --toolchain inherit'
+  candidates=$(complete_words each --toolchain=)
+  assert_contains "$candidates" '--toolchain=local' 'bash each --toolchain=local'
+  assert_contains "$candidates" '--toolchain=inherit' 'bash each --toolchain=inherit'
+  candidates=$(complete_words each --toolchain =)
+  assert_contains "$candidates" 'local' 'bash each split --toolchain= local'
+  assert_contains "$candidates" 'inherit' 'bash each split --toolchain= inherit'
+  candidates=$(complete_words each --toolchain = l)
+  [ "$candidates" = local ] || fail "bash each split --toolchain=l: ${candidates}"
+  candidates=$(complete_words each --toolchain = local '')
+  assert_contains "$candidates" '1.21.6' 'bash each split --toolchain=local versions'
+  assert_contains "$candidates" '--toolchain' 'bash each split --toolchain=local option'
+  candidates=$(complete_words each --toolchain = local 1.21.6 -- gos-probe-)
+  assert_contains "$candidates" gos-probe-command 'bash each split --toolchain=local nested command'
+  candidates=$(complete_words each --toolchain local 1.21.6 -- gos-probe-)
+  assert_contains "$candidates" gos-probe-command 'bash each --toolchain nested command'
+  candidates=$(complete_words bisect --toolchain '')
+  assert_contains "$candidates" 'local' 'bash bisect --toolchain local'
+  assert_contains "$candidates" 'inherit' 'bash bisect --toolchain inherit'
+  candidates=$(complete_words bisect --toolchain =)
+  assert_contains "$candidates" 'local' 'bash bisect split --toolchain= local'
+  assert_contains "$candidates" 'inherit' 'bash bisect split --toolchain= inherit'
+  candidates=$(complete_words bisect --toolchain = l)
+  [ "$candidates" = local ] || fail "bash bisect split --toolchain=l: ${candidates}"
+  candidates=$(complete_words bisect --toolchain = local '')
+  assert_contains "$candidates" '--good' 'bash bisect split --toolchain=local next options'
   candidates=$(complete_words run -- gos-probe-)
   assert_contains "$candidates" gos-probe-command 'bash project-mode command'
   candidates=$(complete_words run -- gos-probe-command fixture-t)

@@ -19,6 +19,13 @@ end
 expect_candidate 'gos run ' --
 expect_candidate 'gos run ' 1.21.6
 expect_candidate 'gos each ' 1.21.6
+expect_candidate 'gos each --tool' --toolchain
+expect_candidate 'gos each --toolchain ' local
+expect_candidate 'gos each --toolchain ' inherit
+expect_candidate 'gos each --toolchain local ' 1.21.6
+expect_candidate 'gos bisect --tool' --toolchain
+expect_candidate 'gos bisect --toolchain ' local
+expect_candidate 'gos bisect --toolchain ' inherit
 if contains -- -- (complete -C 'gos each ' | string split -f 1 \t)
   echo 'not ok - Fish each must not offer bare --' >&2
   exit 1
@@ -26,7 +33,7 @@ end
 expect_candidate 'gos --json ' status
 expect_candidate 'gos pin ' 1.21.6
 expect_candidate 'gos platforms ' 1.21.6
-for prefix in 'gos run --' 'gos run 1.21.6' 'gos run 1.21.6 --' 'gos each 1.21.6' 'gos each 1.21.6 --'
+for prefix in 'gos run --' 'gos run 1.21.6' 'gos run 1.21.6 --' 'gos each 1.21.6' 'gos each 1.21.6 --' 'gos each --toolchain local 1.21.6 --'
   expect_candidate "$prefix gos-probe-" gos-probe-command
   expect_candidate "$prefix gos-probe-command --probe-" --probe-flag
   expect_candidate "$prefix gos-probe-command fixture-t" fixture-target
