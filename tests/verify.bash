@@ -165,23 +165,6 @@ assert_status 2 "$status" "self-verify extra argument" "$output"
 pass "self-verify fails closed on malformed or missing release checksums"
 
 # Attestation outcomes, driven by a fake gh on PATH.
-gh_dir="${test_root}/gh-bin"
-mkdir -p "$gh_dir"
-cat >"${gh_dir}/gh" <<'FAKE_GH'
-#!/usr/bin/env bash
-printf 'GH_HOST=%s %s\n' "${GH_HOST:-}" "$*" >>"$GOS_TEST_GH_LOG"
-target="${!#}"
-case "${GOS_TEST_GH_MODE:-verified}" in
-  verified) echo "Loaded digest sha256:aaaa for file://${target}"; echo "✓ Verification succeeded!"; exit 0 ;;
-  unsupported) echo 'unknown command "attestation" for "gh"' >&2; exit 1 ;;
-  unknown-flag) echo "unknown flag: --signer-workflow" >&2; exit 1 ;;
-  network) echo "dial tcp: lookup api.github.com: no such host" >&2; exit 1 ;;
-  unauthenticated) echo "To get started with GitHub CLI, please run:  gh auth login" >&2; exit 4 ;;
-  failed) echo "Loaded digest sha256:aaaa for file://${target}"; echo "✗ Verification failed: no attestations found for subject" >&2; exit 1 ;;
-  crlf-failed) printf 'Loaded digest sha256:aaaa for file://%s\r\n' "$target"; printf '✗ Verification failed: certificate identity mismatch\r\n\r\n' >&2; exit 1 ;;
-esac
-FAKE_GH
-chmod +x "${gh_dir}/gh"
 run_self_verify_with_gh() {
   local mode="$1" target_script="${GOS_TEST_TARGET_SCRIPT:-$script}"
   shift
@@ -190,7 +173,7 @@ run_self_verify_with_gh() {
   : >"${case_dir}/gh.log"
   set +e
   output="$(
-    PATH="${gh_dir}:${fake_bin}:${parser_jq_bin}:${tools_bin}" \
+    PATH="${gh_bin}:${fake_bin}:${parser_jq_bin}:${tools_bin}" \
       GOS_INSTALL_DIR="${case_dir}/go" GOS_CACHE_DIR="${case_dir}/cache" \
       GOS_REQUIRE_ATTESTATION="${GOS_TEST_REQUIRE_ATTESTATION:-}" \
       GOS_TEST_URL_LOG="${case_dir}/urls.log" GOS_TEST_GH_LOG="${case_dir}/gh.log" GOS_TEST_GH_MODE="$mode" \

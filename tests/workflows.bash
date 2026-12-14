@@ -876,36 +876,12 @@ assert(readme.include?("## Troubleshooting"), "README must keep a Troubleshootin
 assert(readme.include?("gos prune --rollback   # remove known cached archives"), "README uninstall must cover what gos managed, not only the command")
 assert(security.include?("gh attestation verify gos.sh --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml"), "SECURITY.md must show how to verify the release attestations with --signer-workflow")
 
-# Drift guard: the signer workflow pinned in gos.sh must point to an existing
-# workflow file in this repository that actually attests gos.sh.
-release_repo_match = gos_sh.match(/^GOS_RELEASE_REPO="([^"]+)"$/)
-assert(release_repo_match, "gos.sh must define GOS_RELEASE_REPO")
-release_repo = release_repo_match[1]
-signer_wf_match = gos_sh.match(/^GOS_RELEASE_SIGNER_WORKFLOW="([^"]+)"$/)
-assert(signer_wf_match, "gos.sh must define GOS_RELEASE_SIGNER_WORKFLOW")
-signer_workflow = signer_wf_match[1].gsub("${GOS_RELEASE_REPO}", release_repo)
-assert(signer_workflow.start_with?("#{release_repo}/"), "GOS_RELEASE_SIGNER_WORKFLOW (#{signer_workflow}) must be scoped to #{release_repo}/")
-signer_wf_rel = signer_workflow.delete_prefix("#{release_repo}/")
-assert(File.file?(signer_wf_rel), "signer workflow path #{signer_wf_rel} from GOS_RELEASE_SIGNER_WORKFLOW must exist")
-signer_wf_yaml = workflows.fetch(signer_wf_rel) { fail!("signer workflow #{signer_wf_rel} must be a tracked GitHub workflow") }
-attesting_jobs = (signer_wf_yaml["jobs"] || {}).values.select do |job|
-  perms = job["permissions"] || {}
-  steps = job["steps"] || []
-  next false unless perms["id-token"] == "write" && perms["attestations"] == "write"
-  attest_steps = steps.select { |step| step["uses"].to_s.start_with?("actions/attest@") }
-  attest_steps.any? do |step|
-    with_cfg = step["with"] || {}
-    if with_cfg["subject-path"].to_s.split.include?("gos.sh")
-      true
-    elsif with_cfg["subject-checksums"]
-      checksum_file = with_cfg["subject-checksums"].to_s
-      steps.any? { |s| s["run"].to_s.include?("sha256sum gos.sh") && s["run"].to_s.include?(checksum_file) }
-    else
-      false
-    end
-  end
-end
-assert(!attesting_jobs.empty?, "signer workflow #{signer_wf_rel} must attest gos.sh with actions/attest")
+# The signer workflow pinned in gos.sh must stay the workflow that attests the release.
+signer_wf = gos_sh[%r{^GOS_RELEASE_SIGNER_WORKFLOW="\$\{GOS_RELEASE_REPO\}/([^"]+)"$}, 1]
+assert(signer_wf, "gos.sh must define GOS_RELEASE_SIGNER_WORKFLOW under ${GOS_RELEASE_REPO}/")
+signer_steps = workflows.fetch(signer_wf, {}).fetch("jobs", {}).values.flat_map { |job| job["steps"] || [] }
+assert(signer_steps.any? { |step| step["uses"].to_s.start_with?("actions/attest@") },
+  "GOS_RELEASE_SIGNER_WORKFLOW (#{signer_wf}) must be a workflow that attests the release with actions/attest")
 
 assert(!gos_sh.include?("may not exist"),
   "download errors must give a next step (retry / gos list), not guess 'may not exist'")

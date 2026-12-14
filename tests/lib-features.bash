@@ -459,6 +459,26 @@ for fake in "${fake_bin}"/*; do
   ln -s "$fake" "${fake_bin_no_curl}/${fake##*/}"
 done
 
+# Fake gh for release attestation outcomes, kept off fake_bin so cases without
+# it on PATH still see gh as missing.
+gh_bin="${test_root}/gh-bin"
+mkdir -p "$gh_bin"
+cat >"${gh_bin}/gh" <<'FAKE_GH'
+#!/usr/bin/env bash
+printf 'GH_HOST=%s %s\n' "${GH_HOST:-}" "$*" >>"$GOS_TEST_GH_LOG"
+target="${!#}"
+case "${GOS_TEST_GH_MODE:-verified}" in
+  verified) echo "Loaded digest sha256:aaaa for file://${target}"; echo "✓ Verification succeeded!"; exit 0 ;;
+  unsupported) echo 'unknown command "attestation" for "gh"' >&2; exit 1 ;;
+  unknown-flag) echo "unknown flag: --signer-workflow" >&2; exit 1 ;;
+  network) echo "dial tcp: lookup api.github.com: no such host" >&2; exit 1 ;;
+  unauthenticated) echo "To get started with GitHub CLI, please run:  gh auth login" >&2; exit 4 ;;
+  failed) echo "Loaded digest sha256:aaaa for file://${target}"; echo "✗ Verification failed: no attestations found for subject" >&2; exit 1 ;;
+  crlf-failed) printf 'Loaded digest sha256:aaaa for file://%s\r\n' "$target"; printf '✗ Verification failed: certificate identity mismatch\r\n\r\n' >&2; exit 1 ;;
+esac
+FAKE_GH
+chmod +x "${gh_bin}/gh"
+
 run_gos() {
   local case_dir="$1"
   shift

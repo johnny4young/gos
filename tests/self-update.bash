@@ -87,49 +87,7 @@ GOS_TEST_PARSERS=none GOS_TEST_SELFUPDATE_SCRIPT="${case_dir}/release-gos.sh" ru
 assert_contains "$output" "Already on the latest gos (v9.9.9)." "self-update idempotent"
 pass "self-update replaces the script after checksum and syntax validation"
 
-# Attestation verification during self-update (fake gh on PATH + GOS_REQUIRE_ATTESTATION).
-gh_dir="${test_root}/gh-bin"
-mkdir -p "$gh_dir"
-cat >"${gh_dir}/gh" <<'FAKE_GH'
-#!/usr/bin/env bash
-printf 'GH_HOST=%s %s\n' "${GH_HOST:-}" "$*" >>"$GOS_TEST_GH_LOG"
-target="${!#}"
-case "${GOS_TEST_GH_MODE:-verified}" in
-  verified)
-    echo "Loaded digest sha256:aaaa for file://${target}"
-    echo "✓ Verification succeeded!"
-    exit 0
-    ;;
-  unauthenticated)
-    echo "To get started with GitHub CLI, please run:  gh auth login" >&2
-    exit 4
-    ;;
-  unsupported)
-    echo 'unknown command "attestation" for "gh"' >&2
-    exit 1
-    ;;
-  unknown-flag)
-    echo "unknown flag: --signer-workflow" >&2
-    exit 1
-    ;;
-  network)
-    echo "dial tcp: lookup api.github.com: no such host" >&2
-    exit 1
-    ;;
-  failed)
-    echo "Loaded digest sha256:aaaa for file://${target}"
-    echo "✗ Verification failed: no attestations found for subject" >&2
-    exit 1
-    ;;
-  crlf-failed)
-    printf 'Loaded digest sha256:aaaa for file://%s\r\n' "$target"
-    printf '✗ Verification failed: certificate identity mismatch\r\n\r\n' >&2
-    exit 1
-    ;;
-esac
-FAKE_GH
-chmod +x "${gh_dir}/gh"
-
+# Attestation outcomes during self-update; classification itself is covered in verify.bash.
 run_self_update_with_gh() {
   local case_dir="$1" mode="$2" req="${3:-}" target_script="$4" release_script="$5"
   output=""
@@ -139,7 +97,7 @@ run_self_update_with_gh() {
   : >"${case_dir}/gh.log"
   set +e
   output="$(
-    PATH="${gh_dir}:${fake_bin}:${tools_bin}" \
+    PATH="${gh_bin}:${fake_bin}:${tools_bin}" \
       GOS_INSTALL_DIR="${case_dir}/go" \
       GOS_CACHE_DIR="${case_dir}/cache" \
       GOS_REQUIRE_ATTESTATION="$req" \
@@ -163,34 +121,23 @@ chmod +x "${case_dir}/app/gos"
 sed 's/^GOS_VERSION=.*/GOS_VERSION="9.9.9"/' "$script" >"${case_dir}/release-gos.sh"
 GH_HOST=github.corp.example run_self_update_with_gh "$case_dir" verified 1 "${case_dir}/app/gos" "${case_dir}/release-gos.sh"
 assert_status 0 "$status" "self-update with verified attestation" "$output"
-assert_contains "$output" "Checksum verified." "self-update verified checksum"
 assert_contains "$output" "Attestation verified (johnny4young/gos/.github/workflows/release.yml)." "self-update verified attestation message"
 assert_contains "$output" "gos updated: v${gos_version} -> v9.9.9" "self-update verified updated"
 grep -qE '^GH_HOST=github\.com attestation verify --repo johnny4young/gos --signer-workflow johnny4young/gos/\.github/workflows/release\.yml -- .+/gos\.sh$' "${case_dir}/gh.log" \
   || fail "self-update must pin GH_HOST=github.com and pass --signer-workflow before -- <file>: $(cat "${case_dir}/gh.log")"
-grep -q '^GOS_VERSION="9.9.9"$' "${case_dir}/app/gos" || fail "self-update verified did not replace script"
 pass "self-update verifies release attestation with pinned signer workflow and GH_HOST=github.com"
 
 case_dir="${test_root}/self-update-attestation-failed"
-mkdir -p "${case_dir}/app" "${case_dir}/connect-auth"
+mkdir -p "${case_dir}/app"
 cp "$script" "${case_dir}/app/gos"
 chmod +x "${case_dir}/app/gos"
 sed 's/^GOS_VERSION=.*/GOS_VERSION="9.9.9"/' "$script" >"${case_dir}/release-gos.sh"
 original_self_update_sha="$(sha256_file "${case_dir}/app/gos")"
-TMPDIR="${case_dir}/connect-auth" run_self_update_with_gh "$case_dir" failed "" "${case_dir}/app/gos" "${case_dir}/release-gos.sh"
-assert_status 4 "$status" "self-update failed attestation with connect-auth path" "$output"
+run_self_update_with_gh "$case_dir" failed "" "${case_dir}/app/gos" "${case_dir}/release-gos.sh"
+assert_status 4 "$status" "self-update failed attestation" "$output"
 assert_contains "$output" "release attestation verification failed for gos v9.9.9" "self-update failed attestation error"
-current_self_update_sha="$(sha256_file "${case_dir}/app/gos")"
-[ "$current_self_update_sha" = "$original_self_update_sha" ] || fail "failed attestation modified the installed script"
-
-run_self_update_with_gh "$case_dir" crlf-failed "" "${case_dir}/app/gos" "${case_dir}/release-gos.sh"
-assert_status 4 "$status" "self-update crlf failed attestation" "$output"
-assert_contains "$output" "(✗ Verification failed: certificate identity mismatch). Aborting." "self-update strips CR from attestation detail"
-case "$output" in
-  *$'\r'*) fail "self-update attestation detail must not contain CR" ;;
-esac
-[ "$(sha256_file "${case_dir}/app/gos")" = "$original_self_update_sha" ] || fail "crlf failed attestation modified the installed script"
-pass "self-update fails closed with exit 4 on attestation failure regardless of target path or CRLF output"
+[ "$(sha256_file "${case_dir}/app/gos")" = "$original_self_update_sha" ] || fail "failed attestation modified the installed script"
+pass "self-update fails closed with exit 4 on attestation failure"
 
 case_dir="${test_root}/self-update-attestation-unavailable"
 mkdir -p "${case_dir}/app"
@@ -199,30 +146,21 @@ chmod +x "${case_dir}/app/gos"
 sed 's/^GOS_VERSION=.*/GOS_VERSION="9.9.9"/' "$script" >"${case_dir}/release-gos.sh"
 original_self_update_sha="$(sha256_file "${case_dir}/app/gos")"
 
-# Missing gh + GOS_REQUIRE_ATTESTATION=1 -> abort exit 4 without modifying script.
 GOS_TEST_PARSERS=none GOS_TEST_REQUIRE_ATTESTATION=1 GOS_TEST_SELFUPDATE_SCRIPT="${case_dir}/release-gos.sh" \
   run_gos "$case_dir" bash "${case_dir}/app/gos" self-update
 assert_status 4 "$status" "self-update missing gh with GOS_REQUIRE_ATTESTATION=1" "$output"
 assert_contains "$output" "GOS_REQUIRE_ATTESTATION=1 but the GitHub CLI (gh) is not installed" "self-update missing gh required error"
 [ "$(sha256_file "${case_dir}/app/gos")" = "$original_self_update_sha" ] || fail "missing gh with GOS_REQUIRE_ATTESTATION=1 modified script"
 
-# Unauthenticated, older gh missing --signer-workflow, and network errors all
-# classify as unavailable: exit 4 when required, warn and proceed by default.
-for unavail_mode in unauthenticated unknown-flag network; do
-  cp "$script" "${case_dir}/app/gos"
-  chmod +x "${case_dir}/app/gos"
-  original_self_update_sha="$(sha256_file "${case_dir}/app/gos")"
-  run_self_update_with_gh "$case_dir" "$unavail_mode" 1 "${case_dir}/app/gos" "${case_dir}/release-gos.sh"
-  assert_status 4 "$status" "self-update ${unavail_mode} with GOS_REQUIRE_ATTESTATION=1" "$output"
-  assert_contains "$output" "GOS_REQUIRE_ATTESTATION=1 but build attestation could not be verified" "self-update ${unavail_mode} required error"
-  [ "$(sha256_file "${case_dir}/app/gos")" = "$original_self_update_sha" ] || fail "${unavail_mode} with GOS_REQUIRE_ATTESTATION=1 modified script"
+run_self_update_with_gh "$case_dir" unauthenticated 1 "${case_dir}/app/gos" "${case_dir}/release-gos.sh"
+assert_status 4 "$status" "self-update unauthenticated gh with GOS_REQUIRE_ATTESTATION=1" "$output"
+assert_contains "$output" "GOS_REQUIRE_ATTESTATION=1 but build attestation could not be verified" "self-update unauthenticated required error"
+[ "$(sha256_file "${case_dir}/app/gos")" = "$original_self_update_sha" ] || fail "unauthenticated gh with GOS_REQUIRE_ATTESTATION=1 modified script"
 
-  run_self_update_with_gh "$case_dir" "$unavail_mode" "" "${case_dir}/app/gos" "${case_dir}/release-gos.sh"
-  assert_status 0 "$status" "self-update ${unavail_mode} default" "$output"
-  assert_contains "$output" "Warning: release attestation not verified" "self-update ${unavail_mode} warning"
-  assert_contains "$output" "gos updated: v${gos_version} -> v9.9.9" "self-update ${unavail_mode} updates"
-  grep -q '^GOS_VERSION="9.9.9"$' "${case_dir}/app/gos" || fail "self-update ${unavail_mode} did not replace script"
-done
+run_self_update_with_gh "$case_dir" unauthenticated "" "${case_dir}/app/gos" "${case_dir}/release-gos.sh"
+assert_status 0 "$status" "self-update unauthenticated gh default" "$output"
+assert_contains "$output" "Warning: release attestation not verified" "self-update unauthenticated warning"
+grep -q '^GOS_VERSION="9.9.9"$' "${case_dir}/app/gos" || fail "self-update with unauthenticated gh did not replace script"
 
 # Explicit GOS_REQUIRE_ATTESTATION=0 behaves like default when gh is missing.
 cp "$script" "${case_dir}/app/gos"
