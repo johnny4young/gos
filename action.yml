@@ -39,7 +39,7 @@ inputs:
     required: false
     default: 'feed'
   fail-on-unsupported:
-    description: 'Fail the job when the installed Go minor no longer receives security patches (outside the two newest stable release lines).'
+    description: 'Fail the job when the installed Go minor no longer receives security patches (outside the two newest stable release lines). Emits a warning instead of failing when support status is unknown (for example during a transient feed outage).'
     required: false
     default: 'false'
 
@@ -90,18 +90,25 @@ runs:
             if command -v jq >/dev/null 2>&1; then
               manifest_file=$(printf '%s\n' "$manifest_json" | jq -r '.source // empty' 2>/dev/null) || manifest_file=""
             elif command -v python3 >/dev/null 2>&1; then
-              manifest_file=$(printf '%s\n' "$manifest_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("source",""))' 2>/dev/null) || manifest_file=""
+              manifest_file=$(printf '%s\n' "$manifest_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("source") or "")' 2>/dev/null) || manifest_file=""
             fi
           fi
           if [ -n "$manifest_file" ] && [ -n "${GITHUB_WORKSPACE:-}" ]; then
             ws="$GITHUB_WORKSPACE"
             mf="$manifest_file"
             if [ "$RUNNER_OS" = Windows ] && command -v cygpath >/dev/null 2>&1; then
-              ws=$(cygpath -u "$ws")
-              mf=$(cygpath -u "$mf")
+              ws=$(cygpath -u -- "$ws" 2>/dev/null) || ws="$GITHUB_WORKSPACE"
+              mf=$(cygpath -u -- "$mf" 2>/dev/null) || mf=""
             fi
-            ws=$(cd -- "$ws" 2>/dev/null && pwd) || ws="${ws%/}"
+            ws=$(CDPATH='' cd -P -- "$ws" 2>/dev/null && pwd -P) || ws="${ws%/}"
             ws="${ws%/}"
+            if [ -n "$mf" ]; then
+              mf_dir=$(dirname -- "$mf")
+              mf_base=$(basename -- "$mf")
+              if mf_dir=$(CDPATH='' cd -P -- "$mf_dir" 2>/dev/null && pwd -P); then
+                mf="${mf_dir%/}/${mf_base}"
+              fi
+            fi
             case "$mf" in
               "$ws"/*) manifest_file="${mf#"$ws"/}" ;;
               *) manifest_file="" ;;
@@ -199,14 +206,28 @@ runs:
         INPUT_FAIL_ON_UNSUPPORTED: ${{ inputs.fail-on-unsupported }}
       run: |
         set -euo pipefail
+        case "$INPUT_FAIL_ON_UNSUPPORTED" in
+          true | false) ;;
+          *)
+            echo "::error::fail-on-unsupported must be 'true' or 'false'"
+            exit 1
+            ;;
+        esac
         gos="${GITHUB_ACTION_PATH}/gos.sh"
         export GOS_CACHE_DIR="${HOME}/.cache/gos" GOS_VERSIONS_DIR=""
-        check_json=$(PATH="${GOS_INSTALL_DIR}/bin:${PATH}" bash "$gos" check --json 2>/dev/null) || check_json=""
+        support_json=$(PATH="${GOS_INSTALL_DIR}/bin:${PATH}" bash "$gos" current --json 2>/dev/null) || support_json=""
         supported="unknown"
-        case "$check_json" in
+        case "$support_json" in
           *'"supported":true'*) supported="true" ;;
           *'"supported":false'*) supported="false" ;;
         esac
+        if [ "$supported" = "unknown" ]; then
+          check_json=$(PATH="${GOS_INSTALL_DIR}/bin:${PATH}" bash "$gos" check --json 2>/dev/null) || check_json=""
+          case "$check_json" in
+            *'"supported":true'*) supported="true" ;;
+            *'"supported":false'*) supported="false" ;;
+          esac
+        fi
         printf 'supported=%s\n' "$supported" >>"$GITHUB_OUTPUT"
         if [ "$supported" = "false" ]; then
           minor="${GOS_INSTALLED_VERSION%%beta*}"
@@ -230,6 +251,8 @@ runs:
             exit 1
           fi
           echo "::warning${file_param}::${msg}"
+        elif [ "$supported" = "unknown" ] && [ "$INPUT_FAIL_ON_UNSUPPORTED" = "true" ]; then
+          echo "::warning::Go support status could not be determined."
         fi
 
     - name: Verify the installation

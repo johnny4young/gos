@@ -304,7 +304,7 @@ assert_contains "$output" '"supported":null' "status json unknown without cache"
 GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" doctor --json
 assert_status 0 "$status" "doctor --json without feed cache" "$output"
 assert_contains "$output" '"name":"support","status":"ok"' "doctor support ok without cache"
-assert_contains "$output" "support status unavailable offline" "doctor support offline message"
+assert_contains "$output" "support status unknown (no cached feed metadata" "doctor support unknown message"
 [ ! -s "${case_dir}/urls.log" ] || fail "doctor must stay offline"
 
 # Populate the discovery feed cache and exercise all versions + parsers.
@@ -317,6 +317,9 @@ unit_support_results=$(
     for v in 1.25.9 1.26.12 1.27.5 1.28rc1 none ""; do
       printf "%s=%s\n" "$v" "$(_gos_version_support "$v")"
     done
+    printf "explicit-empty=%s\n" "$(_gos_version_support "1.25.0" "")"
+    unset GOS_FEED_JSON_DEFAULT GOS_FEED_JSON_ALL
+    printf "unset-vars=%s\n" "$(_gos_version_support "1.25.9")"
   ' _ "$sourceable_script"
 )
 assert_contains "$unit_support_results" "1.25.9=unsupported" "unit _gos_version_support 1.25.9"
@@ -324,6 +327,8 @@ assert_contains "$unit_support_results" "1.26.12=supported" "unit _gos_version_s
 assert_contains "$unit_support_results" "1.27.5=supported" "unit _gos_version_support 1.27.5"
 assert_contains "$unit_support_results" "1.28rc1=supported" "unit _gos_version_support 1.28rc1"
 assert_contains "$unit_support_results" "none=unknown" "unit _gos_version_support none"
+assert_contains "$unit_support_results" "explicit-empty=unknown" "unit _gos_version_support explicit empty minors"
+assert_contains "$unit_support_results" "unset-vars=unsupported" "unit _gos_version_support set -u safe with unset feed vars"
 
 for parsers in jq python3 none; do
   if [ "$parsers" != none ] && [ ! -x "${test_root}/parser-${parsers}/${parsers}" ]; then
@@ -465,6 +470,41 @@ ACTION_GO
   run_action_support "1.19.9" "true" ".go-version" "fail-all"
   assert_status 0 "$status" "action support offline degrades to unknown" "$output"
   assert_contains "$(cat "${action_dir}/github_output")" "supported=unknown" "action output supported=unknown offline"
+  assert_contains "$output" "::warning::Go support status could not be determined." "action warns on unknown with fail-on-unsupported=true"
+
+  run_action_support "1.19.9" "yes" ".go-version"
+  assert_status 1 "$status" "action support rejects invalid fail-on-unsupported" "$output"
+  assert_contains "$output" "::error::fail-on-unsupported must be 'true' or 'false'" "action error on invalid fail-on-unsupported"
+
+  # Cached feed fast path: when feed-default.json is already cached, the real
+  # action support step resolves via offline gos current --json without network.
+  : >"${action_dir}/github_output"
+  : >"${action_dir}/urls.log"
+  mkdir -p "${action_dir}/home/.cache/gos"
+  printf '%s\n' "$eol_feed" >"${action_dir}/home/.cache/gos/feed-default.json"
+  set +e
+  output=$(
+    HOME="${action_dir}/home" \
+      PATH="${fake_bin}:${original_path}" \
+      GITHUB_ACTION_PATH="$repo_root" \
+      GITHUB_OUTPUT="${action_dir}/github_output" \
+      GOS_INSTALL_DIR="${action_dir}/install" \
+      GOS_INSTALLED_VERSION="1.27.5" \
+      MANIFEST_FILE=".go-version" \
+      INPUT_FAIL_ON_UNSUPPORTED="true" \
+      GOS_TEST_ACTION_GO_VERSION="1.27.5" \
+      GOS_TEST_REAL_MV="$real_mv" \
+      GOS_TEST_REAL_CP="$real_cp" \
+      GOS_TEST_URL_LOG="${action_dir}/urls.log" \
+      GOS_TEST_CURL_ARGS_LOG="${action_dir}/curl-args.log" \
+      GOS_TEST_DOWNLOAD_MODE="fail-all" \
+      bash "$action_step" 2>&1
+  )
+  status=$?
+  set -e
+  assert_status 0 "$status" "action support cached current fast path" "$output"
+  assert_contains "$(cat "${action_dir}/github_output")" "supported=true" "action cached fast path supported=true"
+  [ ! -s "${action_dir}/urls.log" ] || fail "action cached fast path must not hit the network: $(cat "${action_dir}/urls.log")"
   pass "action.yml support step emits annotations, outputs, and honors fail-on-unsupported"
 else
   skip_assertion "action.yml support step test skipped (ruby unavailable)"

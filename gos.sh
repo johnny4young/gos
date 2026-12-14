@@ -1083,14 +1083,20 @@ _gos_feed_versions() {
   printf '%s\n' "$1" | _gos_feed_query versions
 }
 
-_gos_fetch_latest() {
-  local allow_disk_cache="${1:-false}"
-  local json
-  json=$(_gos_feed_json false "$allow_disk_cache") || return 1
+_gos_latest_from_json() {
+  local json="$1"
+  [ -n "$json" ] || return 1
   _gos_feed_versions "$json" \
     | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?$' \
     | _gos_sort_versions \
     | tail -1
+}
+
+_gos_fetch_latest() {
+  local allow_disk_cache="${1:-false}"
+  local json
+  json=$(_gos_feed_json false "$allow_disk_cache") || return 1
+  _gos_latest_from_json "$json"
 }
 
 _gos_fetch_latest_pre() {
@@ -1184,15 +1190,15 @@ EOF
 # Reads only in-memory feed data or existing on-disk discovery caches; never
 # contacts the network or mutates parent error state.
 _gos_supported_minors() {
-  local json="" result="" default_file all_file default_mtime all_mtime first_file="" second_file=""
+  local json="" result="" default_file all_file first_file="" second_file=""
 
-  if [ -n "$GOS_FEED_JSON_DEFAULT" ]; then
+  if [ -n "${GOS_FEED_JSON_DEFAULT:-}" ]; then
     if result=$(_gos_supported_minors_from_json "$GOS_FEED_JSON_DEFAULT"); then
       printf '%s\n' "$result"
       return 0
     fi
   fi
-  if [ -n "$GOS_FEED_JSON_ALL" ]; then
+  if [ -n "${GOS_FEED_JSON_ALL:-}" ]; then
     if result=$(_gos_supported_minors_from_json "$GOS_FEED_JSON_ALL"); then
       printf '%s\n' "$result"
       return 0
@@ -1204,20 +1210,12 @@ _gos_supported_minors() {
 
   default_file=$(_gos_feed_cache_path false)
   all_file=$(_gos_feed_cache_path true)
-  if [ -f "$default_file" ] && [ -r "$default_file" ] && [ -f "$all_file" ] && [ -r "$all_file" ]; then
-    default_mtime=$(_gos_file_mtime "$default_file") || default_mtime=0
-    all_mtime=$(_gos_file_mtime "$all_file") || all_mtime=0
-    case "$default_mtime" in '' | *[!0-9]*) default_mtime=0 ;; esac
-    case "$all_mtime" in '' | *[!0-9]*) all_mtime=0 ;; esac
-    if _gos_decimal_is_greater "$all_mtime" "$default_mtime"; then
-      first_file="$all_file"
-      second_file="$default_file"
-    else
-      first_file="$default_file"
+  # Prefer the small default feed (~20 KB) over the full history feed (~2 MB).
+  if [ -f "$default_file" ] && [ -r "$default_file" ]; then
+    first_file="$default_file"
+    if [ -f "$all_file" ] && [ -r "$all_file" ]; then
       second_file="$all_file"
     fi
-  elif [ -f "$default_file" ] && [ -r "$default_file" ]; then
-    first_file="$default_file"
   elif [ -f "$all_file" ] && [ -r "$all_file" ]; then
     first_file="$all_file"
   else
@@ -1244,19 +1242,23 @@ _gos_supported_minors() {
 # Report whether a Go version falls within the two supported stable release
 # lines ("supported", "unsupported", or "unknown"). Offline-safe.
 _gos_version_support() {
-  local version="${1#go}" supported_minors="${2:-}"
+  local version="${1:-}" supported_minors="${2:-}"
   local v_line newest older
+  version="${version#go}"
 
   if [ -z "$version" ] || [ "$version" = "none" ] || ! _gos_version_syntax_is_valid "$version"; then
     printf 'unknown\n'
     return 0
   fi
 
-  if [ -z "$supported_minors" ]; then
+  if [ "$#" -lt 2 ]; then
     supported_minors=$(_gos_supported_minors) || {
       printf 'unknown\n'
       return 0
     }
+  elif [ -z "$supported_minors" ]; then
+    printf 'unknown\n'
+    return 0
   fi
 
   newest="${supported_minors%%|*}"
@@ -3225,13 +3227,13 @@ cmd_check() {
     echo "Checking for Go updates..."
   fi
 
-  # Warm the default feed in the parent shell so support checks reuse it even
-  # when GOS_FEED_TTL=0 disables on-disk caching.
+  # Warm the default feed in the parent shell so latest and support checks reuse
+  # a single fetch even when GOS_FEED_TTL=0 disables on-disk caching.
   if ! _gos_feed_json false true >/dev/null; then
     _gos_fail network "could not fetch latest version. Check your internet connection."
     return 1
   fi
-  latest=$(_gos_fetch_latest true) || latest=""
+  latest=$(_gos_latest_from_json "${GOS_FEED_JSON_DEFAULT:-}") || latest=""
   if [ -z "$latest" ]; then
     _gos_fail network "could not fetch latest version. Check your internet connection."
     return 1
@@ -6285,7 +6287,7 @@ cmd_doctor() {
         "go${active_go_ver} receives security patches (supported: ${support_newest}, ${support_older})"
     else
       _gos_doctor_check "ok" "support" \
-        "support status unavailable offline (run 'gos check' or 'gos list' to refresh feed metadata)"
+        "support status unknown (no cached feed metadata; run 'gos check' or 'gos list' to refresh)"
     fi
   fi
 
