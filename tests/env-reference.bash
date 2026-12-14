@@ -56,7 +56,7 @@ internal = %w[GOS_ACTIVATION_BACKUP GOS_REPLACEMENT_BACKUP GOS_REPLACEMENT_TARGE
   names = if path.end_with?(".ps1")
     source.scan(/\$env:(GOS_[A-Z0-9_]+)/i).flatten.map(&:upcase)
   else
-    source.scan(/\$\{(GOS_[A-Z0-9_]+|NO_COLOR|TERM|XDG_[A-Z0-9_]+|GOTOOLCHAIN)[:}+\-]/).flatten
+    source.scan(/\$\{(GOS_[A-Z0-9_]+|NO_COLOR|TERM|XDG_[A-Z0-9_]+|GOTOOLCHAIN|GOWORK)[:}+\-]/).flatten
   end
   names.uniq.each do |name|
     next if internal.include?(name) || name.start_with?("GOS_AUTO_", "GOS_DOCTOR_", "GOS_FEED_JSON_")

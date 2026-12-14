@@ -28,12 +28,12 @@ Sections, in file order, with the functions that matter:
 | Section | What lives there |
 |---|---|
 | Configuration | `GOS_*` defaults from the environment (including Unix `GOS_HOME` single-knob derivation); trailing-slash normalization. Every user-facing knob is an env var (see README "Configuration"). |
-| Helpers | `_gos_cleanup_tmp` (the EXIT trap), lazy `_gos_os`/`_gos_arch`/`_gos_macos_version`, minimum macOS guard (`_gos_min_macos_for_go`, `_gos_platform_supports`, `GOS_ALLOW_UNSUPPORTED_OS`), JSON escaping, color gating (`_gos_color_enabled` is TTY-only and off under `--json`/`NO_COLOR`), `_gos_error`/`_gos_warning`/`_gos_progress`, path validation (`_gos_reject_unsafe_path`, `_gos_validate_install_dir`, `_gos_validate_versions_dir`, `_gos_validate_cache_dir`), download helpers (`_gos_download`, `_gos_download_stdout`, BusyBox `wget` detection). |
+| Helpers | `_gos_cleanup_tmp` (the EXIT trap), lazy `_gos_os`/`_gos_arch`/`_gos_macos_version` (arch honors `GOS_ARCH` and detects macOS Rosetta 2), minimum macOS guard (`_gos_min_macos_for_go`, `_gos_platform_supports`, `GOS_ALLOW_UNSUPPORTED_OS`), JSON escaping, color gating (`_gos_color_enabled` is TTY-only and off under `--json`/`NO_COLOR`), `_gos_error`/`_gos_warning`/`_gos_progress`, path validation (`_gos_reject_unsafe_path`, `_gos_validate_install_dir`, `_gos_validate_versions_dir`, `_gos_validate_cache_dir`), download helpers (`_gos_download`, `_gos_download_stdout`, BusyBox `wget` detection). |
 | Go downloads feed | `_gos_feed_json` (memoized per run, optional on-disk TTL cache), the jq → python3 → grep parser cascade (`_gos_feed_versions`, `_gos_fetch_checksum`, `_gos_platforms_for_version`), `_gos_resolve_latest` (macOS-compatible latest selection), `_gos_resolve_bare_minor`. |
 | Checksums and cache | `_gos_sha256` (`sha256sum`, `shasum`, BSD `sha256 -q`, NetBSD `cksum -a sha256 -q`), `_gos_try_cache`, `_gos_store_cache`, per-archive `.partial.lock` concurrency guard, fail-closed checksum policy (`GOS_REQUIRE_CHECKSUM` / `GOS_ALLOW_UNVERIFIED`), the `.sha256` companion fallback. |
 | Privilege and locking | `_gos_needs_sudo` / `_gos_sudo` / `_gos_sudo_for` (escalation decided per target path), `_gos_acquire_lock` / `_gos_release_lock` / `_gos_lock_state`. |
 | Activation | `_gos_activate_install` (move or link), `_gos_activate_rollback`, `_gos_restore_backup`, `_gos_rollback_state`, `_gos_obtain_archive` (package name, checksum, cache/download/local file, verification; shared with `gos verify`), `_gos_install_version` (the whole install pipeline). |
-| Project resolution | `.go-version` / `.tool-versions` / `go.mod` readers, `_gos_resolve_project_version`, `_gos_resolve_installed_version`. |
+| Project resolution | `.go-version` / `.tool-versions` / `go.work` (`GOWORK`) / `go.mod` readers, `_gos_find_go_work`, `_gos_find_go_mod`, `_gos_resolve_project_version`, `_gos_resolve_installed_version`. An explicit `GOWORK` file with a version loses only to pins at or below the nearest `go.mod` or, without one, in the start directory; the auto-switch hooks keep their cache key wide enough to notice a `go.mod` appearing above an ancestor pin. |
 | Version ordering | `_gos_sort_versions` (awk, semantic: beta < rc < release), `_gos_go_version_is_newer`, `_gos_newest_per_minor`, `_gos_semver_is_newer` for gos's own version. |
 | Commands | one `cmd_<name>` per command in the manifest, plus hidden `cmd___commands`, `cmd___versions`, `cmd___project_version` used by completions and the auto-switch hook. |
 | Completions | the three shell completions embedded as heredocs between `# gos-completions:<shell>:begin/end` markers (generated, never edited by hand). |
@@ -286,6 +286,14 @@ Process ownership stays with the callers:
   `local` toolchain policy, a `--good` version older than the nearest `go.mod`
   `go` directive fails fast; every later candidate is newer.
 
+`$GOS_VERSIONS_DIR/go<version>` carries no architecture, so one directory serves
+every caller. With an explicit `GOS_ARCH`, `_gos_require_version_dir_arch` makes
+these three commands refuse (exit 2) an installed version that reports another
+architecture, or none; only `install`, `use`, and `latest` replace it. `cmd_each`
+and `cmd_bisect` check every installed version they may run before the first user
+command; `_gos_ensure_version_dir` repeats the check per version, again once it
+holds the lock, and installs missing ones.
+
 Keep the helper a normal function, rather than a subshell function: moving
 the process boundary into it would change `run`'s replacement semantics. Bash
 exports locals that shadow inherited exported names, including locals in callers.
@@ -320,7 +328,7 @@ gos has no database; its state is the filesystem:
 | `$GOS_VERSIONS_DIR/go<version>/` | Installed versions in side-by-side mode. |
 | `$GOS_CACHE_DIR/go*.tar.gz`, `go*.zip`, `*.partial`, `*.partial.*`, `*.partial.lock` | Verified archive cache, resumable partial downloads, per-archive partial locks, and temporary cache publication files (also reclaimed by prune). |
 | `$GOS_CACHE_DIR/feed-default.json`, `feed-all.json` | Discovery feed cache. |
-| `./.go-version` | Written by `gos pin`, read (with `.tool-versions` and `go.mod`) by `gos use`, `gos run --`, `gos status`, and the auto-switch hook. |
+| `./.go-version` | Written by `gos pin`, read (with `.tool-versions`, `go.work`, and `go.mod`) by `gos use`, `gos run --`, `gos status`, `gos doctor`, and the auto-switch hook. |
 
 Invariant, enforced by `tests/workflows.bash`: every function that writes under
 `GOS_CACHE_DIR` has a matching reclaim in `cmd_prune`.

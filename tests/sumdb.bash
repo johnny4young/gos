@@ -353,6 +353,7 @@ run_sumdb_gos() {
       GOS_INSTALL_DIR="${case_dir}/go" \
       GOS_VERSIONS_DIR="" \
       GOS_HOME="" \
+      GOS_ARCH="" \
       GOS_CACHE_DIR="${case_dir}/cache" \
       GOS_DOWNLOAD_MIRROR="${GOS_TEST_MIRROR:-}" \
       GOS_VERIFY="${GOS_TEST_VERIFY:-}" \
@@ -722,6 +723,13 @@ GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_MODE="fail" \
 assert_status 4 "$status" "--from-file with unreachable sumdb" "$output"
 [ ! -e "${case_dir}/ran-go" ] || fail "--from-file must not run the staged go binary before sumdb verification"
 [ ! -e "${case_dir}/go" ] || fail "--from-file with unreachable sumdb must not activate"
+
+# Apple Silicon also accepts an amd64 archive, whose module is the amd64 one.
+cp "${case_dir}/evil.tar.gz" "${case_dir}/go1.24.0.darwin-amd64.tar.gz"
+GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_MODE="fail" \
+  run_sumdb_gos "$case_dir" install 1.24.0 --from-file "${case_dir}/go1.24.0.darwin-amd64.tar.gz" --sha256 "$evil_sha"
+assert_status 4 "$status" "--from-file amd64 with unreachable sumdb" "$output"
+assert_contains "$(<"${case_dir}/urls.log")" "go1.24.0.darwin-amd64" "sumdb lookup must use the local archive's arch"
 
 # Pre-1.21 Go versions fail closed with a clear message before hitting sumdb/goproxy.
 case_dir="${test_root}/pre-121"

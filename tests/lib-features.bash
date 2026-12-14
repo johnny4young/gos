@@ -76,6 +76,33 @@ case "${1:-}" in
 esac
 FAKE_UNAME
 
+cat >"${fake_bin}/sysctl" <<'FAKE_SYSCTL'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "${1:-}" = "-n" ]; then
+  shift
+fi
+
+case "${1:-}" in
+  sysctl.proc_translated)
+    case "${GOS_TEST_PROC_TRANSLATED:-0}" in
+      fail) exit 1 ;;
+      *) printf '%s\n' "${GOS_TEST_PROC_TRANSLATED:-0}" ;;
+    esac
+    ;;
+  hw.optional.arm64)
+    case "${GOS_TEST_HW_ARM64:-0}" in
+      fail) exit 1 ;;
+      *) printf '%s\n' "${GOS_TEST_HW_ARM64:-0}" ;;
+    esac
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+FAKE_SYSCTL
+
 cat >"${fake_bin}/sw_vers" <<'FAKE_SW_VERS'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -356,6 +383,8 @@ case "$base_archive" in
     version="${extracted%%.[a-z]*}"
     ;;
 esac
+arch="arm64"
+case "$base_archive" in *.darwin-amd64.*) arch="amd64" ;; esac
 
 case "${GOS_TEST_EXTRACT_MODE:-ok}" in
   interrupt)
@@ -387,10 +416,10 @@ FAKE_BAD_GO_BIN
     ;;
 esac
 
-mkdir -p "${stage_dir}/go/bin"
+mkdir -p "${stage_dir}/go/bin" "${stage_dir}/go/pkg/tool/darwin_${arch}"
 cat >"${stage_dir}/go/bin/go" <<FAKE_GO_BIN
 #!/usr/bin/env bash
-echo "go version go${version} darwin/arm64"
+echo "go version go${version} darwin/${arch}"
 FAKE_GO_BIN
 chmod +x "${stage_dir}/go/bin/go"
 printf 'new-%s\n' "$version" >"${stage_dir}/go/VERSION_MARKER"
@@ -441,7 +470,7 @@ fi
 exec "$GOS_TEST_REAL_MV" "$@"
 FAKE_MV
 
-chmod +x "${fake_bin}/uname" "${fake_bin}/sw_vers" "${fake_bin}/curl" "${fake_bin}/sha256sum" \
+chmod +x "${fake_bin}/uname" "${fake_bin}/sysctl" "${fake_bin}/sw_vers" "${fake_bin}/curl" "${fake_bin}/sha256sum" \
   "${fake_bin}/tar" "${fake_bin}/go" "${fake_bin}/mv" "${fake_bin}/cp"
 
 # wget adapter: gos's wget branch (-qO file / -qO-) has to work without curl
@@ -566,6 +595,10 @@ run_gos() {
       GOS_CACHE_DIR="${GOS_TEST_CACHE_DIR:-${case_dir}/cache}" \
       GOS_DOWNLOAD_MIRROR="${GOS_TEST_MIRROR:-}" \
       GOS_VERSIONS_DIR="${GOS_TEST_VERSIONS_DIR:-}" \
+      GOS_ARCH="${GOS_TEST_ARCH:-}" \
+      GOS_TEST_UNAME_M="${GOS_TEST_UNAME_M:-}" \
+      GOS_TEST_PROC_TRANSLATED="${GOS_TEST_PROC_TRANSLATED:-0}" \
+      GOS_TEST_HW_ARM64="${GOS_TEST_HW_ARM64:-0}" \
       GOS_TEST_URL_LOG="${case_dir}/urls.log" \
       GOS_TEST_WGET_ARGS_LOG="${case_dir}/wget-args.log" \
       GOS_TEST_FAKE_CURL="${fake_bin}/curl" \

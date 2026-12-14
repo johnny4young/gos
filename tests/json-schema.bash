@@ -148,6 +148,8 @@ run_json doctor --fix --json
 assert_schema doctor "$output" "doctor --fix"
 HTTPS_PROXY="http://proxy.corp.test:3128" run_json doctor --json
 assert_schema doctor "$output" "doctor (proxy)"
+GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 GOS_TEST_HW_ARM64=1 run_json doctor --json
+assert_schema doctor "$output" "doctor (rosetta)"
 GOS_TEST_GO_VERSION="1.19.9" run_json check --json
 assert_schema check "$output" "check (unsupported)"
 assert_contains "$output" '"supported":false' "check unsupported flag"
@@ -193,6 +195,22 @@ assert_contains "$output" '"layout":"side-by-side"' "status side-by-side layout"
 assert_contains "$output" '"project":{"version":"go1.21"' "status project object"
 GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json use --print --json
 assert_schema use-print "$output" "use --print"
+# Also validate use --print, status, and doctor against their schemas inside a go.work workspace.
+ws_project="${case_dir}/ws-project"
+mkdir -p "${ws_project}/child"
+printf 'go 1.21\n\nuse ./child\n' >"${ws_project}/go.work"
+printf 'module example.com/child\n\ngo 1.20\n' >"${ws_project}/child/go.mod"
+cd "${ws_project}/child"
+GOWORK="" GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json use --print --json
+assert_schema use-print "$output" "use --print (go.work)"
+assert_contains "$output" '"source":"'"${ws_project}/go.work"'"' "use --print schema cites go.work"
+GOWORK="" GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json status --json
+assert_schema status "$output" "status (go.work)"
+assert_contains "$output" '"source":"'"${ws_project}/go.work"'"' "status schema cites go.work"
+GOWORK="" GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json doctor --json
+assert_schema doctor "$output" "doctor (go.work)"
+assert_contains "$output" '"name":"project","status":"ok"' "doctor schema includes project check"
+cd "$project_dir"
 GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json which 1.21.6 --json
 assert_schema which "$output" "which <version>"
 GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json list --installed --minor --json

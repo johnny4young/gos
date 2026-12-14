@@ -280,6 +280,145 @@ GOS_TEST_DOWNLOADER=wget https_proxy=http://lower.invalid run_gos "$case_dir" ba
 assert_contains "$output" 'configured via https_proxy' "wget lowercase HTTPS proxy"
 pass "doctor hides proxy secrets and reports downloader-specific HTTPS configuration"
 
+case_dir="${test_root}/doctor-rosetta"
+mkdir -p "${case_dir}/go/bin" "${case_dir}/go/pkg/tool/darwin_amd64"
+cat >"${case_dir}/go/bin/go" <<'ROSETTA_AMD64_GO'
+#!/usr/bin/env bash
+echo "go version go1.21.6 darwin/amd64"
+ROSETTA_AMD64_GO
+chmod +x "${case_dir}/go/bin/go"
+
+# Under Rosetta (Darwin/x86_64, proc_translated=1) with an active managed
+# darwin/amd64 Go on Apple Silicon (hw.optional.arm64=1): platform explains
+# Rosetta native arm64 selection, and go-arch warns with a reinstall fix hint.
+GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 GOS_TEST_HW_ARM64=1 \
+  run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor
+[ "$status" -eq 0 ] || fail "doctor with Rosetta go-arch warning must not fail: ${output}"
+assert_contains "$output" "ok - platform: detected darwin/arm64 (macOS 15.0) from Darwin/x86_64 (running under Rosetta 2)" "doctor human rosetta platform"
+assert_contains "$output" "warn - go-arch: active managed go is darwin/amd64 on Apple Silicon" "doctor human go-arch warning"
+assert_contains "$output" "GOS_ARCH=arm64" "doctor human go-arch fix hint"
+
+GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 GOS_TEST_HW_ARM64=1 \
+  run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor --json
+[ "$status" -eq 0 ] || fail "doctor --json with Rosetta go-arch warning failed: ${output}"
+assert_json "$output" "doctor --json rosetta go-arch"
+assert_contains "$output" '"name":"platform","status":"ok","message":"detected darwin/arm64 (macOS 15.0) from Darwin/x86_64 (running under Rosetta 2)"' "doctor json rosetta platform"
+assert_contains "$output" '"name":"go-arch","status":"warn"' "doctor json go-arch warn"
+assert_contains "$output" 'GOS_ARCH=arm64' "doctor json go-arch fix"
+
+# On Intel macOS (hw.optional.arm64=0), a darwin/amd64 Go is native — no warning.
+GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=0 GOS_TEST_HW_ARM64=0 \
+  run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor --json
+[ "$status" -eq 0 ] || fail "doctor --json on Intel macOS failed: ${output}"
+assert_not_contains "$output" '"name":"go-arch"' "Intel macOS does not warn on darwin/amd64"
+
+# Explicit GOS_ARCH=amd64 opts into amd64 deliberately — no go-arch warning.
+GOS_TEST_ARCH=amd64 GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 GOS_TEST_HW_ARM64=1 \
+  run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor --json
+[ "$status" -eq 0 ] || fail "doctor --json with explicit GOS_ARCH=amd64 failed: ${output}"
+assert_not_contains "$output" '"name":"go-arch"' "explicit GOS_ARCH=amd64 suppresses go-arch warning"
+
+# macOS 11 Big Sur lacks hw.optional.arm64, yet Rosetta or native arm64 still warns.
+GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 GOS_TEST_HW_ARM64=fail \
+  run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor --json
+[ "$status" -eq 0 ] || fail "doctor --json under Rosetta without hw.optional.arm64 failed: ${output}"
+assert_contains "$output" '"name":"go-arch","status":"warn"' "Rosetta without hw.optional.arm64 still warns"
+
+GOS_TEST_UNAME_M=arm64 GOS_TEST_PROC_TRANSLATED=0 GOS_TEST_HW_ARM64=fail \
+  run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor --json
+[ "$status" -eq 0 ] || fail "doctor --json on native arm64 without hw.optional.arm64 failed: ${output}"
+assert_contains "$output" '"name":"go-arch","status":"warn"' "native arm64 without hw.optional.arm64 still warns"
+assert_contains "$output" '"message":"active managed go is darwin/amd64 on Apple Silicon","fix"' "native arm64 go-arch warning does not claim Rosetta"
+
+# On Apple Silicon (hw.optional.arm64=1) with an active managed darwin/arm64 Go,
+# no go-arch warning is emitted even if the terminal is under Rosetta.
+cat >"${case_dir}/go/bin/go" <<'ROSETTA_ARM64_GO'
+#!/usr/bin/env bash
+echo "go version go1.21.6 darwin/arm64"
+ROSETTA_ARM64_GO
+chmod +x "${case_dir}/go/bin/go"
+GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 GOS_TEST_HW_ARM64=1 \
+  run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor --json
+[ "$status" -eq 0 ] || fail "doctor --json with native arm64 Go under Rosetta failed: ${output}"
+assert_not_contains "$output" '"name":"go-arch"' "native arm64 Go produces no go-arch warning"
+
+# gos verify checks an amd64 install kept under Rosetta against the amd64
+# archive, and only an explicit GOS_ARCH replaces a same-version install.
+cat >"${case_dir}/go/bin/go" <<'ROSETTA_AMD64_VERIFY'
+#!/usr/bin/env bash
+echo "go version go1.21.6 darwin/amd64"
+ROSETTA_AMD64_VERIFY
+chmod +x "${case_dir}/go/bin/go"
+printf 'new-1.21.6\n' >"${case_dir}/go/VERSION_MARKER"
+GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 \
+  run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" verify
+assert_contains "$(cat "${case_dir}/urls.log")" "go1.21.6.darwin-amd64.tar.gz" "verify uses the installed arch under Rosetta"
+assert_not_contains "$(cat "${case_dir}/urls.log")" "darwin-arm64" "verify ignores the host arch under Rosetta"
+
+GOS_TEST_ARCH=arm64 GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 \
+  run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" install 1.21.6
+[ "$status" -eq 0 ] || fail "GOS_ARCH=arm64 reinstall over amd64 failed: ${output}"
+assert_contains "$output" "but not for arm64; reinstalling." "GOS_ARCH=arm64 reinstall prints arch-mismatch message"
+assert_contains "$(cat "${case_dir}/urls.log")" "go1.21.6.darwin-arm64.tar.gz" "GOS_ARCH=arm64 fetches arm64 archive"
+assert_contains "$("$case_dir/go/bin/go" version)" "darwin/arm64" "reinstalled go is now darwin/arm64"
+
+# Without GOS_ARCH, an installed amd64 Go stays put in Rosetta and native shells.
+for uname_m in x86_64 arm64; do
+  cat >"${case_dir}/go/bin/go" <<'KEEP_AMD64'
+#!/usr/bin/env bash
+echo "go version go1.21.6 darwin/amd64"
+KEEP_AMD64
+  chmod +x "${case_dir}/go/bin/go"
+  GOS_TEST_UNAME_M="$uname_m" GOS_TEST_PROC_TRANSLATED=1 \
+    run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" install 1.21.6
+  [ "$status" -eq 0 ] || fail "${uname_m} install over amd64 failed: ${output}"
+  assert_contains "$output" "nothing to do" "${uname_m} shell keeps an installed amd64 Go"
+  assert_contains "$("$case_dir/go/bin/go" version)" "darwin/amd64" "${uname_m} shell did not replace amd64"
+done
+
+# Side-by-side (GOS_VERSIONS_DIR) replaces an existing wrong-arch version dir
+# safely without nesting go/ inside go<version> or leaking backup directories.
+sbs_case_dir="${test_root}/doctor-rosetta-versions"
+sbs_versions_dir="${sbs_case_dir}/versions"
+mkdir -p "${sbs_versions_dir}/go1.21.6/bin"
+cat >"${sbs_versions_dir}/go1.21.6/bin/go" <<'SBS_AMD64_GO'
+#!/usr/bin/env bash
+echo "go version go1.21.6 darwin/amd64"
+SBS_AMD64_GO
+chmod +x "${sbs_versions_dir}/go1.21.6/bin/go"
+ln -s "${sbs_versions_dir}/go1.21.6" "${sbs_case_dir}/go"
+GOS_TEST_ARCH=arm64 GOS_TEST_VERSIONS_DIR="$sbs_versions_dir" GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 \
+  run_gos "$sbs_case_dir" env PATH="${sbs_case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" install 1.21.6
+[ "$status" -eq 0 ] || fail "side-by-side arch replacement failed: ${output}"
+assert_contains "$output" "but not for arm64; reinstalling." "side-by-side prints arch-mismatch message"
+assert_contains "$("${sbs_case_dir}/go/bin/go" version)" "darwin/arm64" "side-by-side replaced amd64 with arm64"
+[ ! -d "${sbs_versions_dir}/go1.21.6/go" ] || fail "side-by-side replacement nested go/ inside version dir"
+for leftover in "${sbs_versions_dir}/go1.21.6.gos-backup."*; do
+  [ ! -e "$leftover" ] || fail "side-by-side replacement leaked backup dir: ${leftover}"
+done
+
+# gos run refuses a version dir of another arch instead of replacing it.
+cat >"${sbs_versions_dir}/go1.21.6/bin/go" <<'SBS_RUN_AMD64_GO'
+#!/usr/bin/env bash
+echo "go version go1.21.6 darwin/amd64"
+SBS_RUN_AMD64_GO
+GOS_TEST_ARCH=arm64 GOS_TEST_VERSIONS_DIR="$sbs_versions_dir" GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 \
+  run_gos "$sbs_case_dir" env PATH="${fake_bin}:${original_path}" bash "$script" run 1.21.6 go version
+assert_status 2 "$status" "GOS_ARCH=arm64 run over an amd64 version dir" "$output"
+assert_contains "$output" "go1.21.6 under ${sbs_versions_dir} is amd64, but GOS_ARCH=arm64; run 'GOS_ARCH=arm64 gos install 1.21.6' to replace it." "GOS_ARCH=arm64 run names the installed arch and the fix"
+assert_contains "$("${sbs_versions_dir}/go1.21.6/bin/go" version)" "darwin/amd64" "GOS_ARCH=arm64 run kept the amd64 version dir"
+
+# A version dir whose go cannot report its arch is repaired, not reused.
+cat >"${sbs_versions_dir}/go1.21.6/bin/go" <<'SBS_BROKEN_GO'
+#!/usr/bin/env bash
+echo "Bad CPU type in executable" >&2
+exit 126
+SBS_BROKEN_GO
+GOS_TEST_ARCH=arm64 GOS_TEST_VERSIONS_DIR="$sbs_versions_dir" GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 \
+  run_gos "$sbs_case_dir" env PATH="${fake_bin}:${original_path}" bash "$script" use 1.21.6
+[ "$status" -eq 0 ] || fail "GOS_ARCH=arm64 use over a broken version dir failed: ${output}"
+assert_contains "$("${sbs_versions_dir}/go1.21.6/bin/go" version)" "darwin/arm64" "GOS_ARCH=arm64 use repaired the broken version dir"
+pass "doctor reports Rosetta translation and warns on amd64 Go on Apple Silicon"
 # Support-window evaluation: Go supports the two newest stable major.minor
 # release lines (1.27 and 1.26 here; 1.28rc1 is a pre-release and does not
 # displace 1.26). Offline commands must use only cached metadata and return

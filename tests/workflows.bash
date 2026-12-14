@@ -522,6 +522,22 @@ end
 canary_runs = canary.dig("jobs", "live-feed", "steps").map { |step| step["run"].to_s }.join("\n")
 assert(canary_runs.include?("./gos.sh check"), "canary must run gos check against the live feed")
 assert(canary_runs.include?("./gos.sh rollback"), "canary must exercise rollback against a real install")
+canary_steps = canary.dig("jobs", "live-feed", "steps")
+canary_pre_step = step_named(canary_steps, "Pre-release discovery and installation")
+assert(canary_pre_step, "canary must define a pre-release verification step")
+assert(!canary_pre_step.key?("if"), "canary pre-release step must run on every OS in the matrix")
+assert(canary_pre_step.dig("env", "GOS_REQUIRE_CHECKSUM") == "feed", "canary pre-release step must require feed checksums")
+canary_pre_run = canary_pre_step["run"].to_s
+[
+  "canary-pre-go",
+  "./gos.sh list",
+  "./gos.sh latest --pre",
+  "./gos.sh install",
+  "./gos.sh doctor",
+  "./gos.sh verify --json"
+].each do |fragment|
+  assert(canary_pre_run.include?(fragment), "canary pre-release step must include #{fragment}")
+end
 assert(canary.dig("jobs", "live-feed", "permissions", "issues") == "write", "canary job must be allowed to open its tracking issue")
 canary_failure_step = canary.dig("jobs", "live-feed", "steps").find { |step| step["if"].to_s == "failure()" }
 assert(canary_failure_step, "canary must open or update a tracking issue when it fails")
@@ -534,6 +550,8 @@ canary_live_steps.each do |step|
   assert(timeout.is_a?(Integer) && timeout.between?(1, 15), "canary live step #{step["name"]} must set a short timeout so issue reporting can still run")
 end
 assert(canary_failure_step["timeout-minutes"].is_a?(Integer), "canary issue reporter must have its own timeout")
+canary_step_minutes = canary.dig("jobs", "live-feed", "steps").sum { |step| step["timeout-minutes"].to_i }
+assert(canary_step_minutes < canary.dig("jobs", "live-feed", "timeout-minutes"), "canary job timeout must exceed its step timeouts combined so issue reporting can still run")
 
 check_ci_tools_on = workflow_on(check_ci_tools)
 assert(check_ci_tools_on["schedule"].is_a?(Array) && !check_ci_tools_on["schedule"].empty?, "check-ci-tools workflow must run on a weekly schedule")
@@ -1007,7 +1025,7 @@ assert(map_sections == real_sections, "gos.sh section map #{map_sections.inspect
 env_manifest = `bash gos.sh __env`.lines.map { |line| line.split("|").first }
 assert($?.success? && !env_manifest.empty?, "gos __env must print the environment manifest")
 internal_prefixes = %w[GOS_AUTO_ GOS_DOCTOR_ GOS_EXIT_ GOS_FEED_JSON_ GOS_FEED_PARSER GOS_LAST_ERROR GOS_OUTPUT_JSON GOS_PS_ GOS_SUDO_TARGET GOS_ACTIVATION_BACKUP GOS_REPLACEMENT_ GOS_COMPLETED_PARTIAL GOS_TMP_DIR GOS_LOCK_DIR GOS_RELEASE_REPO GOS_RELEASE_BASE_URL GOS_RELEASE_SIGNER_WORKFLOW GOS_VERSION GOS_JSON_COMMANDS GOS_PROGRESS_FD GOS_VERSIONS_MODE_EXAMPLE GOS_TEST_]
-gos_sh.scan(/\$\{(GOS_[A-Z0-9_]+|NO_COLOR|TERM|XDG_[A-Z0-9_]+|GOTOOLCHAIN)[:}-]/).flatten.uniq.each do |name|
+gos_sh.scan(/\$\{(GOS_[A-Z0-9_]+|NO_COLOR|TERM|XDG_[A-Z0-9_]+|GOTOOLCHAIN|GOWORK)[:}-]/).flatten.uniq.each do |name|
   next if internal_prefixes.any? { |prefix| prefix.end_with?("_") ? name.start_with?(prefix) : name == prefix }
   assert(env_manifest.include?(name), "gos.sh reads #{name} but _gos_env_manifest does not document it")
 end
