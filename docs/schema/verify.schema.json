@@ -73,9 +73,18 @@
         }
       }
     },
+    "sumdb": {
+      "type": "string",
+      "description": "Independent Go checksum database verification status.",
+      "enum": [
+        "verified",
+        "failed",
+        "skipped"
+      ]
+    },
     "ok": {
       "type": "boolean",
-      "description": "True when no file is modified or missing."
+      "description": "True when no file is modified or missing and sumdb verification did not fail."
     }
   },
   "required": [
@@ -83,6 +92,7 @@
     "install_dir",
     "archive",
     "files",
+    "sumdb",
     "ok"
   ]
 }

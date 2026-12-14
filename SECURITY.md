@@ -104,6 +104,17 @@ For Go toolchain installs:
   go.dev downloads feed (cross-origin from the archive host), and the
   same-origin `.sha256` fallback is rejected.
   `install.sh` honors the same variable for its own release-pinned check.
+- `GOS_VERIFY=sumdb` adds independent verification against the Go checksum
+  database (`sum.golang.org`, overridable via `GOS_SUMDB_URL`) and Go module
+  proxy (`proxy.golang.org`, overridable via `GOS_GOPROXY_URL`, unaffected by
+  `GOS_DOWNLOAD_MIRROR`). After archive extraction (and before activation during
+  installs, or during `gos verify`), `gos` looks up the `h1:` dirhash for
+  `golang.org/toolchain@v0.0.1-go<version>.<os>-<arch>`, downloads and safely
+  inspects the module zip in private temporary staging, verifies its computed
+  `dirhash.Hash1` (`h1:`) digest against the sumdb record, and compares every
+  file in the verified module zip byte-for-byte against the staged or installed
+  tree (mapping `_go.mod` back to `go.mod`). Any missing tool, fetch error,
+  hash mismatch, or file discrepancy aborts fail-closed with exit `4`.
 - Go replacement is transactional: the new archive is staged, verified,
   activated, and rolled back if activation fails.
 

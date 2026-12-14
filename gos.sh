@@ -129,6 +129,12 @@ done
 # Version/checksum metadata always comes from go.dev, so mirror bytes are still
 # verified against the official checksums before activation.
 GOS_DOWNLOAD_MIRROR="${GOS_DOWNLOAD_MIRROR:-}"
+# Optional independent toolchain verification against the Go checksum database
+# (set GOS_VERIFY=sumdb). Endpoints default to sum.golang.org / proxy.golang.org
+# and are unaffected by GOS_DOWNLOAD_MIRROR.
+GOS_VERIFY="${GOS_VERIFY:-}"
+GOS_SUMDB_URL="${GOS_SUMDB_URL:-https://sum.golang.org}"
+GOS_GOPROXY_URL="${GOS_GOPROXY_URL:-https://proxy.golang.org}"
 # Discovery-only Go downloads feed cache TTL in seconds. Set to 0 to disable
 # the on-disk feed cache and force discovery commands to fetch every run.
 GOS_FEED_TTL="${GOS_FEED_TTL:-600}"
@@ -1248,6 +1254,46 @@ _gos_has_checksum_parser() {
   [ "$GOS_FEED_PARSER" != "grep" ]
 }
 
+_gos_strip_trailing_slashes() {
+  local val="$1"
+  while [ -n "$val" ] && [ "$val" != "${val%/}" ]; do
+    val="${val%/}"
+  done
+  printf '%s' "$val"
+}
+
+_gos_sumdb_base_url() {
+  _gos_strip_trailing_slashes "$GOS_SUMDB_URL"
+}
+
+_gos_goproxy_base_url() {
+  _gos_strip_trailing_slashes "$GOS_GOPROXY_URL"
+}
+
+_gos_validate_verify_policy() {
+  case "${GOS_VERIFY:-}" in
+    '' | sumdb) ;;
+    *)
+      _gos_fail usage "GOS_VERIFY='${GOS_VERIFY}' must be unset or 'sumdb'."
+      return 1
+      ;;
+  esac
+  case "$GOS_SUMDB_URL" in
+    https://*[!/]*) ;;
+    *)
+      _gos_fail usage "GOS_SUMDB_URL='${GOS_SUMDB_URL}' must be an https:// URL."
+      return 1
+      ;;
+  esac
+  case "$GOS_GOPROXY_URL" in
+    https://*[!/]*) ;;
+    *)
+      _gos_fail usage "GOS_GOPROXY_URL='${GOS_GOPROXY_URL}' must be an https:// URL."
+      return 1
+      ;;
+  esac
+}
+
 _gos_validate_checksum_policy() {
   case "${GOS_REQUIRE_CHECKSUM:-}" in
     '' | 1 | feed) ;;
@@ -1267,6 +1313,7 @@ _gos_validate_checksum_policy() {
     _gos_fail usage "GOS_ALLOW_UNVERIFIED=1 cannot be combined with GOS_REQUIRE_CHECKSUM='${GOS_REQUIRE_CHECKSUM}'."
     return 1
   fi
+  _gos_validate_verify_policy || return 1
 }
 
 # Checksum verification is fail-closed by default.
@@ -1686,7 +1733,7 @@ _gos_prepare_install_parent() {
 }
 
 _gos_validate_archive_entry() {
-  local entry="${1%$'\r'}" normalized
+  local entry="${1%$'\r'}" expected_root="${2:-go}" normalized
   [ -n "$entry" ] || return 0
   case "$entry" in
     [A-Za-z]:* | /* | \\*) return 1 ;;
@@ -1700,25 +1747,48 @@ _gos_validate_archive_entry() {
     *"/../"*) return 1 ;;
   esac
   case "$normalized" in
-    go | go/*) return 0 ;;
+    "$expected_root" | "$expected_root"/*) return 0 ;;
     *) return 1 ;;
   esac
 }
 
 _gos_inspect_archive_entries_file() {
-  local archive_label="$1" entries_file="$2" entry count=0
+  local archive_label="$1" entries_file="$2" expected_root="${3:-go}" entry normalized count=0
+  if [ "$expected_root" != "go" ]; then
+    exec 4>"${entries_file}.files"
+  fi
   while IFS= read -r entry || [ -n "$entry" ]; do
     entry="${entry%$'\r'}"
     [ -n "$entry" ] || continue
     count=$((count + 1))
-    if ! _gos_validate_archive_entry "$entry"; then
+    if ! _gos_validate_archive_entry "$entry" "$expected_root"; then
+      [ "$expected_root" = "go" ] || exec 4>&-
       _gos_fail verification "archive ${archive_label} contains unsafe or unexpected path: ${entry}."
       return 1
     fi
+    if [ "$expected_root" != "go" ]; then
+      normalized="${entry//\\//}"
+      while [ "${normalized#./}" != "$normalized" ]; do
+        normalized="${normalized#./}"
+      done
+      case "$normalized" in
+        '' | */) ;;
+        *) printf '%s\n' "$normalized" >&4 ;;
+      esac
+    fi
   done <"$entries_file"
+  [ "$expected_root" = "go" ] || exec 4>&-
   if [ "$count" -eq 0 ]; then
     _gos_fail verification "archive ${archive_label} contains no entries."
     return 1
+  fi
+  if [ "$expected_root" != "go" ] && [ -s "${entries_file}.files" ]; then
+    local dup_entry
+    dup_entry=$(LC_ALL=C sort "${entries_file}.files" | LC_ALL=C uniq -d | head -n 1) || dup_entry=""
+    if [ -n "$dup_entry" ]; then
+      _gos_fail verification "archive ${archive_label} contains duplicate entry: ${dup_entry}."
+      return 1
+    fi
   fi
 }
 
@@ -1726,7 +1796,7 @@ _gos_inspect_archive_entries_file() {
 # extraction so hardlinks, device nodes, FIFOs, and symlink-dir-before-file
 # chains are blocked before tar touches stage_dir.
 _gos_inspect_tar_verbose_file() {
-  local archive_label="$1" verbose_file="$2" line mode target
+  local archive_label="$1" verbose_file="$2" reject_symlinks="${3:-false}" line mode target
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
     [ -n "$line" ] || continue
@@ -1741,6 +1811,10 @@ _gos_inspect_tar_verbose_file() {
         esac
         ;;
       l*)
+        if [ "$reject_symlinks" = "true" ]; then
+          _gos_fail verification "archive ${archive_label} contains a symlink entry."
+          return 1
+        fi
         # Reject symlinks with absolute targets, drive letters, or '..' traversal
         # before extraction; stage verification checks resolved paths afterwards.
         case "$line" in
@@ -1833,12 +1907,12 @@ _gos_zip_list_failed() {
 }
 
 _gos_extract_zip_unzip() {
-  local tmp_file="$1" stage_dir="$2" entries_file="$3" verbose_file="$4" archive_label="$5" err_file="$6"
+  local tmp_file="$1" stage_dir="$2" entries_file="$3" verbose_file="$4" archive_label="$5" err_file="$6" expected_root="${7:-go}"
   if ! unzip -Z1 "$tmp_file" >"$entries_file" 2>"$err_file"; then
     _gos_zip_list_failed unzip "$err_file"
     return 3
   fi
-  _gos_inspect_archive_entries_file "$archive_label" "$entries_file" || return 1
+  _gos_inspect_archive_entries_file "$archive_label" "$entries_file" "$expected_root" || return 1
   if unzip -Z "$tmp_file" >"$verbose_file" 2>/dev/null; then
     if grep -qE '^l' "$verbose_file"; then
       _gos_fail verification "archive ${archive_label} contains a symlink entry."
@@ -1849,19 +1923,21 @@ _gos_extract_zip_unzip() {
 }
 
 _gos_extract_zip_tar() {
-  local tar_cmd="$1" tmp_file="$2" stage_dir="$3" entries_file="$4" verbose_file="$5" archive_label="$6" err_file="$7"
+  local tar_cmd="$1" tmp_file="$2" stage_dir="$3" entries_file="$4" verbose_file="$5" archive_label="$6" err_file="$7" expected_root="${8:-go}"
+  local reject_symlinks="false"
+  [ "$expected_root" = "go" ] || reject_symlinks="true"
   # GNU tar (the one Git for Windows puts first on PATH) cannot read zip, so a
   # listing failure here means "try the next tool", not a broken archive.
   if ! "$tar_cmd" -tf "$tmp_file" >"$entries_file" 2>"$err_file"; then
     _gos_zip_list_failed "$tar_cmd" "$err_file"
     return 3
   fi
-  _gos_inspect_archive_entries_file "$archive_label" "$entries_file" || return 1
+  _gos_inspect_archive_entries_file "$archive_label" "$entries_file" "$expected_root" || return 1
   if ! "$tar_cmd" -tvf "$tmp_file" >"$verbose_file" 2>/dev/null; then
     _gos_error "failed to inspect zip archive metadata: ${archive_label}."
     return 1
   fi
-  _gos_inspect_tar_verbose_file "$archive_label" "$verbose_file" || return 1
+  _gos_inspect_tar_verbose_file "$archive_label" "$verbose_file" "$reject_symlinks" || return 1
   "$tar_cmd" -xf "$tmp_file" -C "$stage_dir" || return 1
 }
 
@@ -1878,7 +1954,7 @@ _gos_windows_system_tar() {
 }
 
 _gos_extract_zip_powershell() {
-  local tmp_file="$1" stage_dir="$2" archive_label="$3"
+  local tmp_file="$1" stage_dir="$2" archive_label="$3" expected_root="${4:-go}"
   local ps_archive ps_stage
   ps_archive=$(cygpath -w "$tmp_file") || {
     _gos_error "failed to convert archive path for PowerShell."
@@ -1894,8 +1970,9 @@ _gos_extract_zip_powershell() {
   # shellcheck disable=SC2016
   GOS_PS_ARCHIVE="$ps_archive" \
     GOS_PS_DESTINATION="$ps_stage" \
+    GOS_PS_EXPECTED_ROOT="$expected_root" \
     powershell.exe -NoProfile -NonInteractive -Command \
-    '$ErrorActionPreference = "Stop"; Add-Type -AssemblyName System.IO.Compression.FileSystem; $z = [IO.Compression.ZipFile]::OpenRead($env:GOS_PS_ARCHIVE); try { if ($z.Entries.Count -eq 0) { exit 44 }; foreach ($e in $z.Entries) { $p = ($e.FullName -replace "\\","/") -replace "^(\./)+",""; if ($p -match "^([A-Za-z]:|/)" -or ("/$p/" -match "/\.\./") -or ($p -notmatch "^go(/|$)")) { [Console]::Error.WriteLine("Unsafe archive entry: $($e.FullName)"); exit 44 } } } finally { $z.Dispose() }; Expand-Archive -LiteralPath $env:GOS_PS_ARCHIVE -DestinationPath $env:GOS_PS_DESTINATION -Force' || ps_rc=$?
+    '$ErrorActionPreference = "Stop"; Add-Type -AssemblyName System.IO.Compression.FileSystem; $root = $env:GOS_PS_EXPECTED_ROOT; $seen = @{}; $z = [IO.Compression.ZipFile]::OpenRead($env:GOS_PS_ARCHIVE); try { if ($z.Entries.Count -eq 0) { exit 44 }; foreach ($e in $z.Entries) { $p = ($e.FullName -replace "\\","/") -replace "^(\./)+",""; if ($p -match "^([A-Za-z]:|/)" -or ("/$p/" -match "/\.\./") -or (($p -ne $root) -and (-not $p.StartsWith($root + "/")))) { [Console]::Error.WriteLine("Unsafe archive entry: $($e.FullName)"); exit 44 }; if (($root -ne "go") -and ($p -ne "") -and (-not $p.EndsWith("/"))) { if ($seen.ContainsKey($p)) { [Console]::Error.WriteLine("Duplicate archive entry: $($e.FullName)"); exit 44 }; $seen[$p] = $true } } } finally { $z.Dispose() }; Expand-Archive -LiteralPath $env:GOS_PS_ARCHIVE -DestinationPath $env:GOS_PS_DESTINATION -Force' || ps_rc=$?
   if [ "$ps_rc" -eq 44 ]; then
     _gos_fail verification "archive ${archive_label} contains unsafe or empty zip entries."
     return 1
@@ -1907,33 +1984,33 @@ _gos_extract_zip_powershell() {
 # Try each zip extractor in turn: unzip, tar on PATH, Windows' own tar.exe, then
 # PowerShell. A tool that cannot read the archive hands over to the next one.
 _gos_extract_zip() {
-  local tmp_file="$1" stage_dir="$2" entries_file="$3" verbose_file="$4" archive_label="$5"
+  local tmp_file="$1" stage_dir="$2" entries_file="$3" verbose_file="$4" archive_label="$5" expected_root="${6:-go}"
   local err_file="${entries_file}.err" rc tried="" path_tar="" system_tar=""
   _gos_zip_list_error=""
 
   if command -v unzip &>/dev/null; then
     tried="unzip"
     rc=0
-    _gos_extract_zip_unzip "$tmp_file" "$stage_dir" "$entries_file" "$verbose_file" "$archive_label" "$err_file" || rc=$?
+    _gos_extract_zip_unzip "$tmp_file" "$stage_dir" "$entries_file" "$verbose_file" "$archive_label" "$err_file" "$expected_root" || rc=$?
     [ "$rc" -eq 3 ] || return "$rc"
   fi
 
   if path_tar=$(command -v tar 2>/dev/null) && [ -n "$path_tar" ]; then
     tried="${tried:+${tried}, }tar"
     rc=0
-    _gos_extract_zip_tar tar "$tmp_file" "$stage_dir" "$entries_file" "$verbose_file" "$archive_label" "$err_file" || rc=$?
+    _gos_extract_zip_tar tar "$tmp_file" "$stage_dir" "$entries_file" "$verbose_file" "$archive_label" "$err_file" "$expected_root" || rc=$?
     [ "$rc" -eq 3 ] || return "$rc"
   fi
 
   if system_tar=$(_gos_windows_system_tar) && [ "$system_tar" != "$path_tar" ]; then
     tried="${tried:+${tried}, }System32 tar.exe"
     rc=0
-    _gos_extract_zip_tar "$system_tar" "$tmp_file" "$stage_dir" "$entries_file" "$verbose_file" "$archive_label" "$err_file" || rc=$?
+    _gos_extract_zip_tar "$system_tar" "$tmp_file" "$stage_dir" "$entries_file" "$verbose_file" "$archive_label" "$err_file" "$expected_root" || rc=$?
     [ "$rc" -eq 3 ] || return "$rc"
   fi
 
   if command -v powershell.exe &>/dev/null && command -v cygpath &>/dev/null; then
-    _gos_extract_zip_powershell "$tmp_file" "$stage_dir" "$archive_label"
+    _gos_extract_zip_powershell "$tmp_file" "$stage_dir" "$archive_label" "$expected_root"
     return
   fi
 
@@ -1978,6 +2055,285 @@ _gos_validate_staged_install() {
     _gos_error "archive did not contain an executable go/bin/go."
     return 1
   fi
+}
+
+_gos_has_base64_tool() {
+  command -v base64 &>/dev/null || command -v openssl &>/dev/null || command -v python3 &>/dev/null
+}
+
+_gos_hex_to_base64() {
+  local hex="$1" i=0 byte oct="" part="" out=""
+  local LC_ALL=C hex_re='^[0-9a-fA-F]{64}$' b64_re='^[A-Za-z0-9+/]{43}=$'
+  [[ "$hex" =~ $hex_re ]] || return 1
+  while [ "$i" -lt 64 ]; do
+    byte="${hex:$i:2}"
+    printf -v part '\\0%03o' "0x${byte}"
+    oct="${oct}${part}"
+    i=$((i + 2))
+  done
+  if command -v base64 &>/dev/null; then
+    out=$(printf '%b' "$oct" | base64 | tr -d '\r\n') || return 1
+  elif command -v openssl &>/dev/null; then
+    out=$(printf '%b' "$oct" | openssl base64 -A | tr -d '\r\n') || return 1
+  elif command -v python3 &>/dev/null; then
+    out=$(printf '%b' "$oct" | python3 -c 'import base64, sys; sys.stdout.write(base64.b64encode(sys.stdin.buffer.read()).decode("ascii"))') || return 1
+  else
+    return 1
+  fi
+  [[ "$out" =~ $b64_re ]] || return 1
+  printf '%s\n' "$out"
+}
+
+# Parse a sumdb /lookup/<module>@<version> response and extract the exact h1:
+# hash for <module> <version> from the record body before the first blank line.
+_gos_parse_sumdb_h1() {
+  local lookup_file="$1" module_path="$2" mod_ver="$3"
+  local line="" line_num=0 matched="" match_count=0 prefix="${module_path} ${mod_ver} " candidate=""
+  local LC_ALL=C num_re='^[0-9]+$' h1_re='^h1:[A-Za-z0-9+/]{43}=$'
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    line_num=$((line_num + 1))
+    if [ "$line_num" -eq 1 ]; then
+      [[ "$line" =~ $num_re ]] || return 1
+      continue
+    fi
+    [ -n "$line" ] || break
+    case "$line" in
+      "${prefix}"*)
+        candidate="${line#"${prefix}"}"
+        if [[ "$candidate" =~ $h1_re ]]; then
+          matched="$candidate"
+          match_count=$((match_count + 1))
+        else
+          return 1
+        fi
+        ;;
+    esac
+  done <"$lookup_file"
+  [ "$match_count" -eq 1 ] || return 1
+  printf '%s\n' "$matched"
+}
+
+# Compute Go's golang.org/x/mod/sumdb/dirhash.Hash1 ("h1:...") over <dir>,
+# prefixing each relative file path with <prefix>/. Leaves sorted names and
+# aligned SHA-256 hashes under <work_dir> so callers can reuse them.
+_gos_dirhash_h1() {
+  local dir="$1" prefix="$2" work_dir="$3"
+  local hash_tool rel file_count=0 summary_hex b64
+  hash_tool=$(_gos_sha256_tool) || return 1
+  mkdir -p "$work_dir" || return 1
+
+  if ! (cd "$dir" && find . -type f -print0) >"${work_dir}/dirhash-raw" \
+    || [ ! -s "${work_dir}/dirhash-raw" ]; then
+    return 1
+  fi
+
+  exec 4>"${work_dir}/dirhash-unsorted"
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    [ -n "$rel" ] || continue
+    case "$rel" in
+      *$'\n'*)
+        exec 4>&-
+        return 1
+        ;;
+    esac
+    printf '%s\n' "$rel" >&4
+  done <"${work_dir}/dirhash-raw"
+  exec 4>&-
+
+  [ -s "${work_dir}/dirhash-unsorted" ] || return 1
+  LC_ALL=C sort "${work_dir}/dirhash-unsorted" >"${work_dir}/dirhash-names" || return 1
+
+  exec 4>"${work_dir}/dirhash-nul"
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    printf './%s\0' "$rel" >&4
+    file_count=$((file_count + 1))
+  done <"${work_dir}/dirhash-names"
+  exec 4>&-
+  [ "$file_count" -gt 0 ] || return 1
+
+  # shellcheck disable=SC2086 # hash_tool is a command plus its flags
+  if ! (cd "$dir" && xargs -0 $hash_tool <"${work_dir}/dirhash-nul" | awk '{ sub(/^\\/, "", $1); if (length($1) != 64 || $1 !~ /^[0-9a-fA-F]+$/) exit 1; print tolower($1) }') >"${work_dir}/dirhash-hashes" \
+    || [ "$(grep -c . "${work_dir}/dirhash-hashes")" -ne "$file_count" ]; then
+    return 1
+  fi
+
+  if ! _GOS_DIRHASH_NAMES="${work_dir}/dirhash-names" _GOS_DIRHASH_PREFIX="$prefix" awk '
+    BEGIN {
+      name_file = ENVIRON["_GOS_DIRHASH_NAMES"]
+      prefix = ENVIRON["_GOS_DIRHASH_PREFIX"]
+    }
+    {
+      if ((getline name < name_file) <= 0) exit 1
+      if (prefix != "") printf "%s  %s/%s\n", $0, prefix, name
+      else printf "%s  %s\n", $0, name
+    }
+    END {
+      if ((getline extra < name_file) > 0) exit 1
+    }
+  ' "${work_dir}/dirhash-hashes" >"${work_dir}/dirhash-summary"; then
+    return 1
+  fi
+
+  # shellcheck disable=SC2086 # hash_tool is a command plus its flags
+  summary_hex=$($hash_tool "${work_dir}/dirhash-summary" | awk '{ sub(/^\\/, "", $1); print tolower($1) }') || summary_hex=""
+  b64=$(_gos_hex_to_base64 "$summary_hex") || return 1
+  printf 'h1:%s\n' "$b64"
+}
+
+# Independently verify a staged or installed Go tree against sum.golang.org and
+# proxy.golang.org (golang.org/toolchain@v0.0.1-go<version>.<os>-<arch>).
+# Always fails closed with exit 4 (verification) on missing tools, network
+# errors, h1: mismatch, or file discrepancies.
+_gos_verify_sumdb() {
+  local version="$1" os="$2" arch="$3" installed_go_dir="$4" work_dir="$5"
+  local hash_tool sumdb_arch mod_path="golang.org/toolchain" mod_ver mod_prefix
+  local sumdb_base goproxy_base lookup_url zip_url
+  local expected_h1 actual_h1 zip_stage zip_root
+
+  if ! hash_tool=$(_gos_sha256_tool); then
+    _gos_fail verification "GOS_VERIFY=sumdb requires a SHA256 tool (sha256sum, shasum, or BSD sha256)."
+    return 1
+  fi
+  if ! _gos_has_base64_tool; then
+    _gos_fail verification "GOS_VERIFY=sumdb requires base64, openssl, or python3 to compute dirhash h1: digests."
+    return 1
+  fi
+  if ! command -v unzip &>/dev/null && ! command -v tar &>/dev/null \
+    && ! { command -v powershell.exe &>/dev/null && command -v cygpath &>/dev/null; }; then
+    _gos_fail verification "GOS_VERIFY=sumdb requires unzip (or a zip-capable tar) to inspect toolchain module zips."
+    return 1
+  fi
+
+  sumdb_arch="$arch"
+  [ "$sumdb_arch" != "armv6l" ] || sumdb_arch="arm"
+  mod_ver="v0.0.1-go${version}.${os}-${sumdb_arch}"
+  mod_prefix="${mod_path}@${mod_ver}"
+  sumdb_base=$(_gos_sumdb_base_url)
+  goproxy_base=$(_gos_goproxy_base_url)
+  lookup_url="${sumdb_base}/lookup/${mod_prefix}"
+  zip_url="${goproxy_base}/${mod_path}/@v/${mod_ver}.zip"
+  zip_stage="${work_dir}/zip-stage"
+  zip_root="${zip_stage}/${mod_prefix}"
+
+  mkdir -p "$zip_stage" || {
+    _gos_fail verification "could not create temporary staging directory for sumdb verification."
+    return 1
+  }
+
+  _gos_progress "Verifying against sumdb (${mod_prefix})..."
+  if ! _gos_download_stdout "$lookup_url" >"${work_dir}/sumdb-lookup" 2>/dev/null \
+    || [ ! -s "${work_dir}/sumdb-lookup" ]; then
+    _gos_fail verification "sumdb lookup failed for ${mod_prefix} at ${sumdb_base}."
+    return 1
+  fi
+
+  expected_h1=$(_gos_parse_sumdb_h1 "${work_dir}/sumdb-lookup" "$mod_path" "$mod_ver") || expected_h1=""
+  if [ -z "$expected_h1" ]; then
+    _gos_fail verification "sumdb lookup response for ${mod_prefix} did not contain a valid h1: hash."
+    return 1
+  fi
+
+  if ! _gos_download "$zip_url" "${work_dir}/toolchain.zip" 2>/dev/null \
+    || [ ! -s "${work_dir}/toolchain.zip" ]; then
+    _gos_fail verification "failed to download toolchain module zip for ${mod_prefix} from ${goproxy_base}."
+    return 1
+  fi
+
+  if ! _gos_extract_zip "${work_dir}/toolchain.zip" "$zip_stage" \
+    "${work_dir}/zip-entries" "${work_dir}/zip-verbose" "${mod_ver}.zip" "$mod_prefix"; then
+    [ "$GOS_EXIT_CODE" = "$GOS_EXIT_VERIFICATION" ] \
+      || _gos_fail verification "failed to inspect or extract toolchain module zip for ${mod_prefix}."
+    return 1
+  fi
+
+  if ! find "$zip_stage" -type l -print0 >"${work_dir}/zip-links" 2>/dev/null; then
+    _gos_fail verification "could not scan extracted toolchain module zip for symlinks."
+    return 1
+  fi
+  if [ -s "${work_dir}/zip-links" ]; then
+    _gos_fail verification "toolchain module zip for ${mod_prefix} contains a symlink."
+    return 1
+  fi
+  if [ ! -d "$zip_root" ] || [ -L "$zip_root" ]; then
+    _gos_fail verification "toolchain module zip for ${mod_prefix} did not contain expected root directory."
+    return 1
+  fi
+
+  actual_h1=$(_gos_dirhash_h1 "$zip_root" "$mod_prefix" "${work_dir}/dirhash") || actual_h1=""
+  if [ -z "$actual_h1" ]; then
+    _gos_fail verification "could not compute dirhash h1: for ${mod_prefix}."
+    return 1
+  fi
+  if [ "$actual_h1" != "$expected_h1" ]; then
+    _gos_fail verification "sumdb h1: mismatch for ${mod_prefix}! Expected ${expected_h1}, got ${actual_h1}."
+    return 1
+  fi
+
+  # Compare every file shipped in the verified module zip against the staged or
+  # installed Go tree. Module zips rename nested go.mod files to _go.mod.
+  local rel target_rel zip_hash target_hash
+  local existing_count=0 missing_count=0 modified_count=0
+  local first_missing="" first_modified=""
+  exec 4>"${work_dir}/target-nul" 5>"${work_dir}/expected-hashes" 6>"${work_dir}/target-names"
+  exec 7<"${work_dir}/dirhash/dirhash-names" 8<"${work_dir}/dirhash/dirhash-hashes"
+  while IFS= read -r rel <&7; do
+    IFS= read -r zip_hash <&8 || zip_hash=""
+    [ -n "$rel" ] || continue
+    case "$rel" in
+      _go.mod) target_rel="go.mod" ;;
+      */_go.mod) target_rel="${rel%_go.mod}go.mod" ;;
+      *) target_rel="$rel" ;;
+    esac
+    if [ ! -f "${installed_go_dir}/${target_rel}" ]; then
+      missing_count=$((missing_count + 1))
+      [ -n "$first_missing" ] || first_missing="$target_rel"
+    elif [ -L "${installed_go_dir}/${target_rel}" ]; then
+      modified_count=$((modified_count + 1))
+      [ -n "$first_modified" ] || first_modified="$target_rel"
+    else
+      printf './%s\0' "$target_rel" >&4
+      printf '%s\n' "$zip_hash" >&5
+      printf '%s\n' "$target_rel" >&6
+      existing_count=$((existing_count + 1))
+    fi
+  done
+  exec 4>&- 5>&- 6>&- 7<&- 8<&-
+
+  if [ "$existing_count" -gt 0 ]; then
+    # shellcheck disable=SC2086 # hash_tool is a command plus its flags
+    if ! (cd "$installed_go_dir" && xargs -0 $hash_tool <"${work_dir}/target-nul" | awk '{ sub(/^\\/, "", $1); if (length($1) != 64 || $1 !~ /^[0-9a-fA-F]+$/) exit 1; print tolower($1) }') >"${work_dir}/target-hashes" \
+      || [ "$(grep -c . "${work_dir}/target-hashes")" -ne "$existing_count" ]; then
+      _gos_fail verification "could not hash installed files during sumdb verification of go${version}."
+      return 1
+    fi
+    exec 4<"${work_dir}/target-names" 5<"${work_dir}/expected-hashes" 6<"${work_dir}/target-hashes"
+    while IFS= read -r target_rel <&4; do
+      IFS= read -r zip_hash <&5 || zip_hash=""
+      IFS= read -r target_hash <&6 || target_hash=""
+      if [ -z "$zip_hash" ] || [ "$zip_hash" != "$target_hash" ]; then
+        modified_count=$((modified_count + 1))
+        [ -n "$first_modified" ] || first_modified="$target_rel"
+      fi
+    done
+    exec 4<&- 5<&- 6<&-
+  fi
+
+  if [ "$modified_count" -ne 0 ] || [ "$missing_count" -ne 0 ]; then
+    local detail=""
+    if [ "$modified_count" -ne 0 ]; then
+      detail="${modified_count} modified (${first_modified})"
+    fi
+    if [ "$missing_count" -ne 0 ]; then
+      detail="${detail:+${detail}, }${missing_count} missing (${first_missing})"
+    fi
+    _gos_fail verification "sumdb verification failed for go${version}: tree differs from ${mod_prefix} (${detail})."
+    return 1
+  fi
+
+  _gos_progress "Sumdb verified (${expected_h1})."
 }
 
 _gos_restore_backup() {
@@ -2577,7 +2933,15 @@ _gos_install_version() {
       _gos_fail verification "local archive does not provide go${version} for ${expected_platform}."
       return 1
     fi
-    # Do not poison the named cache with an archive for another package.
+  fi
+
+  if [ "${GOS_VERIFY:-}" = "sumdb" ]; then
+    _gos_verify_sumdb "$version" "$(_gos_os)" "$(_gos_arch)" "$staged_go_dir" "${tmp_dir}/sumdb" || return 1
+  fi
+
+  if [ -n "$GOS_ARCHIVE_FROM_FILE" ]; then
+    # Do not poison the named cache with an archive for another package or
+    # one that failed sumdb verification.
     _gos_store_cache "$_gos_obtained_pkg" "$archive_file" "$_gos_obtained_sha"
   fi
 
@@ -4293,11 +4657,20 @@ cmd_verify() {
     done <"${tmp_dir}/existing"
     exec 5<&- 6<&-
   fi
+  local sumdb_status="skipped"
+  if [ "${GOS_VERIFY:-}" = "sumdb" ]; then
+    if _gos_verify_sumdb "$version" "$(_gos_os)" "$(_gos_arch)" "$target_dir" "${tmp_dir}/sumdb"; then
+      sumdb_status="verified"
+    else
+      sumdb_status="failed"
+    fi
+  fi
+
   rm -rf "$tmp_dir"
   GOS_TMP_DIR=""
 
   local ok="true"
-  if [ "$modified_count" -ne 0 ] || [ "$missing_count" -ne 0 ]; then
+  if [ "$modified_count" -ne 0 ] || [ "$missing_count" -ne 0 ] || [ "$sumdb_status" = "failed" ]; then
     ok="false"
   fi
 
@@ -4316,7 +4689,9 @@ cmd_verify() {
     printf '[%s]' "$modified_json"
     printf ',"missing":'
     printf '[%s]' "$missing_json"
-    printf '},"ok":%s}\n' "$ok"
+    printf '},"sumdb":'
+    _gos_json_string "$sumdb_status"
+    printf ',"ok":%s}\n' "$ok"
     GOS_JSON_REPORT_EMITTED=1
     if [ "$ok" != "true" ]; then
       GOS_EXIT_CODE="$GOS_EXIT_VERIFICATION"
@@ -4328,6 +4703,11 @@ cmd_verify() {
 
   printf '%s files checked, %s modified, %s missing (archive %s, sha256 from %s).\n' \
     "$checked" "$modified_count" "$missing_count" "$_gos_obtained_pkg" "$_gos_obtained_sha_source"
+  if [ "$sumdb_status" = "verified" ]; then
+    printf 'sumdb: verified.\n'
+  elif [ "$sumdb_status" = "failed" ]; then
+    printf 'sumdb: FAILED.\n'
+  fi
   if [ "$ok" = "true" ]; then
     if _gos_fd_color_enabled 1; then
       printf '%s %s\n' "$(_gos_color_text 32 '✓')" "$(_gos_color_text 32 "go${version} at ${target_dir} matches the official release.")"
@@ -4338,8 +4718,13 @@ cmd_verify() {
   fi
   [ -z "$modified" ] || printf '%s\n' "$modified" | sed '/^$/d; s/^/  modified: /'
   [ -z "$missing" ] || printf '%s\n' "$missing" | sed '/^$/d; s/^/  missing:  /'
-  _gos_fail verification "go${version} at ${target_dir} differs from the official release (${modified_count} modified, ${missing_count} missing)."
-  echo "Reinstall from the matching official archive: gos install ${version} --from-file <archive> --sha256 <official-digest>." >&2
+  if [ "$modified_count" -ne 0 ] || [ "$missing_count" -ne 0 ]; then
+    _gos_fail verification "go${version} at ${target_dir} differs from the official release (${modified_count} modified, ${missing_count} missing)."
+    echo "Reinstall from the matching official archive: gos install ${version} --from-file <archive> --sha256 <official-digest>." >&2
+  else
+    GOS_EXIT_CODE="$GOS_EXIT_VERIFICATION"
+    GOS_EXIT_CLASS="verification"
+  fi
   return 1
 }
 
@@ -6875,6 +7260,9 @@ GOS_CACHE_DIR|gos|$XDG_CACHE_HOME/gos or $HOME/.cache/gos|Where verified Go arch
 GOS_DOWNLOAD_MIRROR|gos|unset|HTTPS base URL to download Go archives from (e.g. https://golang.google.cn/dl behind restrictive networks). Checksums are still resolved from go.dev, and mirror downloads fail closed when they cannot be verified.
 GOS_REQUIRE_CHECKSUM|gos,install.sh,install.ps1|unset|Checksum verification is fail-closed by default in gos. Set to 1 to enforce strict verification explicitly (disallowing GOS_ALLOW_UNVERIFIED=1) and to make unpinned install.sh/install.ps1 runs fail closed. Set to feed to additionally require the digest to come from the go.dev downloads feed (cross-origin), rejecting the same-origin .sha256 fallback.
 GOS_ALLOW_UNVERIFIED|gos|unset|Set to 1 to allow installing an archive when checksum metadata or a local SHA256 tool is unavailable. Cannot be combined with GOS_REQUIRE_CHECKSUM; never applies to GOS_DOWNLOAD_MIRROR, gos verify, or gos self-update.
+GOS_VERIFY|gos|unset|Optional independent toolchain verification mode. Set to sumdb to verify installed Go toolchains against the Go checksum database (sum.golang.org) and module proxy (proxy.golang.org) using dirhash h1: digests and byte-for-byte file comparison before activation and during gos verify. Fails closed with exit 4 on any mismatch or fetch error.
+GOS_SUMDB_URL|gos|https://sum.golang.org|HTTPS base URL for the Go checksum database queried when GOS_VERIFY=sumdb.
+GOS_GOPROXY_URL|gos|https://proxy.golang.org|HTTPS base URL for the Go module proxy used to download golang.org/toolchain module zips when GOS_VERIFY=sumdb (unaffected by GOS_DOWNLOAD_MIRROR).
 GOS_FEED_TTL|gos|600|Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata.
 GOS_NO_COLOR|gos|unset|Set to 1 to disable interactive color and symbol styling.
 NO_COLOR|gos|unset|The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS_NO_COLOR=1).

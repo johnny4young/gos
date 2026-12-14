@@ -106,6 +106,15 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .B GOS_ALLOW_UNVERIFIED
 \&Set to 1 to allow installing an archive when checksum metadata or a local SHA256 tool is unavailable. Cannot be combined with GOS_REQUIRE_CHECKSUM; never applies to GOS_DOWNLOAD_MIRROR, gos verify, or gos self-update. Default: unset.
 .TP
+.B GOS_VERIFY
+\&Optional independent toolchain verification mode. Set to sumdb to verify installed Go toolchains against the Go checksum database (sum.golang.org) and module proxy (proxy.golang.org) using dirhash h1: digests and byte-for-byte file comparison before activation and during gos verify. Fails closed with exit 4 on any mismatch or fetch error. Default: unset.
+.TP
+.B GOS_SUMDB_URL
+\&HTTPS base URL for the Go checksum database queried when GOS_VERIFY=sumdb. Default: https://sum.golang.org.
+.TP
+.B GOS_GOPROXY_URL
+\&HTTPS base URL for the Go module proxy used to download golang.org/toolchain module zips when GOS_VERIFY=sumdb (unaffected by GOS_DOWNLOAD_MIRROR). Default: https://proxy.golang.org.
+.TP
 .B GOS_FEED_TTL
 \&Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata. Default: 600.
 .TP

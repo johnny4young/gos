@@ -102,7 +102,11 @@ one:
    PowerShell `ZipFile`) to reject path traversal, absolute paths, entries
    outside `go/`, device/FIFO/hardlink entries, and symlinks; extract into a
    temp staging directory (`mktemp -d`, removed by the EXIT trap), verify no
-   escaping symlinks were created, and check that `go/bin/go` exists.
+   escaping symlinks were created, and check that `go/bin/go` exists. When
+   `GOS_VERIFY=sumdb` is set, verify the staged `go` tree against
+   `golang.org/toolchain@v0.0.1-go<version>.<os>-<arch>` via `GOS_SUMDB_URL`
+   and `GOS_GOPROXY_URL` before activation; any mismatch or fetch error aborts
+   with exit `4` without touching `GOS_INSTALL_DIR`.
 5. Activate. Flat layout: rename the staged tree into `GOS_INSTALL_DIR`.
    Side-by-side layout (`GOS_VERSIONS_DIR` or Unix `GOS_HOME` set): move it to
    `GOS_VERSIONS_DIR/go<version>` and point the `GOS_INSTALL_DIR` symlink at it.
@@ -201,7 +205,10 @@ into a `sudo sh -c`.
 - `gos verify` re-runs `_gos_obtain_archive` for the installed version and
   compares every file the archive ships with the installed tree using bulk
   SHA-256 hashing; it refuses to report success without an actually verified
-  official checksum.
+  official checksum. When `GOS_VERIFY=sumdb` is set, it also verifies the
+  installed tree against `sum.golang.org` and `proxy.golang.org` (`h1:` dirhash
+  plus byte-for-byte comparison, recording `"sumdb": "verified"|"failed"`, or
+  `"skipped"` when unset).
   Like installs, it snapshots cached archives before hashing; it downloads
   privately without writing shared cache entries or resumable partials
   (verification takes no mutation lock). `gos self-verify`

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- Optional independent toolchain verification against the Go checksum database (`GOS_VERIFY=sumdb`): verifies `golang.org/toolchain@v0.0.1-go<version>.<os>-<arch>` via `sum.golang.org` and `proxy.golang.org` (overridable with `GOS_SUMDB_URL` and `GOS_GOPROXY_URL`, unaffected by `GOS_DOWNLOAD_MIRROR`) by computing Go's `dirhash` `h1:` digest over the pre-inspected module zip and comparing every file byte for byte against the staged or installed tree before activation and during `gos verify`. `gos verify --json` now includes a `"sumdb"` field (`"verified"`, `"failed"`, or `"skipped"`).
+
 ### Fixed
 
 - Windows installs no longer fail with "failed to list zip archive entries" when the first zip tool gos finds cannot read the archive, as on GitHub's December 2026 Windows runner image. gos now tries unzip, the `tar` on `PATH` (in Git Bash that is GNU tar, which does not read zip), Windows' own `System32\tar.exe` and PowerShell in turn, and names the tools it tried when none works.
