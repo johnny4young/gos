@@ -1064,6 +1064,15 @@ action_steps.each do |step|
 end
 install_step = action_steps.find { |step| step["id"] == "install" }
 assert(install_step && install_step["run"].include?('gos="${GITHUB_ACTION_PATH}/gos.sh"') && install_step["run"].include?('bash "$gos" install "$GOS_VERSION_TO_INSTALL"'), "action.yml must install through the tagged gos.sh")
+go_env_step = action_steps.find { |step| step["id"] == "go-env" }
+assert(go_env_step && !go_env_step.key?("if"), "action.yml must run go-env unconditionally after installation")
+assert(action_steps.none? { |step| step["id"] == "go-cache-paths" }, "action.yml must reuse go-env outputs instead of duplicating cache path resolution")
+cache_go_step = action_steps.find { |step| step["name"] == "Restore Go build and module caches" }
+assert(cache_go_step && cache_go_step.dig("with", "path").to_s.include?("steps.go-env.outputs.go-mod-cache") && cache_go_step.dig("with", "path").to_s.include?("steps.go-env.outputs.go-cache"), "action.yml cache-go step must reuse steps.go-env outputs")
+assert(cache_go_step["if"].to_s.include?("inputs.cache-go == 'true'") && go_env_step.dig("env", "INPUT_CACHE_GO") == "${{ inputs.cache-go == 'true' }}", "action.yml go-env must fail on missing cache paths only when cache-go is true")
+%w[go-version go-root cache-hit go-path go-mod-cache go-cache go-env-version go-toolchain].each do |name|
+  assert(action.fetch("outputs").key?(name), "action.yml must declare the #{name} output")
+end
 support_step = action_steps.find { |step| step["id"] == "support" }
 assert(support_step && support_step["run"].include?("check --json") && support_step["run"].include?("INPUT_FAIL_ON_UNSUPPORTED"), "action.yml must check Go support status and honor fail-on-unsupported")
 assert(action.dig("inputs", "fail-on-unsupported", "default") == "false", "action.yml fail-on-unsupported must default to false")
@@ -1081,6 +1090,10 @@ assert(ci_action_job.dig("strategy", "matrix", "os") == ci_jobs.fetch("smoke").d
 assert(ci_action_job.dig("strategy", "fail-fast") == false, "the action job must not fail fast")
 assert((ci_action_job["steps"] || []).any? { |step| step["uses"] == "./" && step.dig("with", "verify") == "true" }, "the action job must use the local action with verify enabled")
 assert((ci_action_job["steps"] || []).any? { |step| step["uses"] == "./" && step.dig("with", "install-dir").to_s.include?("runner.temp") }, "action CI must exercise a custom native runner path")
+ci_action_env = (ci_action_job["steps"] || []).flat_map { |step| (step["env"] || {}).values.map(&:to_s) }.join("\n")
+%w[go-path go-mod-cache go-cache go-env-version go-toolchain].each do |name|
+  assert(ci_action_env.include?("steps.setup.outputs.#{name}"), "action CI must verify the #{name} output")
+end
 %w[pwsh cmd].each do |shell|
   assert((ci_action_job["steps"] || []).any? { |step| step["shell"] == shell && step["run"].to_s.include?("gos version") }, "Windows action CI must exercise gos from #{shell}")
 end

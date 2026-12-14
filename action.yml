@@ -53,6 +53,21 @@ outputs:
   cache-hit:
     description: 'true when the archive came from the actions/cache entry; empty when cache is false.'
     value: ${{ steps.cache.outputs.cache-hit }}
+  go-path:
+    description: 'GOPATH reported by the installed toolchain (read with GOTOOLCHAIN=local), in the runner''s native path syntax; empty when unset.'
+    value: ${{ steps.go-env.outputs.go-path }}
+  go-mod-cache:
+    description: 'GOMODCACHE reported by the installed toolchain (read with GOTOOLCHAIN=local), in the runner''s native path syntax; empty when unavailable (Go < 1.15).'
+    value: ${{ steps.go-env.outputs.go-mod-cache }}
+  go-cache:
+    description: 'GOCACHE reported by the installed toolchain (read with GOTOOLCHAIN=local), in the runner''s native path syntax; empty when GOCACHE is off or unavailable.'
+    value: ${{ steps.go-env.outputs.go-cache }}
+  go-env-version:
+    description: 'GOVERSION reported by the installed toolchain (read with GOTOOLCHAIN=local, for example go1.26.1); empty when unavailable (Go < 1.16).'
+    value: ${{ steps.go-env.outputs.go-env-version }}
+  go-toolchain:
+    description: 'GOTOOLCHAIN setting reported by go env without triggering a download or resolving against go.mod (for example auto or local); empty when unavailable (Go < 1.21).'
+    value: ${{ steps.go-env.outputs.go-toolchain }}
   supported:
     description: 'Whether the installed Go minor still receives security patches: true, false, or unknown.'
     value: ${{ steps.support.outputs.supported }}
@@ -259,34 +274,71 @@ runs:
         export GOS_CACHE_DIR="${HOME}/.cache/gos" GOS_VERSIONS_DIR=""
         bash "${GITHUB_ACTION_PATH}/gos.sh" verify
 
-    - name: Resolve Go build and module cache paths
-      id: go-cache-paths
-      if: ${{ inputs.cache-go == 'true' }}
+    - name: Read Go environment
+      id: go-env
       shell: bash
       env:
         GOS_INSTALL_DIR: ${{ steps.resolve.outputs.install-dir }}
+        INPUT_CACHE_GO: ${{ inputs.cache-go == 'true' }}
       run: |
         set -euo pipefail
+        unset GOROOT
         go_bin="${GOS_INSTALL_DIR}/bin/go"
-        gomodcache=$(GOTOOLCHAIN=local "$go_bin" env GOMODCACHE)
-        gocache=$(GOTOOLCHAIN=local "$go_bin" env GOCACHE)
-        gomodcache="${gomodcache%$'\r'}"
-        gocache="${gocache%$'\r'}"
-        for value in "$gomodcache" "$gocache"; do
+        # A failed probe leaves its output empty with a warning; only the cache
+        # paths abort, and only when cache-go will use them.
+        probe() {
+          local status=0
+          if [ "$1" = GOTOOLCHAIN ]; then
+            # Go handles bare "go env GOTOOLCHAIN" locally without switching
+            # or downloading, so this reads the setting itself.
+            probe_out=$("$go_bin" env GOTOOLCHAIN) || status=$?
+          else
+            probe_out=$(GOTOOLCHAIN=local "$go_bin" env "$1") || status=$?
+          fi
+          [ "$status" -ne 0 ] || return 0
+          probe_out=""
+          if [ "$INPUT_CACHE_GO" = true ] && { [ "$1" = GOMODCACHE ] || [ "$1" = GOCACHE ]; }; then
+            echo "::error::go env $1 failed (exit $status) and cache-go needs it"
+            exit "$status"
+          fi
+          echo "::warning::go env $1 failed (exit $status); leaving its output empty"
+        }
+        probe GOPATH
+        go_path=$probe_out
+        probe GOMODCACHE
+        go_mod_cache=$probe_out
+        probe GOCACHE
+        go_cache=$probe_out
+        probe GOVERSION
+        go_env_version=$probe_out
+        probe GOTOOLCHAIN
+        go_toolchain=$probe_out
+        go_path="${go_path%$'\r'}"
+        go_mod_cache="${go_mod_cache%$'\r'}"
+        go_cache="${go_cache%$'\r'}"
+        go_env_version="${go_env_version%$'\r'}"
+        go_toolchain="${go_toolchain%$'\r'}"
+        for value in "$go_path" "$go_mod_cache" "$go_cache" "$go_env_version" "$go_toolchain"; do
           case "$value" in
-            '' | *$'\n'* | *$'\r'*)
-              echo '::error::go env cache paths must be single-line and non-empty'
+            *$'\n'* | *$'\r'*)
+              echo '::error::go env values must be single-line'
               exit 1
               ;;
           esac
         done
+        if [ "$INPUT_CACHE_GO" = true ] && { [ -z "$go_mod_cache" ] || [ -z "$go_cache" ]; }; then
+          echo '::error::go env cache paths must be single-line and non-empty'
+          exit 1
+        fi
+        if [ "$go_cache" = "off" ]; then
+          go_cache=""
+        fi
         {
-          printf 'gomodcache=%s\n' "$gomodcache"
-          if [ "$gocache" != "off" ]; then
-            printf 'gocache=%s\n' "$gocache"
-          else
-            printf 'gocache=\n'
-          fi
+          printf 'go-path=%s\n' "$go_path"
+          printf 'go-mod-cache=%s\n' "$go_mod_cache"
+          printf 'go-cache=%s\n' "$go_cache"
+          printf 'go-env-version=%s\n' "$go_env_version"
+          printf 'go-toolchain=%s\n' "$go_toolchain"
         } >>"$GITHUB_OUTPUT"
 
     - name: Restore Go build and module caches
@@ -294,8 +346,8 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
-          ${{ steps.go-cache-paths.outputs.gomodcache }}
-          ${{ steps.go-cache-paths.outputs.gocache }}
+          ${{ steps.go-env.outputs.go-mod-cache }}
+          ${{ steps.go-env.outputs.go-cache }}
         key: gos-go-cache-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.go-version }}-${{ hashFiles(inputs.cache-dependency-path) || 'no-sum' }}
         restore-keys: |
           gos-go-cache-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.go-version }}-

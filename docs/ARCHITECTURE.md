@@ -223,7 +223,11 @@ into a `sudo sh -c`.
 
 Version probes and activation checks use `GOTOOLCHAIN=local` to identify the
 bundled binary without Go selecting or downloading a different toolchain. This
-includes the GitHub Action output and `verify`'s choice of reference archive.
+includes the GitHub Action's `go-version` and `go env` outputs (while bare
+`go env GOTOOLCHAIN` is handled locally by Go itself without switching) and
+`verify`'s choice of reference archive. A failed `go env` query leaves its action output empty
+with a `::warning::`; only `cache-go: 'true'` makes a failed or empty `GOMODCACHE` or `GOCACHE`
+fatal, and multi-line values always are, since outputs are written to `GITHUB_OUTPUT`.
 The shared `_gos_go_version_of` probe clears `GOROOT` (so a stale export
 cannot make a healthy binary fail), closes stdin, and applies activation's
 `_gos_check_go_version`: a nonzero exit or malformed output yields no version. Activation,
