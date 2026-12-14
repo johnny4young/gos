@@ -148,7 +148,7 @@ Done. That's the whole setup.
 - **One command to latest Go** — `gos latest` fetches and installs the newest stable release (add `--pre` for betas and RCs)
 - **Pin any version** — `gos install 1.21.6` gets exactly what you need; `gos install 1.21` resolves to the newest patch release; `gos install latest` delegates to `gos latest`
 - **Run without switching** — `gos run 1.21 go test ./...` runs a command with a side-by-side Go version without changing the active one; `gos run -- go test ./...` uses the project's pinned version
-- **Project-aware switching** — `gos use` reads `.go-version`, `.tool-versions`, `go.work` (honoring `GOWORK`), and `go.mod` (`toolchain` over `go`) (or switches directly with `gos use 1.24.1` / `gos use latest`); `gos use --print` resolves without installing and `gos pin` records the active version
+- **Project-aware switching** — `gos use` reads `.go-version`, `.tool-versions`, `go.work` (honoring `GOWORK`), and `go.mod` (the newer of `toolchain` and `go`) (or switches directly with `gos use 1.24.1` / `gos use latest`); `gos use --print` resolves without installing and `gos pin` records the active version
 - **Update checks** — `gos check` reports whether newer stable Go or `gos` releases are available without installing anything, and flags Go minors that no longer receive security patches
 - **Doctor diagnostics** — `gos doctor` checks Go, support status (using cached feed metadata offline), PATH, permissions, checksum tools, and extraction tools; `gos doctor --fix` applies only safe, non-destructive fixes
 - **Offline status dashboard** — `gos status` summarizes the active Go, support status (when feed metadata is cached), project manifest, rollback (and its version), cache size, crash residue, and lock state without network access
@@ -503,8 +503,8 @@ upward using the following precedence:
 |---|---|---|
 | 1 | `.go-version` | Nearest file at or closer than `go.work` / `go.mod`. An explicit `GOWORK` file limits which pins count (see below). |
 | 2 | `.tool-versions` | Entries named `golang` or `go`; files that only list other languages are skipped. Same reach as `.go-version`. |
-| 3 | `go.work` (`GOWORK`) | `toolchain goX.Y.Z` wins over `go X.Y`; wins over child `go.mod` when a workspace applies. |
-| 4 | `go.mod` | `toolchain goX.Y.Z` wins over `go X.Y`; also used as fallback when `go.work` has no version directive. |
+| 3 | `go.work` (`GOWORK`) | The newer of `toolchain goX.Y.Z` and `go X.Y`, as in `go`; wins over child `go.mod` when a workspace applies. |
+| 4 | `go.mod` | The newer of `toolchain goX.Y.Z` and `go X.Y`, as in `go`; also used as fallback when `go.work` has no version directive. |
 
 An explicit Go entry with a missing version fails instead of silently selecting
 a different toolchain.

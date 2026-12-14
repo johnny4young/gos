@@ -549,7 +549,7 @@ assert_contains "$output" '"name":"gowork","status":"warn"' "doctor gowork warni
 popd >/dev/null
 pass "go.work and GOWORK resolve consistently across use --print, status, doctor, and __project-version"
 
-# toolchain wins over go in go.work, handling comments, quotes, and CRLF.
+# A newer toolchain wins over go in go.work, handling comments, quotes, and CRLF.
 printf 'go "1.27" // workspace go\r\ntoolchain "go1.27.3"//pinned toolchain\r\nuse ./child\r\n' >"${case_dir}/above/ws/go.work"
 run_gos "$case_dir" bash "$script" use --print --json "${case_dir}/above/ws/child"
 assert_status 0 "$status" "go.work toolchain over go with quotes/comments/CRLF" "$output"
@@ -561,6 +561,35 @@ printf 'go 1.27 // comment\ntoolchain default\nuse ./child\n' >"${case_dir}/abov
 run_gos "$case_dir" bash "$script" use --print "${case_dir}/above/ws/child"
 assert_status 0 "$status" "go.work toolchain default falls back to go" "$output"
 [ "$output" = "go1.27" ] || fail "expected go1.27 when toolchain is default, got: ${output}"
+
+# go.mod and go.work both resolve to the newer of toolchain and go, as `go`
+# does; within one minor, a bare go line accepts any toolchain, rc included.
+newer_dir="${case_dir}/newer-directive"
+mkdir -p "${newer_dir}/mod" "${newer_dir}/work"
+while read -r go_line toolchain_line expected; do
+  printf 'module example.com/newer\n\ngo %s\ntoolchain %s\n' "$go_line" "$toolchain_line" >"${newer_dir}/mod/go.mod"
+  printf 'go %s\ntoolchain %s\n' "$go_line" "$toolchain_line" >"${newer_dir}/work/go.work"
+  for newer_kind in mod work; do
+    run_gos "$case_dir" bash "$script" use --print "${newer_dir}/${newer_kind}"
+    assert_status 0 "$status" "go.${newer_kind} go ${go_line} + toolchain ${toolchain_line}" "$output"
+    [ "$output" = "go${expected}" ] \
+      || fail "go.${newer_kind} with go ${go_line} + toolchain ${toolchain_line}: expected go${expected}, got: ${output}"
+  done
+done <<'NEWER_DIRECTIVE_CASES'
+1.99.3 go1.98.0 1.99.3
+1.98.0 go1.99.3 1.99.3
+1.99.10 go1.99.9 1.99.10
+1.99 go1.98.5 1.99
+1.99 go1.99.0 1.99.0
+1.99 go1.99rc2 1.99rc2
+1.99.0 go1.99rc2 1.99.0
+1.99rc2 go1.99rc1 1.99rc2
+1.99rc1 go1.99.0 1.99.0
+1.99.3 go1.99 1.99.3
+1.99.3 go1.98.0-custom 1.99.3
+1.99.3 default 1.99.3
+NEWER_DIRECTIVE_CASES
+pass "go.mod and go.work resolve to the newer of toolchain and go"
 
 # go.work without a go/toolchain directive falls back to child go.mod, and
 # fails naming go.work when no go.mod exists.
@@ -932,6 +961,10 @@ case "$GOS_AUTO_BIN" in */go1.21.6/bin) ;; *) exit 61 ;; esac
 printf 'module example.com/bad-gw\n\ngo 1.22.1\n' >go.mod
 __gos_auto_switch
 case "$GOS_AUTO_BIN" in */go1.22.1/bin) ;; *) exit 62 ;; esac
+# A go line newer than the toolchain line selects the go line's version.
+printf 'module example.com/bad-gw\n\ngo 1.21.6\ntoolchain go1.20.0\n' >go.mod
+__gos_auto_switch
+case "$GOS_AUTO_BIN" in */go1.21.6/bin) ;; *) exit 63 ;; esac
 BAD_GOWORK_HOOK_CHECK
 
 for hook_shell in bash zsh; do
@@ -943,7 +976,7 @@ for hook_shell in bash zsh; do
     "$hook_shell" "${ws_hook_dir}/check-bad-gowork-hook.sh" "${ws_hook_dir}/hook.sh" "$bad_gw_dir" \
     || fail "${hook_shell} auto hook failed to invalidate go.mod beside commented go.work"
   bad_gw_calls=$(grep -c '__project-version' "${ws_hook_dir}/hook-calls.log" || true)
-  [ "$bad_gw_calls" -eq 2 ] || fail "${hook_shell} expected 2 hook spawns for commented go.work + go.mod edit, got ${bad_gw_calls}"
+  [ "$bad_gw_calls" -eq 3 ] || fail "${hook_shell} expected 3 hook spawns for commented go.work + go.mod edits, got ${bad_gw_calls}"
 done
 pass "auto-switch hook invalidates fallback go.mod alongside malformed go.work"
 

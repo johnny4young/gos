@@ -2990,14 +2990,28 @@ _gos_read_tool_versions_file() {
   return 1
 }
 
-# Resolve the Go version requested by a go.mod or go.work file. Precedence
-# mirrors the Go toolchain itself: an explicit `toolchain goX.Y.Z` directive
-# wins over the `go X.Y` language directive; only the first `go` directive is
-# considered. Handles inline `//` comments, optional quotes, and CRLF endings.
+# True when the `go` line $1 needs a newer Go than the `toolchain` line $2. A
+# bare X.Y on either side is met by any release of that minor, rc included, so
+# within one minor the line that names an exact version wins.
+_gos_go_line_outranks_toolchain() {
+  local go_version="$1" toolchain="${2%%-*}" LC_ALL=C
+  local pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
+
+  [[ "$go_version" =~ $pattern && "$toolchain" =~ $pattern ]] || return 1
+  if [ "$(_gos_go_version_major_minor "$go_version")" = "$(_gos_go_version_major_minor "$toolchain")" ]; then
+    ! _gos_version_is_bare_minor "$go_version" || return 1
+    ! _gos_version_is_bare_minor "$toolchain" || return 0
+  fi
+  _gos_go_version_is_newer "$go_version" "$toolchain"
+}
+
+# Resolve the Go version requested by a go.mod or go.work file. Like the Go
+# toolchain itself, use the newer of the `toolchain goX.Y.Z` and `go X.Y`
+# directives; only the first `go` directive is considered. Handles inline `//` comments, optional quotes, and CRLF endings.
 # When $2 is "go-only", ignore `toolchain` and return only the `go` directive.
 _gos_read_go_mod_version() {
-  local file="$1" mode="${2:-default}"
-  awk -v mode="$mode" '
+  local file="$1" mode="${2:-default}" directives go_version toolchain
+  directives=$(awk -v mode="$mode" '
     {
       sub(/\r$/, "")
       sub(/\/\/.*/, "")
@@ -3015,15 +3029,20 @@ _gos_read_go_mod_version() {
       }
     }
     END {
-      if (toolchain != "") {
-        print toolchain
-      } else if (go_version != "") {
-        print go_version
-      } else {
+      if (toolchain == "" && go_version == "") {
         exit 1
       }
+      print go_version " " toolchain
     }
-  ' "$file"
+  ' "$file") || return 1
+  go_version="${directives%% *}"
+  toolchain="${directives#* }"
+
+  if [ -z "$toolchain" ] || { [ -n "$go_version" ] && _gos_go_line_outranks_toolchain "$go_version" "$toolchain"; }; then
+    printf '%s\n' "$go_version"
+  else
+    printf '%s\n' "$toolchain"
+  fi
 }
 
 # Locate go.work the way `go` does: GOWORK=off disables it, unset/empty/auto
