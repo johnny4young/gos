@@ -2328,7 +2328,7 @@ _gos_obtain_archive() {
     && feed_json=$(_gos_feed_json "$include_all_checksums" 2>/dev/null); then
     feed_versions=$(_gos_feed_versions "$feed_json") || feed_versions=""
     if [ -n "$feed_versions" ] \
-      && ! printf '%s\n' "$feed_versions" | grep -Fqx "$version"; then
+      && ! grep -Fqx -- "$version" <<<"$feed_versions"; then
       _gos_error "go${version} was not found in the go.dev downloads feed."
       echo "Run 'gos list' to see available versions." >&2
       return 1
@@ -3728,7 +3728,7 @@ cmd_bisect() {
   local endpoint endpoint_dir
   for endpoint in "$good" "$bad"; do
     endpoint_dir=$(_gos_version_dir_for "$endpoint")
-    if [ ! -x "${endpoint_dir}/bin/go" ] && ! printf '%s\n' "$feed_vers" | grep -Fqx "$endpoint"; then
+    if [ ! -x "${endpoint_dir}/bin/go" ] && ! grep -Fqx -- "$endpoint" <<<"$feed_vers"; then
       _gos_error "go${endpoint} was not found in the go.dev downloads feed or under ${GOS_VERSIONS_DIR}."
       echo "Run 'gos list' to see available versions." >&2
       return 1
@@ -4495,8 +4495,8 @@ cmd_self_verify() {
   fi
   expected_candidates=$(awk '{ f=$2; sub(/^\*/, "", f); if (f == "gos.sh") print $1 }' "$checksums")
   expected_count=$(printf '%s\n' "$expected_candidates" | grep -c . || true)
-  if [ "$expected_count" -ne 1 ] || ! printf '%s\n' "$expected_candidates" \
-    | LC_ALL=C grep -qE '^[0-9a-fA-F]{64}$'; then
+  if [ "$expected_count" -ne 1 ] \
+    || ! LC_ALL=C grep -qE '^[0-9a-fA-F]{64}$' <<<"$expected_candidates"; then
     _gos_fail verification "checksums.txt of gos v${GOS_VERSION} must contain exactly one valid SHA256 entry for gos.sh."
     return 1
   fi
@@ -5632,8 +5632,8 @@ cmd_self_update() {
     expected_sha_candidates=$(awk '{ f=$2; sub(/^\*/, "", f); if (f == "gos.sh") print $1 }' "$checksums")
   fi
   expected_sha_count=$(printf '%s\n' "$expected_sha_candidates" | grep -c . || true)
-  if [ "$expected_sha_count" -ne 1 ] || ! printf '%s\n' "$expected_sha_candidates" \
-    | LC_ALL=C grep -qE '^[0-9a-fA-F]{64}$'; then
+  if [ "$expected_sha_count" -ne 1 ] \
+    || ! LC_ALL=C grep -qE '^[0-9a-fA-F]{64}$' <<<"$expected_sha_candidates"; then
     _gos_fail verification "checksums.txt must contain exactly one valid SHA256 entry for gos.sh; refusing to self-update."
     echo "The release checksums.txt manifest was missing or unreadable. Re-run the installer instead (see the README)." >&2
     return 1
