@@ -146,8 +146,9 @@ For `gos` installer assets:
   `gos self-verify` automates that check for the running script: it compares
   its SHA256 with the `checksums.txt` of its own release and runs
   `gh attestation verify` pinned to
-  `johnny4young/gos/.github/workflows/release.yml` when the GitHub CLI is
-  available. Set `GOS_REQUIRE_ATTESTATION=1` to fail closed (exit `4`) in both
+  `johnny4young/gos/.github/workflows/release.yml` on a GitHub-hosted runner
+  when the GitHub CLI is available. The pin names the workflow file, not the
+  branch or tag it ran from. Set `GOS_REQUIRE_ATTESTATION=1` to fail closed (exit `4`) in both
   `gos self-update` and `gos self-verify` when attestation verification is
   unavailable. `gos verify` re-checks an installed Go tree file by file against
   the official archive.

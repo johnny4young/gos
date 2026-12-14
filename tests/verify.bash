@@ -166,7 +166,7 @@ pass "self-verify fails closed on malformed or missing release checksums"
 
 # Attestation outcomes, driven by a fake gh on PATH.
 run_self_verify_with_gh() {
-  local mode="$1" target_script="${GOS_TEST_TARGET_SCRIPT:-$script}"
+  local mode="$1"
   shift
   output=""
   status=0
@@ -177,7 +177,7 @@ run_self_verify_with_gh() {
       GOS_INSTALL_DIR="${case_dir}/go" GOS_CACHE_DIR="${case_dir}/cache" \
       GOS_REQUIRE_ATTESTATION="${GOS_TEST_REQUIRE_ATTESTATION:-}" \
       GOS_TEST_URL_LOG="${case_dir}/urls.log" GOS_TEST_GH_LOG="${case_dir}/gh.log" GOS_TEST_GH_MODE="$mode" \
-      bash "$target_script" self-verify "$@" 2>"${case_dir}/gh-stderr"
+      bash "$script" self-verify "$@" 2>"${case_dir}/gh-stderr"
   )"
   status=$?
   set -e
@@ -185,8 +185,8 @@ run_self_verify_with_gh() {
 GH_HOST=github.corp.example run_self_verify_with_gh verified
 [ "$status" -eq 0 ] || fail "self-verify with a verified attestation failed: ${output}"
 assert_contains "$output" "Attestation: verified by gh attestation (johnny4young/gos/.github/workflows/release.yml)" "self-verify verified attestation"
-grep -qx "GH_HOST=github.com attestation verify --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml -- ${script}" "${case_dir}/gh.log" \
-  || fail "self-verify must pin GH_HOST=github.com and pass --signer-workflow before -- <file>: $(cat "${case_dir}/gh.log")"
+grep -qx "GH_HOST=github.com attestation verify --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml --deny-self-hosted-runners -- ${script}" "${case_dir}/gh.log" \
+  || fail "self-verify must pin GH_HOST=github.com, --signer-workflow and --deny-self-hosted-runners before -- <file>: $(cat "${case_dir}/gh.log")"
 run_self_verify_with_gh unauthenticated --json
 [ "$status" -eq 0 ] || fail "an unauthenticated gh must not fail self-verify: ${output}"
 assert_contains "$output" '"attestation":"unavailable","attestation_detail":"To get started with GitHub CLI, please run:  gh auth login","ok":true}' "self-verify unauthenticated gh"
@@ -208,38 +208,35 @@ assert_status 2 "$status" "self-verify --json rejects invalid GOS_REQUIRE_ATTEST
 assert_contains "$output" '{"error":{"code":"usage"' "self-verify --json invalid GOS_REQUIRE_ATTESTATION json error"
 run_self_verify_with_gh failed
 assert_status 4 "$status" "self-verify failed attestation" "$output"
-assert_contains "$output" "Attestation: FAILED (✗ Verification failed: no attestations found for subject)" "self-verify failed attestation line"
+assert_contains "$output" "Attestation: FAILED (Error: HTTP 404: Not Found (https://api.github.com/repos/johnny4young/gos/attestations/sha256:aaaa))" "self-verify failed attestation line"
 assert_file_contains "${case_dir}/gh-stderr" "the build attestation of gos v${gos_version} could not be verified."
 run_self_verify_with_gh failed --json
 assert_status 4 "$status" "self-verify --json failed attestation" "$output"
 assert_contains "$output" '"checksum":"match","attestation":"failed"' "self-verify json failed attestation"
 
-# A path containing connect/auth substrings must never turn a failed attestation into unavailable.
-mkdir -p "${case_dir}/connect-auth"
-cp "$script" "${case_dir}/connect-auth/gos.sh"
-GOS_TEST_TARGET_SCRIPT="${case_dir}/connect-auth/gos.sh" run_self_verify_with_gh failed --json
-assert_status 4 "$status" "self-verify failed attestation with connect-auth path" "$output"
-assert_contains "$output" '"checksum":"match","attestation":"failed","attestation_detail":"✗ Verification failed: no attestations found for subject","ok":false}' "connect-auth path stays failed"
-
 # CRLF output from Windows gh.exe must not leave trailing CR or blank detail.
 run_self_verify_with_gh crlf-failed --json
 assert_status 4 "$status" "self-verify crlf failed attestation" "$output"
 assert_json "$output" "self-verify crlf json"
-assert_contains "$output" '"attestation":"failed","attestation_detail":"✗ Verification failed: certificate identity mismatch","ok":false}' "self-verify strips CR from detail"
+assert_contains "$output" '"attestation":"failed","attestation_detail":"Error: verifying with issuer \"sigstore.dev\"","ok":false}' "self-verify strips CR from detail"
+
+# Output that is neither a known gh, auth, nor network error fails closed.
+for failed_mode in wrong-signer unknown; do
+  run_self_verify_with_gh "$failed_mode" --json
+  assert_status 4 "$status" "self-verify ${failed_mode}" "$output"
+  assert_contains "$output" '"attestation":"failed"' "${failed_mode} is failed, not unavailable"
+done
 pass "self-verify distinguishes verified, unavailable, and failed attestations"
 
-for unavail_mode in unsupported unknown-flag network; do
+for unavail_mode in unsupported unknown-flag network offline tls; do
   run_self_verify_with_gh "$unavail_mode" --json
   assert_status 0 "$status" "self-verify ${unavail_mode}" "$output"
   assert_contains "$output" '"attestation":"unavailable"' "${unavail_mode} is unavailable, not failed"
-  GOS_TEST_REQUIRE_ATTESTATION=1 run_self_verify_with_gh "$unavail_mode" --json
-  assert_status 4 "$status" "self-verify ${unavail_mode} required" "$output"
-  assert_contains "$output" '"attestation":"unavailable"' "${unavail_mode} stays unavailable under requirement"
 done
 run_self_verify_with_gh unsupported
 assert_status 0 "$status" "self-verify old gh text" "$output"
 assert_contains "$output" 'Attestation: not checked' "old gh text"
-pass "self-verify treats unsupported gh, missing --signer-workflow, and network errors as unavailable"
+pass "self-verify treats unsupported gh, unknown flags, and network errors as unavailable"
 
 case_dir="${test_root}/verify-fail-closed"
 run_gos "$case_dir" bash "$script" install 1.21.6

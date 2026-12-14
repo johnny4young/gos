@@ -123,8 +123,8 @@ GH_HOST=github.corp.example run_self_update_with_gh "$case_dir" verified 1 "${ca
 assert_status 0 "$status" "self-update with verified attestation" "$output"
 assert_contains "$output" "Attestation verified (johnny4young/gos/.github/workflows/release.yml)." "self-update verified attestation message"
 assert_contains "$output" "gos updated: v${gos_version} -> v9.9.9" "self-update verified updated"
-grep -qE '^GH_HOST=github\.com attestation verify --repo johnny4young/gos --signer-workflow johnny4young/gos/\.github/workflows/release\.yml -- .+/gos\.sh$' "${case_dir}/gh.log" \
-  || fail "self-update must pin GH_HOST=github.com and pass --signer-workflow before -- <file>: $(cat "${case_dir}/gh.log")"
+grep -qE '^GH_HOST=github\.com attestation verify --repo johnny4young/gos --signer-workflow johnny4young/gos/\.github/workflows/release\.yml --deny-self-hosted-runners -- .+/gos\.sh$' "${case_dir}/gh.log" \
+  || fail "self-update must pin GH_HOST=github.com, --signer-workflow and --deny-self-hosted-runners before -- <file>: $(cat "${case_dir}/gh.log")"
 pass "self-update verifies release attestation with pinned signer workflow and GH_HOST=github.com"
 
 case_dir="${test_root}/self-update-attestation-failed"

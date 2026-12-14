@@ -465,16 +465,21 @@ gh_bin="${test_root}/gh-bin"
 mkdir -p "$gh_bin"
 cat >"${gh_bin}/gh" <<'FAKE_GH'
 #!/usr/bin/env bash
+# Messages copy what gh 2.107 prints when its output is captured.
 printf 'GH_HOST=%s %s\n' "${GH_HOST:-}" "$*" >>"$GOS_TEST_GH_LOG"
-target="${!#}"
+api='https://api.github.com/repos/johnny4young/gos/attestations/sha256:aaaa'
 case "${GOS_TEST_GH_MODE:-verified}" in
-  verified) echo "Loaded digest sha256:aaaa for file://${target}"; echo "✓ Verification succeeded!"; exit 0 ;;
+  verified) exit 0 ;;
+  failed) printf '\nError: HTTP 404: Not Found (%s)\n' "$api" >&2; exit 1 ;;
+  wrong-signer) printf '\nError: verifying with issuer "sigstore.dev"\n' >&2; exit 1 ;;
+  crlf-failed) printf '\r\nError: verifying with issuer "sigstore.dev"\r\n\r\n' >&2; exit 1 ;;
+  unknown) echo "Error: unexpected stuff from the rate service" >&2; exit 1 ;;
   unsupported) echo 'unknown command "attestation" for "gh"' >&2; exit 1 ;;
-  unknown-flag) echo "unknown flag: --signer-workflow" >&2; exit 1 ;;
-  network) echo "dial tcp: lookup api.github.com: no such host" >&2; exit 1 ;;
+  unknown-flag) echo "unknown flag: --deny-self-hosted-runners" >&2; exit 1 ;;
   unauthenticated) echo "To get started with GitHub CLI, please run:  gh auth login" >&2; exit 4 ;;
-  failed) echo "Loaded digest sha256:aaaa for file://${target}"; echo "✗ Verification failed: no attestations found for subject" >&2; exit 1 ;;
-  crlf-failed) printf 'Loaded digest sha256:aaaa for file://%s\r\n' "$target"; printf '✗ Verification failed: certificate identity mismatch\r\n\r\n' >&2; exit 1 ;;
+  network) printf 'Error: Get "%s": proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused\n' "$api" >&2; exit 1 ;;
+  offline) printf 'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n' >&2; exit 1 ;;
+  tls) printf 'Error: Get "%s": tls: failed to verify certificate: x509: certificate signed by unknown authority\n' "$api" >&2; exit 1 ;;
 esac
 FAKE_GH
 chmod +x "${gh_bin}/gh"

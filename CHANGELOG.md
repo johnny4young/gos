@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
-- **Security:** `gos self-update` now verifies the downloaded `gos.sh` release build attestation via `gh attestation verify` pinned to `--signer-workflow johnny4young/gos/.github/workflows/release.yml` (shared with `gos self-verify`) after checksum verification and before replacing the running script. An explicit verification failure always aborts with exit `4`; when `gh` is unavailable or unauthenticated, `gos self-update` warns by default and aborts with exit `4` when `GOS_REQUIRE_ATTESTATION=1`.
+- **Security:** `gos self-update` now verifies the downloaded `gos.sh` release build attestation via `gh attestation verify` pinned to `--signer-workflow johnny4young/gos/.github/workflows/release.yml` and GitHub-hosted runners (shared with `gos self-verify`) after checksum verification and before replacing the running script. An explicit verification failure always aborts with exit `4`; when `gh` is unavailable or unauthenticated, `gos self-update` warns by default and aborts with exit `4` when `GOS_REQUIRE_ATTESTATION=1`.
 
 ### Fixed
 

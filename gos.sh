@@ -4379,38 +4379,26 @@ _gos_verify_release_attestation() {
     return 0
   fi
 
-  if gh_output=$(GH_HOST=github.com gh attestation verify --repo "$GOS_RELEASE_REPO" --signer-workflow "$GOS_RELEASE_SIGNER_WORKFLOW" -- "$target_file" </dev/null 2>&1); then
+  if gh_output=$(GH_HOST=github.com gh attestation verify --repo "$GOS_RELEASE_REPO" --signer-workflow "$GOS_RELEASE_SIGNER_WORKFLOW" --deny-self-hosted-runners -- "$target_file" </dev/null 2>&1); then
     _GOS_ATTESTATION_STATE="verified"
     return 0
   fi
 
   gh_output=$(printf '%s\n' "$gh_output" | tr -d '\r') || gh_output=""
   _GOS_ATTESTATION_DETAIL=$(printf '%s\n' "$gh_output" | sed '/^$/d' | tail -1) || _GOS_ATTESTATION_DETAIL=""
+  gh_diag=$(printf '%s\n' "$gh_output" | LC_ALL=C tr '[:upper:]' '[:lower:]') || gh_diag=""
 
-  # Strip the digest banner and echoed target path before classifying so
-  # directory names cannot trigger unavailability patterns and fail open.
-  gh_diag=$(printf '%s\n' "$gh_output" | _gos_target="$target_file" awk '
-    /^Loaded digest / { next }
-    {
-      t = ENVIRON["_gos_target"]
-      if (t != "") {
-        while ((i = index($0, t)) > 0) {
-          $0 = substr($0, 1, i - 1) substr($0, i + length(t))
-        }
-      }
-      print
-    }
-  ') || gh_diag=""
-
+  # Failure markers win; only known gh, auth, and network errors count as
+  # unavailable, so any other output fails closed.
   case "$gh_diag" in
-    *"Verification failed"* | *"no attestations found"* | *"certificate identity"*)
+    *"verifying with issuer"* | *"http 404"* | *"no attestations"* | *"verification failed"* | *"certificate identity"*)
       _GOS_ATTESTATION_STATE="failed"
       ;;
-    *'unknown command "attestation"'* | *'unknown command "verify" for "gh attestation"'* | *'unknown flag: --signer-workflow'* | \
-      *"auth login"* | *"GH_TOKEN"* | *"not logged in"* | *"Requires authentication"* | *"HTTP 401"* | \
-      *"could not resolve host"* | *"dial tcp"* | *"connection refused"* | *"connection reset"* | \
-      *"connection timed out"* | *"no such host"* | *"i/o timeout"* | *"TLS handshake"* | \
-      *"rate limit"* | *"HTTP 5"* | *"tuf"* | *"TUF"*)
+    *'unknown command "attestation"'* | *'unknown command "verify" for "gh attestation"'* | *"unknown flag: --"* | \
+      *"gh auth login"* | *"http 401"* | \
+      *"error connecting to"* | *"proxyconnect"* | *"dial tcp"* | *"no such host"* | *"connection reset"* | \
+      *"i/o timeout"* | *"context deadline exceeded"* | *"client.timeout"* | *"tls: "* | *"x509: "* | \
+      *"http 5"[0-9][0-9]* | *"rate limit exceeded"*)
       _GOS_ATTESTATION_STATE="unavailable"
       ;;
     *)
