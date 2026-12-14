@@ -129,6 +129,10 @@ done
 # Version/checksum metadata always comes from go.dev, so mirror bytes are still
 # verified against the official checksums before activation.
 GOS_DOWNLOAD_MIRROR="${GOS_DOWNLOAD_MIRROR:-}"
+# Optional Go architecture override (e.g. GOS_ARCH=arm64 or GOS_ARCH=amd64).
+# When unset, gos detects the target architecture from uname -m and selects
+# arm64 on macOS when running under Rosetta 2.
+GOS_ARCH="${GOS_ARCH:-}"
 # Discovery-only Go downloads feed cache TTL in seconds. Set to 0 to disable
 # the on-disk feed cache and force discovery commands to fetch every run.
 GOS_FEED_TTL="${GOS_FEED_TTL:-600}"
@@ -291,6 +295,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 _GOS_OS_CACHE=""
+_GOS_ARCH_CACHE=""
 
 # Warm OS detection lazily in the parent shell so subshells inherit it without
 # paying for `uname -s` on commands that never inspect the host OS.
@@ -323,9 +328,58 @@ _gos_detect_os() {
   esac
 }
 
+_gos_validate_arch() {
+  case "${GOS_ARCH:-}" in
+    '' | amd64 | arm64 | 386 | armv6l | ppc64le | ppc64 | s390x | riscv64 | loong64) ;;
+    *)
+      _gos_fail usage "GOS_ARCH='${GOS_ARCH}' is not a supported Go architecture (supported: amd64, arm64, 386, armv6l, ppc64le, ppc64, s390x, riscv64, loong64)."
+      return 1
+      ;;
+  esac
+}
+
+_gos_is_rosetta() {
+  [ "$(_gos_os)" = "darwin" ] || return 1
+  local translated=""
+  translated=$(sysctl -n sysctl.proc_translated 2>/dev/null) || return 1
+  [ "$translated" = "1" ]
+}
+
+# Warm arch detection lazily in the parent shell so subshells inherit it
+# without re-running uname -m (or sysctl under macOS Rosetta 2).
+_gos_init_arch() {
+  if [ -n "${GOS_ARCH:-}" ]; then
+    _gos_validate_arch || return 1
+    return 0
+  fi
+  [ -n "$_GOS_ARCH_CACHE" ] || _GOS_ARCH_CACHE=$(_gos_detect_arch)
+}
+
 _gos_arch() {
-  case "$(uname -m)" in
-    x86_64 | amd64) echo "amd64" ;;
+  if [ -n "${GOS_ARCH:-}" ]; then
+    _gos_validate_arch || return 1
+    printf '%s\n' "$GOS_ARCH"
+    return 0
+  fi
+  if [ -n "$_GOS_ARCH_CACHE" ]; then
+    printf '%s\n' "$_GOS_ARCH_CACHE"
+  else
+    _gos_detect_arch
+  fi
+}
+
+_gos_detect_arch() {
+  local raw_arch
+  raw_arch=$(uname -m)
+  case "$raw_arch" in
+    x86_64)
+      if _gos_is_rosetta; then
+        echo "arm64"
+      else
+        echo "amd64"
+      fi
+      ;;
+    amd64) echo "amd64" ;;
     arm64 | aarch64) echo "arm64" ;;
     # Go ships a single 32-bit ARM build (armv6l); armv7l/armv8l CPUs run it.
     armv6l | armv7l | armv8l) echo "armv6l" ;;
@@ -1397,6 +1451,22 @@ _gos_current() {
   fi
 }
 
+# When GOS_ARCH is explicitly set, require the existing binary to report that
+# architecture so e.g. `GOS_ARCH=arm64 gos install <ver>` replaces an amd64
+# Rosetta install instead of taking the already-installed shortcut.
+_gos_installed_arch_matches() {
+  local go_bin="$1" wanted_arch reported
+  [ -n "${GOS_ARCH:-}" ] || return 0
+  wanted_arch="$GOS_ARCH"
+  [ "$wanted_arch" != "armv6l" ] || wanted_arch="arm"
+  reported=$(_gos_run_go_version "$go_bin" 2>/dev/null) || return 1
+  reported="${reported%$'\r'}"
+  case "$reported" in
+    *"/${wanted_arch}") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # True when the requested version is genuinely served by the managed install:
 # either PATH's go resolves from inside GOS_INSTALL_DIR, or GOS_INSTALL_DIR's
 # own go reports that version. Prevents a matching go elsewhere on PATH
@@ -1406,13 +1476,16 @@ _gos_active_install_matches() {
 
   go_path=$(command -v go 2>/dev/null) || go_path=""
   case "$go_path" in
-    "${GOS_INSTALL_DIR}/"*) return 0 ;;
+    "${GOS_INSTALL_DIR}/"*)
+      _gos_installed_arch_matches "$go_path"
+      return $?
+      ;;
   esac
 
   installed_go="${GOS_INSTALL_DIR}/bin/go"
   [ -x "$installed_go" ] || return 1
   installed_version=$(_gos_go_version_of "$installed_go") || installed_version=""
-  [ "$installed_version" = "$version" ]
+  [ "$installed_version" = "$version" ] && _gos_installed_arch_matches "$installed_go"
 }
 
 _gos_existing_parent_for() {
@@ -2263,6 +2336,7 @@ _gos_obtain_archive() {
   _gos_obtained_sha_source=""
 
   _gos_init_os
+  _gos_init_arch || return 1
   os=$(_gos_os)
   arch=$(_gos_arch)
   ext=$(_gos_ext)
@@ -2526,7 +2600,7 @@ _gos_install_version() {
   if _gos_versions_mode; then
     _gos_validate_versions_dir || return 1
     version_dir=$(_gos_version_dir_for "$version")
-    if [ -z "$GOS_ARCHIVE_FROM_FILE" ] && [ -x "${version_dir}/bin/go" ]; then
+    if [ -z "$GOS_ARCHIVE_FROM_FILE" ] && [ -x "${version_dir}/bin/go" ] && _gos_installed_arch_matches "${version_dir}/bin/go"; then
       if [ "$activate" = "true" ]; then
         _gos_progress "Using installed go${version} from ${version_dir}."
         _gos_prepare_install_parent || return 1
@@ -3063,7 +3137,11 @@ cmd_latest() {
       echo "Already on Go ${latest}, nothing to do."
       return 0
     fi
-    echo "Go ${latest} is active on PATH, but ${GOS_INSTALL_DIR} does not provide it; installing."
+    if [ -n "${GOS_ARCH:-}" ]; then
+      echo "Go ${latest} is active on PATH, but ${GOS_INSTALL_DIR} does not provide it for ${GOS_ARCH}; installing."
+    else
+      echo "Go ${latest} is active on PATH, but ${GOS_INSTALL_DIR} does not provide it; installing."
+    fi
   fi
 
   if [ "$current" = "none" ]; then
@@ -3265,7 +3343,11 @@ cmd_install() {
       echo "Already on Go ${version}, nothing to do."
       return 0
     fi
-    echo "Go ${version} is active on PATH, but ${GOS_INSTALL_DIR} does not provide it; installing."
+    if [ -n "${GOS_ARCH:-}" ]; then
+      echo "Go ${version} is active on PATH, but ${GOS_INSTALL_DIR} does not provide it for ${GOS_ARCH}; installing."
+    else
+      echo "Go ${version} is active on PATH, but ${GOS_INSTALL_DIR} does not provide it; installing."
+    fi
   fi
 
   _gos_install_version "$version" true
@@ -6000,7 +6082,7 @@ _gos_go_version_output_is_valid() {
 
 cmd_doctor() {
   local go_status
-  local os arch raw_os raw_arch install_error mirror_error versions_error feed_ttl_error cache_dir_error go_path go_version go_bin arg doctor_fix="false" cache_dir_valid="true"
+  local os arch raw_os raw_arch arch_error rosetta install_error mirror_error versions_error feed_ttl_error cache_dir_error go_path go_version go_valid go_bin arg doctor_fix="false" cache_dir_valid="true"
   GOS_DOCTOR_PROBLEMS=0
   GOS_DOCTOR_WARNINGS=0
   GOS_DOCTOR_JSON_ITEMS=""
@@ -6031,13 +6113,36 @@ cmd_doctor() {
 
   _gos_init_os
   os=$(_gos_os)
-  arch=$(_gos_arch)
   raw_os=$(uname -s)
   raw_arch=$(uname -m)
-  if [ "$os" = "unsupported" ] || [ "$arch" = "unsupported" ]; then
-    _gos_doctor_check "problem" "platform" "unsupported platform detected: ${raw_os}/${raw_arch}" "Open an issue with the detected OS and architecture before installing Go."
+  rosetta="false"
+  if [ "$os" = "darwin" ] && [ "$raw_arch" = "x86_64" ] && _gos_is_rosetta; then
+    rosetta="true"
+  fi
+  if [ -n "${GOS_ARCH:-}" ]; then
+    if arch_error=$(_gos_validate_arch 2>&1); then
+      arch="$GOS_ARCH"
+      if [ "$os" = "unsupported" ]; then
+        _gos_doctor_check "problem" "platform" "unsupported platform detected: ${raw_os}/${raw_arch}" "Open an issue with the detected OS and architecture before installing Go."
+      elif [ "$rosetta" = "true" ]; then
+        _gos_doctor_check "ok" "platform" "detected ${os}/${arch} from ${raw_os}/${raw_arch} (overridden by GOS_ARCH=${GOS_ARCH}; running under Rosetta 2)"
+      else
+        _gos_doctor_check "ok" "platform" "detected ${os}/${arch} from ${raw_os}/${raw_arch} (overridden by GOS_ARCH=${GOS_ARCH})"
+      fi
+    else
+      arch="unsupported"
+      _gos_doctor_check "problem" "platform" "$arch_error" "Unset GOS_ARCH or set it to one of: amd64, arm64, 386, armv6l, ppc64le, ppc64, s390x, riscv64, loong64."
+    fi
   else
-    _gos_doctor_check "ok" "platform" "detected ${os}/${arch} from ${raw_os}/${raw_arch}"
+    _gos_init_arch
+    arch=$(_gos_arch)
+    if [ "$os" = "unsupported" ] || [ "$arch" = "unsupported" ]; then
+      _gos_doctor_check "problem" "platform" "unsupported platform detected: ${raw_os}/${raw_arch}" "Open an issue with the detected OS and architecture before installing Go."
+    elif [ "$rosetta" = "true" ]; then
+      _gos_doctor_check "ok" "platform" "detected ${os}/${arch} from ${raw_os}/${raw_arch} (running under Rosetta 2; selected native arm64)"
+    else
+      _gos_doctor_check "ok" "platform" "detected ${os}/${arch} from ${raw_os}/${raw_arch}"
+    fi
   fi
 
   if install_error=$(_gos_validate_install_dir "$GOS_INSTALL_DIR" 2>&1); then
@@ -6052,6 +6157,9 @@ cmd_doctor() {
     _gos_doctor_check "problem" "install-dir" "$install_error" "Set GOS_INSTALL_DIR to a safe path whose basename contains go."
   fi
 
+  go_path=""
+  go_version=""
+  go_valid="false"
   if go_path=$(command -v go 2>/dev/null); then
     # Probe only the runtime on PATH, without Go's automatic toolchain download.
     # Finding an executable is not evidence that it can actually run.
@@ -6064,6 +6172,7 @@ cmd_doctor() {
     elif ! _gos_go_version_output_is_valid "$go_version"; then
       _gos_doctor_check "problem" "go" "${go_path}: unrecognized go version output" "Check PATH and repair or reinstall the Go runtime at ${go_path}; then rerun gos doctor."
     else
+      go_valid="true"
       _gos_doctor_check "ok" "go" "${go_path} reports: ${go_version}"
     fi
   else
@@ -6084,6 +6193,28 @@ cmd_doctor() {
     _gos_doctor_check "problem" "path-order" "${go_bin} exists but go is not on PATH" "Add ${go_bin} to PATH."
   else
     _gos_doctor_check "warn" "path-order" "${go_bin} does not exist yet"
+  fi
+
+  if [ "$os" = "darwin" ]; then
+    local hw_arm64="" managed_go_version=""
+    hw_arm64=$(sysctl -n hw.optional.arm64 2>/dev/null) || hw_arm64=""
+    if [ "$hw_arm64" = "1" ]; then
+      if [ -n "$go_path" ] \
+        && { _gos_path_is_under "$go_path" "$GOS_INSTALL_DIR" || { _gos_versions_mode && _gos_path_is_under "$go_path" "$GOS_VERSIONS_DIR"; }; }; then
+        [ "$go_valid" = "true" ] && managed_go_version="$go_version"
+      elif [ -x "${go_bin}/go" ]; then
+        managed_go_version=$(_gos_run_go_version "${go_bin}/go" 2>/dev/null) || managed_go_version=""
+        managed_go_version="${managed_go_version%$'\r'}"
+        _gos_go_version_output_is_valid "$managed_go_version" || managed_go_version=""
+      fi
+      case "$managed_go_version" in
+        *' darwin/amd64')
+          _gos_doctor_check "warn" "go-arch" \
+            "active managed go is darwin/amd64 on Apple Silicon (running under Rosetta 2)" \
+            "Reinstall native arm64 Go from a native terminal (without Rosetta) or with: GOS_ARCH=arm64 gos latest (or GOS_ARCH=arm64 gos install <version>)."
+          ;;
+      esac
+    fi
   fi
 
   # Informational: since Go 1.21, GOTOOLCHAIN can make `go` run a different
@@ -6872,6 +7003,7 @@ _gos_env_manifest() {
 GOS_INSTALL_DIR|gos|/usr/local/go|Where Go gets installed. Override to install without sudo. Path basename must contain "go".
 GOS_VERSIONS_DIR|gos|unset|Opt-in side-by-side layout (e.g. $HOME/.gos/versions). Each version installs to $GOS_VERSIONS_DIR/go<version> and GOS_INSTALL_DIR becomes a symlink to the active one, so switching is instant. The versions root must not be /, equal to, or inside GOS_INSTALL_DIR. Requires symlink support (macOS, Linux, WSL).
 GOS_CACHE_DIR|gos|$XDG_CACHE_HOME/gos or $HOME/.cache/gos|Where verified Go archives, resumable partial downloads, and discovery-only feed metadata are cached. Must be an absolute path. Clear it with gos prune.
+GOS_ARCH|gos|auto-detected|Override the target Go architecture (amd64, arm64, 386, armv6l, ppc64le, ppc64, s390x, riscv64, loong64). By default gos detects the architecture from uname -m, and selects arm64 on macOS when running under Rosetta 2.
 GOS_DOWNLOAD_MIRROR|gos|unset|HTTPS base URL to download Go archives from (e.g. https://golang.google.cn/dl behind restrictive networks). Checksums are still resolved from go.dev, and mirror downloads fail closed when they cannot be verified.
 GOS_REQUIRE_CHECKSUM|gos,install.sh,install.ps1|unset|Checksum verification is fail-closed by default in gos. Set to 1 to enforce strict verification explicitly (disallowing GOS_ALLOW_UNVERIFIED=1) and to make unpinned install.sh/install.ps1 runs fail closed. Set to feed to additionally require the digest to come from the go.dev downloads feed (cross-origin), rejecting the same-origin .sha256 fallback.
 GOS_ALLOW_UNVERIFIED|gos|unset|Set to 1 to allow installing an archive when checksum metadata or a local SHA256 tool is unavailable. Cannot be combined with GOS_REQUIRE_CHECKSUM; never applies to GOS_DOWNLOAD_MIRROR, gos verify, or gos self-update.
@@ -7207,6 +7339,7 @@ _gos_preflight() {
   local check
   for check in "$@"; do
     case "$check" in
+      arch) _gos_validate_arch || return 1 ;;
       checksum-policy) _gos_validate_checksum_policy || return 1 ;;
       install-dir) _gos_validate_install_dir "$GOS_INSTALL_DIR" || return 1 ;;
       cache-dir) _gos_validate_cache_dir || return 1 ;;
@@ -7348,31 +7481,31 @@ main() {
 
   case "$cmd" in
     latest)
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight arch checksum-policy install-dir cache-dir versions-dir || return 1
       cmd_latest "$@"
       ;;
     install)
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight arch checksum-policy install-dir cache-dir versions-dir || return 1
       cmd_install "$@"
       ;;
     run)
       GOS_PROGRESS_FD=2
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight arch checksum-policy install-dir cache-dir versions-dir || return 1
       cmd_run "$@"
       ;;
     each)
       GOS_PROGRESS_FD=2
       # Each version installs under its own lock; no command-level lock here.
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight arch checksum-policy install-dir cache-dir versions-dir || return 1
       cmd_each "$@"
       ;;
     bisect)
       GOS_PROGRESS_FD=2
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight arch checksum-policy install-dir cache-dir versions-dir || return 1
       cmd_bisect "$@"
       ;;
     use)
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight arch checksum-policy install-dir cache-dir versions-dir || return 1
       cmd_use "$@"
       ;;
     pin) cmd_pin "$@" ;;
@@ -7421,7 +7554,7 @@ main() {
     which) cmd_which "$@" ;;
     verify)
       # Read-only: archives are downloaded or snapshotted into private staging.
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight arch checksum-policy install-dir cache-dir versions-dir || return 1
       cmd_verify "$@"
       ;;
     self-verify | selfverify) cmd_self_verify "$@" ;;

@@ -148,6 +148,8 @@ run_json doctor --fix --json
 assert_schema doctor "$output" "doctor --fix"
 HTTPS_PROXY="http://proxy.corp.test:3128" run_json doctor --json
 assert_schema doctor "$output" "doctor (proxy)"
+GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 GOS_TEST_HW_ARM64=1 run_json doctor --json
+assert_schema doctor "$output" "doctor (rosetta)"
 run_json prune --dry-run --json
 assert_schema prune "$output" "prune --dry-run"
 run_json prune --rollback --json

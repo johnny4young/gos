@@ -279,3 +279,61 @@ assert_not_contains "$output" '"name":"proxy"' "wget ignores curl-only proxy var
 GOS_TEST_DOWNLOADER=wget https_proxy=http://lower.invalid run_gos "$case_dir" bash "$script" doctor --json
 assert_contains "$output" 'configured via https_proxy' "wget lowercase HTTPS proxy"
 pass "doctor hides proxy secrets and reports downloader-specific HTTPS configuration"
+
+case_dir="${test_root}/doctor-rosetta"
+mkdir -p "${case_dir}/go/bin"
+cat >"${case_dir}/go/bin/go" <<'ROSETTA_AMD64_GO'
+#!/usr/bin/env bash
+echo "go version go1.21.6 darwin/amd64"
+ROSETTA_AMD64_GO
+chmod +x "${case_dir}/go/bin/go"
+
+# Under Rosetta (Darwin/x86_64, proc_translated=1) with an active managed
+# darwin/amd64 Go on Apple Silicon (hw.optional.arm64=1): platform explains
+# Rosetta native arm64 selection, and go-arch warns with a reinstall fix hint.
+GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 GOS_TEST_HW_ARM64=1 \
+  run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor
+[ "$status" -eq 0 ] || fail "doctor with Rosetta go-arch warning must not fail: ${output}"
+assert_contains "$output" "ok - platform: detected darwin/arm64 from Darwin/x86_64 (running under Rosetta 2; selected native arm64)" "doctor human rosetta platform"
+assert_contains "$output" "warn - go-arch: active managed go is darwin/amd64 on Apple Silicon (running under Rosetta 2)" "doctor human go-arch warning"
+assert_contains "$output" "GOS_ARCH=arm64" "doctor human go-arch fix hint"
+
+GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 GOS_TEST_HW_ARM64=1 \
+  run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor --json
+[ "$status" -eq 0 ] || fail "doctor --json with Rosetta go-arch warning failed: ${output}"
+assert_json "$output" "doctor --json rosetta go-arch"
+assert_contains "$output" '"name":"platform","status":"ok","message":"detected darwin/arm64 from Darwin/x86_64 (running under Rosetta 2; selected native arm64)"' "doctor json rosetta platform"
+assert_contains "$output" '"name":"go-arch","status":"warn"' "doctor json go-arch warn"
+assert_contains "$output" 'GOS_ARCH=arm64' "doctor json go-arch fix"
+
+# On Intel macOS (hw.optional.arm64=0), a darwin/amd64 Go is native — no warning.
+GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=0 GOS_TEST_HW_ARM64=0 \
+  run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor --json
+[ "$status" -eq 0 ] || fail "doctor --json on Intel macOS failed: ${output}"
+assert_not_contains "$output" '"name":"go-arch"' "Intel macOS does not warn on darwin/amd64"
+
+# On Apple Silicon (hw.optional.arm64=1) with an active managed darwin/arm64 Go,
+# no go-arch warning is emitted even if the terminal is under Rosetta.
+cat >"${case_dir}/go/bin/go" <<'ROSETTA_ARM64_GO'
+#!/usr/bin/env bash
+echo "go version go1.21.6 darwin/arm64"
+ROSETTA_ARM64_GO
+chmod +x "${case_dir}/go/bin/go"
+GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 GOS_TEST_HW_ARM64=1 \
+  run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor --json
+[ "$status" -eq 0 ] || fail "doctor --json with native arm64 Go under Rosetta failed: ${output}"
+assert_not_contains "$output" '"name":"go-arch"' "native arm64 Go produces no go-arch warning"
+
+# Reinstalling the same version with GOS_ARCH=arm64 replaces an existing
+# darwin/amd64 managed install instead of short-circuiting as already installed.
+cat >"${case_dir}/go/bin/go" <<'ROSETTA_AMD64_REINSTALL'
+#!/usr/bin/env bash
+echo "go version go1.21.6 darwin/amd64"
+ROSETTA_AMD64_REINSTALL
+chmod +x "${case_dir}/go/bin/go"
+GOS_TEST_ARCH=arm64 GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 \
+  run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" install 1.21.6
+[ "$status" -eq 0 ] || fail "GOS_ARCH=arm64 reinstall over amd64 failed: ${output}"
+assert_contains "$(cat "${case_dir}/urls.log")" "go1.21.6.darwin-arm64.tar.gz" "GOS_ARCH=arm64 fetches arm64 archive"
+assert_contains "$("$case_dir/go/bin/go" version)" "darwin/arm64" "reinstalled go is now darwin/arm64"
+pass "doctor reports Rosetta translation and warns on amd64 Go on Apple Silicon"

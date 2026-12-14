@@ -6,8 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- `GOS_ARCH` environment variable to explicitly override the target Go architecture (`amd64`, `arm64`, `386`, `armv6l`, `ppc64le`, `ppc64`, `s390x`, `riscv64`, `loong64`), rejecting unsupported values with exit code `2`.
+
 ### Fixed
 
+- On Apple Silicon Macs running a terminal under Rosetta 2 (`uname -m` = `x86_64` with `sysctl.proc_translated=1`), `gos` now selects native `darwin/arm64` archives instead of `darwin/amd64` unless `GOS_ARCH` overrides it. `gos doctor` reports Rosetta translation and `GOS_ARCH` overrides in its `platform` check and warns (`go-arch`) when the active managed Go is `darwin/amd64` on Apple Silicon.
 - Windows installs no longer fail with "failed to list zip archive entries" when the first zip tool gos finds cannot read the archive, as on GitHub's December 2026 Windows runner image. gos now tries unzip, the `tar` on `PATH` (in Git Bash that is GNU tar, which does not read zip), Windows' own `System32\tar.exe` and PowerShell in turn, and names the tools it tried when none works.
 
 ## [1.12.0] - 2026-11-29

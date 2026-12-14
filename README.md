@@ -526,6 +526,7 @@ With `--json`, a failed command prints one `{"error":{"code":"usage|network|veri
 | `GOS_INSTALL_DIR` | `gos` | `/usr/local/go` | Where Go gets installed. Override to install without sudo. Path basename must contain "go". |
 | `GOS_VERSIONS_DIR` | `gos` | unset | Opt-in side-by-side layout (e.g. $HOME/.gos/versions). Each version installs to $GOS\_VERSIONS\_DIR/go&lt;version&gt; and GOS\_INSTALL\_DIR becomes a symlink to the active one, so switching is instant. The versions root must not be /, equal to, or inside GOS\_INSTALL\_DIR. Requires symlink support (macOS, Linux, WSL). |
 | `GOS_CACHE_DIR` | `gos` | `$XDG_CACHE_HOME/gos` or `$HOME/.cache/gos` | Where verified Go archives, resumable partial downloads, and discovery-only feed metadata are cached. Must be an absolute path. Clear it with gos prune. |
+| `GOS_ARCH` | `gos` | `auto-detected` | Override the target Go architecture (amd64, arm64, 386, armv6l, ppc64le, ppc64, s390x, riscv64, loong64). By default gos detects the architecture from uname -m, and selects arm64 on macOS when running under Rosetta 2. |
 | `GOS_DOWNLOAD_MIRROR` | `gos` | unset | HTTPS base URL to download Go archives from (e.g. https://golang.google.cn/dl behind restrictive networks). Checksums are still resolved from go.dev, and mirror downloads fail closed when they cannot be verified. |
 | `GOS_REQUIRE_CHECKSUM` | `gos`, `install.sh`, `install.ps1` | unset | Checksum verification is fail-closed by default in gos. Set to 1 to enforce strict verification explicitly (disallowing GOS\_ALLOW\_UNVERIFIED=1) and to make unpinned install.sh/install.ps1 runs fail closed. Set to feed to additionally require the digest to come from the go.dev downloads feed (cross-origin), rejecting the same-origin .sha256 fallback. |
 | `GOS_ALLOW_UNVERIFIED` | `gos` | unset | Set to 1 to allow installing an archive when checksum metadata or a local SHA256 tool is unavailable. Cannot be combined with GOS\_REQUIRE\_CHECKSUM; never applies to GOS\_DOWNLOAD\_MIRROR, gos verify, or gos self-update. |
@@ -800,6 +801,7 @@ the Windows launcher. Use the symptom-specific checks below for those cases.
 | `gos requires Git Bash` on Windows | Only the WSL launcher `bash.exe` is installed | Install Git for Windows, or run gos inside WSL |
 | `go 1.24` in `go.mod` but the hook says it is not installed | No `go1.24.x` is installed, or several are | `gos use` installs one; with several installed, pin an exact version with `gos pin` |
 | `GOTOOLCHAIN` warning in `gos doctor` | The Go toolchain may run a per-module version instead of the one on `PATH` | Expected; set `GOTOOLCHAIN=local` to always use the managed Go |
+| `go-arch` warning in `gos doctor` (Apple Silicon) | An `amd64` Go was installed earlier under Rosetta 2 | Reinstall native `arm64` Go from a native terminal or run `GOS_ARCH=arm64 gos latest` (or `GOS_ARCH=arm64 gos install <version>`) |
 
 ## Security
 
