@@ -87,7 +87,9 @@ version actually runs that Go binary instead of letting Go 1.21+'s `go.env`
   one-time warning on stderr; otherwise they export `GOTOOLCHAIN=local`.
 - Under effective `local` policy, versions strictly lower than the nearest
   `go.mod` `go` directive (ignoring `toolchain`) are skipped cleanly (`each`
-  marks them skipped without failing the run; `bisect` treats them as skipped).
+  marks them skipped without failing a run where at least one version ran and
+  passed, and exits `1` if every requested version is skipped; `bisect` treats
+  them as skipped).
 
 User commands launched by `gos run`, `gos each`, and `gos bisect` also retain
 Bash-imported exported caller values, including names such as `version`

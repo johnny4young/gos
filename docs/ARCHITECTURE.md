@@ -255,8 +255,9 @@ Process ownership stays with the callers:
   version. Its parent retains the original environment, collects the child's
   real exit status, continues after failures, and prints the summary. Under
   effective `local` toolchain policy, versions strictly older than the nearest
-  `go.mod` `go` directive (ignoring `toolchain`) are skipped without failing
-  the run. Any failed version makes the aggregate exit status `1`.
+  `go.mod` `go` directive (ignoring `toolchain`) are skipped; any failed
+  version or an all-skipped run (zero commands executed) makes the aggregate
+  exit status `1`.
 - `cmd_bisect` calls the same helper inside a separate subshell for each probed
   version across an ordered range, interpreting exit `0` as good, `125` as
   skip, `>= 126` as abort, and other non-zero codes as bad. Under effective

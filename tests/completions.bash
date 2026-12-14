@@ -305,7 +305,7 @@ while IFS='|' read -r command_name command_usage _command_description; do
       *) parity_failures="${parity_failures}bash:${command_name}:${flag} " ;;
     esac
     case "$(shell_block "$zsh_completion_text" "$command_name")" in
-      *"${flag}["*) ;;
+      *"${flag}["* | *"${flag}=["*) ;;
       *) parity_failures="${parity_failures}zsh:${command_name}:${flag} " ;;
     esac
     if ! printf '%s\n' "$fish_completion_text" | grep -E "__gos_using_command[^']* ${command_name}[ ']" | grep -q -- " -l ${flag#--} "; then
@@ -490,11 +490,28 @@ fi
   candidates=$(complete_words each --toolchain=)
   assert_contains "$candidates" '--toolchain=local' 'bash each --toolchain=local'
   assert_contains "$candidates" '--toolchain=inherit' 'bash each --toolchain=inherit'
+  candidates=$(complete_words each --toolchain =)
+  assert_contains "$candidates" 'local' 'bash each split --toolchain= local'
+  assert_contains "$candidates" 'inherit' 'bash each split --toolchain= inherit'
+  candidates=$(complete_words each --toolchain = l)
+  [ "$candidates" = local ] || fail "bash each split --toolchain=l: ${candidates}"
+  candidates=$(complete_words each --toolchain = local '')
+  assert_contains "$candidates" '1.21.6' 'bash each split --toolchain=local versions'
+  assert_contains "$candidates" '--toolchain' 'bash each split --toolchain=local option'
+  candidates=$(complete_words each --toolchain = local 1.21.6 -- gos-probe-)
+  assert_contains "$candidates" gos-probe-command 'bash each split --toolchain=local nested command'
   candidates=$(complete_words each --toolchain local 1.21.6 -- gos-probe-)
   assert_contains "$candidates" gos-probe-command 'bash each --toolchain nested command'
   candidates=$(complete_words bisect --toolchain '')
   assert_contains "$candidates" 'local' 'bash bisect --toolchain local'
   assert_contains "$candidates" 'inherit' 'bash bisect --toolchain inherit'
+  candidates=$(complete_words bisect --toolchain =)
+  assert_contains "$candidates" 'local' 'bash bisect split --toolchain= local'
+  assert_contains "$candidates" 'inherit' 'bash bisect split --toolchain= inherit'
+  candidates=$(complete_words bisect --toolchain = l)
+  [ "$candidates" = local ] || fail "bash bisect split --toolchain=l: ${candidates}"
+  candidates=$(complete_words bisect --toolchain = local '')
+  assert_contains "$candidates" '--good' 'bash bisect split --toolchain=local next options'
   candidates=$(complete_words run -- gos-probe-)
   assert_contains "$candidates" gos-probe-command 'bash project-mode command'
   candidates=$(complete_words run -- gos-probe-command fixture-t)

@@ -33,6 +33,10 @@ if [ "${1:-}" = "version" ]; then
   printf 'go version go1.24.0 linux/amd64\n'
 elif [ "${1:-}" = "env" ] && [ "${2:-}" = "GOTOOLCHAIN" ]; then
   [ -z "${GOTOOLCHAIN:-}" ] || exit 94
+  if [ -f go.mod ]; then
+    echo "doctor go env GOTOOLCHAIN ran inside a directory with go.mod" >&2
+    exit 96
+  fi
   printf '%s\n' "${GOS_TEST_EFFECTIVE_GOTOOLCHAIN:-}"
 else
   exit 95
@@ -73,6 +77,18 @@ for eff in local ""; do
   assert_json "$output" "doctor effective GOTOOLCHAIN='${eff}' json"
   assert_contains "$output" '"name":"gotoolchain","status":"ok"' "doctor treats effective '${eff}' as ok"
 done
+
+# Doctor run from a directory with a newer go.mod must not probe from $PWD.
+doctor_mod_dir="${case_dir}/with-gomod"
+mkdir -p "$doctor_mod_dir"
+printf 'module example.com/doctor-high\n\ngo 1.99\n' >"${doctor_mod_dir}/go.mod"
+pushd "$doctor_mod_dir" >/dev/null
+GOS_TEST_EFFECTIVE_GOTOOLCHAIN="auto" \
+  run_gos "$case_dir" env -u GOTOOLCHAIN PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" \
+  bash "$script" doctor --json
+assert_status 0 "$status" "doctor probes go env GOTOOLCHAIN outside PWD with go.mod" "$output"
+assert_contains "$output" '"name":"gotoolchain","status":"warn"' "doctor still warns on effective auto from go.mod dir"
+popd >/dev/null
 
 # Explicit GOTOOLCHAIN=local in env overrides go.env's auto.
 GOTOOLCHAIN=local GOS_TEST_EFFECTIVE_GOTOOLCHAIN="auto" \
@@ -176,6 +192,10 @@ GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" each --
 assert_status 2 "$status" "each rejects invalid --toolchain=auto" "$output"
 assert_contains "$output" "invalid --toolchain value 'auto'" "each invalid --toolchain message"
 
+GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" each --toolchain=bogus --toolchain=local 1.20.0 -- true
+assert_status 2 "$status" "each eagerly rejects invalid --toolchain before later valid flag" "$output"
+assert_contains "$output" "invalid --toolchain value 'bogus'" "each eager invalid --toolchain message"
+
 GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" each --toolchain "" 1.20.0 -- true
 assert_status 2 "$status" "each rejects empty --toolchain" "$output"
 
@@ -199,7 +219,7 @@ printf 'module example.com/high\n\ngo 1.99\n' >"${mod_high}/go.mod"
 pushd "$mod_high" >/dev/null
 GOS_TEST_VERSIONS_DIR="$versions_dir" \
   run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" each 1.20.0,1.21.6 -- sh -c 'echo SHOULD_NOT_RUN; exit 1'
-assert_status 0 "$status" "each skips versions below go.mod go 1.99 without failing" "$output"
+assert_status 1 "$status" "each exits 1 when all versions are skipped below go.mod go 1.99" "$output"
 assert_not_contains "$output" "SHOULD_NOT_RUN" "each must not run command for skipped versions"
 assert_contains "$output" "skipped: module requires go1.99" "each reports skip reason"
 assert_contains "$output" "- go1.20.0 (skipped: module requires go1.99)" "each summary lists skipped go1.20.0"
@@ -251,7 +271,7 @@ printf 'module example.com/patch\n\ngo 1.21.7\n' >"${mod_patch}/go.mod"
 pushd "$mod_patch" >/dev/null
 GOS_TEST_VERSIONS_DIR="$versions_dir" \
   run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" each 1.21 -- sh -c 'echo SHOULD_NOT_RUN; exit 1'
-assert_status 0 "$status" "each same-minor bare version skips when resolved patch < go.mod" "$output"
+assert_status 1 "$status" "each exits 1 when single resolved version is skipped below go.mod" "$output"
 assert_not_contains "$output" "SHOULD_NOT_RUN" "each must not run when resolved patch < go.mod"
 assert_contains "$output" "- go1.21.6 (skipped: module requires go1.21.7)" "each reports resolved skipped version"
 assert_contains "$output" "all 1 version(s) skipped." "each reports all skipped"
@@ -318,10 +338,14 @@ assert_status 0 "$status" "bisect --toolchain inherit with unset env" "$output"
 assert_contains "$(<"${case_dir}/bisect-inherit.log")" "TC=<unset> VER=1.20.0" "bisect --toolchain inherit leaves GOTOOLCHAIN unset"
 assert_not_contains "$(<"${case_dir}/bisect-inherit.err")" "Warning:" "bisect --toolchain inherit emits no warning"
 
-# Invalid --toolchain value for bisect.
+# Invalid --toolchain value for bisect (including when followed by a valid one).
 GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" bisect --good 1.20.0 --bad 1.22rc1 --toolchain=bogus -- true
 assert_status 2 "$status" "bisect rejects invalid --toolchain" "$output"
 assert_contains "$output" "invalid --toolchain value 'bogus'" "bisect invalid --toolchain error"
+
+GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" bisect --toolchain=bogus --toolchain=local --good 1.20.0 --bad 1.22rc1 -- true
+assert_status 2 "$status" "bisect eagerly rejects invalid --toolchain before later valid flag" "$output"
+assert_contains "$output" "invalid --toolchain value 'bogus'" "bisect eager invalid --toolchain error"
 
 # go.mod with go 1.99 causes bisect to skip without running the command under local policy.
 pushd "$mod_high" >/dev/null
@@ -332,6 +356,8 @@ GOS_TEST_BISECT_LOG="${case_dir}/bisect-skip.log" \
 assert_status 1 "$status" "bisect skips endpoint when go.mod requires go 1.99" "$output"
 assert_contains "$output" "[bisect] go1.20.0 -> skip (module requires go1.99)" "bisect reports go.mod skip"
 assert_contains "$output" "go.mod requires go1.99" "bisect error explains go.mod requirement"
+assert_contains "$output" "raise --good to at least go1.99" "bisect suggests raising --good"
+assert_not_contains "$output" "--toolchain=inherit" "bisect endpoint skip does not suggest --toolchain=inherit"
 [ ! -s "${case_dir}/bisect-skip.log" ] || fail "bisect must not execute child when skipped by go.mod"
 
 # With --toolchain=inherit, bisect runs despite go 1.99.

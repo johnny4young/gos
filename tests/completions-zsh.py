@@ -89,6 +89,7 @@ print -r -- GOS_READY
             ('gos each --toolchain l', 'gos each --toolchain local'),
             ('gos each --toolchain local 1.21', 'gos each --toolchain local 1.21.6'),
             ('gos bisect --toolchain i', 'gos bisect --toolchain inherit'),
+            ('gos bisect --toolchain=l', 'gos bisect --toolchain=local'),
             ('gos pin 1.21', 'gos pin 1.21.6'),
             ('gos platforms 1.21', 'gos platforms 1.21.6'),
         ]

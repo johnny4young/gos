@@ -45,6 +45,9 @@ _gos_completions() {
           words="$versions"
         elif [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "--toolchain" ]; then
           words="local inherit"
+          [ "$cur" != "=" ] || cur=""
+        elif [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "=" ] && [ "${COMP_WORDS[$((COMP_CWORD - 2))]:-}" = "--toolchain" ]; then
+          words="local inherit"
         elif [[ "$cur" == --toolchain=* ]]; then
           words="--toolchain=local --toolchain=inherit"
         else
@@ -67,7 +70,11 @@ _gos_completions() {
         if [ "$cmd" = "each" ]; then
           while [ "$slot" -lt "$COMP_CWORD" ]; do
             if [ "${COMP_WORDS[$slot]:-}" = "--toolchain" ]; then
-              slot=$((slot + 2))
+              if [ "${COMP_WORDS[$((slot + 1))]:-}" = "=" ]; then
+                slot=$((slot + 3))
+              else
+                slot=$((slot + 2))
+              fi
             elif [[ "${COMP_WORDS[$slot]:-}" == --toolchain=* ]]; then
               slot=$((slot + 1))
             else
@@ -75,7 +82,10 @@ _gos_completions() {
             fi
           done
         fi
-        if [ "$cmd" = "each" ] && [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "--toolchain" ] && [ "$COMP_CWORD" -eq "$((slot - 1))" ]; then
+        if [ "$cmd" = "each" ] && [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "--toolchain" ] && { [ "$COMP_CWORD" -eq "$((slot - 1))" ] || { [ "$cur" = "=" ] && [ "$COMP_CWORD" -eq "$((slot - 2))" ]; }; }; then
+          words="local inherit"
+          [ "$cur" != "=" ] || cur=""
+        elif [ "$cmd" = "each" ] && [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "=" ] && [ "${COMP_WORDS[$((COMP_CWORD - 2))]:-}" = "--toolchain" ] && [ "$COMP_CWORD" -eq "$((slot - 1))" ]; then
           words="local inherit"
         elif [ "$COMP_CWORD" -eq "$slot" ]; then
           if [ "$cmd" = "each" ] && [[ "$cur" == --toolchain=* ]]; then

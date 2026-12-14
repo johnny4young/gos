@@ -1348,9 +1348,15 @@ _gos_run_go_version() {
 }
 
 # Probe the effective GOTOOLCHAIN configured in go.env or `go env -w`, isolated
-# from stale GOROOT, caller GOTOOLCHAIN, and stdin.
+# from stale GOROOT, caller GOTOOLCHAIN, stdin, and any $PWD/go.mod.
 _gos_run_go_env_gotoolchain() {
-  GOROOT='' GOTOOLCHAIN='' "$1" env GOTOOLCHAIN </dev/null
+  local go_bin="$1"
+  (
+    case "$go_bin" in
+      /* | [A-Za-z]:/* | [A-Za-z]:\\*) CDPATH='' cd / 2>/dev/null || true ;;
+    esac
+    GOROOT='' GOTOOLCHAIN='' "$go_bin" env GOTOOLCHAIN </dev/null
+  )
 }
 
 # True when an effective GOTOOLCHAIN value may select or download a different
@@ -2722,7 +2728,7 @@ _gos_find_go_mod_min_version() {
   local LC_ALL=C
   local pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
 
-  dir=$(cd "$start_dir" 2>/dev/null && pwd) || return 1
+  dir=$(CDPATH='' cd -- "$start_dir" 2>/dev/null && pwd) || return 1
 
   while :; do
     candidate="${dir%/}/go.mod"
@@ -2753,7 +2759,7 @@ _gos_go_version_major_minor() {
 _gos_resolve_project_version() {
   local start_dir="$1" dir candidate version
 
-  dir=$(cd "$start_dir" 2>/dev/null && pwd) || return 1
+  dir=$(CDPATH='' cd -- "$start_dir" 2>/dev/null && pwd) || return 1
 
   while :; do
     candidate="${dir%/}/.go-version"
@@ -3378,6 +3384,23 @@ _gos_ensure_version_dir() {
   _gos_ensured_version="$version"
 }
 
+_gos_validate_toolchain_arg() {
+  local cmd_name="$1" value="$2"
+  case "$value" in
+    local | inherit) return 0 ;;
+    "")
+      _gos_fail usage "--toolchain requires 'local' or 'inherit'."
+      _gos_usage "$cmd_name"
+      return 1
+      ;;
+    *)
+      _gos_fail usage "invalid --toolchain value '${value}' (expected 'local' or 'inherit')."
+      _gos_usage "$cmd_name"
+      return 1
+      ;;
+  esac
+}
+
 # Resolve effective GOTOOLCHAIN policy ("local" or "inherit") for each/bisect:
 # explicit --toolchain wins; otherwise export GOTOOLCHAIN=local unless the
 # caller already exported a non-local GOTOOLCHAIN (honored with a warning).
@@ -3512,22 +3535,17 @@ cmd_each() {
           return 1
           ;;
         --toolchain)
-          if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-            _gos_fail usage "--toolchain requires 'local' or 'inherit'."
-            _gos_usage each
-            return 1
+          if [ "$#" -lt 2 ]; then
+            _gos_validate_toolchain_arg each "" || return 1
           fi
+          _gos_validate_toolchain_arg each "$2" || return 1
           toolchain_arg="$2"
           shift 2
           continue
           ;;
         --toolchain=*)
+          _gos_validate_toolchain_arg each "${arg#--toolchain=}" || return 1
           toolchain_arg="${arg#--toolchain=}"
-          if [ -z "$toolchain_arg" ]; then
-            _gos_fail usage "--toolchain requires 'local' or 'inherit'."
-            _gos_usage each
-            return 1
-          fi
           shift
           continue
           ;;
@@ -3553,15 +3571,6 @@ cmd_each() {
     command+=("$arg")
     shift
   done
-
-  case "$toolchain_arg" in
-    "" | local | inherit) ;;
-    *)
-      _gos_fail usage "invalid --toolchain value '${toolchain_arg}' (expected 'local' or 'inherit')."
-      _gos_usage each
-      return 1
-      ;;
-  esac
 
   if [ -z "$versions_arg" ]; then
     _gos_fail usage "gos each requires a comma-separated version list."
@@ -3685,9 +3694,9 @@ cmd_each() {
     passed=$((total - skipped))
     if [ "$passed" -eq 0 ]; then
       _gos_print_styled_value 33 '' "all ${total} version(s) skipped."
-    else
-      _gos_print_styled_value 32 '' "${passed}/${total} version(s) passed (${skipped} skipped)."
+      return 1
     fi
+    _gos_print_styled_value 32 '' "${passed}/${total} version(s) passed (${skipped} skipped)."
     return 0
   fi
   _gos_print_styled_value 32 '' "all ${total} version(s) passed."
@@ -3731,22 +3740,17 @@ cmd_bisect() {
           continue
           ;;
         --toolchain)
-          if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-            _gos_fail usage "--toolchain requires 'local' or 'inherit'."
-            _gos_usage bisect
-            return 1
+          if [ "$#" -lt 2 ]; then
+            _gos_validate_toolchain_arg bisect "" || return 1
           fi
+          _gos_validate_toolchain_arg bisect "$2" || return 1
           toolchain_arg="$2"
           shift 2
           continue
           ;;
         --toolchain=*)
+          _gos_validate_toolchain_arg bisect "${arg#--toolchain=}" || return 1
           toolchain_arg="${arg#--toolchain=}"
-          if [ -z "$toolchain_arg" ]; then
-            _gos_fail usage "--toolchain requires 'local' or 'inherit'."
-            _gos_usage bisect
-            return 1
-          fi
           shift
           continue
           ;;
@@ -3768,15 +3772,6 @@ cmd_bisect() {
     command+=("$arg")
     shift
   done
-
-  case "$toolchain_arg" in
-    "" | local | inherit) ;;
-    *)
-      _gos_fail usage "invalid --toolchain value '${toolchain_arg}' (expected 'local' or 'inherit')."
-      _gos_usage bisect
-      return 1
-      ;;
-  esac
 
   if [ -z "$good_arg" ] || [ -z "$bad_arg" ]; then
     _gos_fail usage "gos bisect requires both --good <version> and --bad <version>."
@@ -3870,7 +3865,7 @@ cmd_bisect() {
   fi
   if [ -n "$go_mod_min" ] && _gos_go_version_is_newer "$go_mod_min" "${candidates[$low]}"; then
     _gos_print_styled_value 33 '' "[bisect] go${candidates[$low]} -> skip (module requires go${go_mod_min})" >&2
-    _gos_error "expected --good version go${candidates[$low]} to pass, but it was skipped because go.mod requires go${go_mod_min} (pass --toolchain=inherit to allow toolchain switching)."
+    _gos_error "expected --good version go${candidates[$low]} to pass, but it was skipped because go.mod requires go${go_mod_min} (raise --good to at least go${go_mod_min})."
     return 1
   fi
   _gos_ensure_version_dir "${candidates[$low]}" true || return 1
@@ -3895,7 +3890,7 @@ cmd_bisect() {
   fi
   if [ -n "$go_mod_min" ] && _gos_go_version_is_newer "$go_mod_min" "${candidates[$high]}"; then
     _gos_print_styled_value 33 '' "[bisect] go${candidates[$high]} -> skip (module requires go${go_mod_min})" >&2
-    _gos_error "expected --bad version go${candidates[$high]} to fail, but it was skipped because go.mod requires go${go_mod_min} (pass --toolchain=inherit to allow toolchain switching)."
+    _gos_error "expected --bad version go${candidates[$high]} to fail, but it was skipped because go.mod requires go${go_mod_min} (raise --bad to at least go${go_mod_min})."
     return 1
   fi
   _gos_ensure_version_dir "${candidates[$high]}" true || return 1
@@ -6590,6 +6585,9 @@ _gos_completions() {
           words="$versions"
         elif [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "--toolchain" ]; then
           words="local inherit"
+          [ "$cur" != "=" ] || cur=""
+        elif [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "=" ] && [ "${COMP_WORDS[$((COMP_CWORD - 2))]:-}" = "--toolchain" ]; then
+          words="local inherit"
         elif [[ "$cur" == --toolchain=* ]]; then
           words="--toolchain=local --toolchain=inherit"
         else
@@ -6612,7 +6610,11 @@ _gos_completions() {
         if [ "$cmd" = "each" ]; then
           while [ "$slot" -lt "$COMP_CWORD" ]; do
             if [ "${COMP_WORDS[$slot]:-}" = "--toolchain" ]; then
-              slot=$((slot + 2))
+              if [ "${COMP_WORDS[$((slot + 1))]:-}" = "=" ]; then
+                slot=$((slot + 3))
+              else
+                slot=$((slot + 2))
+              fi
             elif [[ "${COMP_WORDS[$slot]:-}" == --toolchain=* ]]; then
               slot=$((slot + 1))
             else
@@ -6620,7 +6622,10 @@ _gos_completions() {
             fi
           done
         fi
-        if [ "$cmd" = "each" ] && [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "--toolchain" ] && [ "$COMP_CWORD" -eq "$((slot - 1))" ]; then
+        if [ "$cmd" = "each" ] && [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "--toolchain" ] && { [ "$COMP_CWORD" -eq "$((slot - 1))" ] || { [ "$cur" = "=" ] && [ "$COMP_CWORD" -eq "$((slot - 2))" ]; }; }; then
+          words="local inherit"
+          [ "$cur" != "=" ] || cur=""
+        elif [ "$cmd" = "each" ] && [ "${COMP_WORDS[$((COMP_CWORD - 1))]:-}" = "=" ] && [ "${COMP_WORDS[$((COMP_CWORD - 2))]:-}" = "--toolchain" ] && [ "$COMP_CWORD" -eq "$((slot - 1))" ]; then
           words="local inherit"
         elif [ "$COMP_CWORD" -eq "$slot" ]; then
           if [ "$cmd" = "each" ] && [[ "$cur" == --toolchain=* ]]; then
@@ -6786,7 +6791,7 @@ _gos() {
           _arguments "--good[Known-good older Go version]:version:(${versions[*]})" \
             "--bad[Known-bad newer Go version]:version:(${versions[*]})" \
             '--pre[Include pre-release versions in the range]' \
-            '--toolchain[Toolchain policy for each probe (default: local)]:mode:(local inherit)'
+            '--toolchain=[Toolchain policy for each probe (default: local)]:mode:(local inherit)'
           ;;
         install)
           versions=(latest)

@@ -61,7 +61,7 @@ _gos() {
           _arguments "--good[Known-good older Go version]:version:(${versions[*]})" \
             "--bad[Known-bad newer Go version]:version:(${versions[*]})" \
             '--pre[Include pre-release versions in the range]' \
-            '--toolchain[Toolchain policy for each probe (default: local)]:mode:(local inherit)'
+            '--toolchain=[Toolchain policy for each probe (default: local)]:mode:(local inherit)'
           ;;
         install)
           versions=(latest)
