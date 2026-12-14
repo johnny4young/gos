@@ -353,9 +353,20 @@ _gos_validate_arch() {
   return 1
 }
 
+# launchd and cron PATHs (/usr/bin:/bin) omit /usr/sbin, where macOS keeps sysctl.
+_GOS_SYSCTL_FALLBACK="/usr/sbin/sysctl"
+
+_gos_sysctl() {
+  if command -v sysctl >/dev/null 2>&1; then
+    sysctl "$@"
+  else
+    "$_GOS_SYSCTL_FALLBACK" "$@"
+  fi
+}
+
 _gos_is_rosetta() {
   [ "$(_gos_os)" = "darwin" ] || return 1
-  [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = "1" ]
+  [ "$(_gos_sysctl -n sysctl.proc_translated 2>/dev/null)" = "1" ]
 }
 
 # Warm arch detection lazily in the parent shell so subshells inherit it
@@ -1616,11 +1627,11 @@ _gos_installed_arch() {
 
 # Only an explicit GOS_ARCH replaces an installed toolchain of another arch:
 # an amd64 install kept on purpose under Rosetta stays usable (doctor warns).
-# Unreadable version output is left to the caller's validation path.
+# With GOS_ARCH set, a go that cannot report its arch counts as a mismatch.
 _gos_installed_arch_matches() {
   local installed
   [ -n "${GOS_ARCH:-}" ] || return 0
-  installed=$(_gos_installed_arch "$1") || return 0
+  installed=$(_gos_installed_arch "$1") || return 1
   [ "$installed" = "$GOS_ARCH" ]
 }
 
@@ -6664,7 +6675,7 @@ cmd_doctor() {
     if [ "$raw_arch" = "arm64" ] || [ "$rosetta" = "true" ]; then
       hw_arm64="1"
     else
-      hw_arm64=$(sysctl -n hw.optional.arm64 2>/dev/null) || hw_arm64=""
+      hw_arm64=$(_gos_sysctl -n hw.optional.arm64 2>/dev/null) || hw_arm64=""
     fi
     if [ "$hw_arm64" = "1" ]; then
       if [ -n "$go_path" ] \

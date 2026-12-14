@@ -244,3 +244,17 @@ GOS_TEST_UNAME_S="Darwin" GOS_TEST_UNAME_M="x86_64" GOS_TEST_PROC_TRANSLATED=1 \
 [ "$(wc -l <"$test_root/uname.log" | tr -d ' ')" -eq 2 ] || fail "OS+arch cache should call uname twice total (-s and -m), got $(cat "$test_root/uname.log")"
 [ "$(wc -l <"$test_root/sysctl.log" | tr -d ' ')" -eq 1 ] || fail "arch cache should call sysctl once under Rosetta, got $(cat "$test_root/sysctl.log")"
 pass "OS and arch detection are lazy and memoized across command substitutions"
+
+# cron/launchd PATHs lack /usr/sbin, so Rosetta detection falls back to it.
+no_sbin_bin="${test_root}/no-sbin-bin"
+mkdir -p "$no_sbin_bin"
+ln -s "${fake_bin}/uname" "${no_sbin_bin}/uname"
+ln -s "$(command -v bash)" "${no_sbin_bin}/bash"
+GOS_TEST_UNAME_S="Darwin" GOS_TEST_UNAME_M="x86_64" GOS_TEST_PROC_TRANSLATED=1 \
+  PATH="$no_sbin_bin" \
+  bash -c '
+    . "$1"
+    _GOS_SYSCTL_FALLBACK="$2"
+    [ "$(_gos_arch)" = arm64 ]
+  ' _ "$test_root/functions.bash" "${fake_bin}/sysctl" || fail "Rosetta detection should fall back to /usr/sbin/sysctl when sysctl is not on PATH"
+pass "Rosetta detection works without /usr/sbin on PATH"

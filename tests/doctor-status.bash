@@ -406,6 +406,17 @@ GOS_TEST_ARCH=arm64 GOS_TEST_VERSIONS_DIR="$sbs_versions_dir" GOS_TEST_UNAME_M=x
   run_gos "$sbs_case_dir" env PATH="${fake_bin}:${original_path}" bash "$script" run 1.21.6 go version
 [ "$status" -eq 0 ] || fail "GOS_ARCH=arm64 run over an amd64 version dir failed: ${output}"
 assert_contains "$("${sbs_versions_dir}/go1.21.6/bin/go" version)" "darwin/arm64" "GOS_ARCH=arm64 run replaced the amd64 version dir"
+
+# A version dir whose go cannot report its arch is repaired, not reused.
+cat >"${sbs_versions_dir}/go1.21.6/bin/go" <<'SBS_BROKEN_GO'
+#!/usr/bin/env bash
+echo "Bad CPU type in executable" >&2
+exit 126
+SBS_BROKEN_GO
+GOS_TEST_ARCH=arm64 GOS_TEST_VERSIONS_DIR="$sbs_versions_dir" GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 \
+  run_gos "$sbs_case_dir" env PATH="${fake_bin}:${original_path}" bash "$script" use 1.21.6
+[ "$status" -eq 0 ] || fail "GOS_ARCH=arm64 use over a broken version dir failed: ${output}"
+assert_contains "$("${sbs_versions_dir}/go1.21.6/bin/go" version)" "darwin/arm64" "GOS_ARCH=arm64 use repaired the broken version dir"
 pass "doctor reports Rosetta translation and warns on amd64 Go on Apple Silicon"
 # Support-window evaluation: Go supports the two newest stable major.minor
 # release lines (1.27 and 1.26 here; 1.28rc1 is a pre-release and does not
