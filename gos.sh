@@ -1145,6 +1145,143 @@ _gos_resolve_bare_minor() {
   fi
 }
 
+_gos_version_minor_line() {
+  local version="${1#go}" core v_major v_minor
+  core="${version%%beta*}"
+  core="${core%%rc*}"
+  IFS=. read -r v_major v_minor _ <<<"$core"
+  printf '%s.%s\n' "$v_major" "$v_minor"
+}
+
+_gos_supported_minors_from_json() {
+  local json="$1" lines older="" newest="" count=0 line
+  [ -n "$json" ] || return 1
+  lines=$(
+    _gos_feed_versions "$json" 2>/dev/null \
+      | tr -d '\r' \
+      | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?$' \
+      | awk -F. '{ printf "%s.%s\n", $1, $2 }' \
+      | _gos_sort_versions \
+      | uniq \
+      | tail -n 2
+  ) || lines=""
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    count=$((count + 1))
+    if [ "$count" -eq 1 ]; then
+      older="$line"
+    elif [ "$count" -eq 2 ]; then
+      newest="$line"
+    fi
+  done <<EOF
+$lines
+EOF
+  [ "$count" -eq 2 ] || return 1
+  printf '%s|%s\n' "$newest" "$older"
+}
+
+# Print "<newest>|<older>" for the two supported stable Go major.minor lines.
+# Reads only in-memory feed data or existing on-disk discovery caches; never
+# contacts the network or mutates parent error state.
+_gos_supported_minors() {
+  local json="" result="" default_file all_file default_mtime all_mtime first_file="" second_file=""
+
+  if [ -n "$GOS_FEED_JSON_DEFAULT" ]; then
+    if result=$(_gos_supported_minors_from_json "$GOS_FEED_JSON_DEFAULT"); then
+      printf '%s\n' "$result"
+      return 0
+    fi
+  fi
+  if [ -n "$GOS_FEED_JSON_ALL" ]; then
+    if result=$(_gos_supported_minors_from_json "$GOS_FEED_JSON_ALL"); then
+      printf '%s\n' "$result"
+      return 0
+    fi
+  fi
+
+  (_gos_validate_cache_dir >/dev/null 2>&1) || return 1
+  (_gos_feed_cache_enabled >/dev/null 2>&1) || return 1
+
+  default_file=$(_gos_feed_cache_path false)
+  all_file=$(_gos_feed_cache_path true)
+  if [ -f "$default_file" ] && [ -r "$default_file" ] && [ -f "$all_file" ] && [ -r "$all_file" ]; then
+    default_mtime=$(_gos_file_mtime "$default_file") || default_mtime=0
+    all_mtime=$(_gos_file_mtime "$all_file") || all_mtime=0
+    case "$default_mtime" in '' | *[!0-9]*) default_mtime=0 ;; esac
+    case "$all_mtime" in '' | *[!0-9]*) all_mtime=0 ;; esac
+    if _gos_decimal_is_greater "$all_mtime" "$default_mtime"; then
+      first_file="$all_file"
+      second_file="$default_file"
+    else
+      first_file="$default_file"
+      second_file="$all_file"
+    fi
+  elif [ -f "$default_file" ] && [ -r "$default_file" ]; then
+    first_file="$default_file"
+  elif [ -f "$all_file" ] && [ -r "$all_file" ]; then
+    first_file="$all_file"
+  else
+    return 1
+  fi
+
+  if [ -n "$first_file" ]; then
+    json=$(cat "$first_file" 2>/dev/null) || json=""
+    if [ -n "$json" ] && result=$(_gos_supported_minors_from_json "$json"); then
+      printf '%s\n' "$result"
+      return 0
+    fi
+  fi
+  if [ -n "$second_file" ]; then
+    json=$(cat "$second_file" 2>/dev/null) || json=""
+    if [ -n "$json" ] && result=$(_gos_supported_minors_from_json "$json"); then
+      printf '%s\n' "$result"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# Report whether a Go version falls within the two supported stable release
+# lines ("supported", "unsupported", or "unknown"). Offline-safe.
+_gos_version_support() {
+  local version="${1#go}" supported_minors="${2:-}"
+  local v_line newest older
+
+  if [ -z "$version" ] || [ "$version" = "none" ] || ! _gos_version_syntax_is_valid "$version"; then
+    printf 'unknown\n'
+    return 0
+  fi
+
+  if [ -z "$supported_minors" ]; then
+    supported_minors=$(_gos_supported_minors) || {
+      printf 'unknown\n'
+      return 0
+    }
+  fi
+
+  newest="${supported_minors%%|*}"
+  older="${supported_minors#*|}"
+  if [ -z "$newest" ] || [ -z "$older" ] || [ "$newest" = "$supported_minors" ]; then
+    printf 'unknown\n'
+    return 0
+  fi
+
+  v_line=$(_gos_version_minor_line "$version")
+  if [ "$v_line" = "$newest" ] || [ "$v_line" = "$older" ] || _gos_go_version_is_newer "$v_line" "$newest"; then
+    printf 'supported\n'
+  else
+    printf 'unsupported\n'
+  fi
+}
+
+_gos_support_json_value() {
+  case "${1:-}" in
+    supported) printf 'true' ;;
+    unsupported) printf 'false' ;;
+    *) printf 'null' ;;
+  esac
+}
+
 # Resolve the first working SHA256 command across Linux (sha256sum), macOS
 # (shasum), FreeBSD/OpenBSD/DragonFly (sha256 -q), and NetBSD (cksum -a sha256 -q).
 _gos_sha256_tool() {
@@ -1371,15 +1508,19 @@ _gos_check_go_version() {
 # would make a healthy go exit 2), and stdin is closed so a probe inside a
 # `while read` loop can never consume the loop's input. A nonzero exit or
 # output activation would reject yields no version.
-_gos_go_version_of() {
-  _gos_check_go_version "$1" 2>/dev/null || return 1
+_gos_extract_go_version() {
   local LC_ALL=C
   local pattern='go([0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?)'
-  if [[ "$_gos_checked_version" =~ $pattern ]]; then
+  if [[ "$1" =~ $pattern ]]; then
     printf '%s\n' "${BASH_REMATCH[1]}"
     return 0
   fi
   return 1
+}
+
+_gos_go_version_of() {
+  _gos_check_go_version "$1" 2>/dev/null || return 1
+  _gos_extract_go_version "$_gos_checked_version"
 }
 
 _gos_current() {
@@ -3076,6 +3217,7 @@ cmd_latest() {
 
 cmd_check() {
   local latest current up_to_date ahead_of_latest="false" gos_latest="" gos_up_to_date="null"
+  local supported_minors="" support_status="unknown" supported_json="null" support_newest="" support_older="" support_minor=""
   _gos_set_json_from_args "$@" || return 1
   _gos_validate_feed_ttl || return 1
 
@@ -3083,6 +3225,12 @@ cmd_check() {
     echo "Checking for Go updates..."
   fi
 
+  # Warm the default feed in the parent shell so support checks reuse it even
+  # when GOS_FEED_TTL=0 disables on-disk caching.
+  if ! _gos_feed_json false true >/dev/null; then
+    _gos_fail network "could not fetch latest version. Check your internet connection."
+    return 1
+  fi
   latest=$(_gos_fetch_latest true) || latest=""
   if [ -z "$latest" ]; then
     _gos_fail network "could not fetch latest version. Check your internet connection."
@@ -3097,6 +3245,12 @@ cmd_check() {
     ahead_of_latest="true"
   else
     up_to_date="false"
+  fi
+
+  if [ "$current" != "none" ]; then
+    supported_minors=$(_gos_supported_minors) || supported_minors=""
+    support_status=$(_gos_version_support "$current" "$supported_minors")
+    supported_json=$(_gos_support_json_value "$support_status")
   fi
 
   gos_latest=$(_gos_fetch_latest_gos_release 2>/dev/null) || gos_latest=""
@@ -3117,7 +3271,7 @@ cmd_check() {
     fi
     printf ',"latest":'
     _gos_json_string "go${latest}"
-    printf ',"up_to_date":%s,"gos":{"current":' "$up_to_date"
+    printf ',"up_to_date":%s,"supported":%s,"gos":{"current":' "$up_to_date" "$supported_json"
     _gos_json_string "v${GOS_VERSION}"
     printf ',"latest":'
     if [ -n "$gos_latest" ]; then
@@ -3142,6 +3296,13 @@ cmd_check() {
   else
     echo "Current: go${current}"
     _gos_print_styled_value 33 '' 'Update available. Install it with: gos latest'
+  fi
+
+  if [ "$support_status" = "unsupported" ]; then
+    support_newest="${supported_minors%%|*}"
+    support_older="${supported_minors#*|}"
+    support_minor=$(_gos_version_minor_line "$current")
+    _gos_print_styled_value 33 '' "Go ${support_minor} no longer receives security patches (supported: ${support_newest}, ${support_older})."
   fi
 
   if [ -n "$gos_latest" ] && [ "$gos_up_to_date" = "false" ]; then
@@ -3768,18 +3929,20 @@ cmd___project_version() {
 }
 
 cmd_current() {
-  local current
+  local current support_status="unknown" supported_json="null"
   _gos_set_json_from_args "$@" || return 1
   current=$(_gos_current)
   if _gos_json_enabled; then
     if [ "$current" = "none" ]; then
-      printf '{"found":false,"version":null,"current":null}\n'
+      printf '{"found":false,"version":null,"current":null,"supported":null}\n'
     else
+      support_status=$(_gos_version_support "$current")
+      supported_json=$(_gos_support_json_value "$support_status")
       printf '{"found":true,"version":'
       _gos_json_string "$current"
       printf ',"current":'
       _gos_json_string "go${current}"
-      printf '}\n'
+      printf ',"supported":%s}\n' "$supported_json"
     fi
     return 0
   fi
@@ -4497,6 +4660,8 @@ cmd_status() {
   local active go_path source layout layout_target resolved project_version project_source project_resolved
   local project_matches="null" rollback_available="false" rollback_version="" rollback_state rollback_target stats cache_count cache_bytes
   local orphan orphaned_backups=0 lock_dir lock_pid="" lock_state="none"
+  local supported_minors="" active_support="unknown" active_supported_json="null" project_support="unknown"
+  local support_newest="" support_older="" active_minor="" project_minor=""
 
   _gos_set_json_from_args "$@" || return 1
 
@@ -4566,6 +4731,21 @@ cmd_status() {
   cache_count="${stats%%|*}"
   cache_bytes="${stats#*|}"
 
+  if [ "$active" != "none" ] || [ -n "$project_version" ]; then
+    supported_minors=$(_gos_supported_minors) || supported_minors=""
+    if [ -n "$supported_minors" ]; then
+      support_newest="${supported_minors%%|*}"
+      support_older="${supported_minors#*|}"
+    fi
+    if [ "$active" != "none" ]; then
+      active_support=$(_gos_version_support "$active" "$supported_minors")
+      active_supported_json=$(_gos_support_json_value "$active_support")
+    fi
+    if [ -n "$project_version" ]; then
+      project_support=$(_gos_version_support "$project_version" "$supported_minors")
+    fi
+  fi
+
   if _gos_json_enabled; then
     printf '{"active":'
     if [ "$active" = "none" ]; then
@@ -4573,6 +4753,7 @@ cmd_status() {
     else
       _gos_json_string "go${active}"
     fi
+    printf ',"supported":%s' "$active_supported_json"
     printf ',"source":'
     _gos_json_string "$source"
     printf ',"go_path":'
@@ -4628,6 +4809,20 @@ cmd_status() {
     _gos_print_styled_value 33 'Active:       ' 'none'
   else
     _gos_print_styled_value 32 'Active:       ' "go${active}"
+  fi
+  if [ "$active_support" = "unsupported" ]; then
+    active_minor=$(_gos_version_minor_line "$active")
+    if [ "$project_support" = "unsupported" ]; then
+      project_minor=$(_gos_version_minor_line "$project_version")
+    fi
+    if [ -n "$project_minor" ] && [ "$project_minor" != "$active_minor" ]; then
+      _gos_print_styled_value 33 'Support:      ' 'unsupported' " (Go ${active_minor} and project Go ${project_minor} no longer receive security patches; supported: ${support_newest}, ${support_older})"
+    else
+      _gos_print_styled_value 33 'Support:      ' 'unsupported' " (Go ${active_minor} no longer receives security patches; supported: ${support_newest}, ${support_older})"
+    fi
+  elif [ "$project_support" = "unsupported" ]; then
+    project_minor=$(_gos_version_minor_line "$project_version")
+    _gos_print_styled_value 33 'Support:      ' 'project unsupported' " (project Go ${project_minor} no longer receives security patches; supported: ${support_newest}, ${support_older})"
   fi
   if [ -n "$go_path" ]; then
     printf 'Go path:      %s (%s)\n' "$go_path" "$source"
@@ -6052,6 +6247,7 @@ cmd_doctor() {
     _gos_doctor_check "problem" "install-dir" "$install_error" "Set GOS_INSTALL_DIR to a safe path whose basename contains go."
   fi
 
+  local active_go_ver=""
   if go_path=$(command -v go 2>/dev/null); then
     # Probe only the runtime on PATH, without Go's automatic toolchain download.
     # Finding an executable is not evidence that it can actually run.
@@ -6065,9 +6261,32 @@ cmd_doctor() {
       _gos_doctor_check "problem" "go" "${go_path}: unrecognized go version output" "Check PATH and repair or reinstall the Go runtime at ${go_path}; then rerun gos doctor."
     else
       _gos_doctor_check "ok" "go" "${go_path} reports: ${go_version}"
+      active_go_ver=$(_gos_extract_go_version "$go_version") || active_go_ver=""
     fi
   else
     _gos_doctor_check "problem" "go" "go is not on PATH" "Run gos latest or add ${GOS_INSTALL_DIR}/bin to PATH after installing Go."
+  fi
+
+  if [ -n "$active_go_ver" ]; then
+    local support_minors="" support_status="unknown" support_newest="" support_older="" support_minor=""
+    support_minors=$(_gos_supported_minors) || support_minors=""
+    support_status=$(_gos_version_support "$active_go_ver" "$support_minors")
+    if [ "$support_status" = "unsupported" ]; then
+      support_newest="${support_minors%%|*}"
+      support_older="${support_minors#*|}"
+      support_minor=$(_gos_version_minor_line "$active_go_ver")
+      _gos_doctor_check "warn" "support" \
+        "Go ${support_minor} (active: go${active_go_ver}) no longer receives security patches (supported: ${support_newest}, ${support_older})" \
+        "Upgrade with: gos latest (or gos install ${support_older})"
+    elif [ "$support_status" = "supported" ]; then
+      support_newest="${support_minors%%|*}"
+      support_older="${support_minors#*|}"
+      _gos_doctor_check "ok" "support" \
+        "go${active_go_ver} receives security patches (supported: ${support_newest}, ${support_older})"
+    else
+      _gos_doctor_check "ok" "support" \
+        "support status unavailable offline (run 'gos check' or 'gos list' to refresh feed metadata)"
+    fi
   fi
 
   go_bin="${GOS_INSTALL_DIR}/bin"

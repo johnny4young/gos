@@ -379,7 +379,7 @@ case_dir="${test_root}/current-json-none"
 GOS_TEST_GO_BROKEN=1 run_gos "$case_dir" bash "$script" current --json
 [ "$status" -eq 0 ] || fail "current --json with broken go failed: ${output}"
 assert_json "$output" "current --json none"
-assert_contains "$output" '{"found":false,"version":null,"current":null}' "current json none"
+assert_contains "$output" '{"found":false,"version":null,"current":null,"supported":null}' "current json none"
 pass "current --json reports found:false when no working Go exists"
 
 # completions --install must report a directory it cannot create instead of

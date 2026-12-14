@@ -896,6 +896,10 @@ action_steps.each do |step|
 end
 install_step = action_steps.find { |step| step["id"] == "install" }
 assert(install_step && install_step["run"].include?('gos="${GITHUB_ACTION_PATH}/gos.sh"') && install_step["run"].include?('bash "$gos" install "$GOS_VERSION_TO_INSTALL"'), "action.yml must install through the tagged gos.sh")
+support_step = action_steps.find { |step| step["id"] == "support" }
+assert(support_step && support_step["run"].include?("check --json") && support_step["run"].include?("INPUT_FAIL_ON_UNSUPPORTED"), "action.yml must check Go support status and honor fail-on-unsupported")
+assert(action.dig("inputs", "fail-on-unsupported", "default") == "false", "action.yml fail-on-unsupported must default to false")
+assert(action.dig("outputs", "supported", "value") == "${{ steps.support.outputs.supported }}", "action.yml must expose the supported output")
 action_inputs = action.fetch("inputs").keys
 action_inputs.each do |name|
   assert(readme.include?("`#{name}`"), "README must document the action input #{name}")

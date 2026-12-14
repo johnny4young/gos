@@ -38,6 +38,10 @@ inputs:
     description: 'GOS_REQUIRE_CHECKSUM policy. feed (default) refuses to install anything the go.dev feed cannot vouch for; 1 also accepts the .sha256 companion file.'
     required: false
     default: 'feed'
+  fail-on-unsupported:
+    description: 'Fail the job when the installed Go minor no longer receives security patches (outside the two newest stable release lines).'
+    required: false
+    default: 'false'
 
 outputs:
   go-version:
@@ -49,6 +53,9 @@ outputs:
   cache-hit:
     description: 'true when the archive came from the actions/cache entry; empty when cache is false.'
     value: ${{ steps.cache.outputs.cache-hit }}
+  supported:
+    description: 'Whether the installed Go minor still receives security patches: true, false, or unknown.'
+    value: ${{ steps.support.outputs.supported }}
 
 runs:
   using: 'composite'
@@ -72,11 +79,39 @@ runs:
         done
         export GOS_CACHE_DIR="${HOME}/.cache/gos" GOS_VERSIONS_DIR=""
         requested="${INPUT_GO_VERSION#go}"
+        manifest_file=""
         if [ -z "$requested" ]; then
           # The same resolver a developer runs locally: gos use --print.
           requested=$(cd -- "$INPUT_PROJECT_DIR" && bash "$gos" use --print)
           requested="${requested#go}"
           echo "Project ${INPUT_PROJECT_DIR} requests Go ${requested}."
+          manifest_json=$(cd -- "$INPUT_PROJECT_DIR" && bash "$gos" use --print --json 2>/dev/null) || manifest_json=""
+          if [ -n "$manifest_json" ]; then
+            if command -v jq >/dev/null 2>&1; then
+              manifest_file=$(printf '%s\n' "$manifest_json" | jq -r '.source // empty' 2>/dev/null) || manifest_file=""
+            elif command -v python3 >/dev/null 2>&1; then
+              manifest_file=$(printf '%s\n' "$manifest_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("source",""))' 2>/dev/null) || manifest_file=""
+            fi
+          fi
+          if [ -n "$manifest_file" ] && [ -n "${GITHUB_WORKSPACE:-}" ]; then
+            ws="$GITHUB_WORKSPACE"
+            mf="$manifest_file"
+            if [ "$RUNNER_OS" = Windows ] && command -v cygpath >/dev/null 2>&1; then
+              ws=$(cygpath -u "$ws")
+              mf=$(cygpath -u "$mf")
+            fi
+            ws=$(cd -- "$ws" 2>/dev/null && pwd) || ws="${ws%/}"
+            ws="${ws%/}"
+            case "$mf" in
+              "$ws"/*) manifest_file="${mf#"$ws"/}" ;;
+              *) manifest_file="" ;;
+            esac
+          else
+            manifest_file=""
+          fi
+          case "$manifest_file" in
+            *$'\n'* | *$'\r'* | *:* | *,* | *%*) manifest_file="" ;;
+          esac
         fi
         version_pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
         if [ "$requested" != latest ] && ! [[ "$requested" =~ $version_pattern ]]; then
@@ -105,6 +140,7 @@ runs:
           printf 'version=%s\n' "${exact#go}"
           printf 'install-dir=%s\n' "$install_dir"
           printf 'cache-key=gos-%s-%s-%s\n' "$exact" "$RUNNER_OS" "$RUNNER_ARCH"
+          printf 'manifest-file=%s\n' "$manifest_file"
         } >>"$GITHUB_OUTPUT"
         echo "Installing ${exact} into ${install_dir}."
 
@@ -152,6 +188,49 @@ runs:
           printf 'go-root=%s\n' "$(native "$GOS_INSTALL_DIR")"
         } >>"$GITHUB_OUTPUT"
         echo "Installed ${installed} at ${GOS_INSTALL_DIR}."
+
+    - name: Check Go support status
+      id: support
+      shell: bash
+      env:
+        GOS_INSTALL_DIR: ${{ steps.resolve.outputs.install-dir }}
+        GOS_INSTALLED_VERSION: ${{ steps.install.outputs.go-version }}
+        MANIFEST_FILE: ${{ steps.resolve.outputs.manifest-file }}
+        INPUT_FAIL_ON_UNSUPPORTED: ${{ inputs.fail-on-unsupported }}
+      run: |
+        set -euo pipefail
+        gos="${GITHUB_ACTION_PATH}/gos.sh"
+        export GOS_CACHE_DIR="${HOME}/.cache/gos" GOS_VERSIONS_DIR=""
+        check_json=$(PATH="${GOS_INSTALL_DIR}/bin:${PATH}" bash "$gos" check --json 2>/dev/null) || check_json=""
+        supported="unknown"
+        case "$check_json" in
+          *'"supported":true'*) supported="true" ;;
+          *'"supported":false'*) supported="false" ;;
+        esac
+        printf 'supported=%s\n' "$supported" >>"$GITHUB_OUTPUT"
+        if [ "$supported" = "false" ]; then
+          minor="${GOS_INSTALLED_VERSION%%beta*}"
+          minor="${minor%%rc*}"
+          IFS=. read -r v_maj v_min _ <<<"$minor"
+          minor="${v_maj}.${v_min}"
+          status_out=$(PATH="${GOS_INSTALL_DIR}/bin:${PATH}" bash "$gos" status 2>/dev/null) || status_out=""
+          supported_detail=""
+          detail_pattern='supported: ([0-9]+\.[0-9]+, [0-9]+\.[0-9]+)'
+          LC_ALL=C
+          if [[ "$status_out" =~ $detail_pattern ]]; then
+            supported_detail=" (supported: ${BASH_REMATCH[1]})"
+          fi
+          msg="Go ${minor} no longer receives security patches${supported_detail}"
+          file_param=""
+          if [ -n "${MANIFEST_FILE:-}" ]; then
+            file_param=" file=${MANIFEST_FILE}"
+          fi
+          if [ "$INPUT_FAIL_ON_UNSUPPORTED" = "true" ]; then
+            echo "::error${file_param}::${msg}"
+            exit 1
+          fi
+          echo "::warning${file_param}::${msg}"
+        fi
 
     - name: Verify the installation
       if: ${{ inputs.verify == 'true' }}

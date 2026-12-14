@@ -13,7 +13,29 @@ cat >"$test_root/action/gos.sh" <<'GOS'
 #!/usr/bin/env bash
 set -euo pipefail
 case "$1" in
-  use) printf 'go1.25\n' ;;
+  use)
+    case "${2:-}" in
+      --print)
+        if [ "${3:-}" = "--json" ]; then
+          printf '{"version":"go1.25","source":"%s/.go-version"}\n' "$PWD"
+        else
+          printf 'go1.25\n'
+        fi
+        ;;
+    esac
+    ;;
+  check)
+    printf '{"current":"go%s","latest":"go1.27.5","up_to_date":false,"supported":%s,"gos":{"current":"v1.12.0","latest":"v1.12.0","up_to_date":true}}\n' \
+      "${GOS_TEST_SUPPORT_VERSION:-1.25.7}" "${GOS_TEST_SUPPORTED:-false}"
+    ;;
+  status)
+    if [ "${GOS_TEST_SUPPORTED:-false}" = "false" ]; then
+      printf 'Active:       go%s\nSupport:      unsupported (Go 1.25 no longer receives security patches; supported: 1.27, 1.26)\n' \
+        "${GOS_TEST_SUPPORT_VERSION:-1.25.7}"
+    else
+      printf 'Active:       go%s\n' "${GOS_TEST_SUPPORT_VERSION:-1.25.7}"
+    fi
+    ;;
   list) printf 'Fetching available Go versions...\ngo1.24.9\ngo1.25.7\ngo1.26.2\n' ;;
   install)
     case "$GOS_INSTALL_DIR" in /*) ;; *) exit 23 ;; esac
@@ -105,3 +127,39 @@ GOS_TEST_CRLF=$'\r' GOS_TEST_GOCACHE_OFF=1 bash "$test_root/go-cache-paths.bash"
 grep -Fxq "gomodcache=$HOME/pkg/mod" "$GITHUB_OUTPUT" || fail "action did not strip CRLF from gomodcache output"
 grep -Fxq "gocache=" "$GITHUB_OUTPUT" || fail "action did not normalize GOCACHE=off to empty output"
 pass "action normalizes Windows paths, installs Bash and native launchers, and exports matching roots"
+
+# Support check step: warns with manifest file by default, fails when
+# fail-on-unsupported=true, and stays silent when supported or unknown.
+export RUNNER_OS=Linux GITHUB_WORKSPACE="$test_root" INPUT_GO_VERSION="" INPUT_INSTALL_DIR=""
+resolve
+assert_status 0 "$status" "action resolve emits manifest-file" "$(cat "$test_root/log")"
+manifest_out=$(sed -n 's/^manifest-file=//p' "$GITHUB_OUTPUT")
+[ "$manifest_out" = "project/.go-version" ] || fail "action resolve did not emit repo-relative manifest-file, got '${manifest_out}'"
+
+: >"$GITHUB_OUTPUT"
+export GOS_INSTALLED_VERSION="1.25.7" MANIFEST_FILE="project/.go-version" INPUT_FAIL_ON_UNSUPPORTED="false"
+GOS_TEST_SUPPORTED=false bash "$test_root/support.bash" >"$test_root/log" 2>&1 || fail "action support warn failed: $(cat "$test_root/log")"
+grep -Fxq "supported=false" "$GITHUB_OUTPUT" || fail "action support did not emit supported=false"
+grep -Fq "::warning file=project/.go-version::Go 1.25 no longer receives security patches (supported: 1.27, 1.26)" "$test_root/log" \
+  || fail "action support did not emit warning annotation: $(cat "$test_root/log")"
+
+: >"$GITHUB_OUTPUT"
+export INPUT_FAIL_ON_UNSUPPORTED="true" MANIFEST_FILE=""
+status=0
+GOS_TEST_SUPPORTED=false bash "$test_root/support.bash" >"$test_root/log" 2>&1 || status=$?
+assert_status 1 "$status" "action support fail-on-unsupported" "$(cat "$test_root/log")"
+grep -Fxq "supported=false" "$GITHUB_OUTPUT" || fail "action support did not emit supported=false before failing"
+grep -Fq "::error::Go 1.25 no longer receives security patches (supported: 1.27, 1.26)" "$test_root/log" \
+  || fail "action support did not emit error annotation: $(cat "$test_root/log")"
+
+: >"$GITHUB_OUTPUT"
+GOS_TEST_SUPPORTED=true bash "$test_root/support.bash" >"$test_root/log" 2>&1 || fail "action support supported failed: $(cat "$test_root/log")"
+grep -Fxq "supported=true" "$GITHUB_OUTPUT" || fail "action support did not emit supported=true"
+if grep -Eq '::(warning|error)' "$test_root/log"; then
+  fail "supported Go must not emit annotations: $(cat "$test_root/log")"
+fi
+
+: >"$GITHUB_OUTPUT"
+GOS_TEST_SUPPORTED=null bash "$test_root/support.bash" >"$test_root/log" 2>&1 || fail "action support unknown failed: $(cat "$test_root/log")"
+grep -Fxq "supported=unknown" "$GITHUB_OUTPUT" || fail "action support did not emit supported=unknown"
+pass "action support step reports supported output, emits annotations, and honors fail-on-unsupported"

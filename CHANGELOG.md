@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- End-of-life Go release warnings across `gos doctor`, `gos status`, `gos current`, `gos check`, and the GitHub Action (`action.yml`): any Go minor older than the two newest stable release lines on go.dev is flagged as no longer receiving security patches. Offline commands (`doctor`, `status`, `current`) consult only cached discovery feed metadata and report `"supported": null` when unavailable without touching the network. Added `"supported": true | false | null` to `status --json`, `current --json`, and `check --json` (and their JSON Schemas in `docs/schema/`; strict schema consumers should update their pinned schemas), plus `fail-on-unsupported` input and `supported` output in `action.yml`.
+
 ### Fixed
 
 - Windows installs no longer fail with "failed to list zip archive entries" when the first zip tool gos finds cannot read the archive, as on GitHub's December 2026 Windows runner image. gos now tries unzip, the `tar` on `PATH` (in Git Bash that is GNU tar, which does not read zip), Windows' own `System32\tar.exe` and PowerShell in turn, and names the tools it tried when none works.
