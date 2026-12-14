@@ -59,7 +59,28 @@ prefixed_h1="$(
 )"
 [ "$prefixed_h1" = "h1:Q0yI2XwEBZ21PwOh41ucfkoYyEfpJeJEufRWi967gvU=" ] \
   || fail "dirhash prefixed vector mismatch: got ${prefixed_h1}"
-pass "dirhash h1: matches canonical Go golang.org/x/mod/sumdb/dirhash vectors"
+
+# Extreme byte values (0x00 and 0xff) in _gos_hex_to_base64.
+zero_b64="$(
+  bash -c '
+    set -euo pipefail
+    . "$1"
+    _gos_hex_to_base64 "0000000000000000000000000000000000000000000000000000000000000000"
+  ' bash "$sourceable_script"
+)"
+[ "$zero_b64" = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" ] \
+  || fail "hex_to_base64 0x00 vector mismatch: got ${zero_b64}"
+
+ff_b64="$(
+  bash -c '
+    set -euo pipefail
+    . "$1"
+    _gos_hex_to_base64 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  ' bash "$sourceable_script"
+)"
+[ "$ff_b64" = "//////////////////////////////////////////8=" ] \
+  || fail "hex_to_base64 0xff vector mismatch: got ${ff_b64}"
+pass "dirhash h1: and hex-to-base64 match canonical Go vectors (including 0x00/0xff)"
 
 # Sumdb lookup response parser: valid, duplicate, bad record number, bad hash.
 lookup_valid="${test_root}/lookup-valid"
@@ -173,6 +194,10 @@ def build_toolchain(version, os_name, arch, tar_overrides=None, zip_overrides=No
             zi.create_system = 3
             zi.external_attr = (stat.S_IFLNK | 0o777) << 16
             zf.writestr(zi, b"bin/go")
+        elif zip_mode == "double-slash":
+            zf.writestr(f"{prefix}/src//hello.go", b"package main\n// shadow\n")
+        elif zip_mode == "dot-segment":
+            zf.writestr(f"{prefix}/src/./hello.go", b"package main\n// shadow\n")
 
     # Compute genuine dirhash h1: of the normal zip entries.
     lines = []
@@ -194,12 +219,16 @@ def build_toolchain(version, os_name, arch, tar_overrides=None, zip_overrides=No
 
 
 feed = [
-    build_toolchain("1.24.0", "darwin", "arm64"),
+    build_toolchain("1.20.14", "darwin", "arm64"),
+    build_toolchain("1.24.0", "darwin", "arm64", tar_overrides={"doc/README.md": b"official doc file\n"}),
     build_toolchain("1.27rc1", "darwin", "arm64"),
     build_toolchain("1.24.1", "darwin", "arm64", tar_overrides={"src/hello.go": b"package main\n// tampered!\n"}),
     build_toolchain("1.24.2", "darwin", "arm64", zip_mode="duplicate"),
     build_toolchain("1.24.3", "darwin", "arm64", zip_mode="traversal"),
     build_toolchain("1.24.4", "darwin", "arm64", zip_mode="symlink"),
+    build_toolchain("1.24.5", "darwin", "arm64", zip_mode="double-slash"),
+    build_toolchain("1.24.6", "darwin", "arm64", zip_mode="dot-segment"),
+    build_toolchain("1.24.7", "darwin", "arm64", tar_overrides={"src/injected.go": b"package main\n// injected\n"}),
 ]
 with open(os.path.join(out, "feed.json"), "w") as ff:
     json.dump(feed, ff)
@@ -257,7 +286,7 @@ case "$url" in
     pkg="${url##*/}"
     cp "${GOS_TEST_FIXTURES}/${pkg}" "$output"
     ;;
-  https://sum.golang.org/lookup/golang.org/toolchain@* | https://sumdb.corp.example/lookup/golang.org/toolchain@*)
+  https://sum.golang.org/lookup/golang.org/toolchain@* | https://sumdb.corp.example/lookup/golang.org/toolchain@* | https://*@sumdb.corp.example/lookup/golang.org/toolchain@*)
     if [ "${GOS_TEST_SUMDB_MODE:-ok}" = "fail" ]; then
       echo "curl: (22) The requested URL returned error: 503" >&2
       exit 22
@@ -338,10 +367,21 @@ GOS_TEST_GOPROXY_URL="http://proxy.golang.org" run_sumdb_gos "$case_dir" install
 assert_status 2 "$status" "non-https GOS_GOPROXY_URL" "$output"
 assert_contains "$output" "GOS_GOPROXY_URL='http://proxy.golang.org' must be an https:// URL" "invalid goproxy url message"
 
+for bad_url in \
+  "https://" \
+  "https://sum.golang.org evil" \
+  "https://sum.golang.org?foo=1" \
+  "https://sum.golang.org#frag" \
+  "https://user:secret@sum.golang.org?foo=1"; do
+  GOS_TEST_SUMDB_URL="$bad_url" run_sumdb_gos "$case_dir" install 1.24.0
+  assert_status 2 "$status" "malformed GOS_SUMDB_URL (${bad_url})" "$output"
+  assert_not_contains "$output" "user:secret" "URL validation error must strip userinfo"
+done
+
 GOS_TEST_VERIFY="bogus" run_sumdb_gos "$case_dir" doctor --json
 assert_status 1 "$status" "doctor reports invalid GOS_VERIFY" "$output"
 assert_contains "$output" "GOS_VERIFY='bogus' must be unset or 'sumdb'" "doctor invalid GOS_VERIFY message"
-pass "invalid GOS_VERIFY and non-https sumdb/goproxy URLs fail with exit 2"
+pass "invalid GOS_VERIFY and malformed sumdb/goproxy URLs fail with exit 2 and redact userinfo"
 
 # ---- 3. Default (GOS_VERIFY unset) skips sumdb completely -------------------
 
@@ -371,6 +411,8 @@ grep -qx "https://sum.golang.org/lookup/golang.org/toolchain@v0.0.1-go1.24.0.dar
 grep -qx "https://proxy.golang.org/golang.org/toolchain/@v/v0.0.1-go1.24.0.darwin-arm64.zip" "${case_dir}/urls.log" \
   || fail "module zip must hit proxy.golang.org independently of mirror"
 [ -x "${case_dir}/go/bin/go" ] || fail "sumdb-verified install must activate Go"
+[ -f "${case_dir}/cache/go1.24.0.darwin-arm64.tar.gz" ] \
+  || fail "sumdb-verified network install must populate archive cache after verification"
 
 GOS_TEST_VERIFY="sumdb" GOS_TEST_STDERR_FILE="${case_dir}/verify-sumdb.err" run_sumdb_gos "$case_dir" verify --json
 assert_status 0 "$status" "sumdb verify --json" "$output"
@@ -408,8 +450,11 @@ GOS_TEST_VERIFY="sumdb" GOS_TEST_GOPROXY_MODE="tampered-zip" run_sumdb_gos "$cas
 assert_status 4 "$status" "tampered zip install" "$output"
 assert_contains "$output" "sumdb h1: mismatch" "tampered zip error message"
 [ ! -e "${case_dir}/go" ] || fail "tampered zip must never activate GOS_INSTALL_DIR"
+[ ! -e "${case_dir}/cache/go1.24.0.darwin-arm64.tar.gz" ] \
+  || fail "failed sumdb install must not populate archive cache"
 
-# On verify --json, tampered zip reports sumdb:failed and ok:false with exit 4.
+# On verify --json, tampered zip reports sumdb:failed and ok:false with exit 4
+# and emits zero Error: lines on stderr.
 case_dir="${test_root}/verify-tampered-zip"
 run_sumdb_gos "$case_dir" install 1.24.0
 assert_status 0 "$status" "install before verify tampered zip" "$output"
@@ -419,7 +464,20 @@ GOS_TEST_VERIFY="sumdb" GOS_TEST_GOPROXY_MODE="tampered-zip" \
 assert_status 4 "$status" "verify --json tampered zip" "$output"
 assert_contains "$output" '"sumdb":"failed","ok":false}' "verify --json reports sumdb failed"
 assert_not_contains "$output" '"error"' "verify --json must emit report, not error document"
-pass "tampered module zip fails with exit 4, never activates, and reports sumdb:failed in verify --json"
+[ "$(printf '%s\n' "$output" | grep -c .)" -eq 1 ] \
+  || fail "verify --json must emit exactly one line: ${output}"
+! grep -q 'Error:' "${case_dir}/verify.err" \
+  || fail "verify --json must not emit premature Error: lines on stderr: $(cat "${case_dir}/verify.err")"
+
+# Text verify emits the summary and exactly one Error: line on sumdb failure.
+GOS_TEST_VERIFY="sumdb" GOS_TEST_GOPROXY_MODE="tampered-zip" \
+  run_sumdb_gos "$case_dir" verify
+assert_status 4 "$status" "verify text tampered zip" "$output"
+assert_contains "$output" "sumdb: FAILED." "verify text reports sumdb failed"
+assert_contains "$output" "sumdb h1: mismatch" "verify text includes sumdb failure detail"
+[ "$(printf '%s\n' "$output" | grep -c '^Error: ')" -eq 1 ] \
+  || fail "verify text must emit exactly one Error: line: ${output}"
+pass "tampered module zip fails with exit 4, never activates/caches, and keeps verify output clean"
 
 # ---- 6. Valid h1: zip but 1 byte altered in tarball fails naming the file ---
 
@@ -428,8 +486,19 @@ GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" install 1.24.1
 assert_status 4 "$status" "tarball differs from sumdb zip" "$output"
 assert_contains "$output" "src/hello.go" "tarball mismatch must name the differing file"
 [ ! -e "${case_dir}/go" ] || fail "tarball mismatch must never activate GOS_INSTALL_DIR"
+[ ! -e "${case_dir}/cache/go1.24.1.darwin-arm64.tar.gz" ] \
+  || fail "tarball mismatch must not poison archive cache"
 
-# Missing mapped go.mod in installed tree fails verify under sumdb naming src/go.mod.
+# Extra injected file under src/ in tarball fails fresh sumdb install without caching.
+case_dir="${test_root}/tarball-extra-src"
+GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" install 1.24.7
+assert_status 4 "$status" "extra file under src/ during sumdb install" "$output"
+assert_contains "$output" "src/injected.go" "extra file error must name the injected file"
+[ ! -e "${case_dir}/go" ] || fail "injected extra file must never activate GOS_INSTALL_DIR"
+[ ! -e "${case_dir}/cache/go1.24.7.darwin-arm64.tar.gz" ] \
+  || fail "injected extra file must not poison archive cache"
+
+# Missing mapped go.mod in installed tree fails verify under sumdb with one Error: line.
 case_dir="${test_root}/missing-gomod"
 run_sumdb_gos "$case_dir" install 1.24.0
 assert_status 0 "$status" "install before missing go.mod test" "$output"
@@ -437,14 +506,30 @@ rm -f "${case_dir}/go/src/go.mod"
 GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" verify
 assert_status 4 "$status" "verify missing src/go.mod under sumdb" "$output"
 assert_contains "$output" "src/go.mod" "missing mapped _go.mod must name src/go.mod"
-pass "valid h1: zip catches single-byte tarball tampering and missing files without activating"
+[ "$(printf '%s\n' "$output" | grep -c '^Error: ')" -eq 1 ] \
+  || fail "verify text with both missing file and sumdb failure must emit one Error: line: ${output}"
+
+# Symlinked parent directory inside installed_go_dir fails closed under sumdb.
+case_dir="${test_root}/symlink-parent-dir"
+run_sumdb_gos "$case_dir" install 1.24.0
+assert_status 0 "$status" "install before symlink parent dir test" "$output"
+mv "${case_dir}/go/src" "${case_dir}/outside-src"
+ln -s "${case_dir}/outside-src" "${case_dir}/go/src"
+GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" verify
+assert_status 4 "$status" "verify symlinked parent dir under sumdb" "$output"
+assert_contains "$output" "unexpected symlink (src)" "symlinked parent dir must be reported"
+pass "valid h1: zip catches tarball tampering, injected src/ files, missing files, and symlinked parent dirs"
 
 # ---- 7. Unreachable sumdb or goproxy fails closed with exit 4 ---------------
 
 case_dir="${test_root}/sumdb-down"
-GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_MODE="fail" run_sumdb_gos "$case_dir" install 1.24.0
+GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_MODE="fail" \
+  GOS_TEST_SUMDB_URL="https://user:secret@sumdb.corp.example" \
+  run_sumdb_gos "$case_dir" install 1.24.0
 assert_status 4 "$status" "unreachable sumdb" "$output"
 assert_contains "$output" "sumdb lookup failed" "unreachable sumdb message"
+assert_contains "$output" "https://sumdb.corp.example" "unreachable sumdb shows redacted host"
+assert_not_contains "$output" "user:secret" "unreachable sumdb error must strip userinfo"
 [ ! -e "${case_dir}/go" ] || fail "unreachable sumdb must not activate"
 
 case_dir="${test_root}/goproxy-down"
@@ -452,7 +537,18 @@ GOS_TEST_VERIFY="sumdb" GOS_TEST_GOPROXY_MODE="fail" run_sumdb_gos "$case_dir" i
 assert_status 4 "$status" "unreachable goproxy" "$output"
 assert_contains "$output" "failed to download toolchain module zip" "unreachable goproxy message"
 [ ! -e "${case_dir}/go" ] || fail "unreachable goproxy must not activate"
-pass "unreachable sumdb or goproxy aborts fail-closed with exit 4"
+
+# Pre-1.21 Go versions fail closed with a clear message before hitting sumdb/goproxy.
+case_dir="${test_root}/pre-121"
+GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" install 1.20.14
+assert_status 4 "$status" "pre-1.21 under GOS_VERIFY=sumdb" "$output"
+assert_contains "$output" "requires Go 1.21 or newer" "pre-1.21 message"
+! grep -q 'sum\.golang\.org\|proxy\.golang\.org' "${case_dir}/urls.log" \
+  || fail "pre-1.21 must fail before querying sumdb or goproxy"
+[ ! -e "${case_dir}/go" ] || fail "pre-1.21 must not activate"
+[ ! -e "${case_dir}/cache/go1.20.14.darwin-arm64.tar.gz" ] \
+  || fail "pre-1.21 sumdb failure must not populate archive cache"
+pass "unreachable sumdb/goproxy and pre-1.21 toolchains abort fail-closed with exit 4"
 
 # ---- 8. Malicious module zips (duplicate, zip-slip, symlink) fail closed ----
 
@@ -473,13 +569,25 @@ GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" install 1.24.4
 assert_status 4 "$status" "zip symlink entry" "$output"
 assert_contains "$output" "symlink" "zip symlink message"
 [ ! -e "${case_dir}/go" ] || fail "zip symlink must not activate"
-pass "malicious module zips (duplicate, traversal, symlink) fail closed with exit 4"
+
+case_dir="${test_root}/malicious-double-slash"
+GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" install 1.24.5
+assert_status 4 "$status" "zip double-slash entry" "$output"
+assert_contains "$output" "unsafe or unexpected path" "zip double-slash message"
+[ ! -e "${case_dir}/go" ] || fail "zip double-slash must not activate"
+
+case_dir="${test_root}/malicious-dot-segment"
+GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" install 1.24.6
+assert_status 4 "$status" "zip dot-segment entry" "$output"
+assert_contains "$output" "unsafe or unexpected path" "zip dot-segment message"
+[ ! -e "${case_dir}/go" ] || fail "zip dot-segment must not activate"
+pass "malicious module zips (duplicate, traversal, symlink, //, /./) fail closed with exit 4"
 
 # ---- 9. Missing base64 tool fails closed with exit 4 before downloading -----
 
 nob64_bin="${test_root}/nob64-bin"
 mkdir -p "$nob64_bin"
-for cmd in bash sh cat cp mv rm mkdir mktemp find xargs awk sort uniq head grep sed tr cut tar unzip jq shasum sha256sum; do
+for cmd in bash sh cat cp mv rm mkdir mktemp find xargs awk sort uniq head grep sed tr cut tar gzip unzip jq shasum sha256sum; do
   if p=$(command -v "$cmd" 2>/dev/null); then
     ln -sf "$p" "${nob64_bin}/${cmd}"
   fi

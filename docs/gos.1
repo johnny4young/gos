@@ -107,7 +107,7 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 \&Set to 1 to allow installing an archive when checksum metadata or a local SHA256 tool is unavailable. Cannot be combined with GOS_REQUIRE_CHECKSUM; never applies to GOS_DOWNLOAD_MIRROR, gos verify, or gos self-update. Default: unset.
 .TP
 .B GOS_VERIFY
-\&Optional independent toolchain verification mode. Set to sumdb to verify installed Go toolchains against the Go checksum database (sum.golang.org) and module proxy (proxy.golang.org) using dirhash h1: digests and byte-for-byte file comparison before activation and during gos verify. Fails closed with exit 4 on any mismatch or fetch error. Default: unset.
+\&Optional independent toolchain verification mode for Go 1.21+. Set to sumdb to fetch the h1: dirhash over HTTPS from sum.golang.org and verify the proxy.golang.org toolchain module zip and extracted files byte-for-byte before activation and during gos verify (does not verify Ed25519 tree-head signatures or Merkle inclusion proofs). Fails closed with exit 4 on any mismatch or fetch error. Default: unset.
 .TP
 .B GOS_SUMDB_URL
 \&HTTPS base URL for the Go checksum database queried when GOS_VERIFY=sumdb. Default: https://sum.golang.org.

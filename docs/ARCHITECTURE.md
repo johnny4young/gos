@@ -103,10 +103,15 @@ one:
    outside `go/`, device/FIFO/hardlink entries, and symlinks; extract into a
    temp staging directory (`mktemp -d`, removed by the EXIT trap), verify no
    escaping symlinks were created, and check that `go/bin/go` exists. When
-   `GOS_VERIFY=sumdb` is set, verify the staged `go` tree against
-   `golang.org/toolchain@v0.0.1-go<version>.<os>-<arch>` via `GOS_SUMDB_URL`
-   and `GOS_GOPROXY_URL` before activation; any mismatch or fetch error aborts
-   with exit `4` without touching `GOS_INSTALL_DIR`.
+   `GOS_VERIFY=sumdb` is set (Go 1.21+), fetch the `h1:` digest over HTTPS from
+   `GOS_SUMDB_URL` and verify the `GOS_GOPROXY_URL` toolchain module zip and
+   staged `go` tree byte-for-byte (rejecting unexpected symlinks and unexpected
+   files under `bin/`, `pkg/`, `src/`, `lib/`, and deferring archive caching
+   until sumdb passes); `gos` does not verify the sumdb Ed25519 tree-head
+   signature or Merkle inclusion proof, so this protects against single-origin
+   `go.dev`/`dl.google.com` or mirror compromise while relying on HTTPS
+   transport trust to `GOS_SUMDB_URL`. Any mismatch or fetch error aborts with
+   exit `4` without caching or touching `GOS_INSTALL_DIR`.
 5. Activate. Flat layout: rename the staged tree into `GOS_INSTALL_DIR`.
    Side-by-side layout (`GOS_VERSIONS_DIR` or Unix `GOS_HOME` set): move it to
    `GOS_VERSIONS_DIR/go<version>` and point the `GOS_INSTALL_DIR` symlink at it.
