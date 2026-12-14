@@ -108,6 +108,36 @@ For Go toolchain installs:
   go.dev downloads feed (cross-origin from the archive host), and the
   same-origin `.sha256` fallback is rejected.
   `install.sh` honors the same variable for its own release-pinned check.
+- `GOS_VERIFY=sumdb` adds independent verification for Go 1.21+ toolchains
+  against the Go checksum database (`sum.golang.org`, overridable via
+  `GOS_SUMDB_URL`) and Go module proxy (`proxy.golang.org`, overridable via
+  `GOS_GOPROXY_URL`, unaffected by `GOS_DOWNLOAD_MIRROR`). After a downloaded
+  archive is extracted (before activation, caching, or the `--from-file`
+  `go version` probe), or during `gos verify`,
+  `gos` fetches the `h1:` dirhash over HTTPS from `GOS_SUMDB_URL` for
+  `golang.org/toolchain@v0.0.1-go<version>.<os>-<arch>`, downloads and safely
+  inspects the module zip (rejecting case-insensitive duplicate entries and
+  zips or contents over Go's 500 MiB module limit) in private temporary
+  staging, verifies its computed
+  `dirhash.Hash1` (`h1:`) digest against the sumdb record, rejects unexpected
+  symlinks and unexpected files under `bin/`, `src/`, `lib/` and `pkg/` (only
+  `pkg/tool/` during `gos verify`), and compares every file in the verified
+  module zip byte-for-byte against the staged or installed tree (mapping
+  `_go.mod` back to `go.mod`). Versions already on disk are activated without
+  a new check; run `gos verify` for them. Only file contents in the module zip
+  are covered: file modes, and `misc/` helpers such as `go_js_wasm_exec` on
+  Go 1.21-1.23, rely on the archive checksum alone. `gos` does not verify the
+  sumdb Ed25519 tree-head signature or Merkle inclusion proof, so this protects
+  against single-origin `go.dev`/`dl.google.com` or mirror compromise while
+  relying on HTTPS transport trust to `GOS_SUMDB_URL`. Any missing tool,
+  pre-1.21 version, fetch error, hash mismatch, or file discrepancy aborts
+  fail-closed with exit `4`.
+- `GOS_SUMDB_URL` and `GOS_GOPROXY_URL` reject an embedded user, password, or
+  token with exit `2` before any network access, without printing it: it would
+  be visible to other local users in the `curl` or `wget` command line. Private
+  endpoints authenticate through `~/.netrc`. `gos` lets `curl` read it only for
+  endpoints changed from the public defaults, so a `default` entry never reaches
+  `sum.golang.org` or `proxy.golang.org`.
 - Go replacement is transactional: the new archive is staged, verified,
   activated, and rolled back if activation fails.
 

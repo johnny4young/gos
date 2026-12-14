@@ -102,7 +102,19 @@ one:
    PowerShell `ZipFile`) to reject path traversal, absolute paths, entries
    outside `go/`, device/FIFO/hardlink entries, and symlinks; extract into a
    temp staging directory (`mktemp -d`, removed by the EXIT trap), verify no
-   escaping symlinks were created, and check that `go/bin/go` exists.
+   escaping symlinks were created, and check that `go/bin/go` exists. When
+   `GOS_VERIFY=sumdb` is set (Go 1.21+), fetch the `h1:` digest over HTTPS from
+   `GOS_SUMDB_URL` and verify the `GOS_GOPROXY_URL` toolchain module zip
+   (capped at Go's 500 MiB module limit) and staged `go` tree byte-for-byte
+   before the `--from-file` `go version` probe (rejecting unexpected symlinks
+   and unexpected files under `bin/`, `pkg/`, `src/`, `lib/`, and deferring
+   archive caching until sumdb passes); `gos` does not verify the sumdb Ed25519 tree-head
+   signature or Merkle inclusion proof, so this protects against single-origin
+   `go.dev`/`dl.google.com` or mirror compromise while relying on HTTPS
+   transport trust to `GOS_SUMDB_URL`. Any mismatch or fetch error aborts with
+   exit `4` without caching or touching `GOS_INSTALL_DIR`. Preflight rejects
+   credentials in either URL (they would show in `ps`); only endpoints changed
+   from the public defaults pass `--netrc-optional` to `curl`.
 5. Activate. Flat layout: rename the staged tree into `GOS_INSTALL_DIR`.
    Side-by-side layout (`GOS_VERSIONS_DIR` or Unix `GOS_HOME` set): move it to
    `GOS_VERSIONS_DIR/go<version>` and point the `GOS_INSTALL_DIR` symlink at it.
@@ -205,7 +217,11 @@ into a `sudo sh -c`.
 - `gos verify` re-runs `_gos_obtain_archive` for the installed version and
   compares every file the archive ships with the installed tree using bulk
   SHA-256 hashing; it refuses to report success without an actually verified
-  official checksum.
+  official checksum. When `GOS_VERIFY=sumdb` is set, it also verifies the
+  installed tree against `sum.golang.org` and `proxy.golang.org` (`h1:` dirhash
+  plus byte-for-byte comparison, and no extra files under `bin/`, `src/`,
+  `lib/` or `pkg/tool/`), recording `"sumdb": "verified"|"failed"` with a
+  `"sumdb_error"` reason on failure, or `"skipped"` when unset.
   Like installs, it snapshots cached archives before hashing; it downloads
   privately without writing shared cache entries or resumable partials
   (verification takes no mutation lock). `gos self-verify`

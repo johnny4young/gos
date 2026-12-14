@@ -39,7 +39,7 @@ GOS_TEST_STDERR_FILE="${case_dir}/stderr" run_gos "$case_dir" bash "$script" ver
 [ "$status" -eq 0 ] || fail "verify --json failed: ${output}"
 assert_file_contains "${case_dir}/stderr" "Comparing files..."
 assert_json "$output" "verify --json"
-assert_contains "$output" '"version":"go1.21.6","install_dir":"'"${case_dir}"'/go","archive":{"filename":"go1.21.6.darwin-arm64.tar.gz","sha256":"expectedsha","source":"feed"},"files":{"checked":2,"modified":[],"missing":[]},"ok":true}' "verify json document"
+assert_contains "$output" '"version":"go1.21.6","install_dir":"'"${case_dir}"'/go","archive":{"filename":"go1.21.6.darwin-arm64.tar.gz","sha256":"expectedsha","source":"feed"},"files":{"checked":2,"modified":[],"missing":[]},"sumdb":"skipped","ok":true}' "verify json document"
 [ "$(printf '%s\n' "$output" | grep -c .)" -eq 1 ] || fail "verify --json must print exactly one line: ${output}"
 GOS_TEST_STDERR_FILE="${case_dir}/stderr" run_gos "$case_dir" bash "$script" --json verify 1.21
 [ "$status" -eq 0 ] || fail "leading --json verify with a bare minor failed: ${output}"
@@ -57,7 +57,7 @@ assert_contains "$output" "gos install 1.21.6 --from-file <archive> --sha256 <of
 GOS_TEST_STDERR_FILE="${case_dir}/stderr" run_gos "$case_dir" bash "$script" verify --json
 assert_status 4 "$status" "verify --json modified file" "$output"
 assert_json "$output" "verify --json modified"
-assert_contains "$output" '"modified":["VERSION_MARKER"],"missing":[]},"ok":false}' "verify json modified"
+assert_contains "$output" '"modified":["VERSION_MARKER"],"missing":[]},"sumdb":"skipped","ok":false}' "verify json modified"
 assert_not_contains "$output" '"error"' "verify --json must not append an error document to its report"
 [ "$(printf '%s\n' "$output" | grep -c .)" -eq 1 ] || fail "verify --json must print exactly one document on failure: ${output}"
 pass "verify flags a modified file with exit 4 in text and JSON"
@@ -65,7 +65,7 @@ pass "verify flags a modified file with exit 4 in text and JSON"
 rm -f "${case_dir}/go/VERSION_MARKER"
 GOS_TEST_STDERR_FILE="${case_dir}/stderr" run_gos "$case_dir" bash "$script" verify --json
 assert_status 4 "$status" "verify missing file" "$output"
-assert_contains "$output" '"modified":[],"missing":["VERSION_MARKER"]},"ok":false}' "verify json missing"
+assert_contains "$output" '"modified":[],"missing":["VERSION_MARKER"]},"sumdb":"skipped","ok":false}' "verify json missing"
 pass "verify flags a missing shipped file"
 
 # Extra files the install gained are not the archive's business.

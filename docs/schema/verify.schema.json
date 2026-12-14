@@ -73,9 +73,22 @@
         }
       }
     },
+    "sumdb": {
+      "type": "string",
+      "description": "Independent Go checksum database verification status.",
+      "enum": [
+        "verified",
+        "failed",
+        "skipped"
+      ]
+    },
+    "sumdb_error": {
+      "type": "string",
+      "description": "Why sumdb verification failed (fetch error or mismatch); present only when sumdb is failed."
+    },
     "ok": {
       "type": "boolean",
-      "description": "True when no file is modified or missing."
+      "description": "True when no file is modified or missing and sumdb verification did not fail."
     }
   },
   "required": [
@@ -83,6 +96,7 @@
     "install_dir",
     "archive",
     "files",
+    "sumdb",
     "ok"
   ]
 }
