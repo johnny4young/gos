@@ -67,13 +67,32 @@ vendor-suffixed versions, experiment metadata, and Windows CRLF output are
 accepted. This is a runtime diagnostic, not an integrity check; use `gos verify`
 for archive-backed integrity verification. It does not download a toolchain.
 
-Run `gos doctor` and it will tell you when `GOTOOLCHAIN` is active so the
-interaction is never a surprise.
+Run `gos doctor` and it will tell you when `GOTOOLCHAIN` is active (either via
+the environment variable or via `go.env` / `go env -w` when `GOTOOLCHAIN` is
+unset) so the interaction is never a surprise.
 
 Gos identifies installed versions and validates installs with `GOTOOLCHAIN=local`,
 so those checks report the bundled binary and never auto-download another Go.
-User commands launched by `gos run` and `gos each` keep your `GOTOOLCHAIN` setting.
-They also retain Bash-imported exported caller values, including names such as `version`
+User commands launched by `gos run` keep your `GOTOOLCHAIN` setting unchanged.
+`gos each` and `gos bisect` default to `GOTOOLCHAIN=local` so each tested
+version actually runs that Go binary instead of letting Go 1.21+'s `go.env`
+`GOTOOLCHAIN=auto` silently switch versions:
+
+- `--toolchain=local` (or `--toolchain local`) forces `GOTOOLCHAIN=local` even
+  if `GOTOOLCHAIN` is exported in the caller's environment.
+- `--toolchain=inherit` (or `--toolchain inherit`) leaves the caller's
+  `GOTOOLCHAIN` untouched.
+- When `--toolchain` is omitted and the caller explicitly exported a non-local
+  `GOTOOLCHAIN`, `each` and `bisect` honor that exported value and print a
+  one-time warning on stderr; otherwise they export `GOTOOLCHAIN=local`.
+- Under effective `local` policy, Go 1.21+ versions strictly lower than the nearest
+  `go.mod` `go` directive (ignoring `toolchain`) are skipped cleanly (`each`
+  marks them skipped without failing a run where at least one version ran and
+  passed, and exits `1` if every requested version is skipped; `bisect` stops
+  with an error when `--good` is below it).
+
+User commands launched by `gos run`, `gos each`, and `gos bisect` also retain
+Bash-imported exported caller values, including names such as `version`
 and `cmd`; gos removes `GOROOT` and prepends the selected Go `bin` directory to `PATH`.
 GOS-owned configuration/state (`GOS_*`, `_GOS_*`, `_gos_*`) keeps the manager's values;
 caller-supplied internal cleanup paths are never restored.
@@ -366,8 +385,8 @@ Bare `gos` prints a three-line status (active Go, project version or no manifest
 | `gos use [--print [--json]] [version or path]` | Switch to a version or install the Go version from `.go-version`, `.tool-versions`, or `go.mod`; `--print` only resolves it |
 | `gos pin [version]` | Write `.go-version` in the current directory (active version by default) |
 | `gos run [version] [--] <command> [args...]` | Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version |
-| `gos each <v1,v2,...> [--] <command> [args...]` | Run a command against several side-by-side Go versions and report a pass/fail summary |
-| `gos bisect --good <v1> --bad <v2> [--pre] [--] <command> [args...]` | Binary search Go versions in side-by-side mode to find the first release where a command fails |
+| `gos each [--toolchain <local/inherit>] <v1,v2,...> [--] <command> [args...]` | Run a command against several side-by-side Go versions and report a pass/fail summary (defaults to GOTOOLCHAIN=local) |
+| `gos bisect --good <v1> --bad <v2> [--pre] [--toolchain <local/inherit>] [--] <command> [args...]` | Binary search Go versions in side-by-side mode to find the first release where a command fails (defaults to GOTOOLCHAIN=local) |
 | `gos check [--json]` | Check whether newer stable Go or gos releases are available (no install) |
 | `gos current [--json]` | Show the currently active Go version |
 | `gos list [--installed] [--minor] [--json]` | List available Go versions (or locally installed ones); `--minor` keeps the newest per minor |
@@ -534,7 +553,7 @@ With `--json`, a failed command prints one `{"error":{"code":"usage|network|veri
 | `GOS_NO_COLOR` | `gos` | unset | Set to 1 to disable interactive color and symbol styling. |
 | `NO_COLOR` | `gos` | unset | The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS\_NO\_COLOR=1). |
 | `TERM` | `gos` | from the terminal | TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json. |
-| `GOTOOLCHAIN` | `gos` | unset | Read only by gos doctor, which explains how a per-module toolchain composes with the go gos manages on PATH. |
+| `GOTOOLCHAIN` | `gos` | unset | Read by gos doctor (which also probes go env GOTOOLCHAIN when unset) and by gos each/bisect (which default to GOTOOLCHAIN=local unless GOTOOLCHAIN is explicitly exported non-local or --toolchain=inherit is passed). |
 | `XDG_CACHE_HOME` | `gos` | `$HOME/.cache` | Base of the default GOS\_CACHE\_DIR. |
 | `XDG_DATA_HOME` | `gos` | `$HOME/.local/share` | Where gos completions bash --install and zsh --install write their files (bash-completion/completions/gos, zsh/site-functions/\_gos). |
 | `XDG_CONFIG_HOME` | `gos` | `$HOME/.config` | Where gos completions fish --install writes fish/completions/gos.fish. |
