@@ -522,6 +522,22 @@ end
 canary_runs = canary.dig("jobs", "live-feed", "steps").map { |step| step["run"].to_s }.join("\n")
 assert(canary_runs.include?("./gos.sh check"), "canary must run gos check against the live feed")
 assert(canary_runs.include?("./gos.sh rollback"), "canary must exercise rollback against a real install")
+canary_steps = canary.dig("jobs", "live-feed", "steps")
+canary_pre_step = step_named(canary_steps, "Pre-release discovery and installation")
+assert(canary_pre_step, "canary must define a pre-release verification step")
+assert(!canary_pre_step.key?("if"), "canary pre-release step must run on every OS in the matrix")
+assert(canary_pre_step.dig("env", "GOS_REQUIRE_CHECKSUM") == "feed", "canary pre-release step must require feed checksums")
+canary_pre_run = canary_pre_step["run"].to_s
+[
+  "canary-pre-go",
+  "./gos.sh list",
+  "./gos.sh latest --pre",
+  "./gos.sh install",
+  "./gos.sh doctor",
+  "./gos.sh verify --json"
+].each do |fragment|
+  assert(canary_pre_run.include?(fragment), "canary pre-release step must include #{fragment}")
+end
 assert(canary.dig("jobs", "live-feed", "permissions", "issues") == "write", "canary job must be allowed to open its tracking issue")
 canary_failure_step = canary.dig("jobs", "live-feed", "steps").find { |step| step["if"].to_s == "failure()" }
 assert(canary_failure_step, "canary must open or update a tracking issue when it fails")
@@ -534,6 +550,8 @@ canary_live_steps.each do |step|
   assert(timeout.is_a?(Integer) && timeout.between?(1, 15), "canary live step #{step["name"]} must set a short timeout so issue reporting can still run")
 end
 assert(canary_failure_step["timeout-minutes"].is_a?(Integer), "canary issue reporter must have its own timeout")
+canary_step_minutes = canary.dig("jobs", "live-feed", "steps").sum { |step| step["timeout-minutes"].to_i }
+assert(canary_step_minutes < canary.dig("jobs", "live-feed", "timeout-minutes"), "canary job timeout must exceed its step timeouts combined so issue reporting can still run")
 
 check_ci_tools_on = workflow_on(check_ci_tools)
 assert(check_ci_tools_on["schedule"].is_a?(Array) && !check_ci_tools_on["schedule"].empty?, "check-ci-tools workflow must run on a weekly schedule")

@@ -30,7 +30,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Live checks have shorter step deadlines so a hung command fails while the
     # issue-reporting step can still run. This remains an outer safety bound.
-    timeout-minutes: 45
+    timeout-minutes: 55
     # issues: write only so a failed run can open or update a tracking issue;
     # without it a scheduled failure reaches nobody but the last committer's
     # inbox, and a canary nobody sees fail is no canary at all.
@@ -87,6 +87,38 @@ jobs:
           ./gos.sh install 1.24.0   # instant switch, no download
           ./gos.sh list --installed
           "$GOS_INSTALL_DIR/bin/go" version | grep -F 'go1.24.0'
+
+      - name: Pre-release discovery and installation
+        timeout-minutes: 10
+        env:
+          GOS_REQUIRE_CHECKSUM: feed
+        run: |
+          export GOS_INSTALL_DIR="$HOME/canary-pre-go"
+          export PATH="$GOS_INSTALL_DIR/bin:$PATH"
+          unset GOROOT
+
+          versions="$(./gos.sh list)"
+          latest_entry="$(printf '%s\n' "$versions" | tail -n 1)"
+          latest_pre="$(printf '%s\n' "$versions" | grep -E '(rc|beta)[0-9]+$' | tail -n 1)"
+          [ -n "$latest_entry" ]
+          [ -n "$latest_pre" ]
+          ./gos.sh list --json | grep -F "\"${latest_pre}\"" >/dev/null
+          ./gos.sh list --minor | tail -n 1 | grep -Fx "$latest_entry" >/dev/null
+
+          ./gos.sh latest --pre
+          GOTOOLCHAIN=local "$GOS_INSTALL_DIR/bin/go" version | grep -F "${latest_entry} "
+
+          # When no prerelease is newer than stable, install the newest published one explicitly.
+          if [ "$latest_entry" != "$latest_pre" ]; then
+            ./gos.sh install "$latest_pre"
+            GOTOOLCHAIN=local "$GOS_INSTALL_DIR/bin/go" version | grep -F "${latest_pre} "
+          fi
+
+          ./gos.sh current | grep -Fx "$latest_pre"
+          ./gos.sh doctor
+          verify_json="$(./gos.sh verify --json)"
+          printf '%s\n' "$verify_json" | grep -F "\"version\":\"${latest_pre}\"" >/dev/null
+          printf '%s\n' "$verify_json" | grep -F '"ok":true' >/dev/null
 
       - name: Open or update the tracking issue
         if: failure()
