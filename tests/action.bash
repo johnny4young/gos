@@ -39,14 +39,6 @@ case "$1" in
     printf '{"current":"go%s","latest":"go1.27.5","up_to_date":false,"supported":%s,"gos":{"current":"v1.12.0","latest":"v1.12.0","up_to_date":true}}\n' \
       "${GOS_TEST_SUPPORT_VERSION:-1.25.7}" "${GOS_TEST_SUPPORTED:-false}"
     ;;
-  status)
-    if [ "${GOS_TEST_SUPPORTED:-false}" = "false" ]; then
-      printf 'Active:       go%s\nSupport:      unsupported (Go 1.25 no longer receives security patches; supported: 1.27, 1.26)\n' \
-        "${GOS_TEST_SUPPORT_VERSION:-1.25.7}"
-    else
-      printf 'Active:       go%s\n' "${GOS_TEST_SUPPORT_VERSION:-1.25.7}"
-    fi
-    ;;
   list) printf 'Fetching available Go versions...\ngo1.24.9\ngo1.25.7\ngo1.26.2\n' ;;
   install)
     case "$GOS_INSTALL_DIR" in /*) ;; *) exit 23 ;; esac
@@ -140,7 +132,7 @@ grep -Fxq "gocache=" "$GITHUB_OUTPUT" || fail "action did not normalize GOCACHE=
 pass "action normalizes Windows paths, installs Bash and native launchers, and exports matching roots"
 
 # Support check step: warns with manifest file by default, fails when
-# fail-on-unsupported=true, prefers offline current --json over check --json,
+# fail-on-unsupported=true, prefers check --json over offline current --json,
 # warns on unknown when fail-on-unsupported=true, and rejects invalid flags.
 export RUNNER_OS=Linux GITHUB_WORKSPACE="$test_root" INPUT_GO_VERSION="" INPUT_INSTALL_DIR=""
 resolve
@@ -166,43 +158,39 @@ assert_status 0 "$status" "action resolve with null source" "$(cat "$test_root/l
 manifest_out=$(sed -n 's/^manifest-file=//p' "$GITHUB_OUTPUT")
 [ -z "$manifest_out" ] || fail "null source emitted non-empty manifest-file '${manifest_out}'"
 
-# Cached-current fast path: when current --json answers supported/unsupported,
-# support step must not invoke check --json.
+# A restored ~/.cache/gos can hold a feed from long ago, so the networked
+# check --json decides and the offline current --json is only a fallback.
 : >"$GITHUB_OUTPUT"
 : >"$test_root/calls.log"
 export GOS_INSTALLED_VERSION="1.25.7" MANIFEST_FILE="project/.go-version" INPUT_FAIL_ON_UNSUPPORTED="false"
-GOS_TEST_CALL_LOG="$test_root/calls.log" GOS_TEST_CURRENT_SUPPORTED=false GOS_TEST_SUPPORTED=false \
-  bash "$test_root/support.bash" >"$test_root/log" 2>&1 || fail "action support cached-current warn failed: $(cat "$test_root/log")"
-grep -Fxq "supported=false" "$GITHUB_OUTPUT" || fail "action support did not emit supported=false"
-grep -Fq "::warning file=project/.go-version::Go 1.25 no longer receives security patches (supported: 1.27, 1.26)" "$test_root/log" \
+GOS_TEST_CALL_LOG="$test_root/calls.log" GOS_TEST_CURRENT_SUPPORTED=true GOS_TEST_SUPPORTED=false \
+  bash "$test_root/support.bash" >"$test_root/log" 2>&1 || fail "action support check-first warn failed: $(cat "$test_root/log")"
+grep -Fxq "supported=false" "$GITHUB_OUTPUT" || fail "check --json must win over a cached current --json answer"
+grep -Fxq "::warning file=project/.go-version::Go 1.25 no longer receives security patches" "$test_root/log" \
   || fail "action support did not emit warning annotation: $(cat "$test_root/log")"
-if grep -q '^check ' "$test_root/calls.log"; then
-  fail "cached current --json fast path must not fall back to check --json: $(cat "$test_root/calls.log")"
+if grep -q '^current ' "$test_root/calls.log"; then
+  fail "current --json must not run when check --json answers: $(cat "$test_root/calls.log")"
 fi
 
-# Fallback to check --json when current --json returns supported=null.
+# Fallback to current --json when check --json cannot answer (offline).
 : >"$GITHUB_OUTPUT"
 : >"$test_root/calls.log"
 export INPUT_FAIL_ON_UNSUPPORTED="true" MANIFEST_FILE=""
 status=0
-GOS_TEST_CALL_LOG="$test_root/calls.log" GOS_TEST_CURRENT_SUPPORTED=null GOS_TEST_SUPPORTED=false \
+GOS_TEST_CALL_LOG="$test_root/calls.log" GOS_TEST_CURRENT_SUPPORTED=false GOS_TEST_SUPPORTED=null \
   bash "$test_root/support.bash" >"$test_root/log" 2>&1 || status=$?
 assert_status 1 "$status" "action support fail-on-unsupported fallback" "$(cat "$test_root/log")"
 grep -Fxq "supported=false" "$GITHUB_OUTPUT" || fail "action support did not emit supported=false before failing"
-grep -Fq "::error::Go 1.25 no longer receives security patches (supported: 1.27, 1.26)" "$test_root/log" \
+grep -Fxq "::error::Go 1.25 no longer receives security patches" "$test_root/log" \
   || fail "action support did not emit error annotation: $(cat "$test_root/log")"
-grep -q '^check --json$' "$test_root/calls.log" || fail "support step did not fall back to check --json when current returned null"
+grep -q '^current --json$' "$test_root/calls.log" || fail "support step did not fall back to current --json when check returned null"
 
 : >"$GITHUB_OUTPUT"
-: >"$test_root/calls.log"
-GOS_TEST_CALL_LOG="$test_root/calls.log" GOS_TEST_CURRENT_SUPPORTED=true GOS_TEST_SUPPORTED=true \
+GOS_TEST_CURRENT_SUPPORTED=null GOS_TEST_SUPPORTED=true \
   bash "$test_root/support.bash" >"$test_root/log" 2>&1 || fail "action support supported failed: $(cat "$test_root/log")"
 grep -Fxq "supported=true" "$GITHUB_OUTPUT" || fail "action support did not emit supported=true"
 if grep -Eq '::(warning|error)' "$test_root/log"; then
   fail "supported Go must not emit annotations: $(cat "$test_root/log")"
-fi
-if grep -q '^check ' "$test_root/calls.log"; then
-  fail "cached current --json supported=true must not call check --json: $(cat "$test_root/calls.log")"
 fi
 
 # Unknown support with fail-on-unsupported=true emits warning and exits 0.

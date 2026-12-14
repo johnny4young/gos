@@ -215,15 +215,16 @@ runs:
         esac
         gos="${GITHUB_ACTION_PATH}/gos.sh"
         export GOS_CACHE_DIR="${HOME}/.cache/gos" GOS_VERSIONS_DIR=""
-        support_json=$(PATH="${GOS_INSTALL_DIR}/bin:${PATH}" bash "$gos" current --json 2>/dev/null) || support_json=""
+        # A restored ~/.cache/gos can hold an old feed, so ask the network first.
+        support_json=$(PATH="${GOS_INSTALL_DIR}/bin:${PATH}" bash "$gos" check --json 2>/dev/null) || support_json=""
         supported="unknown"
         case "$support_json" in
           *'"supported":true'*) supported="true" ;;
           *'"supported":false'*) supported="false" ;;
         esac
         if [ "$supported" = "unknown" ]; then
-          check_json=$(PATH="${GOS_INSTALL_DIR}/bin:${PATH}" bash "$gos" check --json 2>/dev/null) || check_json=""
-          case "$check_json" in
+          current_json=$(PATH="${GOS_INSTALL_DIR}/bin:${PATH}" bash "$gos" current --json 2>/dev/null) || current_json=""
+          case "$current_json" in
             *'"supported":true'*) supported="true" ;;
             *'"supported":false'*) supported="false" ;;
           esac
@@ -233,15 +234,7 @@ runs:
           minor="${GOS_INSTALLED_VERSION%%beta*}"
           minor="${minor%%rc*}"
           IFS=. read -r v_maj v_min _ <<<"$minor"
-          minor="${v_maj}.${v_min}"
-          status_out=$(PATH="${GOS_INSTALL_DIR}/bin:${PATH}" bash "$gos" status 2>/dev/null) || status_out=""
-          supported_detail=""
-          detail_pattern='supported: ([0-9]+\.[0-9]+, [0-9]+\.[0-9]+)'
-          LC_ALL=C
-          if [[ "$status_out" =~ $detail_pattern ]]; then
-            supported_detail=" (supported: ${BASH_REMATCH[1]})"
-          fi
-          msg="Go ${minor} no longer receives security patches${supported_detail}"
+          msg="Go ${v_maj}.${v_min} no longer receives security patches"
           file_param=""
           if [ -n "${MANIFEST_FILE:-}" ]; then
             file_param=" file=${MANIFEST_FILE}"

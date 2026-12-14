@@ -304,7 +304,7 @@ assert_contains "$output" '"supported":null' "status json unknown without cache"
 GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" doctor --json
 assert_status 0 "$status" "doctor --json without feed cache" "$output"
 assert_contains "$output" '"name":"support","status":"ok"' "doctor support ok without cache"
-assert_contains "$output" "support status unknown (no cached feed metadata" "doctor support unknown message"
+assert_contains "$output" "support status unknown (no fresh feed metadata" "doctor support unknown message"
 [ ! -s "${case_dir}/urls.log" ] || fail "doctor must stay offline"
 
 # Populate the discovery feed cache and exercise all versions + parsers.
@@ -348,6 +348,19 @@ done
 GOS_TEST_FEED_TTL=0 GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" current --json
 assert_status 0 "$status" "current --json with GOS_FEED_TTL=0" "$output"
 assert_contains "$output" '"supported":null' "GOS_FEED_TTL=0 ignores disk feed cache"
+
+# A feed older than GOS_FEED_TTL may predate newer minors: it can still prove
+# a minor unsupported, never supported.
+touch -t 202001010000 "${case_dir}/cache/feed-default.json"
+GOS_TEST_GO_VERSION="1.26.12" run_gos "$case_dir" bash "$script" current --json
+assert_contains "$output" '"supported":null' "stale feed cache cannot prove support"
+GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" current --json
+assert_contains "$output" '"supported":false' "stale feed cache still proves end of life"
+GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" doctor
+assert_contains "$output" "security patches (supported: 1.27, 1.26)" "stale marker stays out of doctor copy"
+GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" status
+assert_contains "$output" "security patches; supported: 1.27, 1.26)" "stale marker stays out of status copy"
+printf '%s\n' "$eol_feed" >"${case_dir}/cache/feed-default.json"
 
 # doctor warns on EOL active Go and stays ok on supported Go.
 GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" doctor

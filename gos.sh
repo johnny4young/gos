@@ -1180,11 +1180,12 @@ _gos_supported_minors_from_json() {
   printf '%s|%s\n' "$newest" "$older"
 }
 
-# Print "<newest>|<older>" for the two supported stable Go major.minor lines.
+# Print "<newest>|<older>" for the two supported stable Go major.minor lines,
+# with a "|stale" suffix when read from a disk cache older than GOS_FEED_TTL.
 # Reads only in-memory feed data or existing on-disk discovery caches; never
 # contacts the network or mutates parent error state.
 _gos_supported_minors() {
-  local json file
+  local json file window
   for json in "${GOS_FEED_JSON_DEFAULT:-}" "${GOS_FEED_JSON_ALL:-}"; do
     [ -n "$json" ] && _gos_supported_minors_from_json "$json" && return 0
   done
@@ -1194,8 +1195,11 @@ _gos_supported_minors() {
   # Prefer the small default feed (~20 KB) over the full history feed (~2 MB).
   for file in "$(_gos_feed_cache_path false)" "$(_gos_feed_cache_path true)"; do
     [ -f "$file" ] && [ -r "$file" ] || continue
-    json=$(cat "$file" 2>/dev/null) && [ -n "$json" ] \
-      && _gos_supported_minors_from_json "$json" && return 0
+    json=$(cat "$file" 2>/dev/null) && [ -n "$json" ] || continue
+    window=$(_gos_supported_minors_from_json "$json") || continue
+    (_gos_feed_cache_fresh "$file") || window="${window}|stale"
+    printf '%s\n' "$window"
+    return 0
   done
   return 1
 }
@@ -1204,7 +1208,7 @@ _gos_supported_minors() {
 # lines ("supported", "unsupported", or "unknown"). Offline-safe.
 _gos_version_support() {
   local version="${1:-}" supported_minors="${2:-}"
-  local v_line newest older
+  local v_line newest older stale=false
   version="${version#go}"
 
   if [ -z "$version" ] || [ "$version" = "none" ] || ! _gos_version_syntax_is_valid "$version"; then
@@ -1224,6 +1228,7 @@ _gos_version_support() {
 
   newest="${supported_minors%%|*}"
   older="${supported_minors#*|}"
+  case "$older" in *'|stale') stale=true older="${older%|stale}" ;; esac
   if [ -z "$newest" ] || [ -z "$older" ] || [ "$newest" = "$supported_minors" ]; then
     printf 'unknown\n'
     return 0
@@ -1231,7 +1236,12 @@ _gos_version_support() {
 
   v_line=$(_gos_version_minor_line "$version")
   if [ "$v_line" = "$newest" ] || [ "$v_line" = "$older" ] || _gos_go_version_is_newer "$v_line" "$newest"; then
-    printf 'supported\n'
+    # Newer minors may have shipped since a stale feed was cached.
+    if [ "$stale" = true ]; then
+      printf 'unknown\n'
+    else
+      printf 'supported\n'
+    fi
   else
     printf 'unsupported\n'
   fi
@@ -4751,6 +4761,7 @@ cmd_status() {
     if [ -n "$supported_minors" ]; then
       support_newest="${supported_minors%%|*}"
       support_older="${supported_minors#*|}"
+      support_older="${support_older%|stale}"
     fi
     if [ "$active" != "none" ]; then
       active_support=$(_gos_version_support "$active" "$supported_minors")
@@ -6317,6 +6328,7 @@ cmd_doctor() {
     if [ "$support_status" = "unsupported" ]; then
       support_newest="${support_minors%%|*}"
       support_older="${support_minors#*|}"
+      support_older="${support_older%|stale}"
       support_minor=$(_gos_version_minor_line "$active_go_ver")
       _gos_doctor_check "warn" "support" \
         "Go ${support_minor} (active: go${active_go_ver}) no longer receives security patches (supported: ${support_newest}, ${support_older})" \
@@ -6328,7 +6340,7 @@ cmd_doctor() {
         "go${active_go_ver} receives security patches (supported: ${support_newest}, ${support_older})"
     else
       _gos_doctor_check "ok" "support" \
-        "support status unknown (no cached feed metadata; run 'gos check' or 'gos list' to refresh)"
+        "support status unknown (no fresh feed metadata; run 'gos check' or 'gos list' to refresh)"
     fi
   fi
 
