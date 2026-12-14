@@ -2754,12 +2754,24 @@ _gos_go_version_major_minor() {
   printf '%s.%s\n' "$major" "$minor"
 }
 
+# True when <version> is older than the go.mod minimum <min>. A bare X.Y on
+# either side names a whole minor (Go orders 1.21 before 1.21rc1), so only
+# major.minor is compared then.
+_gos_version_below_go_mod() {
+  local min="$1" version="$2"
+  if _gos_version_is_bare_minor "$min" || _gos_version_is_bare_minor "$version"; then
+    min=$(_gos_go_version_major_minor "$min")
+    version=$(_gos_go_version_major_minor "$version")
+  fi
+  _gos_go_version_is_newer "$min" "$version"
+}
+
 # Prints "<version>|<manifest>". Returns 1 when no manifest exists, or 2 with
 # the manifest path on stdout when the nearest one declares no usable version.
 _gos_resolve_project_version() {
   local start_dir="$1" dir candidate version
 
-  dir=$(CDPATH='' cd -- "$start_dir" 2>/dev/null && pwd) || return 1
+  dir=$(cd "$start_dir" 2>/dev/null && pwd) || return 1
 
   while :; do
     candidate="${dir%/}/.go-version"
@@ -3385,51 +3397,30 @@ _gos_ensure_version_dir() {
 }
 
 _gos_validate_toolchain_arg() {
-  local cmd_name="$1" value="$2"
-  case "$value" in
+  case "$2" in
     local | inherit) return 0 ;;
-    "")
-      _gos_fail usage "--toolchain requires 'local' or 'inherit'."
-      _gos_usage "$cmd_name"
-      return 1
-      ;;
-    *)
-      _gos_fail usage "invalid --toolchain value '${value}' (expected 'local' or 'inherit')."
-      _gos_usage "$cmd_name"
-      return 1
-      ;;
+    "") _gos_fail usage "--toolchain requires 'local' or 'inherit'." ;;
+    *) _gos_fail usage "invalid --toolchain value '${2}' (expected 'local' or 'inherit')." ;;
   esac
+  _gos_usage "$1"
+  return 1
 }
 
-# Resolve effective GOTOOLCHAIN policy ("local" or "inherit") for each/bisect:
-# explicit --toolchain wins; otherwise export GOTOOLCHAIN=local unless the
-# caller already exported a non-local GOTOOLCHAIN (honored with a warning).
+# Resolve the each/bisect GOTOOLCHAIN policy: an explicit --toolchain wins;
+# otherwise force local unless the caller exported a non-local GOTOOLCHAIN,
+# which is honored with a warning. Under local, _gos_go_mod_min holds the
+# nearest go.mod `go` directive, if any.
 _gos_resolve_toolchain_policy() {
-  local cmd_name="$1" requested="${2:-}"
-  case "$requested" in
-    local)
-      _gos_effective_toolchain="local"
-      return 0
-      ;;
-    inherit)
-      _gos_effective_toolchain="inherit"
-      return 0
-      ;;
-    "")
-      if [ -n "${GOTOOLCHAIN:-}" ] && [ "${GOTOOLCHAIN}" != "local" ]; then
-        _gos_effective_toolchain="inherit"
-        _gos_warning "GOTOOLCHAIN=${GOTOOLCHAIN} is exported; gos ${cmd_name} may run a different Go version than requested (pass --toolchain=local to force GOTOOLCHAIN=local or --toolchain=inherit to silence this warning)."
-      else
-        _gos_effective_toolchain="local"
-      fi
-      return 0
-      ;;
-    *)
-      _gos_fail usage "invalid --toolchain value '${requested}' (expected 'local' or 'inherit')."
-      _gos_usage "$cmd_name"
-      return 1
-      ;;
-  esac
+  local cmd_name="$1" policy="${2:-local}"
+  if [ -z "${2:-}" ] && [ -n "${GOTOOLCHAIN:-}" ] && [ "$GOTOOLCHAIN" != "local" ]; then
+    policy="inherit"
+    _gos_warning "GOTOOLCHAIN=${GOTOOLCHAIN} is exported; gos ${cmd_name} may run a different Go version than requested (pass --toolchain=local to force GOTOOLCHAIN=local or --toolchain=inherit to silence this warning)."
+  fi
+  _gos_go_mod_min=""
+  if [ "$policy" = "local" ]; then
+    _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN=1
+    _gos_go_mod_min=$(_gos_find_go_mod_min_version "$PWD") || _gos_go_mod_min=""
+  fi
 }
 
 # Execute a user command with one resolved version. This must stay a normal
@@ -3535,10 +3526,7 @@ cmd_each() {
           return 1
           ;;
         --toolchain)
-          if [ "$#" -lt 2 ]; then
-            _gos_validate_toolchain_arg each "" || return 1
-          fi
-          _gos_validate_toolchain_arg each "$2" || return 1
+          _gos_validate_toolchain_arg each "${2:-}" || return 1
           toolchain_arg="$2"
           shift 2
           continue
@@ -3588,8 +3576,7 @@ cmd_each() {
 
   # Split literally, with no pathname expansion. Validate the whole list before
   # any install or child command, including empty entries and line breaks.
-  local raw_version version rc failures=0 skipped=0 passed=0 total=0
-  local effective_toolchain="" go_mod_min="" go_mod_mm=""
+  local raw_version version skip_version rc failures=0 skipped=0 passed=0 total=0
   # Parallel result arrays kept as raw data (never pre-colored, since coloring
   # inside a command substitution always disables itself); the summary is
   # styled at top level below.
@@ -3606,38 +3593,17 @@ cmd_each() {
     _gos_validate_version "${raw_version#go}" || return 1
   done
 
-  _gos_resolve_toolchain_policy each "$toolchain_arg" || return 1
-  effective_toolchain="$_gos_effective_toolchain"
+  _gos_resolve_toolchain_policy each "$toolchain_arg"
 
   for raw_version in "${requested[@]}"; do
     version="${raw_version#go}"
     total=$((total + 1))
     _gos_print_styled_value 36 '' "=== go${version} ==="
-    go_mod_min=""
-    if [ "$effective_toolchain" = "local" ]; then
-      go_mod_min=$(_gos_find_go_mod_min_version "$PWD") || go_mod_min=""
-    fi
-    if [ -n "$go_mod_min" ]; then
-      if ! _gos_version_is_bare_minor "$version"; then
-        if _gos_go_version_is_newer "$go_mod_min" "$version"; then
-          _gos_print_styled_value 33 '' "skipped: module requires go${go_mod_min}"
-          skipped=$((skipped + 1))
-          result_label+=("go${version} (skipped: module requires go${go_mod_min})")
-          result_ok+=("skip")
-          continue
-        fi
-      else
-        go_mod_mm=$(_gos_go_version_major_minor "$go_mod_min")
-        if _gos_go_version_is_newer "$go_mod_mm" "$version"; then
-          _gos_print_styled_value 33 '' "skipped: module requires go${go_mod_min}"
-          skipped=$((skipped + 1))
-          result_label+=("go${version} (skipped: module requires go${go_mod_min})")
-          result_ok+=("skip")
-          continue
-        fi
-      fi
-    fi
-    if ! _gos_ensure_version_dir "$version"; then
+    # Check before installing, then again once a bare minor resolves to a patch.
+    skip_version=""
+    if [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "$version"; then
+      skip_version="$version"
+    elif ! _gos_ensure_version_dir "$version"; then
       # The summary's exit status means "some version failed", whatever the
       # cause; do not let the install's classification override it.
       GOS_EXIT_CODE=""
@@ -3646,11 +3612,13 @@ cmd_each() {
       result_label+=("go${version}: could not install")
       result_ok+=("no")
       continue
+    elif [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "$_gos_ensured_version"; then
+      skip_version="$_gos_ensured_version"
     fi
-    if [ -n "$go_mod_min" ] && _gos_go_version_is_newer "$go_mod_min" "$_gos_ensured_version"; then
-      _gos_print_styled_value 33 '' "skipped: module requires go${go_mod_min}"
+    if [ -n "$skip_version" ]; then
+      _gos_print_styled_value 33 '' "skipped: module requires go${_gos_go_mod_min}"
       skipped=$((skipped + 1))
-      result_label+=("go${_gos_ensured_version} (skipped: module requires go${go_mod_min})")
+      result_label+=("go${skip_version} (skipped: module requires go${_gos_go_mod_min})")
       result_ok+=("skip")
       continue
     fi
@@ -3659,7 +3627,6 @@ cmd_each() {
     # a non-zero command from tripping set -e and aborting the whole run.
     rc=0
     (
-      [ "$effective_toolchain" != "local" ] || _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN=1
       _gos_exec_version_command "$_gos_ensured_dir" "${command[@]}"
     ) || rc=$?
     if [ "$rc" -eq 0 ]; then
@@ -3740,10 +3707,7 @@ cmd_bisect() {
           continue
           ;;
         --toolchain)
-          if [ "$#" -lt 2 ]; then
-            _gos_validate_toolchain_arg bisect "" || return 1
-          fi
-          _gos_validate_toolchain_arg bisect "$2" || return 1
+          _gos_validate_toolchain_arg bisect "${2:-}" || return 1
           toolchain_arg="$2"
           shift 2
           continue
@@ -3850,8 +3814,7 @@ cmd_bisect() {
     return 1
   fi
 
-  _gos_resolve_toolchain_policy bisect "$toolchain_arg" || return 1
-  local effective_toolchain="$_gos_effective_toolchain" go_mod_min=""
+  _gos_resolve_toolchain_policy bisect "$toolchain_arg"
 
   echo "Bisecting ${count} Go versions from go${good} (good) to go${bad} (bad)..." >&2
 
@@ -3859,21 +3822,15 @@ cmd_bisect() {
   local -a skipped=()
 
   # Verify endpoints before searching so inverted or non-reproducing commands fail clearly.
-  go_mod_min=""
-  if [ "$effective_toolchain" = "local" ]; then
-    go_mod_min=$(_gos_find_go_mod_min_version "$PWD") || go_mod_min=""
-  fi
-  if [ -n "$go_mod_min" ] && _gos_go_version_is_newer "$go_mod_min" "${candidates[$low]}"; then
-    _gos_print_styled_value 33 '' "[bisect] go${candidates[$low]} -> skip (module requires go${go_mod_min})" >&2
-    _gos_error "expected --good version go${candidates[$low]} to pass, but it was skipped because go.mod requires go${go_mod_min} (raise --good to at least go${go_mod_min})."
+  # Candidates ascend from --good, so only --good can fall below go.mod's minimum.
+  if [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "${candidates[$low]}"; then
+    _gos_print_styled_value 33 '' "[bisect] go${candidates[$low]} -> skip (module requires go${_gos_go_mod_min})" >&2
+    _gos_error "expected --good version go${candidates[$low]} to pass, but it was skipped because go.mod requires go${_gos_go_mod_min} (raise --good to at least go${_gos_go_mod_min})."
     return 1
   fi
   _gos_ensure_version_dir "${candidates[$low]}" true || return 1
   rc=0
-  (
-    [ "$effective_toolchain" != "local" ] || _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN=1
-    _gos_exec_version_command "$_gos_ensured_dir" "${command[@]}"
-  ) || rc=$?
+  (_gos_exec_version_command "$_gos_ensured_dir" "${command[@]}") || rc=$?
   if [ "$rc" -ge 126 ]; then
     _gos_error "bisect command aborted on --good version go${candidates[$low]} with exit ${rc}."
     return "$rc"
@@ -3884,21 +3841,9 @@ cmd_bisect() {
   fi
   _gos_print_styled_value 32 '' "[bisect] go${candidates[$low]} -> good" >&2
 
-  go_mod_min=""
-  if [ "$effective_toolchain" = "local" ]; then
-    go_mod_min=$(_gos_find_go_mod_min_version "$PWD") || go_mod_min=""
-  fi
-  if [ -n "$go_mod_min" ] && _gos_go_version_is_newer "$go_mod_min" "${candidates[$high]}"; then
-    _gos_print_styled_value 33 '' "[bisect] go${candidates[$high]} -> skip (module requires go${go_mod_min})" >&2
-    _gos_error "expected --bad version go${candidates[$high]} to fail, but it was skipped because go.mod requires go${go_mod_min} (raise --bad to at least go${go_mod_min})."
-    return 1
-  fi
   _gos_ensure_version_dir "${candidates[$high]}" true || return 1
   rc=0
-  (
-    [ "$effective_toolchain" != "local" ] || _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN=1
-    _gos_exec_version_command "$_gos_ensured_dir" "${command[@]}"
-  ) || rc=$?
+  (_gos_exec_version_command "$_gos_ensured_dir" "${command[@]}") || rc=$?
   if [ "$rc" -ge 126 ]; then
     _gos_error "bisect command aborted on --bad version go${candidates[$high]} with exit ${rc}."
     return "$rc"
@@ -3928,15 +3873,6 @@ cmd_bisect() {
     fi
 
     ver="${candidates[$probe_idx]}"
-    go_mod_min=""
-    if [ "$effective_toolchain" = "local" ]; then
-      go_mod_min=$(_gos_find_go_mod_min_version "$PWD") || go_mod_min=""
-    fi
-    if [ -n "$go_mod_min" ] && _gos_go_version_is_newer "$go_mod_min" "$ver"; then
-      _gos_print_styled_value 33 '' "[bisect] go${ver} -> skip (module requires go${go_mod_min})" >&2
-      skipped[probe_idx]=1
-      continue
-    fi
     if ! _gos_ensure_version_dir "$ver" true; then
       # Treat an unavailable midpoint (e.g. missing archive for this platform) as skipped.
       GOS_EXIT_CODE=""
@@ -3946,10 +3882,7 @@ cmd_bisect() {
       continue
     fi
     rc=0
-    (
-      [ "$effective_toolchain" != "local" ] || _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN=1
-      _gos_exec_version_command "$_gos_ensured_dir" "${command[@]}"
-    ) || rc=$?
+    (_gos_exec_version_command "$_gos_ensured_dir" "${command[@]}") || rc=$?
     if [ "$rc" -ge 126 ]; then
       _gos_error "bisect command aborted on go${ver} with exit ${rc}."
       return "$rc"

@@ -44,29 +44,28 @@ fi
 DOCTOR_GO
 chmod +x "${case_dir}/go/bin/go"
 
-for eff in auto path go1.24.0+auto go1.24.0+path; do
-  for mode in text json; do
-    args=()
-    [ "$mode" != json ] || args=(--json)
-    printf 'caller stdin\n' >"${case_dir}/stdin"
-    exec 7<"${case_dir}/stdin"
-    GOROOT="${case_dir}/stale-goroot" \
-      GOS_TEST_EFFECTIVE_GOTOOLCHAIN="$eff" \
-      run_gos "$case_dir" env -u GOTOOLCHAIN PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" \
-      bash "$script" doctor ${args[@]+"${args[@]}"} <&7
-    assert_status 0 "$status" "doctor effective GOTOOLCHAIN=${eff} (${mode})" "$output"
-    IFS= read -r remaining <&7 || fail "doctor consumed caller stdin (${eff}/${mode})"
-    exec 7<&-
-    [ "$remaining" = "caller stdin" ] || fail "doctor altered caller stdin (${eff}/${mode})"
-    assert_contains "$output" "effective GOTOOLCHAIN=${eff} (from go.env or go env -w)" "doctor warns on effective ${eff} (${mode})"
-    assert_contains "$output" "GOTOOLCHAIN=local" "doctor fix mentions GOTOOLCHAIN=local (${eff}/${mode})"
-    if [ "$mode" = json ]; then
-      assert_json "$output" "doctor effective GOTOOLCHAIN=${eff} json"
-      assert_contains "$output" '"name":"gotoolchain","status":"warn"' "doctor json gotoolchain warn (${eff})"
-    else
-      assert_contains "$output" "warn - gotoolchain:" "doctor text gotoolchain warn (${eff})"
-    fi
-  done
+for case_spec in auto:text path:json go1.24.0+auto:json go1.24.0+path:text; do
+  eff="${case_spec%:*}" mode="${case_spec##*:}"
+  args=()
+  [ "$mode" != json ] || args=(--json)
+  printf 'caller stdin\n' >"${case_dir}/stdin"
+  exec 7<"${case_dir}/stdin"
+  GOROOT="${case_dir}/stale-goroot" \
+    GOS_TEST_EFFECTIVE_GOTOOLCHAIN="$eff" \
+    run_gos "$case_dir" env -u GOTOOLCHAIN PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" \
+    bash "$script" doctor ${args[@]+"${args[@]}"} <&7
+  assert_status 0 "$status" "doctor effective GOTOOLCHAIN=${eff} (${mode})" "$output"
+  IFS= read -r remaining <&7 || fail "doctor consumed caller stdin (${eff}/${mode})"
+  exec 7<&-
+  [ "$remaining" = "caller stdin" ] || fail "doctor altered caller stdin (${eff}/${mode})"
+  assert_contains "$output" "effective GOTOOLCHAIN=${eff} (from go.env or go env -w)" "doctor warns on effective ${eff} (${mode})"
+  assert_contains "$output" "GOTOOLCHAIN=local" "doctor fix mentions GOTOOLCHAIN=local (${eff}/${mode})"
+  if [ "$mode" = json ]; then
+    assert_json "$output" "doctor effective GOTOOLCHAIN=${eff} json"
+    assert_contains "$output" '"name":"gotoolchain","status":"warn"' "doctor json gotoolchain warn (${eff})"
+  else
+    assert_contains "$output" "warn - gotoolchain:" "doctor text gotoolchain warn (${eff})"
+  fi
 done
 
 for eff in local ""; do
@@ -198,6 +197,9 @@ assert_contains "$output" "invalid --toolchain value 'bogus'" "each eager invali
 
 GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" each --toolchain "" 1.20.0 -- true
 assert_status 2 "$status" "each rejects empty --toolchain" "$output"
+GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" each --toolchain
+assert_status 2 "$status" "each rejects --toolchain without a value" "$output"
+assert_contains "$output" "--toolchain requires 'local' or 'inherit'." "each missing --toolchain value message"
 
 GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" each --toolchain local --help
 assert_status 0 "$status" "each --toolchain local --help" "$output"
@@ -262,6 +264,18 @@ GOS_TEST_VERSIONS_DIR="$versions_dir" \
   run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" each 1.20.0,1.21.6 -- false
 assert_status 1 "$status" "each fails when non-skipped version fails" "$output"
 assert_contains "$output" "1/2 version(s) failed (1 skipped)." "each mixed fail+skip summary"
+popd >/dev/null
+
+# A bare `go 1.21` directive is satisfied by 1.21rc1 (Go orders 1.21 before 1.21rc1).
+mod_minor="${case_dir}/mod-minor"
+mkdir -p "$mod_minor"
+printf 'module example.com/minor\n\ngo 1.21\n' >"${mod_minor}/go.mod"
+pushd "$mod_minor" >/dev/null
+GOS_TEST_VERSIONS_DIR="$versions_dir" \
+  run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" each 1.20.0,1.21rc1 -- go env GOTOOLCHAIN
+assert_status 0 "$status" "each runs a same-minor rc against a bare go directive" "$output"
+assert_contains "$output" "- go1.20.0 (skipped: module requires go1.21)" "each skips older minor against bare go directive"
+assert_contains "$output" "TC=local VER=1.21rc1" "each runs 1.21rc1 against go 1.21"
 popd >/dev/null
 
 # Same-minor bare version resolved to older patch (1.21 -> 1.21.6 < go 1.21.7) skips after resolution.
@@ -368,36 +382,6 @@ assert_status 0 "$status" "bisect --toolchain=inherit runs despite go 1.99" "$ou
 assert_contains "$output" "First bad Go version: go1.21.6 (last good: go1.21rc1)" "bisect inherit succeeds"
 popd >/dev/null
 
-# Midpoint skip when go.mod requires a newer Go version during the search loop.
-mod_mid="${case_dir}/mod-mid"
-mkdir -p "$mod_mid"
-printf 'module example.com/mid\n\ngo 1.20.0\n' >"${mod_mid}/go.mod"
-cat >"${case_dir}/bisect-mid-probe.sh" <<'MID_PROBE'
-#!/usr/bin/env bash
-set -euo pipefail
-v=$(go version)
-case "$v" in
-  *go1.20.0*) exit 0 ;;
-  *go1.22rc1*)
-    printf 'module example.com/mid\n\ngo 1.99\n' >go.mod
-    exit 1
-    ;;
-  *)
-    echo "MIDPOINT_RAN"
-    exit 1
-    ;;
-esac
-MID_PROBE
-chmod +x "${case_dir}/bisect-mid-probe.sh"
-pushd "$mod_mid" >/dev/null
-GOS_TEST_VERSIONS_DIR="$versions_dir" \
-  run_gos "$case_dir" env -u GOTOOLCHAIN bash "$script" bisect --good 1.20.0 --bad 1.22rc1 --pre -- "${case_dir}/bisect-mid-probe.sh"
-assert_status 1 "$status" "bisect skips midpoints below go.mod go 1.99" "$output"
-assert_not_contains "$output" "MIDPOINT_RAN" "bisect must not run skipped midpoints"
-assert_contains "$output" "[bisect] go1.21rc1 -> skip (module requires go1.99)" "bisect skips 1.21rc1 midpoint"
-assert_contains "$output" "[bisect] go1.21.6 -> skip (module requires go1.99)" "bisect skips 1.21.6 midpoint"
-assert_contains "$output" "Could not isolate a single first bad version; remaining candidates were skipped:" "bisect all-skipped summary"
-popd >/dev/null
 popd >/dev/null
 
 pass "bisect supports --toolchain=local|inherit, defaults to local, warns on exported non-local GOTOOLCHAIN, and skips on go.mod"

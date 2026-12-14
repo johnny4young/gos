@@ -239,7 +239,7 @@ the command's original arguments, unsets `GOROOT`, prepends that directory's
 `pipefail`) before `exec` when `SHELLOPTS` was exported, and uses `exec`. By
 default it leaves `GOTOOLCHAIN` and other caller settings alone; `cmd_each` and
 `cmd_bisect` opt into exporting `GOTOOLCHAIN=local` after caller-env restoration
-via `_GOS_EXEC_FORCE_LOCAL_TOOLCHAIN=1` inside their per-version subshell when
+via `_GOS_EXEC_FORCE_LOCAL_TOOLCHAIN=1`, set by `_gos_resolve_toolchain_policy`, when
 their effective toolchain policy is `local` (default when `GOTOOLCHAIN` is
 unset/local, or forced with `--toolchain=local`; an exported non-local
 `GOTOOLCHAIN` with no flag is honored with a one-time stderr warning, and
@@ -261,8 +261,8 @@ Process ownership stays with the callers:
 - `cmd_bisect` calls the same helper inside a separate subshell for each probed
   version across an ordered range, interpreting exit `0` as good, `125` as
   skip, `>= 126` as abort, and other non-zero codes as bad. Under effective
-  `local` toolchain policy, candidates strictly older than the nearest `go.mod`
-  `go` directive are treated as skipped.
+  `local` toolchain policy, a `--good` version older than the nearest `go.mod`
+  `go` directive fails fast; every later candidate is newer.
 
 Keep the helper a normal function, rather than a subshell function: moving
 the process boundary into it would change `run`'s replacement semantics. Bash
