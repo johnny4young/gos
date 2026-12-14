@@ -53,13 +53,25 @@ set -euo pipefail
 
 case "${1:-}" in
   -s)
-    [ "${GOS_TEST_UNSUPPORTED_PLATFORM:-}" = "1" ] && echo "Plan9" || echo "Darwin"
+    if [ "${GOS_TEST_UNSUPPORTED_PLATFORM:-}" = "1" ]; then
+      echo "Plan9"
+    else
+      echo "${GOS_TEST_UNAME_S:-Darwin}"
+    fi
     ;;
   -m)
-    [ "${GOS_TEST_UNSUPPORTED_PLATFORM:-}" = "1" ] && echo "mystery" || echo "${GOS_TEST_UNAME_M:-arm64}"
+    if [ "${GOS_TEST_UNSUPPORTED_PLATFORM:-}" = "1" ]; then
+      echo "mystery"
+    else
+      echo "${GOS_TEST_UNAME_M:-arm64}"
+    fi
     ;;
   *)
-    [ "${GOS_TEST_UNSUPPORTED_PLATFORM:-}" = "1" ] && echo "Plan9" || echo "Darwin"
+    if [ "${GOS_TEST_UNSUPPORTED_PLATFORM:-}" = "1" ]; then
+      echo "Plan9"
+    else
+      echo "${GOS_TEST_UNAME_S:-Darwin}"
+    fi
     ;;
 esac
 FAKE_UNAME
@@ -90,6 +102,23 @@ case "${1:-}" in
     ;;
 esac
 FAKE_SYSCTL
+
+cat >"${fake_bin}/sw_vers" <<'FAKE_SW_VERS'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "${GOS_TEST_MACOS_VERSION:-15.0}" = "fail" ]; then
+  exit 1
+fi
+if [ "${SYSTEM_VERSION_COMPAT:-0}" = "1" ]; then
+  printf '10.16\n'
+  exit 0
+fi
+case "${1:-}" in
+  -productVersion) printf '%s\n' "${GOS_TEST_MACOS_VERSION:-15.0}" ;;
+  *) printf 'ProductVersion:\t%s\n' "${GOS_TEST_MACOS_VERSION:-15.0}" ;;
+esac
+FAKE_SW_VERS
 
 cat >"${fake_bin}/curl" <<'FAKE_CURL'
 #!/usr/bin/env bash
@@ -171,7 +200,10 @@ case "$url" in
     esac
     ;;
   'https://go.dev/dl/?mode=json')
-    cat <<'JSON'
+    if [ -n "${GOS_TEST_FEED_DEFAULT_FILE:-}" ]; then
+      cat "$GOS_TEST_FEED_DEFAULT_FILE"
+    else
+      cat <<'JSON'
 [
   {
     "version": "malformed"
@@ -194,9 +226,13 @@ case "$url" in
   }
 ]
 JSON
+    fi
     ;;
   'https://go.dev/dl/?mode=json&include=all')
-    cat <<'JSON'
+    if [ -n "${GOS_TEST_FEED_ALL_FILE:-}" ]; then
+      cat "$GOS_TEST_FEED_ALL_FILE"
+    else
+      cat <<'JSON'
 [
   {
     "version": "go1.22rc1",
@@ -223,6 +259,7 @@ JSON
   }
 ]
 JSON
+    fi
     ;;
   https://go.dev/dl/go*)
     if [ "${GOS_TEST_DOWNLOAD_MODE:-ok}" = "fail-archives" ]; then
@@ -339,10 +376,12 @@ while [ "$#" -gt 0 ]; do
 done
 
 version="1.21.6"
-case "$archive" in
-  *go1.20.0*) version="1.20.0" ;;
-  *go1.21.6*) version="1.21.6" ;;
-  *go1.22rc1*) version="1.22rc1" ;;
+base_archive="${archive##*/}"
+case "$base_archive" in
+  go*.*.tar.gz | go*.*.zip)
+    extracted="${base_archive#go}"
+    version="${extracted%%.[a-z]*}"
+    ;;
 esac
 
 case "${GOS_TEST_EXTRACT_MODE:-ok}" in
@@ -429,7 +468,7 @@ fi
 exec "$GOS_TEST_REAL_MV" "$@"
 FAKE_MV
 
-chmod +x "${fake_bin}/uname" "${fake_bin}/sysctl" "${fake_bin}/curl" "${fake_bin}/sha256sum" \
+chmod +x "${fake_bin}/uname" "${fake_bin}/sysctl" "${fake_bin}/sw_vers" "${fake_bin}/curl" "${fake_bin}/sha256sum" \
   "${fake_bin}/tar" "${fake_bin}/go" "${fake_bin}/mv" "${fake_bin}/cp"
 
 # wget adapter: gos's wget branch (-qO file / -qO-) has to work without curl
@@ -578,6 +617,7 @@ run_gos() {
       GOS_TEST_CP_FAIL_DEST="${GOS_TEST_CP_FAIL_DEST:-}" \
       GOS_REQUIRE_CHECKSUM="${GOS_TEST_REQUIRE_CHECKSUM:-}" \
       GOS_ALLOW_UNVERIFIED="${GOS_TEST_ALLOW_UNVERIFIED:-}" \
+      GOS_ALLOW_UNSUPPORTED_OS="${GOS_TEST_ALLOW_UNSUPPORTED_OS:-}" \
       GOS_REQUIRE_ATTESTATION="${GOS_TEST_REQUIRE_ATTESTATION:-}" \
       GOS_FEED_TTL="${GOS_TEST_FEED_TTL:-}" \
       "$@" 2>&3

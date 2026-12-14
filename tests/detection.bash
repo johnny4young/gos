@@ -68,6 +68,24 @@ esac
 FAKE_SYSCTL
 chmod +x "${fake_bin}/sysctl"
 
+cat >"${fake_bin}/sw_vers" <<'FAKE_SW_VERS'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ -n "${GOS_TEST_SW_VERS_LOG:-}" ]; then
+  printf 'compat=%s %s\n' "${SYSTEM_VERSION_COMPAT:-unset}" "$*" >>"$GOS_TEST_SW_VERS_LOG"
+fi
+if [ -z "${GOS_TEST_MACOS_VERSION:-}" ]; then
+  exit 1
+fi
+if [ "${SYSTEM_VERSION_COMPAT:-0}" = "1" ]; then
+  printf '10.16\n'
+  exit 0
+fi
+printf '%s\n' "$GOS_TEST_MACOS_VERSION"
+FAKE_SW_VERS
+chmod +x "${fake_bin}/sw_vers"
+
 # doctor exits non-zero when any check reports a problem, and its `go` check
 # runs `command -v go`. Shadow a fake `go` so the platform-detection probe is
 # deterministic regardless of whether the CI runner ships Go on PATH.
@@ -80,7 +98,7 @@ FAKE_GO
 chmod +x "${fake_bin}/go"
 
 doctor_for() {
-  local uname_s="$1" uname_m="$2"
+  local uname_s="$1" uname_m="$2" macos_ver="${3:-}"
   status=0
   set +e
   output="$(
@@ -90,6 +108,7 @@ doctor_for() {
       GOS_TEST_PROC_TRANSLATED="${GOS_TEST_PROC_TRANSLATED:-0}" \
       GOS_TEST_HW_ARM64="${GOS_TEST_HW_ARM64:-0}" \
       GOS_ARCH="${GOS_TEST_ARCH:-}" \
+      GOS_TEST_MACOS_VERSION="$macos_ver" \
       GOS_INSTALL_DIR="${test_root}/install/go" \
       bash "$script" doctor --json 2>&1
   )"
@@ -136,6 +155,15 @@ while IFS='|' read -r uname_s uname_m expected; do
     "detection ${uname_s}/${uname_m}"
 done < <(detection_table)
 pass "supported uname pairs map to the expected Go os/arch targets"
+
+doctor_for "Darwin" "arm64" "15.3"
+[ "$status" -eq 0 ] || fail "doctor --json with macOS version failed: ${output}"
+assert_json "$output" "detection Darwin/arm64 macOS 15.3"
+assert_contains "$output" '"message":"detected darwin/arm64 (macOS 15.3) from Darwin/arm64"' "darwin platform includes macOS version"
+doctor_for "Linux" "x86_64" "15.3"
+[ "$status" -eq 0 ] || fail "doctor --json on Linux with sw_vers failed: ${output}"
+assert_contains "$output" '"message":"detected linux/amd64 from Linux/x86_64"' "non-darwin platform omits macOS version"
+pass "doctor reports detected macOS version only on darwin"
 
 doctor_for "Plan9" "mystery"
 assert_json "$output" "unsupported platform"
@@ -263,3 +291,36 @@ GOS_TEST_UNAME_S="Darwin" GOS_TEST_UNAME_M="x86_64" GOS_TEST_PROC_TRANSLATED=1 \
     [ "$(_gos_arch)" = arm64 ]
   ' _ "$test_root/functions.bash" "${fake_bin}/sysctl" || fail "Rosetta detection should fall back to /usr/sbin/sysctl when sysctl is not on PATH"
 pass "Rosetta detection works without /usr/sbin on PATH"
+
+export GOS_TEST_UNAME_S="Darwin" GOS_TEST_UNAME_M="arm64"
+: >"$test_root/sw_vers.log"
+GOS_TEST_SW_VERS_LOG="$test_root/sw_vers.log" GOS_TEST_MACOS_VERSION="15.3" \
+  PATH="$fake_bin:$original_path" \
+  bash -c '. "$1"' _ "$test_root/functions.bash"
+[ "$(wc -l <"$test_root/sw_vers.log" | tr -d ' ')" -eq 0 ] || fail "sourcing gos should not run sw_vers eagerly"
+
+: >"$test_root/sw_vers.log"
+GOS_TEST_SW_VERS_LOG="$test_root/sw_vers.log" GOS_TEST_MACOS_VERSION="15.3" \
+  PATH="$fake_bin:$original_path" \
+  bash -c '. "$1"; _gos_init_macos_version; for i in 1 2 3 4; do value=$(_gos_macos_version); [ "$value" = 15.3 ] || exit 1; done' _ "$test_root/functions.bash"
+[ "$(wc -l <"$test_root/sw_vers.log" | tr -d ' ')" -eq 1 ] || fail "macOS version cache does not survive command substitutions"
+
+: >"$test_root/sw_vers.log"
+GOS_TEST_SW_VERS_LOG="$test_root/sw_vers.log" GOS_TEST_MACOS_VERSION="" \
+  PATH="$fake_bin:$original_path" \
+  bash -c '. "$1"; _gos_init_macos_version; for i in 1 2 3 4; do value=$(_gos_macos_version); [ -z "$value" ] || exit 1; done' _ "$test_root/functions.bash"
+[ "$(wc -l <"$test_root/sw_vers.log" | tr -d ' ')" -eq 1 ] || fail "failing sw_vers should be memoized and not re-run"
+
+: >"$test_root/sw_vers.log"
+SYSTEM_VERSION_COMPAT=1 GOS_TEST_SW_VERS_LOG="$test_root/sw_vers.log" GOS_TEST_MACOS_VERSION=$'12.7\r' \
+  PATH="$fake_bin:$original_path" \
+  bash -c '. "$1"; value=$(_gos_detect_macos_version); [ "$value" = "12.7" ]' _ "$test_root/functions.bash"
+assert_file_contains "$test_root/sw_vers.log" "compat=0 -productVersion"
+pass "macOS version detection passes SYSTEM_VERSION_COMPAT=0 and strips trailing CR"
+
+: >"$test_root/sw_vers.log"
+GOS_TEST_UNAME_S="Linux" GOS_TEST_SW_VERS_LOG="$test_root/sw_vers.log" GOS_TEST_MACOS_VERSION="15.3" \
+  PATH="$fake_bin:$original_path" \
+  bash -c '. "$1"; _gos_init_macos_version; value=$(_gos_macos_version); [ -z "$value" ]' _ "$test_root/functions.bash"
+[ "$(wc -l <"$test_root/sw_vers.log" | tr -d ' ')" -eq 0 ] || fail "non-darwin should never run sw_vers"
+pass "macOS version detection is lazy, memoized across success/failure, and skipped off darwin"
