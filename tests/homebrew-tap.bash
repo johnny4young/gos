@@ -216,6 +216,13 @@ run_tap --kind formula --name gos --version 9.9.10 --sha256 "not-a-sha" \
 [ "$status" -ne 0 ] || fail "malformed sha should be rejected"
 pass "malformed checksums are refused before any push"
 
+multiline_sha="$(printf '%s\nextra' "$good_sha")"
+run_tap --kind formula --name gos --version 9.9.10 --sha256 "$multiline_sha" \
+  --url "$url" --template packaging/Formula/gos.rb
+[ "$status" -ne 0 ] || fail "multiline sha should be rejected"
+assert_contains "$output" "sha256 is missing, malformed, or the placeholder" "multiline sha rejection"
+pass "multiline checksums are refused before any push"
+
 GOS_TEST_TAP_KEY="" run_tap --kind formula --name gos --version bad/version --sha256 "$good_sha" \
   --url "$url" --template packaging/Formula/gos.rb
 [ "$status" -eq 1 ] || fail "invalid versions should fail before the missing-key skip: ${output}"

@@ -1,8 +1,8 @@
 name: Check CI Tools
 
 # Dependabot tracks GitHub Actions versions, not the release binaries pinned
-# in ci.yml. This weekly job checks upstream release tags and opens or updates
-# a single tracking issue when a newer ShellCheck, shfmt, or actionlint exists.
+# in ci.yml. This weekly job checks upstream GitHub releases and opens, updates,
+# or closes a single tracking issue when a newer ShellCheck, shfmt, or actionlint exists.
 
 on:
   schedule:
@@ -36,8 +36,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check pinned CI linter versions against upstream tags
+      - name: Check pinned CI linter versions against upstream releases
         id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
@@ -48,11 +50,9 @@ jobs:
             ' "$1" "$2"
           }
 
-          latest_tag() {
+          latest_release() {
             local repo="$1"
-            local tags
-            tags="$(git ls-remote --tags --refs --sort=-v:refname "https://github.com/${repo}.git")"
-            awk -F'refs/tags/' '$2 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && !found { print $2; found=1 }' <<<"$tags"
+            gh api "repos/${repo}/releases/latest" --jq '.tag_name // empty'
           }
 
           is_newer() {
@@ -73,9 +73,9 @@ jobs:
               printf '::error::Could not read %s from .github/workflows/ci.yml\n' "$env_var"
               exit 1
             fi
-            latest="$(latest_tag "$repo")"
+            latest="$(latest_release "$repo")"
             if [ -z "$latest" ]; then
-              printf '::error::Could not resolve latest stable tag for %s\n' "$repo"
+              printf '::error::Could not resolve latest release for %s\n' "$repo"
               exit 1
             fi
 
@@ -104,22 +104,32 @@ jobs:
             printf 'has_updates=false\n' >>"$GITHUB_OUTPUT"
           fi
 
-      - name: Open or update the tracking issue
-        if: steps.check.outputs.has_updates == 'true'
+      - name: Open, update, or close the tracking issue
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          HAS_UPDATES: ${{ steps.check.outputs.has_updates }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           UPDATES_TABLE: ${{ steps.check.outputs.updates }}
         run: |
           set -euo pipefail
 
           title="CI linter updates available"
+          existing="$(gh issue list --state open --author "app/github-actions" --label dependencies --label github-actions --limit 100 --json number,title --jq '[.[] | select(.title == "CI linter updates available")][0].number // empty')"
+
+          if [ "$HAS_UPDATES" != "true" ]; then
+            if [ -n "$existing" ]; then
+              gh issue close "$existing" --comment "All pinned CI linters are up to date (${RUN_URL})."
+            fi
+            exit 0
+          fi
+
           gh label create dependencies --description "Dependency or automation update" --color 0366D6 2>/dev/null || true
           gh label create github-actions --description "GitHub Actions workflow update" --color 2088FF 2>/dev/null || true
 
+          updates_trimmed="${UPDATES_TABLE%$'\n'}"
           table_block=$(
-            printf '| Tool | Pinned | Latest |\n| --- | --- | --- |\n%s' "$UPDATES_TABLE"
+            printf '<!-- ci-linter-table:start -->\n| Tool | Pinned | Latest |\n| --- | --- | --- |\n%s\n<!-- ci-linter-table:end -->' "$updates_trimmed"
           )
           body=$(
             cat <<EOF
@@ -133,9 +143,8 @@ jobs:
           EOF
           )
 
-          existing="$(gh issue list --state open --search "\"${title}\" in:title" --json number,title --jq '[.[] | select(.title == "CI linter updates available")][0].number // empty')"
           if [ -n "$existing" ]; then
-            current_body="$(gh issue view "$existing" --json body --jq '.body')"
+            current_body="$(gh issue view "$existing" --json body --jq '.body' | tr -d '\r')"
             case "$current_body" in
               *"$table_block"*)
                 printf 'Tracking issue #%s already lists the same updates.\n' "$existing"

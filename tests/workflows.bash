@@ -166,44 +166,109 @@ end
 # digest before unpacking or installing them. The sole exception is release.yml's
 # update-formula step, which hashes this repository's own just-tagged source
 # tarball to populate Formula/gos.rb and immediately deletes the archive.
+def curl_step_violation(path, job_name, step, job_env)
+  run = step["run"].to_s
+  return nil if run.empty?
+
+  code_lines = run.lines.reject { |line| line.lstrip.start_with?("#") }
+  curl_indices = code_lines.each_index.select { |idx| code_lines[idx].match?(/(?:^|[;&|(\s])curl(?:\s|$)/) }
+  return nil if curl_indices.empty?
+
+  step_label = step["name"] || step["id"] || "unnamed step"
+  use_re = /(?:^|[;&|(\s])(?:tar|unzip|sudo|install|chmod|bash|sh)(?:\s|[;&|)]|$)/
+  verify_re = /\b(?:sha256sum|shasum\s+-a\s+256)\b.*\s-c\b/
+
+  if path == ".github/workflows/release.yml" && job_name == "update-formula" && step["name"] == "Publish the formula to the central Homebrew tap"
+    unless curl_indices.length == 1 &&
+        code_lines.any? { |line| line.include?("sha256sum /tmp/gos-release.tar.gz") } &&
+        code_lines.any? { |line| line.include?("rm /tmp/gos-release.tar.gz") } &&
+        code_lines.none? { |line| line.match?(use_re) }
+      return "#{path} #{job_name} (#{step_label}) must only hash and delete the release tarball"
+    end
+    return nil
+  end
+
+  curl_indices.each_with_index do |curl_idx, pos|
+    next_curl_idx = curl_indices[pos + 1] || code_lines.length
+    use_line_idx = (curl_idx...next_curl_idx).find { |idx| code_lines[idx].match?(use_re) }
+    verify_line_idx = ((curl_idx + 1)...next_curl_idx).find { |idx| code_lines[idx].match?(verify_re) }
+
+    if use_line_idx == curl_idx
+      return "#{path} #{job_name} (#{step_label}) must not pipe or chain curl directly into extraction, installation, or a shell"
+    end
+    unless verify_line_idx
+      return "#{path} #{job_name} (#{step_label}) downloads with curl without verifying a SHA-256 checksum before the next download or end of step"
+    end
+    if use_line_idx && verify_line_idx >= use_line_idx
+      return "#{path} #{job_name} (#{step_label}) must verify the SHA-256 checksum before extracting or installing"
+    end
+  end
+
+  step_env = job_env.merge(step["env"].is_a?(Hash) ? step["env"] : {})
+  pinned_sha_envs = step_env.select { |key, value| key.to_s.end_with?("_SHA256") && value.to_s.match?(/\A[0-9a-f]{64}\z/) }
+  if pinned_sha_envs.empty?
+    return "#{path} #{job_name} (#{step_label}) must pin a 64-hex *_SHA256 env var for its curl download"
+  end
+
+  referenced = pinned_sha_envs.keys.any? do |key|
+    ref_re = /\$(?:\{#{Regexp.escape(key.to_s)}\b|#{Regexp.escape(key.to_s)}\b)/
+    code_lines.any? { |line| line.match?(ref_re) }
+  end
+  unless referenced
+    return "#{path} #{job_name} (#{step_label}) must reference a pinned *_SHA256 env var in its run script"
+  end
+
+  nil
+end
+
 workflows.each do |path, config|
   workflow_env = config["env"].is_a?(Hash) ? config["env"] : {}
   config.fetch("jobs").each do |job_name, job|
     job_env = workflow_env.merge(job["env"].is_a?(Hash) ? job["env"] : {})
     (job["steps"] || []).each do |step|
-      run = step["run"].to_s
-      next if run.empty?
-
-      code_lines = run.lines.reject { |line| line.lstrip.start_with?("#") }
-      curl_line_idx = code_lines.index { |line| line.match?(/(?:^|[;&|(\s])curl(?:\s|$)/) }
-      next unless curl_line_idx
-
-      step_label = step["name"] || step["id"] || "unnamed step"
-      if path == ".github/workflows/release.yml" && job_name == "update-formula" && step["name"] == "Publish the formula to the central Homebrew tap"
-        assert(code_lines.any? { |line| line.include?("sha256sum /tmp/gos-release.tar.gz") } &&
-          code_lines.any? { |line| line.include?("rm /tmp/gos-release.tar.gz") } &&
-          code_lines.none? { |line| line.match?(/(?:^|[;&|(\s])(?:tar|unzip|sudo\s+install|install|chmod)(?:\s|$)/) },
-          "#{path} #{job_name} (#{step_label}) must only hash and delete the release tarball")
-        next
-      end
-
-      verify_line_idx = code_lines.index { |line| line.match?(/\b(?:sha256sum|shasum\s+-a\s+256)\b.*\s-c\b/) }
-      assert(verify_line_idx && verify_line_idx > curl_line_idx,
-        "#{path} #{job_name} (#{step_label}) downloads with curl without verifying a SHA-256 checksum in the same step")
-
-      use_line_idx = code_lines.each_with_index.find do |line, idx|
-        idx > curl_line_idx && line.match?(/(?:^|[;&|(\s])(?:tar|unzip|sudo\s+install|install|chmod\s+\+x|bash|sh)(?:\s|$)/)
-      end&.last
-      assert(use_line_idx.nil? || verify_line_idx < use_line_idx,
-        "#{path} #{job_name} (#{step_label}) must verify the SHA-256 checksum before extracting or installing")
-
-      step_env = job_env.merge(step["env"].is_a?(Hash) ? step["env"] : {})
-      pinned_sha_envs = step_env.select { |key, value| key.to_s.end_with?("_SHA256") && value.to_s.match?(/\A[0-9a-f]{64}\z/) }
-      assert(!pinned_sha_envs.empty?,
-        "#{path} #{job_name} (#{step_label}) must pin a 64-hex *_SHA256 env var for its curl download")
+      violation = curl_step_violation(path, job_name, step, job_env)
+      assert(violation.nil?, violation.to_s)
     end
   end
 end
+
+# Self-checks proving the curl checksum guard catches common bypasses.
+sample_sha_env = { "TOOL_SHA256" => "a" * 64 }
+assert(
+  curl_step_violation(".github/workflows/ci.yml", "test", {
+    "name" => "valid",
+    "run" => "curl -fsSL -o /tmp/t.tgz https://example.invalid/t.tgz\nprintf '%s  %s\\n' \"$TOOL_SHA256\" /tmp/t.tgz | sha256sum -c -\ntar -xzf /tmp/t.tgz\n"
+  }, sample_sha_env).nil?,
+  "valid curl download + verify + unpack step must pass the checksum invariant"
+)
+assert(
+  !curl_step_violation(".github/workflows/ci.yml", "test", {
+    "name" => "pipe-to-tar",
+    "run" => "curl -fsSL https://example.invalid/t.tgz | tar -xz\nprintf '%s  %s\\n' \"$TOOL_SHA256\" /tmp/dummy | sha256sum -c -\n"
+  }, sample_sha_env).nil?,
+  "curl piped directly to tar must be rejected"
+)
+assert(
+  !curl_step_violation(".github/workflows/ci.yml", "test", {
+    "name" => "multi-curl-bypass",
+    "run" => "curl -fsSL -o /tmp/a https://example.invalid/a\nprintf '%s  %s\\n' \"$TOOL_SHA256\" /tmp/a | sha256sum -c -\ncurl -fsSL -o /tmp/b https://example.invalid/b\nchmod 0755 /tmp/b\n"
+  }, sample_sha_env).nil?,
+  "second unverified curl download in the same step must be rejected"
+)
+assert(
+  !curl_step_violation(".github/workflows/ci.yml", "test", {
+    "name" => "chmod-before-verify",
+    "run" => "curl -fsSL -o /tmp/bin https://example.invalid/bin\nchmod 0755 /tmp/bin\nprintf '%s  %s\\n' \"$TOOL_SHA256\" /tmp/bin | sha256sum -c -\n"
+  }, sample_sha_env).nil?,
+  "chmod before checksum verification must be rejected"
+)
+assert(
+  !curl_step_violation(".github/workflows/ci.yml", "test", {
+    "name" => "unused-sha-env",
+    "run" => "curl -fsSL -o /tmp/bin https://example.invalid/bin\nprintf '%s  %s\\n' \"$(sha256sum /tmp/bin)\" | sha256sum -c -\n"
+  }, sample_sha_env).nil?,
+  "inherited *_SHA256 env var that is never referenced in code_lines must be rejected"
+)
 
 validate_powershell_files = script_array(validate_local, "powershell_files")
 
@@ -481,16 +546,21 @@ check_ci_tools_job = check_ci_tools.fetch("jobs").fetch("check-ci-tools") { fail
 assert(check_ci_tools_job.dig("permissions", "issues") == "write", "check-ci-tools job must scope issues: write to the job")
 check_ci_tools_runs = check_ci_tools_job.fetch("steps").map { |step| step["run"].to_s }.join("\n")
 [
-  "git ls-remote --tags",
+  "repos/${repo}/releases/latest",
   ".github/workflows/ci.yml",
   "koalaman/shellcheck",
   "mvdan/sh",
   "rhysd/actionlint",
+  '--author "app/github-actions"',
+  "<!-- ci-linter-table:start -->",
+  "<!-- ci-linter-table:end -->",
   "gh issue create",
-  "gh issue edit"
+  "gh issue edit",
+  "gh issue close"
 ].each do |fragment|
   assert(check_ci_tools_runs.include?(fragment), "check-ci-tools workflow must include #{fragment}")
 end
+assert(!check_ci_tools_runs.include?("--search"), "check-ci-tools workflow must list issues directly instead of using --search")
 
 ci_on = workflow_on(ci)
 assert(ci_on.key?("pull_request"), "CI must run on pull_request")
