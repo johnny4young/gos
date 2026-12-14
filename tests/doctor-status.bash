@@ -342,9 +342,8 @@ GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 GOS_TEST_HW_ARM64=1 \
 [ "$status" -eq 0 ] || fail "doctor --json with native arm64 Go under Rosetta failed: ${output}"
 assert_not_contains "$output" '"name":"go-arch"' "native arm64 Go produces no go-arch warning"
 
-# Reinstalling the same version replaces an existing darwin/amd64 managed install
-# with darwin/arm64 both when GOS_ARCH=arm64 is set and when GOS_ARCH is unset
-# (native arm64 or Rosetta), and gos verify surfaces the arch-mismatch note.
+# gos verify checks an amd64 install kept under Rosetta against the amd64
+# archive, and only an explicit GOS_ARCH replaces a same-version install.
 cat >"${case_dir}/go/bin/go" <<'ROSETTA_AMD64_VERIFY'
 #!/usr/bin/env bash
 echo "go version go1.21.6 darwin/amd64"
@@ -353,9 +352,8 @@ chmod +x "${case_dir}/go/bin/go"
 printf 'new-1.21.6\n' >"${case_dir}/go/VERSION_MARKER"
 GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 \
   run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" verify
-assert_status 4 "$status" "verify on amd64 install under Rosetta fails closed" "$output"
-assert_contains "$output" "reports darwin/amd64, while gos verified against darwin/arm64" "verify reports arch mismatch note"
-assert_contains "$output" "GOS_ARCH=amd64" "verify suggests GOS_ARCH override"
+assert_contains "$(cat "${case_dir}/urls.log")" "go1.21.6.darwin-amd64.tar.gz" "verify uses the installed arch under Rosetta"
+assert_not_contains "$(cat "${case_dir}/urls.log")" "darwin-arm64" "verify ignores the host arch under Rosetta"
 
 GOS_TEST_ARCH=arm64 GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 \
   run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" install 1.21.6
@@ -364,19 +362,18 @@ assert_contains "$output" "but not for arm64; reinstalling." "GOS_ARCH=arm64 rei
 assert_contains "$(cat "${case_dir}/urls.log")" "go1.21.6.darwin-arm64.tar.gz" "GOS_ARCH=arm64 fetches arm64 archive"
 assert_contains "$("$case_dir/go/bin/go" version)" "darwin/arm64" "reinstalled go is now darwin/arm64"
 
-# Native arm64 terminal without GOS_ARCH also replaces darwin/amd64 via install and latest.
-for cmd_name in "install 1.21.6" "latest"; do
-  cat >"${case_dir}/go/bin/go" <<'NATIVE_AMD64_REINSTALL'
+# Without GOS_ARCH, an installed amd64 Go stays put in Rosetta and native shells.
+for uname_m in x86_64 arm64; do
+  cat >"${case_dir}/go/bin/go" <<'KEEP_AMD64'
 #!/usr/bin/env bash
 echo "go version go1.21.6 darwin/amd64"
-NATIVE_AMD64_REINSTALL
+KEEP_AMD64
   chmod +x "${case_dir}/go/bin/go"
-  # shellcheck disable=SC2086
-  GOS_TEST_UNAME_M=arm64 GOS_TEST_PROC_TRANSLATED=0 \
-    run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" $cmd_name
-  [ "$status" -eq 0 ] || fail "native arm64 '${cmd_name}' over amd64 failed: ${output}"
-  assert_contains "$output" "but not for arm64; reinstalling." "native arm64 '${cmd_name}' prints arch-mismatch message"
-  assert_contains "$("$case_dir/go/bin/go" version)" "darwin/arm64" "native arm64 '${cmd_name}' replaced amd64"
+  GOS_TEST_UNAME_M="$uname_m" GOS_TEST_PROC_TRANSLATED=1 \
+    run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" install 1.21.6
+  [ "$status" -eq 0 ] || fail "${uname_m} install over amd64 failed: ${output}"
+  assert_contains "$output" "nothing to do" "${uname_m} shell keeps an installed amd64 Go"
+  assert_contains "$("$case_dir/go/bin/go" version)" "darwin/amd64" "${uname_m} shell did not replace amd64"
 done
 
 # Side-by-side (GOS_VERSIONS_DIR) replaces an existing wrong-arch version dir
@@ -390,7 +387,7 @@ echo "go version go1.21.6 darwin/amd64"
 SBS_AMD64_GO
 chmod +x "${sbs_versions_dir}/go1.21.6/bin/go"
 ln -s "${sbs_versions_dir}/go1.21.6" "${sbs_case_dir}/go"
-GOS_TEST_VERSIONS_DIR="$sbs_versions_dir" GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 \
+GOS_TEST_ARCH=arm64 GOS_TEST_VERSIONS_DIR="$sbs_versions_dir" GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 \
   run_gos "$sbs_case_dir" env PATH="${sbs_case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" install 1.21.6
 [ "$status" -eq 0 ] || fail "side-by-side arch replacement failed: ${output}"
 assert_contains "$output" "but not for arm64; reinstalling." "side-by-side prints arch-mismatch message"
@@ -399,4 +396,14 @@ assert_contains "$("${sbs_case_dir}/go/bin/go" version)" "darwin/arm64" "side-by
 for leftover in "${sbs_versions_dir}/go1.21.6.gos-backup."*; do
   [ ! -e "$leftover" ] || fail "side-by-side replacement leaked backup dir: ${leftover}"
 done
+
+# gos run applies the same explicit GOS_ARCH rule to an installed version dir.
+cat >"${sbs_versions_dir}/go1.21.6/bin/go" <<'SBS_RUN_AMD64_GO'
+#!/usr/bin/env bash
+echo "go version go1.21.6 darwin/amd64"
+SBS_RUN_AMD64_GO
+GOS_TEST_ARCH=arm64 GOS_TEST_VERSIONS_DIR="$sbs_versions_dir" GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 \
+  run_gos "$sbs_case_dir" env PATH="${fake_bin}:${original_path}" bash "$script" run 1.21.6 go version
+[ "$status" -eq 0 ] || fail "GOS_ARCH=arm64 run over an amd64 version dir failed: ${output}"
+assert_contains "$("${sbs_versions_dir}/go1.21.6/bin/go" version)" "darwin/arm64" "GOS_ARCH=arm64 run replaced the amd64 version dir"
 pass "doctor reports Rosetta translation and warns on amd64 Go on Apple Silicon"

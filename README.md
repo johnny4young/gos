@@ -802,7 +802,7 @@ the Windows launcher. Use the symptom-specific checks below for those cases.
 | `gos requires Git Bash` on Windows | Only the WSL launcher `bash.exe` is installed | Install Git for Windows, or run gos inside WSL |
 | `go 1.24` in `go.mod` but the hook says it is not installed | No `go1.24.x` is installed, or several are | `gos use` installs one; with several installed, pin an exact version with `gos pin` |
 | `GOTOOLCHAIN` warning in `gos doctor` | The Go toolchain may run a per-module version instead of the one on `PATH` | Expected; set `GOTOOLCHAIN=local` to always use the managed Go |
-| `go-arch` warning in `gos doctor` (Apple Silicon) | An `amd64` Go was installed earlier under Rosetta 2 | Reinstall native `arm64` Go from a native terminal or run `GOS_ARCH=arm64 gos latest` (or `GOS_ARCH=arm64 gos install <version>`) |
+| `go-arch` warning in `gos doctor` (Apple Silicon) | An `amd64` Go was installed earlier under Rosetta 2 | Reinstall native `arm64` Go with `GOS_ARCH=arm64 gos install <version>` |
 
 ## Security
 

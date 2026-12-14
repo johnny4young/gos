@@ -1471,26 +1471,26 @@ _gos_current() {
   fi
 }
 
-# True unless the installed binary reports a valid go version output for a
-# different architecture than the target (from GOS_ARCH or host/Rosetta
-# detection). Malformed or unreadable version output is left to the caller's
-# activation/validation path so side-by-side switches stay offline when
-# rejecting a corrupt local runtime.
-_gos_installed_arch_matches() {
-  local go_bin="$1" wanted_arch reported
-  _gos_init_arch
-  wanted_arch=$(_gos_arch)
-  case "$wanted_arch" in
-    '' | unsupported) return 0 ;;
-    armv6l) wanted_arch="arm" ;;
-  esac
-  reported=$(_gos_run_go_version "$go_bin" 2>/dev/null) || return 0
+# Prints the Go architecture a go binary reports (armv6l for arm); fails on
+# unreadable or malformed version output.
+_gos_installed_arch() {
+  local reported
+  reported=$(_gos_run_go_version "$1" 2>/dev/null) || return 1
   reported="${reported%$'\r'}"
-  _gos_go_version_output_is_valid "$reported" || return 0
-  case "$reported" in
-    *"/${wanted_arch}") return 0 ;;
-    *) return 1 ;;
-  esac
+  _gos_go_version_output_is_valid "$reported" || return 1
+  reported="${reported##*/}"
+  [ "$reported" != "arm" ] || reported="armv6l"
+  printf '%s\n' "$reported"
+}
+
+# Only an explicit GOS_ARCH replaces an installed toolchain of another arch:
+# an amd64 install kept on purpose under Rosetta stays usable (doctor warns).
+# Unreadable version output is left to the caller's validation path.
+_gos_installed_arch_matches() {
+  local installed
+  [ -n "${GOS_ARCH:-}" ] || return 0
+  installed=$(_gos_installed_arch "$1") || return 0
+  [ "$installed" = "$GOS_ARCH" ]
 }
 
 _GOS_ACTIVE_MATCH_REASON=""
@@ -3431,7 +3431,7 @@ _gos_ensure_version_dir() {
   fi
 
   version_dir=$(_gos_version_dir_for "$version")
-  if [ ! -x "${version_dir}/bin/go" ]; then
+  if [ ! -x "${version_dir}/bin/go" ] || ! _gos_installed_arch_matches "${version_dir}/bin/go"; then
     _gos_acquire_lock || return 1
     if ! _gos_install_version "$version" true false; then
       _gos_release_lock
@@ -4301,6 +4301,15 @@ cmd_verify() {
     fi
   fi
 
+  # Without GOS_ARCH, compare against the arch the tree was installed for, so an
+  # amd64 install kept under Rosetta is not reported as modified.
+  local installed_arch
+  if [ -z "${GOS_ARCH:-}" ] && installed_arch=$(_gos_installed_arch "${target_dir}/bin/go"); then
+    case " ${_GOS_SUPPORTED_ARCHES} " in
+      *" ${installed_arch} "*) local GOS_ARCH="$installed_arch" ;;
+    esac
+  fi
+
   _gos_progress "Verifying go${version} at ${target_dir}..."
   tmp_dir=$(mktemp -d) || {
     _gos_error "failed to create temp directory."
@@ -4459,18 +4468,6 @@ cmd_verify() {
   [ -z "$modified" ] || printf '%s\n' "$modified" | sed '/^$/d; s/^/  modified: /'
   [ -z "$missing" ] || printf '%s\n' "$missing" | sed '/^$/d; s/^/  missing:  /'
   _gos_fail verification "go${version} at ${target_dir} differs from the official release (${modified_count} modified, ${missing_count} missing)."
-  if [ -z "${GOS_ARCH:-}" ] && [ -x "${target_dir}/bin/go" ] && ! _gos_installed_arch_matches "${target_dir}/bin/go"; then
-    local installed_platform
-    installed_platform=$(_gos_run_go_version "${target_dir}/bin/go" 2>/dev/null) || installed_platform=""
-    installed_platform="${installed_platform%$'\r'}"
-    installed_platform="${installed_platform##* }"
-    case "$installed_platform" in
-      */*)
-        echo "Note: ${target_dir}/bin/go reports ${installed_platform}, while gos verified against $(_gos_os)/$(_gos_arch)." >&2
-        echo "Set GOS_ARCH=${installed_platform#*/} to verify that architecture, or reinstall native $(_gos_arch) Go." >&2
-        ;;
-    esac
-  fi
   echo "Reinstall from the matching official archive: gos install ${version} --from-file <archive> --sha256 <official-digest>." >&2
   return 1
 }
@@ -6321,7 +6318,7 @@ cmd_doctor() {
         *' darwin/amd64')
           _gos_doctor_check "warn" "go-arch" \
             "active managed go is darwin/amd64 on Apple Silicon" \
-            "Reinstall native arm64 Go from a native terminal (without Rosetta) or with: GOS_ARCH=arm64 gos latest (or GOS_ARCH=arm64 gos install <version>)."
+            "Reinstall native arm64 Go with: GOS_ARCH=arm64 gos install <version>."
           ;;
       esac
     fi

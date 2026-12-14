@@ -17,7 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
-- On Apple Silicon Macs running a terminal under Rosetta 2 (`uname -m` = `x86_64` with `sysctl.proc_translated=1`), `gos` now selects native `darwin/arm64` archives instead of `darwin/amd64` unless `GOS_ARCH` overrides it. `gos doctor` reports Rosetta translation and `GOS_ARCH` overrides in its `platform` check and warns (`go-arch`) when the active managed Go is `darwin/amd64` on Apple Silicon.
+- On Apple Silicon Macs running a terminal under Rosetta 2 (`uname -m` = `x86_64` with `sysctl.proc_translated=1`), `gos` now selects native `darwin/arm64` archives instead of `darwin/amd64` unless `GOS_ARCH` overrides it. `gos doctor` reports Rosetta translation and `GOS_ARCH` overrides in its `platform` check and warns (`go-arch`) when the active managed Go is `darwin/amd64` on Apple Silicon. An installed `amd64` Go is kept until reinstalled with `GOS_ARCH=arm64`, set `GOS_ARCH=amd64` to keep installing `amd64`, and `gos verify` checks an install against the architecture it reports.
 - Windows installs no longer fail with "failed to list zip archive entries" when the first zip tool gos finds cannot read the archive, as on GitHub's December 2026 Windows runner image. gos now tries unzip, the `tar` on `PATH` (in Git Bash that is GNU tar, which does not read zip), Windows' own `System32\tar.exe` and PowerShell in turn, and names the tools it tried when none works.
 
 ## [1.12.0] - 2026-11-29
