@@ -319,8 +319,9 @@ case_dir="${test_root}/check-feed-cache"
 GOS_TEST_GO_VERSION="1.20.0" run_gos "$case_dir" bash "$script" check --json
 [ "$status" -eq 0 ] || fail "check feed-cache initial run failed: ${output}"
 assert_json "$output" "check feed-cache initial run"
-grep -q 'https://go.dev/dl/?mode=json$' "${case_dir}/urls.log" \
-  || fail "initial check should fetch the default feed"
+check_feed_fetches=$(grep -c '^https://go\.dev/dl/?mode=json$' "${case_dir}/urls.log")
+[ "$check_feed_fetches" -eq 1 ] \
+  || fail "initial check should fetch the default feed exactly once, got ${check_feed_fetches}: $(cat "${case_dir}/urls.log")"
 GOS_TEST_GO_VERSION="1.20.0" run_gos "$case_dir" bash "$script" check --json
 [ "$status" -eq 0 ] || fail "check feed-cache cached run failed: ${output}"
 assert_json "$output" "check feed-cache cached run"
@@ -472,9 +473,23 @@ assert_contains "$output" "unexpected argument: --bogus" "check rejects unknown 
 GOS_TEST_GO_VERSION="1.20.0" run_gos "$case_dir" bash "$script" check
 [ "$status" -eq 0 ] || fail "check with an update available failed: ${output}"
 assert_contains "$output" "Update available. Install it with: gos latest" "check verdict text without tty"
+assert_not_contains "$output" "no longer receives security patches" "supported older minor does not trigger EOL notice"
 case "$output" in
   *$'\033['*) fail "check non-tty output must not contain ANSI: ${output}" ;;
 esac
+GOS_TEST_GO_VERSION="1.19.9" run_gos "$case_dir" bash "$script" check
+[ "$status" -eq 0 ] || fail "check with unsupported Go failed: ${output}"
+assert_contains "$output" "Go 1.19 no longer receives security patches (supported: 1.21, 1.20)." "check EOL notice"
+GOS_TEST_GO_VERSION="1.19.9" GOS_TEST_FEED_TTL=0 run_gos "$case_dir" bash "$script" check --json
+[ "$status" -eq 0 ] || fail "check --json with unsupported Go and GOS_FEED_TTL=0 failed: ${output}"
+assert_json "$output" "check --json unsupported"
+assert_contains "$output" '"supported":false' "check json unsupported with feed cache disabled"
+GOS_TEST_GO_VERSION="1.21.6" GOS_TEST_FEED_TTL=0 run_gos "$case_dir" bash "$script" check --json
+[ "$status" -eq 0 ] || fail "check --json with supported Go and GOS_FEED_TTL=0 failed: ${output}"
+assert_contains "$output" '"supported":true' "check json supported with feed cache disabled"
+check_feed_fetches=$(grep -c '^https://go\.dev/dl/?mode=json$' "${case_dir}/urls.log")
+[ "$check_feed_fetches" -eq 1 ] \
+  || fail "check with GOS_FEED_TTL=0 should fetch the default feed exactly once, got ${check_feed_fetches}: $(cat "${case_dir}/urls.log")"
 pass "check reports update availability without installing"
 
 case_dir="${test_root}/download-progress"

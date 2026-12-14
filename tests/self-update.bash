@@ -75,16 +75,115 @@ mkdir -p "${case_dir}/app"
 cp "$script" "${case_dir}/app/gos"
 chmod +x "${case_dir}/app/gos"
 sed 's/^GOS_VERSION=.*/GOS_VERSION="9.9.9"/' "$script" >"${case_dir}/release-gos.sh"
-GOS_TEST_SELFUPDATE_SCRIPT="${case_dir}/release-gos.sh" run_gos "$case_dir" bash "${case_dir}/app/gos" self-update
+GOS_TEST_PARSERS=none GOS_TEST_SELFUPDATE_SCRIPT="${case_dir}/release-gos.sh" run_gos "$case_dir" bash "${case_dir}/app/gos" self-update
 [ "$status" -eq 0 ] || fail "self-update failed: ${output}"
 assert_contains "$output" "Checksum verified." "self-update checksum"
+assert_contains "$output" "Warning: release attestation not verified (gh CLI not installed)" "self-update warns when gh is missing"
 assert_contains "$output" "gos updated: v${gos_version} -> v9.9.9" "self-update version change"
 grep -q '^GOS_VERSION="9.9.9"$' "${case_dir}/app/gos" || fail "self-update did not replace the script"
 [ -x "${case_dir}/app/gos" ] || fail "self-update lost the executable bit"
-GOS_TEST_SELFUPDATE_SCRIPT="${case_dir}/release-gos.sh" run_gos "$case_dir" bash "${case_dir}/app/gos" self-update
+GOS_TEST_PARSERS=none GOS_TEST_SELFUPDATE_SCRIPT="${case_dir}/release-gos.sh" run_gos "$case_dir" bash "${case_dir}/app/gos" self-update
 [ "$status" -eq 0 ] || fail "idempotent self-update failed: ${output}"
 assert_contains "$output" "Already on the latest gos (v9.9.9)." "self-update idempotent"
 pass "self-update replaces the script after checksum and syntax validation"
+
+# Attestation outcomes during self-update; classification itself is covered in verify.bash.
+run_self_update_with_gh() {
+  local case_dir="$1" mode="$2" req="${3:-}" target_script="$4" release_script="$5"
+  output=""
+  status=0
+  mkdir -p "$case_dir"
+  : >"${case_dir}/urls.log"
+  : >"${case_dir}/gh.log"
+  set +e
+  output="$(
+    PATH="${gh_bin}:${fake_bin}:${tools_bin}" \
+      GOS_INSTALL_DIR="${case_dir}/go" \
+      GOS_CACHE_DIR="${case_dir}/cache" \
+      GOS_REQUIRE_ATTESTATION="$req" \
+      GOS_TEST_URL_LOG="${case_dir}/urls.log" \
+      GOS_TEST_CURL_ARGS_LOG="${case_dir}/curl-args.log" \
+      GOS_TEST_REAL_MV="$real_mv" \
+      GOS_TEST_REAL_CP="$real_cp" \
+      GOS_TEST_SELFUPDATE_SCRIPT="$release_script" \
+      GOS_TEST_GH_LOG="${case_dir}/gh.log" \
+      GOS_TEST_GH_MODE="$mode" \
+      bash "$target_script" self-update 2>&1
+  )"
+  status=$?
+  set -e
+}
+
+case_dir="${test_root}/self-update-attestation-verified"
+mkdir -p "${case_dir}/app"
+cp "$script" "${case_dir}/app/gos"
+chmod +x "${case_dir}/app/gos"
+sed 's/^GOS_VERSION=.*/GOS_VERSION="9.9.9"/' "$script" >"${case_dir}/release-gos.sh"
+GH_HOST=github.corp.example run_self_update_with_gh "$case_dir" verified 1 "${case_dir}/app/gos" "${case_dir}/release-gos.sh"
+assert_status 0 "$status" "self-update with verified attestation" "$output"
+assert_contains "$output" "Attestation verified (johnny4young/gos/.github/workflows/release.yml)." "self-update verified attestation message"
+assert_contains "$output" "gos updated: v${gos_version} -> v9.9.9" "self-update verified updated"
+grep -qE '^GH_HOST=github\.com attestation verify --repo johnny4young/gos --signer-workflow johnny4young/gos/\.github/workflows/release\.yml --deny-self-hosted-runners -- .+/gos\.sh$' "${case_dir}/gh.log" \
+  || fail "self-update must pin GH_HOST=github.com, --signer-workflow and --deny-self-hosted-runners before -- <file>: $(cat "${case_dir}/gh.log")"
+pass "self-update verifies release attestation with pinned signer workflow and GH_HOST=github.com"
+
+case_dir="${test_root}/self-update-attestation-failed"
+mkdir -p "${case_dir}/app"
+cp "$script" "${case_dir}/app/gos"
+chmod +x "${case_dir}/app/gos"
+sed 's/^GOS_VERSION=.*/GOS_VERSION="9.9.9"/' "$script" >"${case_dir}/release-gos.sh"
+original_self_update_sha="$(sha256_file "${case_dir}/app/gos")"
+run_self_update_with_gh "$case_dir" failed "" "${case_dir}/app/gos" "${case_dir}/release-gos.sh"
+assert_status 4 "$status" "self-update failed attestation" "$output"
+assert_contains "$output" "release attestation verification failed for gos v9.9.9" "self-update failed attestation error"
+[ "$(sha256_file "${case_dir}/app/gos")" = "$original_self_update_sha" ] || fail "failed attestation modified the installed script"
+pass "self-update fails closed with exit 4 on attestation failure"
+
+case_dir="${test_root}/self-update-attestation-unavailable"
+mkdir -p "${case_dir}/app"
+cp "$script" "${case_dir}/app/gos"
+chmod +x "${case_dir}/app/gos"
+sed 's/^GOS_VERSION=.*/GOS_VERSION="9.9.9"/' "$script" >"${case_dir}/release-gos.sh"
+original_self_update_sha="$(sha256_file "${case_dir}/app/gos")"
+
+GOS_TEST_PARSERS=none GOS_TEST_REQUIRE_ATTESTATION=1 GOS_TEST_SELFUPDATE_SCRIPT="${case_dir}/release-gos.sh" \
+  run_gos "$case_dir" bash "${case_dir}/app/gos" self-update
+assert_status 4 "$status" "self-update missing gh with GOS_REQUIRE_ATTESTATION=1" "$output"
+assert_contains "$output" "GOS_REQUIRE_ATTESTATION=1 but the GitHub CLI (gh) is not installed" "self-update missing gh required error"
+[ "$(sha256_file "${case_dir}/app/gos")" = "$original_self_update_sha" ] || fail "missing gh with GOS_REQUIRE_ATTESTATION=1 modified script"
+
+run_self_update_with_gh "$case_dir" unauthenticated 1 "${case_dir}/app/gos" "${case_dir}/release-gos.sh"
+assert_status 4 "$status" "self-update unauthenticated gh with GOS_REQUIRE_ATTESTATION=1" "$output"
+assert_contains "$output" "GOS_REQUIRE_ATTESTATION=1 but build attestation could not be verified" "self-update unauthenticated required error"
+[ "$(sha256_file "${case_dir}/app/gos")" = "$original_self_update_sha" ] || fail "unauthenticated gh with GOS_REQUIRE_ATTESTATION=1 modified script"
+
+run_self_update_with_gh "$case_dir" unauthenticated "" "${case_dir}/app/gos" "${case_dir}/release-gos.sh"
+assert_status 0 "$status" "self-update unauthenticated gh default" "$output"
+assert_contains "$output" "Warning: release attestation not verified" "self-update unauthenticated warning"
+grep -q '^GOS_VERSION="9.9.9"$' "${case_dir}/app/gos" || fail "self-update with unauthenticated gh did not replace script"
+
+# Explicit GOS_REQUIRE_ATTESTATION=0 behaves like default when gh is missing.
+cp "$script" "${case_dir}/app/gos"
+chmod +x "${case_dir}/app/gos"
+GOS_TEST_PARSERS=none GOS_TEST_REQUIRE_ATTESTATION=0 GOS_TEST_SELFUPDATE_SCRIPT="${case_dir}/release-gos.sh" \
+  run_gos "$case_dir" bash "${case_dir}/app/gos" self-update
+assert_status 0 "$status" "self-update missing gh with GOS_REQUIRE_ATTESTATION=0" "$output"
+assert_contains "$output" "Warning: release attestation not verified (gh CLI not installed)" "self-update explicit 0 warning"
+pass "self-update warns on unavailable attestation by default and fails closed with exit 4 when GOS_REQUIRE_ATTESTATION=1"
+
+case_dir="${test_root}/self-update-attestation-invalid-env"
+mkdir -p "${case_dir}/app"
+cp "$script" "${case_dir}/app/gos"
+chmod +x "${case_dir}/app/gos"
+sed 's/^GOS_VERSION=.*/GOS_VERSION="9.9.9"/' "$script" >"${case_dir}/release-gos.sh"
+original_self_update_sha="$(sha256_file "${case_dir}/app/gos")"
+GOS_TEST_PARSERS=none GOS_TEST_REQUIRE_ATTESTATION=yes GOS_TEST_SELFUPDATE_SCRIPT="${case_dir}/release-gos.sh" \
+  run_gos "$case_dir" bash "${case_dir}/app/gos" self-update
+assert_status 2 "$status" "self-update rejects invalid GOS_REQUIRE_ATTESTATION" "$output"
+assert_contains "$output" "GOS_REQUIRE_ATTESTATION='yes' must be unset, '0', or '1'" "self-update invalid env message"
+[ ! -s "${case_dir}/urls.log" ] || fail "invalid GOS_REQUIRE_ATTESTATION must fail before network access"
+[ "$(sha256_file "${case_dir}/app/gos")" = "$original_self_update_sha" ] || fail "invalid GOS_REQUIRE_ATTESTATION modified script"
+pass "self-update rejects invalid GOS_REQUIRE_ATTESTATION with exit 2 before network access"
 
 case_dir="${test_root}/self-update-mv-failure"
 mkdir -p "${case_dir}/app"
@@ -93,7 +192,8 @@ chmod +x "${case_dir}/app/gos"
 sed 's/^GOS_VERSION=.*/GOS_VERSION="9.9.9"/' "$script" >"${case_dir}/release-gos.sh"
 original_self_update_sha="$(shasum -a 256 "${case_dir}/app/gos" | cut -d' ' -f1)"
 resolved_self_update_path="$(cd "${case_dir}/app" && pwd -P)/gos"
-GOS_TEST_SELFUPDATE_SCRIPT="${case_dir}/release-gos.sh" \
+GOS_TEST_PARSERS=none \
+  GOS_TEST_SELFUPDATE_SCRIPT="${case_dir}/release-gos.sh" \
   GOS_TEST_MV_FAIL_DEST="$resolved_self_update_path" \
   run_gos "$case_dir" bash "${case_dir}/app/gos" self-update
 [ "$status" -ne 0 ] || fail "self-update should fail when final replacement mv fails"

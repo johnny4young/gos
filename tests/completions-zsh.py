@@ -85,12 +85,17 @@ print -r -- GOS_READY
         cases = [
             ('gos run -', 'gos run --'),
             ('gos each 1.21', 'gos each 1.21.6'),
-            ('gos each -', 'gos each -'),
+            ('gos each -', 'gos each --toolchain'),
+            ('gos each --toolchain l', 'gos each --toolchain local'),
+            ('gos each --toolchain local 1.21', 'gos each --toolchain local 1.21.6'),
+            ('gos bisect --toolchain i', 'gos bisect --toolchain inherit'),
+            ('gos bisect --toolchain=l', 'gos bisect --toolchain=local'),
             ('gos pin 1.21', 'gos pin 1.21.6'),
             ('gos platforms 1.21', 'gos platforms 1.21.6'),
         ]
         for prefix in ('gos run --', 'gos run 1.21.6', 'gos run 1.21.6 --',
-                       'gos each 1.21.6', 'gos each 1.21.6 --'):
+                       'gos each 1.21.6', 'gos each 1.21.6 --',
+                       'gos each --toolchain local 1.21.6 --'):
             cases.extend([
                 (prefix + ' gos-probe-', prefix + ' gos-probe-command'),
                 (prefix + ' gos-probe-command --probe-', prefix + ' gos-probe-command --probe-flag'),

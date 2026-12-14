@@ -33,11 +33,11 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .B gos run [version] [\-\-] <command> [args...]
 \&Run a command with a side-by-side Go version without activating it globally; a bare \-\- uses the project version
 .TP
-.B gos each <v1,v2,...> [\-\-] <command> [args...]
-\&Run a command against several side-by-side Go versions and report a pass/fail summary
+.B gos each [\-\-toolchain <local/inherit>] <v1,v2,...> [\-\-] <command> [args...]
+\&Run a command against several side-by-side Go versions and report a pass/fail summary (defaults to GOTOOLCHAIN=local)
 .TP
-.B gos bisect \-\-good <v1> \-\-bad <v2> [\-\-pre] [\-\-] <command> [args...]
-\&Binary search Go versions in side-by-side mode to find the first release where a command fails
+.B gos bisect \-\-good <v1> \-\-bad <v2> [\-\-pre] [\-\-toolchain <local/inherit>] [\-\-] <command> [args...]
+\&Binary search Go versions in side-by-side mode to find the first release where a command fails (defaults to GOTOOLCHAIN=local)
 .TP
 .B gos check [\-\-json]
 \&Check whether newer stable Go or gos releases are available (no install)
@@ -106,6 +106,9 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .B GOS_ALLOW_UNVERIFIED
 \&Set to 1 to allow installing an archive when checksum metadata or a local SHA256 tool is unavailable. Cannot be combined with GOS_REQUIRE_CHECKSUM; never applies to GOS_DOWNLOAD_MIRROR, gos verify, or gos self-update. Default: unset.
 .TP
+.B GOS_REQUIRE_ATTESTATION
+\&Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update and gos self-verify. When unset or 0, unavailable attestation verification warns during self-update and reports unavailable in self-verify; an explicit verification failure always aborts with exit 4. Default: unset.
+.TP
 .B GOS_FEED_TTL
 \&Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata. Default: 600.
 .TP
@@ -119,7 +122,7 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 \&TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under \-\-json. Default: from the terminal.
 .TP
 .B GOTOOLCHAIN
-\&Read only by gos doctor, which explains how a per-module toolchain composes with the go gos manages on PATH. Default: unset.
+\&Read by gos doctor (which also probes go env GOTOOLCHAIN when unset) and by gos each/bisect (which default to GOTOOLCHAIN=local unless GOTOOLCHAIN is explicitly exported non-local or \-\-toolchain=inherit is passed). Default: unset.
 .TP
 .B GOWORK
 \&Controls go.work discovery during project version resolution and auto-switching (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them). Default: auto.

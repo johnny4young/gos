@@ -148,6 +148,24 @@ run_json doctor --fix --json
 assert_schema doctor "$output" "doctor --fix"
 HTTPS_PROXY="http://proxy.corp.test:3128" run_json doctor --json
 assert_schema doctor "$output" "doctor (proxy)"
+GOS_TEST_GO_VERSION="1.19.9" run_json check --json
+assert_schema check "$output" "check (unsupported)"
+assert_contains "$output" '"supported":false' "check unsupported flag"
+GOS_TEST_GO_VERSION="1.19.9" run_json current --json
+assert_schema current "$output" "current (unsupported)"
+assert_contains "$output" '"supported":false' "current unsupported flag"
+GOS_TEST_GO_VERSION="1.19.9" run_json status --json
+assert_schema status "$output" "status (unsupported)"
+assert_contains "$output" '"supported":false' "status unsupported flag"
+GOS_TEST_GO_VERSION="1.19.9" run_json doctor --json
+assert_schema doctor "$output" "doctor (unsupported)"
+assert_contains "$output" '"name":"support","status":"warn"' "doctor support warn"
+GOS_TEST_FEED_TTL=0 run_json current --json
+assert_schema current "$output" "current (unknown support)"
+assert_contains "$output" '"supported":null' "current unknown support flag"
+GOS_TEST_FEED_TTL=0 run_json status --json
+assert_schema status "$output" "status (unknown support)"
+assert_contains "$output" '"supported":null' "status unknown support flag"
 run_json prune --dry-run --json
 assert_schema prune "$output" "prune --dry-run"
 run_json prune --rollback --json
@@ -248,7 +266,7 @@ for bad in 1.10.0-corrupt 1.10.0suffix; do
     document=$(
       python3 - "$field" "$bad" <<'PY'
 import json, sys
-obj = {"current": "go1.21.6", "latest": "go1.21.6", "up_to_date": True,
+obj = {"current": "go1.21.6", "latest": "go1.21.6", "up_to_date": True, "supported": True,
        "gos": {"current": "v1.10.0", "latest": "v1.10.0", "up_to_date": True}}
 obj["gos"][sys.argv[1]] = "v" + sys.argv[2]
 print(json.dumps(obj))
