@@ -299,6 +299,7 @@ for command_name in $json_commands use; do
 done
 parity_failures=""
 while IFS='|' read -r command_name command_usage _command_description; do
+  fish_command_lines="$(grep -E "__gos_using_command[^']* ${command_name}[ ']" <<<"$fish_completion_text" || true)"
   for flag in $(printf '%s\n' "$command_usage" | grep -oE -- '--[a-z][a-z0-9-]*' || true); do
     case "$(shell_block "$bash_completion_text" "$command_name")" in
       *"$flag"*) ;;
@@ -308,9 +309,10 @@ while IFS='|' read -r command_name command_usage _command_description; do
       *"${flag}["*) ;;
       *) parity_failures="${parity_failures}zsh:${command_name}:${flag} " ;;
     esac
-    if ! printf '%s\n' "$fish_completion_text" | grep -E "__gos_using_command[^']* ${command_name}[ ']" | grep -q -- " -l ${flag#--} "; then
-      parity_failures="${parity_failures}fish:${command_name}:${flag} "
-    fi
+    case "$fish_command_lines" in
+      *" -l ${flag#--} "*) ;;
+      *) parity_failures="${parity_failures}fish:${command_name}:${flag} " ;;
+    esac
   done
 done <<<"$(bash "$script" __commands --details)"
 [ -z "$parity_failures" ] || fail "completion flags missing for manifest usage: ${parity_failures}"

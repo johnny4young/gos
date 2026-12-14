@@ -1,0 +1,159 @@
+name: Check CI Tools
+
+# Dependabot tracks GitHub Actions versions, not the release binaries pinned
+# in ci.yml. This weekly job checks upstream GitHub releases and opens, updates,
+# or closes a single tracking issue when a newer ShellCheck, shfmt, or actionlint exists.
+
+on:
+  schedule:
+    # Weekly, staggered off the top of the hour.
+    - cron: '17 8 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+# Serialize the list-then-create issue upsert so overlapping scheduled and
+# manually dispatched runs cannot create duplicate tracking issues.
+concurrency:
+  group: check-ci-tools
+  cancel-in-progress: false
+
+jobs:
+  check-ci-tools:
+    name: Check CI linter versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check pinned CI linter versions against upstream releases
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          read_pinned() {
+            ruby -ryaml -e '
+              wf = YAML.load_file(".github/workflows/ci.yml")
+              puts wf.dig("jobs", ARGV[0], "env", ARGV[1]).to_s
+            ' "$1" "$2"
+          }
+
+          latest_release() {
+            local repo="$1"
+            gh api "repos/${repo}/releases/latest" --jq '.tag_name // empty'
+          }
+
+          is_newer() {
+            ruby -e 'exit(Gem::Version.new(ARGV[0]) > Gem::Version.new(ARGV[1]) ? 0 : 1)' "${1#v}" "${2#v}"
+          }
+
+          updates=""
+          summary="| Tool | Pinned | Latest | Status |\n| --- | --- | --- | --- |\n"
+
+          for spec in \
+            "ShellCheck|shellcheck|SHELLCHECK_VERSION|koalaman/shellcheck" \
+            "shfmt|shfmt|SHFMT_VERSION|mvdan/sh" \
+            "actionlint|actionlint|ACTIONLINT_VERSION|rhysd/actionlint"
+          do
+            IFS='|' read -r label job_name env_var repo <<<"$spec"
+            pinned="$(read_pinned "$job_name" "$env_var")"
+            if [ -z "$pinned" ]; then
+              printf '::error::Could not read %s from .github/workflows/ci.yml\n' "$env_var"
+              exit 1
+            fi
+            latest="$(latest_release "$repo")"
+            if [ -z "$latest" ]; then
+              printf '::error::Could not resolve latest release for %s\n' "$repo"
+              exit 1
+            fi
+
+            if is_newer "$latest" "$pinned"; then
+              status="update available"
+              updates="${updates}| ${label} | \`${pinned}\` | [\`${latest}\`](https://github.com/${repo}/releases/tag/${latest}) |\n"
+            else
+              status="up to date"
+            fi
+            summary="${summary}| ${label} | \`${pinned}\` | [\`${latest}\`](https://github.com/${repo}/releases/tag/${latest}) | ${status} |\n"
+          done
+
+          {
+            printf '### CI Linter Version Check\n\n'
+            printf '%b' "$summary"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+          if [ -n "$updates" ]; then
+            {
+              printf 'has_updates=true\n'
+              printf 'updates<<EOF\n'
+              printf '%b' "$updates"
+              printf 'EOF\n'
+            } >>"$GITHUB_OUTPUT"
+          else
+            printf 'has_updates=false\n' >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Open, update, or close the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HAS_UPDATES: ${{ steps.check.outputs.has_updates }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          UPDATES_TABLE: ${{ steps.check.outputs.updates }}
+        run: |
+          set -euo pipefail
+
+          title="CI linter updates available"
+          existing="$(gh issue list --state open --author "app/github-actions" --label dependencies --label github-actions --limit 100 --json number,title --jq '[.[] | select(.title == "CI linter updates available")][0].number // empty')"
+
+          if [ "$HAS_UPDATES" != "true" ]; then
+            if [ -n "$existing" ]; then
+              gh issue close "$existing" --comment "All pinned CI linters are up to date (${RUN_URL})."
+            fi
+            exit 0
+          fi
+
+          gh label create dependencies --description "Dependency or automation update" --color 0366D6 2>/dev/null || true
+          gh label create github-actions --description "GitHub Actions workflow update" --color 2088FF 2>/dev/null || true
+
+          updates_trimmed="${UPDATES_TABLE%$'\n'}"
+          table_block=$(
+            printf '<!-- ci-linter-table:start -->\n| Tool | Pinned | Latest |\n| --- | --- | --- |\n%s\n<!-- ci-linter-table:end -->' "$updates_trimmed"
+          )
+          body=$(
+            cat <<EOF
+          Newer releases are available for CI linters pinned in \`.github/workflows/ci.yml\`:
+
+          ${table_block}
+
+          Update the version and SHA-256 variables in \`.github/workflows/ci.yml\` and verify locally with ShellCheck, shfmt, and actionlint.
+
+          Checked in: ${RUN_URL}
+          EOF
+          )
+
+          if [ -n "$existing" ]; then
+            current_body="$(gh issue view "$existing" --json body --jq '.body' | tr -d '\r')"
+            case "$current_body" in
+              *"$table_block"*)
+                printf 'Tracking issue #%s already lists the same updates.\n' "$existing"
+                ;;
+              *)
+                gh issue edit "$existing" --body "$body"
+                gh issue comment "$existing" --body "Updated available CI linter versions (${RUN_URL})."
+                ;;
+            esac
+          else
+            gh issue create --title "$title" --label dependencies --label github-actions --body "$body"
+          fi
