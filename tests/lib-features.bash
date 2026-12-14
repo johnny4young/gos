@@ -144,10 +144,7 @@ case "$url" in
     esac
     ;;
   'https://go.dev/dl/?mode=json')
-    if [ -n "${GOS_TEST_FEED_DEFAULT_FILE:-}" ]; then
-      cat "$GOS_TEST_FEED_DEFAULT_FILE"
-    else
-      cat <<'JSON'
+    cat <<'JSON'
 [
   {
     "version": "malformed"
@@ -170,13 +167,9 @@ case "$url" in
   }
 ]
 JSON
-    fi
     ;;
   'https://go.dev/dl/?mode=json&include=all')
-    if [ -n "${GOS_TEST_FEED_ALL_FILE:-}" ]; then
-      cat "$GOS_TEST_FEED_ALL_FILE"
-    else
-      cat <<'JSON'
+    cat <<'JSON'
 [
   {
     "version": "go1.22rc1",
@@ -203,7 +196,6 @@ JSON
   }
 ]
 JSON
-    fi
     ;;
   https://go.dev/dl/go*)
     if [ "${GOS_TEST_DOWNLOAD_MODE:-ok}" = "fail-archives" ]; then
@@ -320,15 +312,10 @@ while [ "$#" -gt 0 ]; do
 done
 
 version="1.21.6"
-archive_name="${archive##*/}"
-archive_name="${archive_name%.partial}"
-case "$archive_name" in
-  go[0-9]*.darwin-* | go[0-9]*.linux-* | go[0-9]*.windows-*)
-    version="${archive_name#go}"
-    version="${version%%.darwin-*}"
-    version="${version%%.linux-*}"
-    version="${version%%.windows-*}"
-    ;;
+case "$archive" in
+  *go1.20.0*) version="1.20.0" ;;
+  *go1.21.6*) version="1.21.6" ;;
+  *go1.22rc1*) version="1.22rc1" ;;
 esac
 
 case "${GOS_TEST_EXTRACT_MODE:-ok}" in
@@ -562,8 +549,6 @@ run_gos() {
       GOS_ALLOW_UNVERIFIED="${GOS_TEST_ALLOW_UNVERIFIED:-}" \
       GOS_REQUIRE_ATTESTATION="${GOS_TEST_REQUIRE_ATTESTATION:-}" \
       GOS_FEED_TTL="${GOS_TEST_FEED_TTL:-}" \
-      GOS_TEST_FEED_DEFAULT_FILE="${GOS_TEST_FEED_DEFAULT_FILE:-}" \
-      GOS_TEST_FEED_ALL_FILE="${GOS_TEST_FEED_ALL_FILE:-}" \
       "$@" 2>&3
   )"
   status=$?
