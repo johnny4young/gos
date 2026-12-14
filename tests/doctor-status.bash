@@ -294,15 +294,15 @@ chmod +x "${case_dir}/go/bin/go"
 GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 GOS_TEST_HW_ARM64=1 \
   run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor
 [ "$status" -eq 0 ] || fail "doctor with Rosetta go-arch warning must not fail: ${output}"
-assert_contains "$output" "ok - platform: detected darwin/arm64 from Darwin/x86_64 (running under Rosetta 2; selected native arm64)" "doctor human rosetta platform"
-assert_contains "$output" "warn - go-arch: active managed go is darwin/amd64 on Apple Silicon (running under Rosetta 2)" "doctor human go-arch warning"
+assert_contains "$output" "ok - platform: detected darwin/arm64 from Darwin/x86_64 (running under Rosetta 2)" "doctor human rosetta platform"
+assert_contains "$output" "warn - go-arch: active managed go is darwin/amd64 on Apple Silicon" "doctor human go-arch warning"
 assert_contains "$output" "GOS_ARCH=arm64" "doctor human go-arch fix hint"
 
 GOS_TEST_UNAME_M=x86_64 GOS_TEST_PROC_TRANSLATED=1 GOS_TEST_HW_ARM64=1 \
   run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor --json
 [ "$status" -eq 0 ] || fail "doctor --json with Rosetta go-arch warning failed: ${output}"
 assert_json "$output" "doctor --json rosetta go-arch"
-assert_contains "$output" '"name":"platform","status":"ok","message":"detected darwin/arm64 from Darwin/x86_64 (running under Rosetta 2; selected native arm64)"' "doctor json rosetta platform"
+assert_contains "$output" '"name":"platform","status":"ok","message":"detected darwin/arm64 from Darwin/x86_64 (running under Rosetta 2)"' "doctor json rosetta platform"
 assert_contains "$output" '"name":"go-arch","status":"warn"' "doctor json go-arch warn"
 assert_contains "$output" 'GOS_ARCH=arm64' "doctor json go-arch fix"
 
@@ -328,6 +328,7 @@ GOS_TEST_UNAME_M=arm64 GOS_TEST_PROC_TRANSLATED=0 GOS_TEST_HW_ARM64=fail \
   run_gos "$case_dir" env PATH="${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor --json
 [ "$status" -eq 0 ] || fail "doctor --json on native arm64 without hw.optional.arm64 failed: ${output}"
 assert_contains "$output" '"name":"go-arch","status":"warn"' "native arm64 without hw.optional.arm64 still warns"
+assert_contains "$output" '"message":"active managed go is darwin/amd64 on Apple Silicon","fix"' "native arm64 go-arch warning does not claim Rosetta"
 
 # On Apple Silicon (hw.optional.arm64=1) with an active managed darwin/arm64 Go,
 # no go-arch warning is emitted even if the terminal is under Rosetta.

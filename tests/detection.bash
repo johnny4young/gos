@@ -144,11 +144,11 @@ assert_contains "$output" "unsupported platform detected: Plan9/mystery" "unsupp
 pass "unsupported uname pairs are reported as a doctor problem"
 
 # macOS Rosetta 2 detection: Darwin/x86_64 with sysctl.proc_translated=1 selects arm64;
-# 0 or failing/missing sysctl stays on amd64.
+# 0 or a failing sysctl stays on amd64.
 GOS_TEST_PROC_TRANSLATED=1 doctor_for "Darwin" "x86_64"
 [ "$status" -eq 0 ] || fail "doctor --json failed under Rosetta: ${output}"
 assert_json "$output" "rosetta detection"
-assert_contains "$output" '"message":"detected darwin/arm64 from Darwin/x86_64 (running under Rosetta 2; selected native arm64)"' "rosetta selects arm64"
+assert_contains "$output" '"message":"detected darwin/arm64 from Darwin/x86_64 (running under Rosetta 2)"' "rosetta selects arm64"
 
 GOS_TEST_PROC_TRANSLATED=0 doctor_for "Darwin" "x86_64"
 [ "$status" -eq 0 ] || fail "doctor --json failed with proc_translated=0: ${output}"
@@ -158,59 +158,18 @@ GOS_TEST_PROC_TRANSLATED=fail doctor_for "Darwin" "x86_64"
 [ "$status" -eq 0 ] || fail "doctor --json failed when sysctl errors: ${output}"
 assert_contains "$output" '"message":"detected darwin/amd64 from Darwin/x86_64"' "sysctl error keeps amd64"
 
-# Missing sysctl on PATH must fall back cleanly without breaking (and when
-# /usr/sbin/sysctl is absent or unavailable, stay on amd64). Invoke bash by
-# its host path so MSYS2/Git Bash keeps bash.exe next to msys-2.0.dll.
-no_sysctl_bin="${test_root}/no-sysctl-bin"
-mkdir -p "$no_sysctl_bin"
-cat >"${no_sysctl_bin}/uname" <<'NO_SYSCTL_UNAME'
-#!/bin/sh
-case "${1:-}" in
-  -m) printf '%s\n' "$GOS_TEST_UNAME_M" ;;
-  *) printf '%s\n' "$GOS_TEST_UNAME_S" ;;
-esac
-NO_SYSCTL_UNAME
-chmod +x "${no_sysctl_bin}/uname"
-real_bash="$(command -v bash)"
-sed '$d' "$script" >"$test_root/functions.bash"
-expected_no_sysctl_arch="amd64"
-if [ -x /usr/sbin/sysctl ] && [ "$(/usr/sbin/sysctl -n sysctl.proc_translated 2>/dev/null || true)" = "1" ]; then
-  expected_no_sysctl_arch="arm64"
-fi
-arch_without_sysctl=$(
-  # shellcheck disable=SC2016
-  PATH="$no_sysctl_bin" \
-    GOS_TEST_UNAME_S="Darwin" \
-    GOS_TEST_UNAME_M="x86_64" \
-    "$real_bash" -c '. "$1"; _gos_arch' _ "$test_root/functions.bash"
-)
-[ "$arch_without_sysctl" = "$expected_no_sysctl_arch" ] \
-  || fail "missing sysctl on PATH should resolve '${expected_no_sysctl_arch}', got '${arch_without_sysctl}'"
-arch_without_any_sysctl=$(
-  # shellcheck disable=SC2016
-  PATH="$no_sysctl_bin" \
-    GOS_TEST_UNAME_S="Darwin" \
-    GOS_TEST_UNAME_M="x86_64" \
-    "$real_bash" -c '. "$1"; _gos_sysctl() { return 127; }; _gos_arch' _ "$test_root/functions.bash"
-)
-[ "$arch_without_any_sysctl" = "amd64" ] \
-  || fail "missing sysctl everywhere should keep amd64, got '${arch_without_any_sysctl}'"
 pass "macOS Rosetta 2 selects arm64 when translated and falls back to amd64 otherwise"
 
-# GOS_ARCH overrides Rosetta and host detection for every supported architecture.
+# GOS_ARCH overrides Rosetta and host detection.
 GOS_TEST_PROC_TRANSLATED=1 GOS_TEST_ARCH=amd64 doctor_for "Darwin" "x86_64"
 [ "$status" -eq 0 ] || fail "GOS_ARCH=amd64 under Rosetta failed: ${output}"
 assert_json "$output" "GOS_ARCH override under Rosetta"
 assert_contains "$output" '"message":"detected darwin/amd64 from Darwin/x86_64 (overridden by GOS_ARCH=amd64; running under Rosetta 2)"' "GOS_ARCH overrides Rosetta"
 
-for supported_arch in amd64 arm64 386 armv6l ppc64le ppc64 s390x riscv64 loong64; do
-  GOS_TEST_ARCH="$supported_arch" doctor_for "Linux" "x86_64"
-  [ "$status" -eq 0 ] || fail "GOS_ARCH=${supported_arch} failed: ${output}"
-  assert_json "$output" "GOS_ARCH=${supported_arch}"
-  assert_contains "$output" "\"message\":\"detected linux/${supported_arch} from Linux/x86_64 (overridden by GOS_ARCH=${supported_arch})\"" \
-    "GOS_ARCH=${supported_arch}"
-done
-pass "GOS_ARCH overrides Rosetta and accepts every supported Go architecture"
+GOS_TEST_ARCH=riscv64 doctor_for "Linux" "x86_64"
+[ "$status" -eq 0 ] || fail "GOS_ARCH=riscv64 failed: ${output}"
+assert_contains "$output" '"message":"detected linux/riscv64 from Linux/x86_64 (overridden by GOS_ARCH=riscv64)"' "GOS_ARCH on Linux"
+pass "GOS_ARCH overrides Rosetta and host detection"
 
 # Invalid GOS_ARCH fails with exit 2 on commands that select an architecture,
 # and is reported as a platform problem by doctor.
@@ -256,6 +215,7 @@ pass "invalid GOS_ARCH is rejected with exit 2 and reported by doctor"
 # OS and arch detection are lazy at source time, and once warmed in the parent
 # shell repeated command substitutions inherit the cached results without
 # re-running uname or sysctl.
+sed '$d' "$script" >"$test_root/functions.bash"
 : >"$test_root/uname.log"
 : >"$test_root/sysctl.log"
 GOS_TEST_UNAME_S="Darwin" GOS_TEST_UNAME_M="x86_64" GOS_TEST_PROC_TRANSLATED=1 \

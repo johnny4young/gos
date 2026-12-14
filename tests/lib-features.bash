@@ -390,7 +390,7 @@ if [ "${GOS_TEST_GO_BROKEN:-0}" = "1" ]; then
   echo "go: exec format error" >&2
   exit 126
 fi
-echo "go version go${GOS_TEST_GO_VERSION:-1.20rc1} ${GOS_TEST_GO_PLATFORM:-darwin/arm64}"
+echo "go version go${GOS_TEST_GO_VERSION:-1.20rc1} darwin/arm64"
 FAKE_GO
 
 cat >"${fake_bin}/cp" <<'FAKE_CP'
@@ -533,7 +533,6 @@ run_gos() {
       GOS_TEST_UNAME_M="${GOS_TEST_UNAME_M:-}" \
       GOS_TEST_PROC_TRANSLATED="${GOS_TEST_PROC_TRANSLATED:-0}" \
       GOS_TEST_HW_ARM64="${GOS_TEST_HW_ARM64:-0}" \
-      GOS_TEST_GO_PLATFORM="${GOS_TEST_GO_PLATFORM:-}" \
       GOS_TEST_URL_LOG="${case_dir}/urls.log" \
       GOS_TEST_WGET_ARGS_LOG="${case_dir}/wget-args.log" \
       GOS_TEST_FAKE_CURL="${fake_bin}/curl" \

@@ -348,40 +348,22 @@ _gos_validate_arch() {
   return 1
 }
 
-_gos_sysctl() {
-  if command -v sysctl &>/dev/null; then
-    sysctl "$@"
-  elif [ -x /usr/sbin/sysctl ]; then
-    /usr/sbin/sysctl "$@"
-  else
-    return 127
-  fi
-}
-
 _gos_is_rosetta() {
   [ "$(_gos_os)" = "darwin" ] || return 1
-  local translated=""
-  translated=$(_gos_sysctl -n sysctl.proc_translated 2>/dev/null) || return 1
-  [ "$translated" = "1" ]
+  [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = "1" ]
 }
 
 # Warm arch detection lazily in the parent shell so subshells inherit it
 # without re-running uname -m (or sysctl under macOS Rosetta 2).
 _gos_init_arch() {
-  if [ -n "${GOS_ARCH:-}" ]; then
-    _gos_validate_arch || return 1
-    return 0
-  fi
-  [ -n "$_GOS_ARCH_CACHE" ] || _GOS_ARCH_CACHE=$(_gos_detect_arch)
+  [ -n "${GOS_ARCH:-}" ] || [ -n "$_GOS_ARCH_CACHE" ] || _GOS_ARCH_CACHE=$(_gos_detect_arch)
 }
 
+# GOS_ARCH is validated up front by _gos_preflight and by doctor.
 _gos_arch() {
   if [ -n "${GOS_ARCH:-}" ]; then
-    _gos_validate_arch || return 1
     printf '%s\n' "$GOS_ARCH"
-    return 0
-  fi
-  if [ -n "$_GOS_ARCH_CACHE" ]; then
+  elif [ -n "$_GOS_ARCH_CACHE" ]; then
     printf '%s\n' "$_GOS_ARCH_CACHE"
   else
     _gos_detect_arch
@@ -1478,8 +1460,8 @@ _gos_current() {
 # rejecting a corrupt local runtime.
 _gos_installed_arch_matches() {
   local go_bin="$1" wanted_arch reported
-  _gos_init_arch || return 1
-  wanted_arch=$(_gos_arch) || return 1
+  _gos_init_arch
+  wanted_arch=$(_gos_arch)
   case "$wanted_arch" in
     '' | unsupported) return 0 ;;
     armv6l) wanted_arch="arm" ;;
@@ -2374,7 +2356,7 @@ _gos_obtain_archive() {
   _gos_obtained_sha_source=""
 
   _gos_init_os
-  _gos_init_arch || return 1
+  _gos_init_arch
   os=$(_gos_os)
   arch=$(_gos_arch)
   ext=$(_gos_ext)
@@ -6132,7 +6114,7 @@ _gos_go_version_output_is_valid() {
 
 cmd_doctor() {
   local go_status
-  local os arch raw_os raw_arch arch_error rosetta install_error mirror_error versions_error feed_ttl_error cache_dir_error go_path go_version go_valid go_bin arg doctor_fix="false" cache_dir_valid="true"
+  local os arch raw_os raw_arch arch_error arch_note rosetta install_error mirror_error versions_error feed_ttl_error cache_dir_error go_path go_version go_valid go_bin arg doctor_fix="false" cache_dir_valid="true"
   GOS_DOCTOR_PROBLEMS=0
   GOS_DOCTOR_WARNINGS=0
   GOS_DOCTOR_JSON_ITEMS=""
@@ -6166,32 +6148,22 @@ cmd_doctor() {
   raw_os=$(uname -s)
   raw_arch=$(uname -m)
   rosetta="false"
+  arch_note=""
   if [ "$os" = "darwin" ] && [ "$raw_arch" = "x86_64" ] && _gos_is_rosetta; then
     rosetta="true"
+    arch_note="running under Rosetta 2"
   fi
-  if [ -n "${GOS_ARCH:-}" ]; then
-    if arch_error=$(_gos_validate_arch 2>&1); then
-      arch="$GOS_ARCH"
-      if [ "$os" = "unsupported" ]; then
-        _gos_doctor_check "problem" "platform" "unsupported platform detected: ${raw_os}/${raw_arch}" "Open an issue with the detected OS and architecture before installing Go."
-      elif [ "$rosetta" = "true" ]; then
-        _gos_doctor_check "ok" "platform" "detected ${os}/${arch} from ${raw_os}/${raw_arch} (overridden by GOS_ARCH=${GOS_ARCH}; running under Rosetta 2)"
-      else
-        _gos_doctor_check "ok" "platform" "detected ${os}/${arch} from ${raw_os}/${raw_arch} (overridden by GOS_ARCH=${GOS_ARCH})"
-      fi
-    else
-      arch="unsupported"
-      _gos_doctor_check "problem" "platform" "$arch_error" "Unset GOS_ARCH or set it to one of: $(_gos_supported_arches_list)."
-    fi
+  [ -z "${GOS_ARCH:-}" ] || arch_note="overridden by GOS_ARCH=${GOS_ARCH}${arch_note:+; ${arch_note}}"
+  if ! arch_error=$(_gos_validate_arch 2>&1); then
+    arch="unsupported"
+    _gos_doctor_check "problem" "platform" "$arch_error" "Unset GOS_ARCH or set it to one of: $(_gos_supported_arches_list)."
   else
     _gos_init_arch
     arch=$(_gos_arch)
     if [ "$os" = "unsupported" ] || [ "$arch" = "unsupported" ]; then
       _gos_doctor_check "problem" "platform" "unsupported platform detected: ${raw_os}/${raw_arch}" "Open an issue with the detected OS and architecture before installing Go."
-    elif [ "$rosetta" = "true" ]; then
-      _gos_doctor_check "ok" "platform" "detected ${os}/${arch} from ${raw_os}/${raw_arch} (running under Rosetta 2; selected native arm64)"
     else
-      _gos_doctor_check "ok" "platform" "detected ${os}/${arch} from ${raw_os}/${raw_arch}"
+      _gos_doctor_check "ok" "platform" "detected ${os}/${arch} from ${raw_os}/${raw_arch}${arch_note:+ (${arch_note})}"
     fi
   fi
 
@@ -6250,7 +6222,7 @@ cmd_doctor() {
     if [ "$raw_arch" = "arm64" ] || [ "$rosetta" = "true" ]; then
       hw_arm64="1"
     else
-      hw_arm64=$(_gos_sysctl -n hw.optional.arm64 2>/dev/null) || hw_arm64=""
+      hw_arm64=$(sysctl -n hw.optional.arm64 2>/dev/null) || hw_arm64=""
     fi
     if [ "$hw_arm64" = "1" ]; then
       if [ -n "$go_path" ] \
@@ -6264,7 +6236,7 @@ cmd_doctor() {
       case "$managed_go_version" in
         *' darwin/amd64')
           _gos_doctor_check "warn" "go-arch" \
-            "active managed go is darwin/amd64 on Apple Silicon (running under Rosetta 2)" \
+            "active managed go is darwin/amd64 on Apple Silicon" \
             "Reinstall native arm64 Go from a native terminal (without Rosetta) or with: GOS_ARCH=arm64 gos latest (or GOS_ARCH=arm64 gos install <version>)."
           ;;
       esac
