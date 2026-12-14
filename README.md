@@ -301,11 +301,11 @@ steps:
 | `go-version` | Installed Go version without the `go` prefix (for example `1.26.1`). |
 | `go-root` | Installation directory (`GOROOT`), in the runner's native path syntax. |
 | `cache-hit` | `true` when the archive came from `actions/cache`; empty when `cache` is `false`. |
-| `go-path` | `GOPATH` reported by the installed toolchain (`GOTOOLCHAIN=local`), in native path syntax. |
-| `go-mod-cache` | `GOMODCACHE` reported by the installed toolchain (`GOTOOLCHAIN=local`), in native path syntax. |
-| `go-cache` | `GOCACHE` reported by the installed toolchain (`GOTOOLCHAIN=local`), in native path syntax; empty when `GOCACHE=off`. |
-| `go-env-version` | `GOVERSION` reported by the installed toolchain (`GOTOOLCHAIN=local`, for example `go1.26.1`). |
-| `go-toolchain` | Effective `GOTOOLCHAIN` reported by the installed toolchain without triggering a download (for example `auto` or `local`). |
+| `go-path` | `GOPATH` reported by the installed toolchain (`GOTOOLCHAIN=local`), in native path syntax; empty when unset. |
+| `go-mod-cache` | `GOMODCACHE` reported by the installed toolchain (`GOTOOLCHAIN=local`), in native path syntax; empty when unavailable (Go < 1.15). |
+| `go-cache` | `GOCACHE` reported by the installed toolchain (`GOTOOLCHAIN=local`), in native path syntax; empty when `GOCACHE=off` or unavailable. |
+| `go-env-version` | `GOVERSION` reported by the installed toolchain (`GOTOOLCHAIN=local`, for example `go1.26.1`); empty when unavailable (Go < 1.16). |
+| `go-toolchain` | `GOTOOLCHAIN` setting reported by `go env` without triggering a download or resolving against `go.mod` (for example `auto` or `local`); empty when unavailable (Go < 1.21). |
 
 Using the outputs in later steps (for custom caches, linters, or `GOPATH/bin`):
 

@@ -50,19 +50,19 @@ outputs:
     description: 'true when the archive came from the actions/cache entry; empty when cache is false.'
     value: ${{ steps.cache.outputs.cache-hit }}
   go-path:
-    description: 'GOPATH reported by the installed toolchain (read with GOTOOLCHAIN=local), in the runner''s native path syntax.'
+    description: 'GOPATH reported by the installed toolchain (read with GOTOOLCHAIN=local), in the runner''s native path syntax; empty when unset.'
     value: ${{ steps.go-env.outputs.go-path }}
   go-mod-cache:
-    description: 'GOMODCACHE reported by the installed toolchain (read with GOTOOLCHAIN=local), in the runner''s native path syntax.'
+    description: 'GOMODCACHE reported by the installed toolchain (read with GOTOOLCHAIN=local), in the runner''s native path syntax; empty when unavailable (Go < 1.15).'
     value: ${{ steps.go-env.outputs.go-mod-cache }}
   go-cache:
-    description: 'GOCACHE reported by the installed toolchain (read with GOTOOLCHAIN=local), in the runner''s native path syntax; empty when GOCACHE is off.'
+    description: 'GOCACHE reported by the installed toolchain (read with GOTOOLCHAIN=local), in the runner''s native path syntax; empty when GOCACHE is off or unavailable.'
     value: ${{ steps.go-env.outputs.go-cache }}
   go-env-version:
-    description: 'GOVERSION reported by the installed toolchain (read with GOTOOLCHAIN=local, for example go1.26.1).'
+    description: 'GOVERSION reported by the installed toolchain (read with GOTOOLCHAIN=local, for example go1.26.1); empty when unavailable (Go < 1.16).'
     value: ${{ steps.go-env.outputs.go-env-version }}
   go-toolchain:
-    description: 'Effective GOTOOLCHAIN reported by the installed toolchain without triggering a download (for example auto or local).'
+    description: 'GOTOOLCHAIN setting reported by go env without triggering a download or resolving against go.mod (for example auto or local); empty when unavailable (Go < 1.21).'
     value: ${{ steps.go-env.outputs.go-toolchain }}
 
 runs:
@@ -193,27 +193,21 @@ runs:
         go_cache=$(GOTOOLCHAIN=local "$go_bin" env GOCACHE)
         go_env_version=$(GOTOOLCHAIN=local "$go_bin" env GOVERSION)
         # Go handles bare "go env GOTOOLCHAIN" locally without switching or
-        # downloading, so omitting GOTOOLCHAIN=local reads the real effective setting.
+        # downloading, so omitting GOTOOLCHAIN=local reads the GOTOOLCHAIN setting.
         go_toolchain=$("$go_bin" env GOTOOLCHAIN)
         go_path="${go_path%$'\r'}"
         go_mod_cache="${go_mod_cache%$'\r'}"
         go_cache="${go_cache%$'\r'}"
         go_env_version="${go_env_version%$'\r'}"
         go_toolchain="${go_toolchain%$'\r'}"
-        for value in "$go_path" "$go_mod_cache" "$go_cache" "$go_env_version"; do
+        for value in "$go_path" "$go_mod_cache" "$go_cache" "$go_env_version" "$go_toolchain"; do
           case "$value" in
-            '' | *$'\n'* | *$'\r'*)
-              echo '::error::go env values must be single-line and non-empty'
+            *$'\n'* | *$'\r'*)
+              echo '::error::go env values must be single-line'
               exit 1
               ;;
           esac
         done
-        case "$go_toolchain" in
-          *$'\n'* | *$'\r'*)
-            echo '::error::go env GOTOOLCHAIN must be single-line'
-            exit 1
-            ;;
-        esac
         if [ "$go_cache" = "off" ]; then
           go_cache=""
         fi
@@ -226,7 +220,7 @@ runs:
         } >>"$GITHUB_OUTPUT"
 
     - name: Restore Go build and module caches
-      if: ${{ inputs.cache-go == 'true' }}
+      if: ${{ inputs.cache-go == 'true' && (steps.go-env.outputs.go-mod-cache != '' || steps.go-env.outputs.go-cache != '') }}
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |

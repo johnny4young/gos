@@ -274,17 +274,33 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $actual -ne $env:EXPECTED_ROOT) { throw "Wrong GOROOT: $actual" }
           $version = go version
           if ($LASTEXITCODE -ne 0 -or $version -notlike "*go$env:EXPECTED_VERSION *") { throw "Wrong Go: $version" }
-          foreach ($pair in @(
-            @('GOPATH', $env:EXPECTED_GOPATH),
-            @('GOMODCACHE', $env:EXPECTED_GOMODCACHE),
-            @('GOCACHE', $env:EXPECTED_GOCACHE),
-            @('GOVERSION', $env:EXPECTED_GOVERSION),
-            @('GOTOOLCHAIN', $env:EXPECTED_GOTOOLCHAIN)
-          )) {
-            $name, $expected = $pair[0], $pair[1]
-            if ($expected.Contains("`r")) { throw "$name output contains CR" }
-            $val = go env $name
-            if ($LASTEXITCODE -ne 0 -or $val -ne $expected) { throw "Wrong ${name}: '$val' vs '$expected'" }
+          $hadToolchain = Test-Path Env:GOTOOLCHAIN
+          $prevToolchain = $env:GOTOOLCHAIN
+          try {
+            $env:GOTOOLCHAIN = 'local'
+            foreach ($pair in @(
+              @('GOPATH', $env:EXPECTED_GOPATH),
+              @('GOMODCACHE', $env:EXPECTED_GOMODCACHE),
+              @('GOCACHE', $env:EXPECTED_GOCACHE),
+              @('GOVERSION', $env:EXPECTED_GOVERSION)
+            )) {
+              $name, $expected = $pair[0], $pair[1]
+              if ([string]::IsNullOrEmpty($expected) -or $expected.Contains("`r") -or $expected.Contains("`n")) {
+                throw "Invalid $name output: '$expected'"
+              }
+              $val = go env $name
+              if ($LASTEXITCODE -ne 0 -or $expected -cne $val) { throw "Wrong ${name}: '$val' vs '$expected'" }
+            }
+          } finally {
+            if ($hadToolchain) { $env:GOTOOLCHAIN = $prevToolchain } else { Remove-Item Env:GOTOOLCHAIN -ErrorAction SilentlyContinue }
+          }
+          if ([string]::IsNullOrEmpty($env:EXPECTED_GOTOOLCHAIN) -or $env:EXPECTED_GOTOOLCHAIN.Contains("`r") -or $env:EXPECTED_GOTOOLCHAIN.Contains("`n")) {
+            throw "Invalid GOTOOLCHAIN output: '$env:EXPECTED_GOTOOLCHAIN'"
+          }
+          $val = go env GOTOOLCHAIN
+          if ($LASTEXITCODE -ne 0 -or $env:EXPECTED_GOTOOLCHAIN -cne $val) { throw "Wrong GOTOOLCHAIN: '$val' vs '$env:EXPECTED_GOTOOLCHAIN'" }
+          if ($env:EXPECTED_GOVERSION -cne "go$env:EXPECTED_VERSION") {
+            throw "Wrong GOVERSION: '$env:EXPECTED_GOVERSION' vs 'go$env:EXPECTED_VERSION'"
           }
 
       - name: Check Windows cmd launcher

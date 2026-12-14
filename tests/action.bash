@@ -148,7 +148,12 @@ grep -Fxq "go-env-version=go1.25.7" "$GITHUB_OUTPUT" || fail "action did not str
 grep -Fxq "go-toolchain=go1.26.0+auto" "$GITHUB_OUTPUT" || fail "action did not preserve caller GOTOOLCHAIN without CRLF"
 
 : >"$GITHUB_OUTPUT"
-GOS_TEST_GOTOOLCHAIN="" bash "$test_root/go-env.bash" >"$test_root/log" 2>&1 || fail "action go-env empty GOTOOLCHAIN: $(cat "$test_root/log")"
+GOS_TEST_GOPATH="" GOS_TEST_GOMODCACHE="" GOS_TEST_GOCACHE="" GOS_TEST_GOVERSION="" GOS_TEST_GOTOOLCHAIN="" GOS_TEST_CRLF=$'\r' \
+  bash "$test_root/go-env.bash" >"$test_root/log" 2>&1 || fail "action go-env empty older-Go values: $(cat "$test_root/log")"
+grep -Fxq "go-path=" "$GITHUB_OUTPUT" || fail "action did not allow empty GOPATH"
+grep -Fxq "go-mod-cache=" "$GITHUB_OUTPUT" || fail "action did not allow empty GOMODCACHE (Go < 1.15)"
+grep -Fxq "go-cache=" "$GITHUB_OUTPUT" || fail "action did not allow empty GOCACHE"
+grep -Fxq "go-env-version=" "$GITHUB_OUTPUT" || fail "action did not allow empty GOVERSION (Go < 1.16)"
 grep -Fxq "go-toolchain=" "$GITHUB_OUTPUT" || fail "action did not allow empty GOTOOLCHAIN (Go < 1.21)"
 
 assert_bad_go_env() {
@@ -162,8 +167,8 @@ assert_bad_go_env() {
 }
 assert_bad_go_env "multiline GOPATH" "GOS_TEST_GOPATH=/tmp/go"$'\n'"forged=1"
 assert_bad_go_env "CR in GOMODCACHE" "GOS_TEST_GOMODCACHE=/tmp/mod"$'\r'"forged"
-assert_bad_go_env "empty GOCACHE" "GOS_TEST_GOCACHE="
-assert_bad_go_env "empty GOVERSION" "GOS_TEST_GOVERSION="
+assert_bad_go_env "multiline GOCACHE" "GOS_TEST_GOCACHE=/tmp/cache"$'\n'"forged=1"
+assert_bad_go_env "CR in GOVERSION" "GOS_TEST_GOVERSION=go1.25.7"$'\r'"forged"
 assert_bad_go_env "multiline GOTOOLCHAIN" "GOS_TEST_GOTOOLCHAIN=auto"$'\n'"forged=1"
 assert_bad_go_env "CR in GOTOOLCHAIN" "GOS_TEST_GOTOOLCHAIN=auto"$'\r'"forged"
 pass "action normalizes Windows paths, installs Bash and native launchers, and exports matching roots and go env outputs"

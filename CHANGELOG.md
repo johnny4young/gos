@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
-- GitHub Action outputs `go-path` (`GOPATH`), `go-mod-cache` (`GOMODCACHE`), `go-cache` (`GOCACHE`, empty when `GOCACHE=off`), `go-env-version` (`GOVERSION`), and `go-toolchain` (effective `GOTOOLCHAIN`), published after installation and reused by `cache-go` without duplicating cache path resolution.
+- GitHub Action outputs `go-path` (`GOPATH`), `go-mod-cache` (`GOMODCACHE`), `go-cache` (`GOCACHE`, empty when `GOCACHE=off`), `go-env-version` (`GOVERSION`), and `go-toolchain` (`GOTOOLCHAIN` setting from `go env`), published after installation and reused by `cache-go` without duplicating cache path resolution.
 
 ### Fixed
 
