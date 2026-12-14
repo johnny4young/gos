@@ -249,7 +249,12 @@ pass "OS and arch detection are lazy and memoized across command substitutions"
 no_sbin_bin="${test_root}/no-sbin-bin"
 mkdir -p "$no_sbin_bin"
 ln -s "${fake_bin}/uname" "${no_sbin_bin}/uname"
-ln -s "$(command -v bash)" "${no_sbin_bin}/bash"
+# A wrapper, not a link: Git Bash's ln -s copies bash.exe away from its DLLs.
+cat >"${no_sbin_bin}/bash" <<NO_SBIN_BASH
+#!/bin/sh
+exec "$(command -v bash)" "\$@"
+NO_SBIN_BASH
+chmod +x "${no_sbin_bin}/bash"
 GOS_TEST_UNAME_S="Darwin" GOS_TEST_UNAME_M="x86_64" GOS_TEST_PROC_TRANSLATED=1 \
   PATH="$no_sbin_bin" \
   bash -c '
