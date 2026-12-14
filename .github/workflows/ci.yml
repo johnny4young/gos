@@ -77,13 +77,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      # The hosted image ships third-party apt sources (packages.microsoft.com
-      # among them). When one of those mirrors answers 403 or loses its
-      # signature, `apt-get update` exits 100 even though the Ubuntu archive
-      # indexes were refreshed, and the whole smoke job goes red for a reason
-      # unrelated to gos. Retry the refresh, then fall back to a warning and let
-      # `apt-get install` be the real gate: it still fails loudly if zsh or fish
-      # cannot actually be installed.
+      # A failing third-party apt source (packages.microsoft.com 403s) makes
+      # `apt-get update` exit 100 although the Ubuntu indexes refreshed; retry,
+      # then warn and let `apt-get install` be the gate.
       - name: Install completion shells
         if: runner.os == 'Linux'
         run: |
