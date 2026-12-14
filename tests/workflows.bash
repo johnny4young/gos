@@ -706,6 +706,7 @@ assert(install_completion_shells, "smoke job must install completion shells")
 assert(install_completion_shells["if"] == "runner.os == 'Linux'", "completion shell install must run on Linux")
 install_completion_shells_run = install_completion_shells["run"].to_s
 assert(install_completion_shells_run.include?("sudo apt-get install -y zsh fish"), "completion shell install must install zsh and fish")
+assert(install_completion_shells_run.match?(/apt-get update \|\| echo .::warning/), "a failing third-party apt source must warn, not fail the smoke job")
 
 fish_completion = smoke_steps.find { |step| step["name"] == "Fish completion syntax" }
 assert(fish_completion, "smoke job must define Fish completion syntax step")

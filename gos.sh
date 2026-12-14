@@ -296,11 +296,126 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 _GOS_OS_CACHE=""
+_GOS_MACOS_VERSION_CACHE=""
+_GOS_MACOS_VERSION_PROBED=0
+_GOS_REQUIRED_MACOS=""
+_GOS_MIN_MACOS_RESULT=""
 
 # Warm OS detection lazily in the parent shell so subshells inherit it without
 # paying for `uname -s` on commands that never inspect the host OS.
 _gos_init_os() {
   [ -n "$_GOS_OS_CACHE" ] || _GOS_OS_CACHE=$(_gos_detect_os)
+}
+
+# Warm macOS version detection lazily in the parent shell so subshells inherit
+# it without re-running sw_vers, including when sw_vers is missing or fails.
+_gos_init_macos_version() {
+  _gos_init_os
+  if [ "$_GOS_MACOS_VERSION_PROBED" -eq 0 ]; then
+    _GOS_MACOS_VERSION_PROBED=1
+    if [ "$_GOS_OS_CACHE" = "darwin" ]; then
+      _GOS_MACOS_VERSION_CACHE=$(_gos_detect_macos_version)
+    else
+      _GOS_MACOS_VERSION_CACHE=""
+    fi
+  fi
+}
+
+_gos_macos_version() {
+  if [ "$_GOS_MACOS_VERSION_PROBED" -eq 0 ]; then
+    _gos_init_macos_version
+  fi
+  if [ -n "$_GOS_MACOS_VERSION_CACHE" ]; then
+    printf '%s\n' "$_GOS_MACOS_VERSION_CACHE"
+  fi
+}
+
+_gos_detect_macos_version() {
+  local version cr=$'\r' pattern='^[0-9]+(\.[0-9]+)*$'
+  local LC_ALL=C
+  [ "$(_gos_os)" = "darwin" ] || return 0
+  version=$(SYSTEM_VERSION_COMPAT=0 sw_vers -productVersion 2>/dev/null) || return 0
+  version="${version%"$cr"}"
+  if [[ "$version" =~ $pattern ]]; then
+    printf '%s\n' "$version"
+  fi
+}
+
+# Minimum macOS version documented in the Go release notes for each Go minor,
+# stored in _GOS_MIN_MACOS_RESULT (empty before Go 1.15) so feed scans avoid a
+# subshell per version. Unlisted newer minors inherit the newest floor.
+_gos_min_macos_for_go() {
+  local LC_ALL=C pattern='^0*([0-9]+)\.0*([0-9]+)'
+  _GOS_MIN_MACOS_RESULT=""
+  [[ "${1#go}" =~ $pattern ]] || return 0
+  case "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" in
+    0.* | 1.[0-9] | 1.1[0-4]) ;;
+    1.1[56]) _GOS_MIN_MACOS_RESULT="10.12" ;;
+    1.1[789] | 1.20) _GOS_MIN_MACOS_RESULT="10.13" ;;
+    1.2[12]) _GOS_MIN_MACOS_RESULT="10.15" ;;
+    1.2[34]) _GOS_MIN_MACOS_RESULT="11" ;;
+    1.2[56]) _GOS_MIN_MACOS_RESULT="12" ;;
+    *) _GOS_MIN_MACOS_RESULT="13" ;;
+  esac
+}
+
+# Compare macOS versions by major then minor; patch releases never move a floor.
+_gos_macos_version_at_least() {
+  local LC_ALL=C pattern='^0*([0-9]+)(\.0*([0-9]+))?'
+  local actual_major actual_minor req_major req_minor
+  [[ "$1" =~ $pattern ]] || return 1
+  actual_major="${BASH_REMATCH[1]}"
+  actual_minor="${BASH_REMATCH[3]:-0}"
+  [[ "$2" =~ $pattern ]] || return 0
+  req_major="${BASH_REMATCH[1]}"
+  req_minor="${BASH_REMATCH[3]:-0}"
+  if [ "$actual_major" != "$req_major" ]; then
+    _gos_decimal_is_greater "$actual_major" "$req_major"
+    return
+  fi
+  [ "$actual_minor" = "$req_minor" ] || _gos_decimal_is_greater "$actual_minor" "$req_minor"
+}
+
+_gos_platform_supports() {
+  local version="$1" host_macos min_macos
+  _GOS_REQUIRED_MACOS=""
+  _gos_init_macos_version
+  [ "$_GOS_OS_CACHE" = "darwin" ] || return 0
+  host_macos="$_GOS_MACOS_VERSION_CACHE"
+  [ -n "$host_macos" ] || return 0
+  _gos_min_macos_for_go "$version"
+  min_macos="$_GOS_MIN_MACOS_RESULT"
+  [ -n "$min_macos" ] || return 0
+  _GOS_REQUIRED_MACOS="$min_macos"
+  _gos_macos_version_at_least "$host_macos" "$min_macos"
+}
+
+_gos_validate_platform_policy() {
+  case "${GOS_ALLOW_UNSUPPORTED_OS:-}" in
+    '' | 0 | 1) ;;
+    *)
+      _gos_fail usage "GOS_ALLOW_UNSUPPORTED_OS='${GOS_ALLOW_UNSUPPORTED_OS}' must be unset, '0', or '1'."
+      return 1
+      ;;
+  esac
+}
+
+_gos_allow_unsupported_os() {
+  [ "${GOS_ALLOW_UNSUPPORTED_OS:-}" = "1" ]
+}
+
+_gos_check_platform_support() {
+  local version="$1"
+  _gos_validate_platform_policy || return 1
+  if _gos_platform_supports "$version"; then
+    return 0
+  fi
+  if _gos_allow_unsupported_os; then
+    _gos_warning "go${version} requires macOS ${_GOS_REQUIRED_MACOS} or later; this machine runs macOS ${_GOS_MACOS_VERSION_CACHE} (proceeding because GOS_ALLOW_UNSUPPORTED_OS=1)."
+    return 0
+  fi
+  _gos_fail usage "go${version} requires macOS ${_GOS_REQUIRED_MACOS} or later; this machine runs macOS ${_GOS_MACOS_VERSION_CACHE}. Set GOS_ALLOW_UNSUPPORTED_OS=1 to force installation."
+  return 1
 }
 
 _gos_os() {
@@ -1104,14 +1219,67 @@ _gos_fetch_latest() {
   _gos_latest_from_json "$json"
 }
 
-_gos_fetch_latest_pre() {
-  local allow_disk_cache="${1:-false}"
-  local json
-  json=$(_gos_feed_json true "$allow_disk_cache") || return 1
-  _gos_feed_versions "$json" \
-    | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$' \
-    | _gos_sort_versions \
-    | tail -1
+_gos_resolved_latest=""
+_gos_resolved_latest_from_all="false"
+
+# Resolve the newest Go release from the feed that supports the host OS version.
+# Runs in the parent shell so feed memoization and classified errors survive.
+_gos_resolve_latest() {
+  local include_pre="${1:-false}" allow_disk_cache="${2:-false}"
+  local use_all="$include_pre" json versions pattern v latest_compatible=""
+  local skipped_newest="" skipped_min_macos="" filter_platform="false"
+  _gos_resolved_latest=""
+  _gos_resolved_latest_from_all="false"
+
+  _gos_validate_platform_policy || return 1
+  _gos_init_macos_version
+  if [ "$_GOS_OS_CACHE" = "darwin" ] && [ -n "$_GOS_MACOS_VERSION_CACHE" ] && ! _gos_allow_unsupported_os; then
+    filter_platform="true"
+  fi
+  pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?$'
+  [ "$include_pre" != "true" ] || pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
+
+  # The default feed only lists the two active minors; when neither supports the
+  # host macOS, retry once with include=all so older machines still resolve.
+  while :; do
+    if ! _gos_feed_json "$use_all" "$allow_disk_cache" >/dev/null; then
+      [ -n "$GOS_EXIT_CODE" ] || _gos_fail network "could not fetch latest version. Check your internet connection."
+      return 1
+    fi
+    json="$GOS_FEED_JSON_DEFAULT"
+    [ "$use_all" != "true" ] || json="$GOS_FEED_JSON_ALL"
+    versions=$(_gos_feed_versions "$json" | grep -E "$pattern" | _gos_sort_versions) || versions=""
+    if [ -z "$versions" ]; then
+      _gos_fail network "could not fetch latest version. Check your internet connection."
+      return 1
+    fi
+    while IFS= read -r v; do
+      if [ "$filter_platform" != "true" ] || _gos_platform_supports "$v"; then
+        latest_compatible="$v"
+      else
+        skipped_newest="$v"
+        skipped_min_macos="$_GOS_REQUIRED_MACOS"
+      fi
+    done <<EOF_VERSIONS
+$versions
+EOF_VERSIONS
+    if [ -n "$latest_compatible" ] || [ "$filter_platform" != "true" ] || [ "$use_all" = "true" ]; then
+      break
+    fi
+    use_all="true"
+  done
+
+  if [ -z "$latest_compatible" ]; then
+    _gos_fail usage "no Go release in the downloads feed supports macOS ${_GOS_MACOS_VERSION_CACHE} (newest available is go${skipped_newest}, which requires macOS ${skipped_min_macos} or later). Set GOS_ALLOW_UNSUPPORTED_OS=1 to allow unsupported releases."
+    return 1
+  fi
+  # Floors only rise with the Go minor, so any skip means the newest was skipped.
+  if [ -n "$skipped_newest" ]; then
+    _gos_warning "skipping go${skipped_newest} (requires macOS ${skipped_min_macos} or later; this machine runs macOS ${_GOS_MACOS_VERSION_CACHE}); using latest compatible go${latest_compatible}. Set GOS_ALLOW_UNSUPPORTED_OS=1 to include unsupported releases."
+  fi
+
+  _gos_resolved_latest="$latest_compatible"
+  _gos_resolved_latest_from_all="$use_all"
 }
 
 # Resolve a bare X.Y version to the newest matching release in the feed.
@@ -1508,9 +1676,7 @@ _gos_check_go_version() {
   return 1
 }
 
-# Extract the bare version (e.g. 1.22.0, 1.23rc1) that a `go` binary reports.
-# Identify the bundled binary, independent of project directives or the caller's
-# GOTOOLCHAIN. Probing installed versions must not download or run another Go.
+# Extract the bare version (e.g. 1.22.0, 1.23rc1) from `go version` output.
 # The parse lives here once so the rc/beta regex cannot drift between callers.
 # An empty GOROOT lets the binary locate its own tree (a stale exported GOROOT
 # would make a healthy go exit 2), and stdin is closed so a probe inside a
@@ -2688,6 +2854,8 @@ _gos_install_version() {
   if [ "$activate" != "true" ]; then
     _gos_require_versions_mode "installing without activation" || return 1
   fi
+  # Guard only what is about to be downloaded; installed toolchains stay usable.
+  _gos_check_platform_support "$version" || return 1
 
   # Use a unique temp directory to prevent symlink/TOCTOU attacks.
   # The EXIT/INT/TERM trap removes it on every exit path.
@@ -3327,19 +3495,11 @@ cmd_latest() {
   local latest current
   if [ "$include_pre" = "true" ]; then
     echo "Fetching latest Go version (including pre-releases)..."
-    _gos_feed_json true >/dev/null || true
-    latest=$(_gos_fetch_latest_pre) || latest=""
   else
     echo "Fetching latest stable Go version..."
-    # Warm the default-feed cache in the parent shell so the version lookup and
-    # the checksum lookup share one network request.
-    _gos_feed_json false >/dev/null || true
-    latest=$(_gos_fetch_latest) || latest=""
   fi
-  if [ -z "$latest" ]; then
-    _gos_fail network "could not fetch latest version. Check your internet connection."
-    return 1
-  fi
+  _gos_resolve_latest "$include_pre" false || return 1
+  latest="$_gos_resolved_latest"
 
   current=$(_gos_current)
   echo "Latest: go${latest}"
@@ -3366,7 +3526,7 @@ cmd_latest() {
   else
     echo "Current: go${current} -> go${latest}"
   fi
-  _gos_install_version "$latest" "$include_pre"
+  _gos_install_version "$latest" "$_gos_resolved_latest_from_all"
 }
 
 cmd_check() {
@@ -3379,17 +3539,8 @@ cmd_check() {
     echo "Checking for Go updates..."
   fi
 
-  # Warm the default feed in the parent shell so latest and support checks reuse
-  # a single fetch even when GOS_FEED_TTL=0 disables on-disk caching.
-  if ! _gos_feed_json false true >/dev/null; then
-    _gos_fail network "could not fetch latest version. Check your internet connection."
-    return 1
-  fi
-  latest=$(_gos_latest_from_json "${GOS_FEED_JSON_DEFAULT:-}") || latest=""
-  if [ -z "$latest" ]; then
-    _gos_fail network "could not fetch latest version. Check your internet connection."
-    return 1
-  fi
+  _gos_resolve_latest false true || return 1
+  latest="$_gos_resolved_latest"
 
   current=$(_gos_current)
   if [ "$current" = "$latest" ]; then
@@ -3554,6 +3705,7 @@ cmd_install() {
   version="${version#go}"
 
   _gos_validate_version "$version" || return 1
+  _gos_validate_platform_policy || return 1
   _gos_acquire_lock || return 1
 
   # Only a bare X.Y needs resolution to the newest patch release. The warm and
@@ -6630,7 +6782,7 @@ _gos_go_version_output_is_valid() {
 
 cmd_doctor() {
   local go_status
-  local os arch raw_os raw_arch install_error mirror_error versions_error feed_ttl_error cache_dir_error go_path go_version go_bin arg doctor_fix="false" cache_dir_valid="true"
+  local os arch macos_version raw_os raw_arch install_error mirror_error versions_error feed_ttl_error cache_dir_error go_path go_version go_bin arg doctor_fix="false" cache_dir_valid="true"
   GOS_DOCTOR_PROBLEMS=0
   GOS_DOCTOR_WARNINGS=0
   GOS_DOCTOR_JSON_ITEMS=""
@@ -6660,12 +6812,16 @@ cmd_doctor() {
   fi
 
   _gos_init_os
+  _gos_init_macos_version
   os=$(_gos_os)
   arch=$(_gos_arch)
+  macos_version=$(_gos_macos_version)
   raw_os=$(uname -s)
   raw_arch=$(uname -m)
   if [ "$os" = "unsupported" ] || [ "$arch" = "unsupported" ]; then
     _gos_doctor_check "problem" "platform" "unsupported platform detected: ${raw_os}/${raw_arch}" "Open an issue with the detected OS and architecture before installing Go."
+  elif [ "$os" = "darwin" ] && [ -n "$macos_version" ]; then
+    _gos_doctor_check "ok" "platform" "detected ${os}/${arch} (macOS ${macos_version}) from ${raw_os}/${raw_arch}"
   else
     _gos_doctor_check "ok" "platform" "detected ${os}/${arch} from ${raw_os}/${raw_arch}"
   fi
@@ -6697,6 +6853,11 @@ cmd_doctor() {
     else
       _gos_doctor_check "ok" "go" "${go_path} reports: ${go_version}"
       active_go_ver=$(_gos_extract_go_version "$go_version") || active_go_ver=""
+      if [ "$os" = "darwin" ] && [ -n "$macos_version" ] && [ -n "$active_go_ver" ]; then
+        if ! _gos_platform_supports "$active_go_ver"; then
+          _gos_doctor_check "warn" "macos-version" "active go${active_go_ver} requires macOS ${_GOS_REQUIRED_MACOS} or later; this machine runs macOS ${macos_version}" "Upgrade macOS or switch to a supported Go release with gos latest."
+        fi
+      fi
     fi
   else
     _gos_doctor_check "problem" "go" "go is not on PATH" "Run gos latest or add ${GOS_INSTALL_DIR}/bin to PATH after installing Go."
@@ -6898,6 +7059,17 @@ cmd_doctor() {
     fi
   else
     _gos_doctor_check "problem" "checksum-policy" "$checksum_policy_error" "Unset GOS_REQUIRE_CHECKSUM or set it to 1 or feed (and do not combine it with GOS_ALLOW_UNVERIFIED=1)."
+  fi
+
+  local platform_policy_error
+  if [ -n "${GOS_ALLOW_UNSUPPORTED_OS:-}" ]; then
+    if platform_policy_error=$(_gos_validate_platform_policy 2>&1); then
+      if _gos_allow_unsupported_os; then
+        _gos_doctor_check "warn" "platform-policy" "GOS_ALLOW_UNSUPPORTED_OS=1 is set; macOS minimum-version checks are bypassed" "Unset GOS_ALLOW_UNSUPPORTED_OS to restore macOS minimum-version enforcement."
+      fi
+    else
+      _gos_doctor_check "problem" "platform-policy" "$platform_policy_error" "Unset GOS_ALLOW_UNSUPPORTED_OS or set it to 0 or 1."
+    fi
   fi
 
   local attestation_policy_error
@@ -7696,6 +7868,7 @@ GOS_CACHE_DIR|gos|$XDG_CACHE_HOME/gos or $HOME/.cache/gos|Where verified Go arch
 GOS_DOWNLOAD_MIRROR|gos|unset|HTTPS base URL to download Go archives from (e.g. https://golang.google.cn/dl behind restrictive networks). Checksums are still resolved from go.dev, and mirror downloads fail closed when they cannot be verified.
 GOS_REQUIRE_CHECKSUM|gos,install.sh,install.ps1|unset|Checksum verification is fail-closed by default in gos. Set to 1 to enforce strict verification explicitly (disallowing GOS_ALLOW_UNVERIFIED=1) and to make unpinned install.sh/install.ps1 runs fail closed. Set to feed to additionally require the digest to come from the go.dev downloads feed (cross-origin), rejecting the same-origin .sha256 fallback.
 GOS_ALLOW_UNVERIFIED|gos|unset|Set to 1 to allow installing an archive when checksum metadata or a local SHA256 tool is unavailable. Cannot be combined with GOS_REQUIRE_CHECKSUM; never applies to GOS_DOWNLOAD_MIRROR, gos verify, or gos self-update.
+GOS_ALLOW_UNSUPPORTED_OS|gos|unset|Set to 1 to bypass macOS minimum-version checks when resolving latest or installing Go releases that require a newer macOS version. Set to 0 or leave unset to enforce them.
 GOS_REQUIRE_ATTESTATION|gos|unset|Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update and gos self-verify. When unset or 0, unavailable attestation verification warns during self-update and reports unavailable in self-verify; an explicit verification failure always aborts with exit 4.
 GOS_FEED_TTL|gos|600|Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata.
 GOS_NO_COLOR|gos|unset|Set to 1 to disable interactive color and symbol styling.
@@ -8031,6 +8204,7 @@ _gos_preflight() {
   for check in "$@"; do
     case "$check" in
       checksum-policy) _gos_validate_checksum_policy || return 1 ;;
+      platform-policy) _gos_validate_platform_policy || return 1 ;;
       attestation-policy) _gos_validate_attestation_policy || return 1 ;;
       install-dir) _gos_validate_install_dir "$GOS_INSTALL_DIR" || return 1 ;;
       cache-dir) _gos_validate_cache_dir || return 1 ;;
@@ -8175,31 +8349,31 @@ main() {
 
   case "$cmd" in
     latest)
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       cmd_latest "$@"
       ;;
     install)
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       cmd_install "$@"
       ;;
     run)
       GOS_PROGRESS_FD=2
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       cmd_run "$@"
       ;;
     each)
       GOS_PROGRESS_FD=2
       # Each version installs under its own lock; no command-level lock here.
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       cmd_each "$@"
       ;;
     bisect)
       GOS_PROGRESS_FD=2
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       cmd_bisect "$@"
       ;;
     use)
-      _gos_preflight checksum-policy install-dir cache-dir versions-dir || return 1
+      _gos_preflight checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       cmd_use "$@"
       ;;
     pin) cmd_pin "$@" ;;
@@ -8212,7 +8386,7 @@ main() {
       cmd_prune "$@"
       ;;
     check)
-      _gos_preflight cache-dir || return 1
+      _gos_preflight platform-policy cache-dir || return 1
       cmd_check "$@"
       ;;
     self-update | selfupdate)
