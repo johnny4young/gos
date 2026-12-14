@@ -894,10 +894,12 @@ _gos_download_progress_enabled() {
 # checksum is computed against. wget cannot resume with -O and cannot ask for
 # compression portably, so it just fetches.
 #
-# Usage: _gos_http_get <url> [<output-file> [resume|netrc]]
-# Without an output file the body goes to stdout. netrc lets curl read
-# ~/.netrc, which wget always does.
+# Usage: _gos_http_get <url> [<output-file> [resume|netrc|no-netrc]]
+# Without an output file the body goes to stdout under the metadata limits; "-"
+# keeps the archive limits. netrc lets curl read ~/.netrc; no-netrc stops wget,
+# which reads it by default.
 _GOS_WGET_STRICT_TLS=""
+_GOS_WGET_NO_NETRC="no"
 
 _gos_wget_supports_strict_tls() {
   if [ -z "$_GOS_WGET_STRICT_TLS" ]; then
@@ -911,6 +913,8 @@ _gos_wget_supports_strict_tls() {
         _GOS_WGET_STRICT_TLS="no"
         ;;
     esac
+    # Older GNU wget lacks --no-netrc.
+    case "$help_out" in *netrc*) _GOS_WGET_NO_NETRC="yes" ;; esac
   fi
   [ "$_GOS_WGET_STRICT_TLS" = "yes" ]
 }
@@ -922,7 +926,9 @@ _gos_http_get() {
     args=(--proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15)
     [ "$mode" = "netrc" ] && args=("${args[@]}" --netrc-optional)
     if [ -n "$output" ]; then
-      args=("${args[@]}" --speed-limit 1024 --speed-time 30 --retry 2 --compressed)
+      args=("${args[@]}" --speed-limit 1024 --speed-time 30 --compressed)
+      # A retry on stdout would append to the bytes already written.
+      [ "$output" = "-" ] || args=("${args[@]}" --retry 2)
       [ "$mode" = "resume" ] && args=("${args[@]}" -C -)
       if _gos_download_progress_enabled; then
         args=("${args[@]}" --progress-bar -fSL)
@@ -938,14 +944,17 @@ _gos_http_get() {
       _gos_error "wget on PATH lacks --https-only/--secure-protocol (BusyBox wget?). Install curl or GNU wget."
       return 1
     fi
+    local -a wget_args
+    wget_args=(--https-only --secure-protocol=TLSv1_2 --timeout=15 --tries=3)
+    [ "$mode" = "no-netrc" ] && [ "$_GOS_WGET_NO_NETRC" = "yes" ] && wget_args=("${wget_args[@]}" --no-netrc)
     if [ -n "$output" ]; then
       if _gos_download_progress_enabled; then
-        wget --https-only --secure-protocol=TLSv1_2 --timeout=15 --tries=3 -q --show-progress -O "$output" "$url"
+        wget "${wget_args[@]}" -q --show-progress -O "$output" "$url"
       else
-        wget --https-only --secure-protocol=TLSv1_2 --timeout=15 --tries=3 -qO "$output" "$url"
+        wget "${wget_args[@]}" -qO "$output" "$url"
       fi
     else
-      wget --https-only --secure-protocol=TLSv1_2 --timeout=15 --tries=3 -qO- "$url"
+      wget "${wget_args[@]}" -qO- "$url"
     fi
   else
     _gos_error "neither curl nor wget found. Install one and try again."
@@ -960,7 +969,21 @@ _gos_download() {
 
 # Download a URL to stdout.
 _gos_download_stdout() {
-  _gos_http_get "$1" "" "${2:-}"
+  _gos_http_get "$1"
+}
+
+# Write at most <max> bytes of a body to a file without trusting its declared
+# length. <target> is "" or "-", as for _gos_http_get. Returns 2 when the body
+# is larger.
+_gos_download_capped() {
+  local url="$1" file="$2" max="$3" target="$4" mode="$5" rc=0 size
+  (
+    set -o pipefail
+    _gos_http_get "$url" "$target" "$mode" | head -c "$((max + 1))"
+  ) >"$file" || rc=1
+  size=$(wc -c <"$file" | tr -d ' ') || return 1
+  [ "$size" -le "$max" ] || return 2
+  return "$rc"
 }
 
 # ─── Go downloads feed ────────────────────────────────────────────────────────
@@ -1570,11 +1593,8 @@ _gos_validate_sumdb_endpoint() {
       ;;
   esac
   _gos_is_valid_https_base_url "$url" && return 0
-  # A malformed URL with '@' may still hold a password, so do not echo it.
-  case "$url" in
-    *@*) _gos_fail usage "${name} must be an https:// URL without credentials." ;;
-    *) _gos_fail usage "${name}='${url}' must be an https:// URL." ;;
-  esac
+  # Never echo the URL: a malformed one may hold a password or a token.
+  _gos_fail usage "${name} must be a single https:// base URL without credentials, a query, or a fragment."
   return 1
 }
 
@@ -2282,24 +2302,33 @@ _gos_extract_zip_unzip() {
     return 3
   fi
   _gos_inspect_archive_entries_file "$archive_label" "$entries_file" "$expected_root" || return 1
-  if unzip -Z "$tmp_file" >"$verbose_file" 2>/dev/null; then
+  if unzip -Z "$tmp_file" >"$verbose_file" 2>"$err_file"; then
     if grep -qE '^l' "$verbose_file"; then
       _gos_fail verification "archive ${archive_label} contains a symlink entry."
       return 1
     fi
+  elif [ "$expected_root" != "go" ]; then
+    # BSD unzip has -Z1 but no long listing, so let tar inspect the module zip.
+    _gos_zip_list_failed unzip "$err_file"
+    return 3
   fi
   if [ "$expected_root" != "go" ]; then
     _gos_check_zip_size "$archive_label" uncompressed \
       "$(awk '/ bytes uncompressed, / { t = $3 } END { print t }' "$verbose_file")" || return 1
-    _gos_check_zip_output_size "$archive_label" unzip -p "$tmp_file" || return 1
+    _gos_check_zip_output_size "$archive_label" unzip -P gos -p "$tmp_file" || return 1
   fi
-  unzip -q "$tmp_file" -d "$stage_dir" || return 1
+  # The dummy password makes encrypted entries fail instead of prompting.
+  unzip -P gos -q "$tmp_file" -d "$stage_dir" || return 1
 }
 
 _gos_extract_zip_tar() {
   local tar_cmd="$1" tmp_file="$2" stage_dir="$3" entries_file="$4" verbose_file="$5" archive_label="$6" err_file="$7" expected_root="${8:-go}"
   local reject_symlinks="false"
+  local -a extract
   [ "$expected_root" = "go" ] || reject_symlinks="true"
+  extract=("$tar_cmd")
+  # bsdtar also prompts on the terminal for encrypted zip entries.
+  case "$("$tar_cmd" --version 2>/dev/null)" in *bsdtar*) extract=("$tar_cmd" --passphrase gos) ;; esac
   # GNU tar (the one Git for Windows puts first on PATH) cannot read zip, so a
   # listing failure here means "try the next tool", not a broken archive.
   if ! "$tar_cmd" -tf "$tmp_file" >"$entries_file" 2>"$err_file"; then
@@ -2313,9 +2342,9 @@ _gos_extract_zip_tar() {
   fi
   _gos_inspect_tar_verbose_file "$archive_label" "$verbose_file" "$reject_symlinks" || return 1
   if [ "$expected_root" != "go" ]; then
-    _gos_check_zip_output_size "$archive_label" "$tar_cmd" -xOf "$tmp_file" || return 1
+    _gos_check_zip_output_size "$archive_label" "${extract[@]}" -xOf "$tmp_file" || return 1
   fi
-  "$tar_cmd" -xf "$tmp_file" -C "$stage_dir" || return 1
+  "${extract[@]}" -xf "$tmp_file" -C "$stage_dir" || return 1
 }
 
 # Windows 10+ ships bsdtar as System32\tar.exe, which reads zip. In Git Bash it
@@ -2341,7 +2370,8 @@ _gos_extract_zip_powershell() {
     _gos_error "failed to convert stage path for PowerShell."
     return 1
   }
-  # Validate archive entries against ZipSlip before Expand-Archive runs.
+  # Validate archive entries against ZipSlip before Expand-Archive runs, and
+  # count the bytes each module zip entry really holds: declared sizes can lie.
   # The PowerShell command intentionally receives literal $env: lookups.
   local ps_rc=0
   # shellcheck disable=SC2016
@@ -2350,7 +2380,7 @@ _gos_extract_zip_powershell() {
     GOS_PS_EXPECTED_ROOT="$expected_root" \
     GOS_PS_MAX_BYTES="$_GOS_TOOLCHAIN_ZIP_MAX_BYTES" \
     powershell.exe -NoProfile -NonInteractive -Command \
-    '$ErrorActionPreference = "Stop"; Add-Type -AssemblyName System.IO.Compression.FileSystem; $root = $env:GOS_PS_EXPECTED_ROOT; $seen = New-Object "System.Collections.Generic.HashSet[string]" ([StringComparer]::OrdinalIgnoreCase); $total = [long]0; $z = [IO.Compression.ZipFile]::OpenRead($env:GOS_PS_ARCHIVE); try { if ($z.Entries.Count -eq 0) { exit 44 }; foreach ($e in $z.Entries) { $p = ($e.FullName -replace "\\","/") -replace "^(\./)+",""; if ($p -match "^([A-Za-z]:|/)" -or ($p -match "//|/\./|/\.$") -or ("/$p/" -match "/\.\./") -or (($p -cne $root) -and (-not $p.StartsWith($root + "/", [StringComparison]::Ordinal)))) { [Console]::Error.WriteLine("Unsafe archive entry: $($e.FullName)"); exit 44 }; if (($root -cne "go") -and ($p -cne "") -and (-not $p.EndsWith("/", [StringComparison]::Ordinal))) { if (-not $seen.Add($p)) { [Console]::Error.WriteLine("Duplicate archive entry: $($e.FullName)"); exit 44 }; $total += $e.Length } }; if (($root -cne "go") -and ($total -gt [long]$env:GOS_PS_MAX_BYTES)) { [Console]::Error.WriteLine("Archive uncompressed size exceeds limit"); exit 44 } } finally { $z.Dispose() }; Expand-Archive -LiteralPath $env:GOS_PS_ARCHIVE -DestinationPath $env:GOS_PS_DESTINATION -Force' || ps_rc=$?
+    '$ErrorActionPreference = "Stop"; Add-Type -AssemblyName System.IO.Compression.FileSystem; $root = $env:GOS_PS_EXPECTED_ROOT; $seen = New-Object "System.Collections.Generic.HashSet[string]" ([StringComparer]::OrdinalIgnoreCase); $total = [long]0; $buf = New-Object byte[] 65536; $z = [IO.Compression.ZipFile]::OpenRead($env:GOS_PS_ARCHIVE); try { if ($z.Entries.Count -eq 0) { exit 44 }; foreach ($e in $z.Entries) { $p = ($e.FullName -replace "\\","/") -replace "^(\./)+",""; if ($p -match "^([A-Za-z]:|/)" -or ($p -match "//|/\./|/\.$") -or ("/$p/" -match "/\.\./") -or (($p -cne $root) -and (-not $p.StartsWith($root + "/", [StringComparison]::Ordinal)))) { [Console]::Error.WriteLine("Unsafe archive entry: $($e.FullName)"); exit 44 }; if ($root -cne "go") { if (($p -cne "") -and (-not $p.EndsWith("/", [StringComparison]::Ordinal)) -and (-not $seen.Add($p))) { [Console]::Error.WriteLine("Duplicate archive entry: $($e.FullName)"); exit 44 }; $s = $e.Open(); try { while (($n = $s.Read($buf, 0, $buf.Length)) -gt 0) { $total += $n; if ($total -gt [long]$env:GOS_PS_MAX_BYTES) { [Console]::Error.WriteLine("Archive uncompressed size exceeds limit"); exit 44 } } } finally { $s.Dispose() } } } } finally { $z.Dispose() }; Expand-Archive -LiteralPath $env:GOS_PS_ARCHIVE -DestinationPath $env:GOS_PS_DESTINATION -Force' || ps_rc=$?
   if [ "$ps_rc" -eq 44 ]; then
     _gos_fail verification "archive ${archive_label} contains unsafe or empty zip entries."
     return 1
@@ -2565,6 +2595,8 @@ _gos_dirhash_h1() {
 }
 
 _GOS_SUMDB_ERROR=""
+# A lookup record and its signed tree note take about 1 KiB.
+_GOS_SUMDB_LOOKUP_MAX_BYTES=1048576
 
 _gos_sumdb_fail() {
   local quiet="$1" message="$2"
@@ -2585,12 +2617,17 @@ _gos_verify_sumdb() {
   local version="$1" os="$2" arch="$3" installed_go_dir="$4" work_dir="$5"
   local extra_dirs="${6:-}" quiet="${7:-false}"
   local hash_tool sumdb_arch mod_path="golang.org/toolchain" mod_ver mod_prefix
-  local sumdb_base goproxy_base lookup_url zip_url
+  local sumdb_base goproxy_base lookup_url zip_url rc
+  local sumdb_netrc="netrc" goproxy_netrc="netrc"
   local expected_h1 actual_h1 zip_stage zip_root
   local ver_major ver_minor ver_rest LC_ALL=C digits_re='^[0-9]+$'
   _GOS_SUMDB_ERROR=""
   # Later steps cd into trees and read work files, so a relative TMPDIR breaks.
-  case "$work_dir" in /*) ;; *) work_dir="${PWD}/${work_dir}" ;; esac
+  # Let cd resolve it: Git Bash also accepts drive paths such as D:\a.
+  if ! mkdir -p "$work_dir" || ! work_dir=$(CDPATH='' cd -- "$work_dir" && pwd); then
+    _gos_sumdb_fail "$quiet" "could not create temporary staging directory for sumdb verification."
+    return 1
+  fi
 
   ver_major="${version%%.*}"
   ver_rest="${version#*.}"
@@ -2625,6 +2662,9 @@ _gos_verify_sumdb() {
   mod_prefix="${mod_path}@${mod_ver}"
   sumdb_base=$(_gos_sumdb_base_url)
   goproxy_base=$(_gos_goproxy_base_url)
+  # A netrc "default" entry matches any host, so keep it from the public ones.
+  [ "$sumdb_base" != "https://sum.golang.org" ] || sumdb_netrc="no-netrc"
+  [ "$goproxy_base" != "https://proxy.golang.org" ] || goproxy_netrc="no-netrc"
   lookup_url="${sumdb_base}/lookup/${mod_prefix}"
   zip_url="${goproxy_base}/${mod_path}/@v/${mod_ver}.zip"
   zip_stage="${work_dir}/zip-stage"
@@ -2636,7 +2676,7 @@ _gos_verify_sumdb() {
   }
 
   _gos_progress "Verifying against sumdb (${mod_prefix})..."
-  if ! _gos_download_stdout "$lookup_url" netrc >"${work_dir}/sumdb-lookup" 2>/dev/null \
+  if ! _gos_download_capped "$lookup_url" "${work_dir}/sumdb-lookup" "$_GOS_SUMDB_LOOKUP_MAX_BYTES" "" "$sumdb_netrc" 2>/dev/null \
     || [ ! -s "${work_dir}/sumdb-lookup" ]; then
     _gos_sumdb_fail "$quiet" "sumdb lookup failed for ${mod_prefix} at ${sumdb_base}."
     return 1
@@ -2648,8 +2688,16 @@ _gos_verify_sumdb() {
     return 1
   fi
 
-  if ! _gos_download "$zip_url" "${work_dir}/toolchain.zip" netrc 2>/dev/null \
-    || [ ! -s "${work_dir}/toolchain.zip" ]; then
+  for _ in 1 2 3; do
+    rc=0
+    _gos_download_capped "$zip_url" "${work_dir}/toolchain.zip" "$_GOS_TOOLCHAIN_ZIP_MAX_BYTES" - "$goproxy_netrc" 2>/dev/null || rc=$?
+    [ "$rc" -eq 1 ] || break
+  done
+  if [ "$rc" -eq 2 ]; then
+    _gos_sumdb_fail "$quiet" "toolchain module zip for ${mod_prefix} exceeds ${_GOS_TOOLCHAIN_ZIP_MAX_BYTES} bytes."
+    return 1
+  fi
+  if [ "$rc" -ne 0 ] || [ ! -s "${work_dir}/toolchain.zip" ]; then
     _gos_sumdb_fail "$quiet" "failed to download toolchain module zip for ${mod_prefix} from ${goproxy_base}."
     return 1
   fi
@@ -2711,7 +2759,7 @@ _gos_verify_sumdb() {
     local first_link=""
     IFS= read -r -d '' first_link <"${work_dir}/installed-links" || first_link=""
     first_link="${first_link#./}"
-    _gos_sumdb_fail "$quiet" "sumdb verification failed for go${version}: target tree contains unexpected symlink (${first_link:-unknown})."
+    _gos_sumdb_fail "$quiet" "sumdb verification failed for go${version}: target tree contains unexpected symlink (${first_link//[[:cntrl:]]/?})."
     return 1
   fi
 
@@ -2815,7 +2863,7 @@ _gos_verify_sumdb() {
         local extra_count first_extra=""
         extra_count=$(grep -c . "${work_dir}/extra-files") || extra_count=1
         IFS= read -r first_extra <"${work_dir}/extra-files" || first_extra=""
-        _gos_sumdb_fail "$quiet" "sumdb verification failed for go${version}: tree contains ${extra_count} unexpected file(s) not in ${mod_prefix} (${first_extra})."
+        _gos_sumdb_fail "$quiet" "sumdb verification failed for go${version}: tree contains ${extra_count} unexpected file(s) not in ${mod_prefix} (${first_extra//[[:cntrl:]]/?})."
         return 1
       fi
     fi

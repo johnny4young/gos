@@ -446,6 +446,55 @@ case "$output" in
 esac
 pass "Windows zip extraction fails clearly without tools"
 
+# Run the fallback under a real PowerShell. Both archives hold one entry that
+# inflates to 4096 bytes, but lying.zip declares 10. Windows PowerShell inflates
+# it whole, so it must refuse; pwsh itself stops at the declared size.
+ps_root="${test_root}/real-powershell"
+mkdir -p "${ps_root}/bin"
+ps_command=$(command -v powershell.exe || command -v pwsh || true)
+if [ -n "$ps_command" ]; then
+  [ "${ps_command##*/}" = "powershell.exe" ] || ln -s "$ps_command" "${ps_root}/bin/powershell.exe"
+  if ! command -v cygpath >/dev/null 2>&1; then
+    cat >"${ps_root}/bin/cygpath" <<'FAKE_CYGPATH'
+#!/usr/bin/env bash
+printf '%s\n' "$2"
+FAKE_CYGPATH
+    chmod +x "${ps_root}/bin/cygpath"
+  fi
+  sed '$d' "$script" >"${ps_root}/gos-lib.sh"
+  base64 -d >"${ps_root}/honest.zip" <<'HONEST_ZIP'
+UEsDBBQAAAAIAAAAIQARABzHFAAAAAAQAAAIAAAAcm9vdC9iaWftwQENAAAAwqD3T20PBxQAAADwblBLAQIUAxQAAAAIAAAAIQARABzHFAAAAAAQAAAIAAAAAAAAAAAAAACAAQAAAAByb290L2JpZ1BLBQYAAAAAAQABADYAAAA6AAAAAAA=
+HONEST_ZIP
+  base64 -d >"${ps_root}/lying.zip" <<'LYING_ZIP'
+UEsDBBQAAAAIAAAAIQARABzHFAAAAAoAAAAIAAAAcm9vdC9iaWftwQENAAAAwqD3T20PBxQAAADwblBLAQIUAxQAAAAIAAAAIQARABzHFAAAAAoAAAAIAAAAAAAAAAAAAACAAQAAAAByb290L2JpZ1BLBQYAAAAAAQABADYAAAA6AAAAAAA=
+LYING_ZIP
+  for ps_case in "honest 4096 0" "honest 4095 4" "lying 1024 4"; do
+    [ "$ps_case" != "lying 1024 4" ] || [ "${ps_command##*/}" = "powershell.exe" ] || ps_case="lying 1024 0"
+    read -r ps_name ps_max ps_expected <<<"$ps_case"
+    ps_stage="${ps_root}/${ps_name}-${ps_max}"
+    mkdir -p "$ps_stage"
+    status=0
+    # shellcheck disable=SC2016
+    output=$(PATH="${ps_root}/bin:${PATH}" bash -c '
+      . "$1"
+      _GOS_TOOLCHAIN_ZIP_MAX_BYTES="$4"
+      _gos_extract_zip_powershell "$2" "$3" archive.zip root
+    ' bash "${ps_root}/gos-lib.sh" "${ps_root}/${ps_name}.zip" "$ps_stage" "$ps_max" 2>&1) || status=$?
+    assert_status "$ps_expected" "$status" "real PowerShell (${ps_case})" "$output"
+    if [ "$ps_expected" -eq 0 ]; then
+      ps_size=$(wc -c <"${ps_stage}/root/big" | tr -d ' ')
+      [ "$ps_size" -gt 0 ] && [ "$ps_size" -le "$ps_max" ] \
+        || fail "real PowerShell (${ps_case}) extracted ${ps_size} bytes"
+    else
+      assert_contains "$output" "exceeds limit" "real PowerShell (${ps_case}) message"
+      [ -z "$(ls -A "$ps_stage")" ] || fail "real PowerShell (${ps_case}) must not extract"
+    fi
+  done
+  pass "real PowerShell caps module zips by the bytes they hold, not the declared size"
+else
+  skip_assertion "real PowerShell zip cap needs powershell.exe or pwsh"
+fi
+
 # Exercise the new local-archive path on every runner, including native Git
 # Bash: Windows go.exe prints CRLF, unlike the existing shell fixture.
 run_install "local_archive" "unzip"

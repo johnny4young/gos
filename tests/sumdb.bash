@@ -11,6 +11,8 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 script="${repo_root}/gos.sh"
 test_root="$(mktemp -d)"
 original_path="$PATH"
+# A developer may use side-by-side mode: point any leak at a path we can check.
+export GOS_VERSIONS_DIR="${test_root}/ambient/versions" GOS_HOME="${test_root}/ambient"
 
 cleanup() {
   rm -rf "$test_root"
@@ -306,6 +308,9 @@ case "$url" in
     fi
     mod_ver="${url##*@}"
     cat "${GOS_TEST_FIXTURES}/${mod_ver}.lookup"
+    if [ "${GOS_TEST_SUMDB_MODE:-ok}" = "oversized" ]; then
+      head -c 2000000 /dev/zero
+    fi
     ;;
   https://proxy.golang.org/golang.org/toolchain/@v/*.zip | https://proxy.corp.example/golang.org/toolchain/@v/*.zip | https://proxy.corp.example/@team/go/golang.org/toolchain/@v/*.zip)
     if [ "${GOS_TEST_GOPROXY_MODE:-ok}" = "fail" ]; then
@@ -313,8 +318,10 @@ case "$url" in
       exit 22
     fi
     zip_name="${url##*/}"
-    if [ "${GOS_TEST_GOPROXY_MODE:-ok}" = "tampered-zip" ]; then
-      cp "${GOS_TEST_FIXTURES}/${zip_name%.zip}.tampered.zip" "$output"
+    [ "${GOS_TEST_GOPROXY_MODE:-ok}" != "tampered-zip" ] || zip_name="${zip_name%.zip}.tampered.zip"
+    [ "${GOS_TEST_GOPROXY_MODE:-ok}" != "oversized" ] || zip_name="oversized.zip"
+    if [ "$output" = "-" ]; then
+      cat "${GOS_TEST_FIXTURES}/${zip_name}"
     else
       cp "${GOS_TEST_FIXTURES}/${zip_name}" "$output"
     fi
@@ -344,6 +351,8 @@ run_sumdb_gos() {
     fi
     PATH="${GOS_TEST_PATH_OVERRIDE:-${fake_bin}:${original_path}}" \
       GOS_INSTALL_DIR="${case_dir}/go" \
+      GOS_VERSIONS_DIR="" \
+      GOS_HOME="" \
       GOS_CACHE_DIR="${case_dir}/cache" \
       GOS_DOWNLOAD_MIRROR="${GOS_TEST_MIRROR:-}" \
       GOS_VERIFY="${GOS_TEST_VERIFY:-}" \
@@ -374,12 +383,12 @@ assert_status 2 "$status" "invalid GOS_VERIFY on verify" "$output"
 
 GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="http://sum.golang.org" run_sumdb_gos "$case_dir" install 1.24.0
 assert_status 2 "$status" "non-https GOS_SUMDB_URL" "$output"
-assert_contains "$output" "GOS_SUMDB_URL='http://sum.golang.org' must be an https:// URL" "invalid sumdb url message"
+assert_contains "$output" "GOS_SUMDB_URL must be a single https:// base URL" "invalid sumdb url message"
 
 for bad_proxy in "http://proxy.golang.org" "https://goproxy.io,direct"; do
   GOS_TEST_VERIFY="sumdb" GOS_TEST_GOPROXY_URL="$bad_proxy" run_sumdb_gos "$case_dir" install 1.24.0
   assert_status 2 "$status" "invalid GOS_GOPROXY_URL (${bad_proxy})" "$output"
-  assert_contains "$output" "GOS_GOPROXY_URL='${bad_proxy}' must be an https:// URL" "invalid goproxy url message"
+  assert_contains "$output" "GOS_GOPROXY_URL must be a single https:// base URL" "invalid goproxy url message"
 done
 
 for bad_url in \
@@ -408,6 +417,8 @@ for url_var in GOS_SUMDB_URL GOS_GOPROXY_URL; do
     "https://ci-user:s3cr3t@corp.example?foo=1" \
     "http://ci-user:s3cr3t@corp.example" \
     "ci-user:s3cr3t@corp.example" \
+    "https://corp.example/db?token=s3cr3t" \
+    "https://corp.example/db#s3cr3t" \
     "https://ci-user:s3cr3t/x@corp.example"; do
     for command in "install 1.24.0" "verify --json" "doctor" "doctor --json"; do
       GOS_TEST_SUMDB_URL="" GOS_TEST_GOPROXY_URL=""
@@ -464,6 +475,8 @@ grep -qx "https://sum.golang.org/lookup/golang.org/toolchain@v0.0.1-go1.24.0.dar
   || fail "sumdb lookup must hit sum.golang.org independently of mirror"
 grep -qx "https://proxy.golang.org/golang.org/toolchain/@v/v0.0.1-go1.24.0.darwin-arm64.zip" "${case_dir}/urls.log" \
   || fail "module zip must hit proxy.golang.org independently of mirror"
+! grep -q ' netrc$' "${case_dir}/urls-netrc.log" \
+  || fail "public endpoints must not read netrc: $(cat "${case_dir}/urls-netrc.log")"
 [ -x "${case_dir}/go/bin/go" ] || fail "sumdb-verified install must activate Go"
 [ -f "${case_dir}/cache/go1.24.0.darwin-arm64.tar.gz" ] \
   || fail "sumdb-verified network install must populate archive cache after verification"
@@ -497,8 +510,8 @@ grep -qx "https://proxy.corp.example/golang.org/toolchain/@v/v0.0.1-go1.27rc1.da
   || fail "custom goproxy URL or prerelease zip mismatch: $(cat "${case_dir}/urls.log")"
 pass "GOS_VERIFY=sumdb supports prerelease module names and custom HTTPS endpoints"
 
-# An '@' in the path is not userinfo. Only the sumdb and proxy requests may read
-# netrc, so a mirror or go.dev never receives its credentials.
+# An '@' in the path is not userinfo. Only overridden endpoints may read netrc,
+# so a mirror or go.dev never receives its credentials.
 case_dir="${test_root}/sumdb-at-path"
 GOS_TEST_VERIFY="sumdb" GOS_TEST_MIRROR="https://mirror.example/dl" \
   GOS_TEST_SUMDB_URL="https://sumdb.corp.example/@team/db" \
@@ -514,6 +527,29 @@ done
 grep -qx "https://mirror.example/dl/go1.24.0.darwin-arm64.tar.gz" "${case_dir}/urls-netrc.log" \
   || fail "mirror download must not read netrc: $(cat "${case_dir}/urls-netrc.log")"
 pass "custom endpoints accept '@' in the path and only they read netrc"
+
+# wget reads netrc by default, so it must be told not to for the public hosts.
+wget_bin="${test_root}/wget-bin"
+mkdir -p "$wget_bin"
+ln -s "$(command -v bash)" "${wget_bin}/bash"
+cat >"${wget_bin}/wget" <<'FAKE_WGET'
+#!/usr/bin/env bash
+[ "$1" != "--help" ] || { echo "--https-only --secure-protocol ${GOS_TEST_WGET_HELP:-}"; exit 0; }
+printf '%s ' "$@"
+FAKE_WGET
+chmod +x "${wget_bin}/wget"
+for wget_case in "--no-netrc|no-netrc|yes" "|no-netrc|no" "--no-netrc|netrc|no" "--no-netrc||no"; do
+  IFS='|' read -r wget_help wget_mode wget_expected <<<"$wget_case"
+  # shellcheck disable=SC2016
+  wget_argv="$(PATH="$wget_bin" GOS_TEST_WGET_HELP="$wget_help" "${wget_bin}/bash" -c \
+    '. "$1"; _gos_http_get https://corp.example/x - "$2"' bash "$sourceable_script" "$wget_mode" 2>&1)"
+  assert_contains "$wget_argv" "https://corp.example/x" "wget request (${wget_case})"
+  case "${wget_argv}:${wget_expected}" in
+    *--no-netrc*:yes) ;;
+    *--no-netrc*:no | *:yes) fail "wget --no-netrc expected=${wget_expected} (${wget_case}): ${wget_argv}" ;;
+  esac
+done
+pass "wget skips netrc for the public endpoints when it supports --no-netrc"
 
 # ---- 5. Tampered zip (h1: mismatch) fails with exit 4 and never activates ---
 
@@ -610,6 +646,15 @@ for planted in bin/evil src/os/zz_evil_linux.go lib/evil pkg/tool/darwin_arm64/e
   assert_contains "$output" "unexpected file(s) not in golang.org/toolchain@v0.0.1-go1.24.0.darwin-arm64 (${planted})" "planted ${planted} reason in JSON"
   rm -f "${case_dir}/go/${planted}"
 done
+planted="${case_dir}/go/bin/evil"$'\033'"]0;pwn"$'\007'
+: >"$planted"
+GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" verify
+assert_contains "$output" "(bin/evil?]0;pwn?)" "planted file name is printed without control bytes"
+rm -f "$planted"
+ln -s VERSION "$planted"
+GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" verify
+assert_contains "$output" "unexpected symlink (bin/evil?]0;pwn?)" "planted symlink name is printed without control bytes"
+rm -f "$planted"
 pass "valid h1: zip catches tarball tampering, injected src/ files, missing files, and symlinked parent dirs"
 
 # ---- 7. Unreachable sumdb or goproxy fails closed with exit 4 ---------------
@@ -628,6 +673,41 @@ GOS_TEST_VERIFY="sumdb" GOS_TEST_GOPROXY_MODE="fail" run_sumdb_gos "$case_dir" i
 assert_status 4 "$status" "unreachable goproxy" "$output"
 assert_contains "$output" "failed to download toolchain module zip" "unreachable goproxy message"
 [ ! -e "${case_dir}/go" ] || fail "unreachable goproxy must not activate"
+
+case_dir="${test_root}/sumdb-oversized"
+GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_MODE="oversized" run_sumdb_gos "$case_dir" install 1.24.0
+assert_status 4 "$status" "oversized sumdb lookup" "$output"
+assert_contains "$output" "sumdb lookup failed" "oversized sumdb lookup message"
+[ ! -e "${case_dir}/go" ] || fail "oversized sumdb lookup must not activate"
+
+# The server may send any amount with no length, so count what reaches the disk.
+# The work dir is a drive path, which only cd can resolve, as on Git Bash.
+drive_root="${test_root}/drive"
+mkdir -p "$drive_root"
+head -c 3000000 /dev/zero >"${fixtures_dir}/oversized.zip"
+set +e
+# shellcheck disable=SC2016
+output="$(
+  cd "$drive_root" && PATH="${fake_bin}:${original_path}" GOS_TEST_FIXTURES="$fixtures_dir" \
+    GOS_TEST_URL_LOG="${drive_root}/urls.log" GOS_TEST_GOPROXY_MODE="oversized" \
+    bash -c '
+      . "$1"
+      drive="$2"
+      cd() { case "${!#}" in D:*) builtin cd "${drive}/resolved" ;; *) builtin cd "$@" ;; esac }
+      mkdir() { case "${!#}" in D:*) command mkdir -p "${drive}/resolved" ;; *) command mkdir "$@" ;; esac }
+      _GOS_TOOLCHAIN_ZIP_MAX_BYTES=1000
+      _gos_verify_sumdb 1.24.0 darwin arm64 "$drive" "D:\a\_temp"
+      exit "$GOS_EXIT_CODE"
+    ' bash "$sourceable_script" "$drive_root" 2>&1
+)"
+status=$?
+set -e
+assert_status 4 "$status" "oversized module zip download" "$output"
+assert_contains "$output" "exceeds 1000 bytes" "oversized module zip download message"
+[ -f "${drive_root}/resolved/toolchain.zip" ] || fail "a drive-letter work dir must be resolved with cd: ${output}"
+[ "$(wc -c <"${drive_root}/resolved/toolchain.zip")" -le 1001 ] \
+  || fail "an oversized module zip must stop downloading at the cap"
+pass "oversized lookups and module zips stop at the cap in a drive-letter work dir"
 
 # The sumdb gate must run before --from-file executes the staged bin/go.
 case_dir="${test_root}/from-file-sumdb-first"
@@ -767,6 +847,67 @@ for zip_case in "unzip big 4096" "tar tarball 4096"; do
 done
 pass "oversized module zips are rejected before extraction"
 
+# BSD unzip lists names with -Z1 but rejects a plain -Z; bsdtar must take over.
+bsdunzip_bin="${test_root}/bsdunzip-bin"
+mkdir -p "$bsdunzip_bin"
+cat >"${bsdunzip_bin}/unzip" <<FAKE_UNZIP
+#!/usr/bin/env bash
+[ "\${1:-}" != "-Z" ] || { echo "Zipinfo mode needs additional options" >&2; exit 1; }
+exec "$(command -v unzip)" "\$@"
+FAKE_UNZIP
+chmod +x "${bsdunzip_bin}/unzip"
+case_dir="${test_root}/bsd-unzip"
+GOS_TEST_VERIFY="sumdb" GOS_TEST_PATH_OVERRIDE="${fake_bin}:${bsdunzip_bin}:${original_path}" \
+  run_sumdb_gos "$case_dir" install 1.24.0
+if tar -tf "${test_root}/big.zip" >/dev/null 2>&1; then
+  assert_status 0 "$status" "BSD unzip falls back to bsdtar" "$output"
+else
+  assert_status 4 "$status" "BSD unzip without bsdtar" "$output"
+  assert_contains "$output" "tried unzip, tar" "BSD unzip without bsdtar message"
+  [ ! -e "${case_dir}/go" ] || fail "BSD unzip without bsdtar must not activate"
+fi
+pass "BSD unzip without a long listing hands over to tar"
+
+# unzip and bsdtar ask for a password on /dev/tty, so run them under a terminal.
+python3 - "$sourceable_script" "$test_root" <<'PY'
+import base64, os, pty, select, signal, sys, time
+lib, root = sys.argv[1:]
+archive = root + "/encrypted.zip"
+with open(archive, "wb") as f:
+    f.write(base64.b64decode(
+        "UEsDBAoACQAAAAuEjl2sKpPYDgAAAAIAAAAGAAAAcm9vdC9h1pnSoM9rmgOn+Ij/UGlQSwcIrCqT2A4AAAACAAAA"
+        "UEsBAh4DCgAJAAAAC4SOXawqk9gOAAAAAgAAAAYAAAAAAAAAAQAAAKSBAAAAAHJvb3QvYVBLBQYAAAAAAQABADQA"
+        "AABCAAAAAAA="))
+code = """. "$1"; mkdir "$3"
+if [ "$4" = tar ]; then unzip() { return 9; }; fi
+if [ "$5" = go ]; then _gos_inspect_archive_entries_file() { :; }; fi
+_gos_extract_zip "$2" "$3" "$3.entries" "$3.verbose" archive.zip "$5"
+"""
+for tool in ("unzip", "tar"):
+    for kind in ("root", "go"):
+        stage = "%s/encrypted-%s-%s" % (root, tool, kind)
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execvp("bash", ["bash", "-c", code, "bash", lib, archive, stage, tool, kind])
+        deadline, status = time.time() + 20, None
+        while status is None and time.time() < deadline:
+            if select.select([fd], [], [], 0.1)[0]:
+                try:
+                    os.read(fd, 4096)
+                except OSError:
+                    pass
+            done, rc = os.waitpid(pid, os.WNOHANG)
+            if done:
+                status = rc
+        if status is None:
+            os.kill(pid, signal.SIGKILL)
+            sys.exit("not ok - %s (%s) waits for a password on an encrypted zip" % (tool, kind))
+        os.close(fd)
+        if status == 0:
+            sys.exit("not ok - %s (%s) accepted an encrypted zip" % (tool, kind))
+PY
+pass "encrypted zip entries fail instead of prompting for a password"
+
 # ---- 9. Missing base64 tool fails closed with exit 4 before downloading -----
 
 nob64_bin="${test_root}/nob64-bin"
@@ -830,3 +971,6 @@ GOS_TEST_VERIFY="sumdb" GOS_TEST_PATH_OVERRIDE="${fake_bin}:${reltmp_bin}:${orig
 cd "$repo_root"
 assert_status 0 "$status" "sumdb install with relative TMPDIR" "$output"
 pass "sumdb verification works with a relative TMPDIR"
+
+[ ! -e "${test_root}/ambient" ] || fail "the suite must not write to the caller's GOS_VERSIONS_DIR or GOS_HOME"
+pass "the suite ignores the caller's side-by-side directories"
