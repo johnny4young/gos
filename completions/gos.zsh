@@ -12,7 +12,7 @@ _gos() {
     'install:Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest'
     'rollback:Restore the previous Go installation, if available; --dry-run only previews the swap'
     'uninstall:Remove an installed version (side-by-side mode); --inactive removes all but the active and rollback'
-    'use:Switch to a version or install the Go version from .go-version, .tool-versions, or go.mod; --print only resolves it'
+    'use:Switch to a version or install the Go version from .go-version, .tool-versions, go.work, or go.mod; --print only resolves it'
     'pin:Write .go-version in the current directory (active version by default)'
     'run:Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version'
     'each:Run a command against several side-by-side Go versions and report a pass/fail summary'

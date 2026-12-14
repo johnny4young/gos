@@ -33,7 +33,7 @@ Sections, in file order, with the functions that matter:
 | Checksums and cache | `_gos_sha256` (`sha256sum`, `shasum`, BSD `sha256 -q`, NetBSD `cksum -a sha256 -q`), `_gos_try_cache`, `_gos_store_cache`, per-archive `.partial.lock` concurrency guard, fail-closed checksum policy (`GOS_REQUIRE_CHECKSUM` / `GOS_ALLOW_UNVERIFIED`), the `.sha256` companion fallback. |
 | Privilege and locking | `_gos_needs_sudo` / `_gos_sudo` / `_gos_sudo_for` (escalation decided per target path), `_gos_acquire_lock` / `_gos_release_lock` / `_gos_lock_state`. |
 | Activation | `_gos_activate_install` (move or link), `_gos_activate_rollback`, `_gos_restore_backup`, `_gos_rollback_state`, `_gos_obtain_archive` (package name, checksum, cache/download/local file, verification; shared with `gos verify`), `_gos_install_version` (the whole install pipeline). |
-| Project resolution | `.go-version` / `.tool-versions` / `go.mod` readers, `_gos_resolve_project_version`, `_gos_resolve_installed_version`. |
+| Project resolution | `.go-version` / `.tool-versions` / `go.work` (`GOWORK`) / `go.mod` readers, `_gos_find_go_work`, `_gos_resolve_project_version`, `_gos_resolve_installed_version`. |
 | Version ordering | `_gos_sort_versions` (awk, semantic: beta < rc < release), `_gos_go_version_is_newer`, `_gos_newest_per_minor`, `_gos_semver_is_newer` for gos's own version. |
 | Commands | one `cmd_<name>` per command in the manifest, plus hidden `cmd___commands`, `cmd___versions`, `cmd___project_version` used by completions and the auto-switch hook. |
 | Completions | the three shell completions embedded as heredocs between `# gos-completions:<shell>:begin/end` markers (generated, never edited by hand). |
@@ -283,7 +283,7 @@ gos has no database; its state is the filesystem:
 | `$GOS_VERSIONS_DIR/go<version>/` | Installed versions in side-by-side mode. |
 | `$GOS_CACHE_DIR/go*.tar.gz`, `go*.zip`, `*.partial`, `*.partial.*`, `*.partial.lock` | Verified archive cache, resumable partial downloads, per-archive partial locks, and temporary cache publication files (also reclaimed by prune). |
 | `$GOS_CACHE_DIR/feed-default.json`, `feed-all.json` | Discovery feed cache. |
-| `./.go-version` | Written by `gos pin`, read (with `.tool-versions` and `go.mod`) by `gos use`, `gos run --`, `gos status`, and the auto-switch hook. |
+| `./.go-version` | Written by `gos pin`, read (with `.tool-versions`, `go.work`, and `go.mod`) by `gos use`, `gos run --`, `gos status`, `gos doctor`, and the auto-switch hook. |
 
 Invariant, enforced by `tests/workflows.bash`: every function that writes under
 `GOS_CACHE_DIR` has a matching reclaim in `cmd_prune`.

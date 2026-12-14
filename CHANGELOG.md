@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- Project version resolution (`gos use`, `gos use --print`, `gos run --`, `gos status`, `gos doctor`, the GitHub Action, and the Bash/Zsh/Fish `gos env --auto` hooks) now supports `go.work` workspaces and `GOWORK` (`off`, `auto`, or an explicit workspace file path), preferring `toolchain` over `go` directives and giving `go.work` precedence over child `go.mod` files while keeping closer or same-directory `.go-version` and `.tool-versions` pins highest. Workspaces that previously resolved a child module's `go.mod` now match `go`'s workspace toolchain; set `GOWORK=off` to opt out.
+- `gos doctor` (text and `--json`) now reports the resolved project manifest and version when invoked inside a project or workspace, and warns when an explicit `GOWORK` path is not readable.
+
 ### Fixed
 
 - Windows installs no longer fail with "failed to list zip archive entries" when the first zip tool gos finds cannot read the archive, as on GitHub's December 2026 Windows runner image. gos now tries unzip, the `tar` on `PATH` (in Git Bash that is GNU tar, which does not read zip), Windows' own `System32\tar.exe` and PowerShell in turn, and names the tools it tried when none works.

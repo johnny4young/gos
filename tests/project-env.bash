@@ -59,7 +59,7 @@ case_dir="${test_root}/use-no-manifest"
 mkdir -p "${case_dir}/empty"
 run_gos "$case_dir" bash "$script" use "${case_dir}/empty"
 [ "$status" -ne 0 ] || fail "use without manifests should fail"
-assert_contains "$output" "no .go-version or go.mod found" "use without manifests"
+assert_contains "$output" "no .go-version, .tool-versions, go.work, or go.mod found" "use without manifests"
 pass "use fails with a clear error when no project manifest exists"
 
 # A manifest that exists but declares no version is named, never "not found".
@@ -399,6 +399,8 @@ run_gos "$case_dir" bash "$script" env --auto --fish
 assert_contains "$output" "--on-variable PWD" "env auto fish on PWD"
 assert_contains "$output" "--on-event fish_prompt" "env auto fish on prompt"
 assert_contains "$output" "gos __project-version" "env auto fish project lookup"
+assert_contains "$output" "GOWORK" "env auto fish tracks GOWORK"
+assert_contains "$output" "go.work" "env auto fish tracks go.work"
 if command -v fish >/dev/null 2>&1; then
   fish_check="${test_root}/env-auto-fish-check.fish"
   printf '%s\n' "$output" >"$fish_check"
@@ -448,3 +450,278 @@ gos_home_auto_out=$(
 ) || fail "env --auto with GOS_HOME failed: ${gos_home_auto_out}"
 assert_contains "$gos_home_auto_out" "go version go1.21.6" "env --auto resolves versions under GOS_HOME"
 pass "env --auto derives GOS_VERSIONS_DIR from GOS_HOME when unset"
+
+# go.work and GOWORK resolution across use --print, status, doctor, and hooks.
+unset GOWORK
+case_dir="${test_root}/go-work"
+mkdir -p "${case_dir}/above/ws/child/nested" "${case_dir}/external" "${case_dir}/ws-only" "${case_dir}/ws-empty-only"
+printf '1.20.0\n' >"${case_dir}/above/.go-version"
+printf 'go 1.27\n\nuse ./child\n' >"${case_dir}/above/ws/go.work"
+printf 'module example.com/child\n\ngo 1.25\n' >"${case_dir}/above/ws/child/go.mod"
+printf 'go 1.26.2\n' >"${case_dir}/external/other.work"
+printf 'go 1.27\n' >"${case_dir}/ws-only/go.work"
+printf 'use ./mod\n' >"${case_dir}/ws-empty-only/go.work"
+
+# Workspace root go.work (1.27) wins over child go.mod (1.25) and over a
+# .go-version in a directory above the workspace.
+pushd "${case_dir}/above/ws/child/nested" >/dev/null
+run_gos "$case_dir" bash "$script" use --print
+assert_status 0 "$status" "use --print in workspace child" "$output"
+[ "$output" = "go1.27" ] || fail "expected go1.27 from go.work, got: ${output}"
+
+run_gos "$case_dir" bash "$script" use --print --json
+assert_status 0 "$status" "use --print --json in workspace child" "$output"
+assert_json "$output" "use --print --json in workspace child"
+assert_contains "$output" '"version":"go1.27"' "use --print --json version from go.work"
+assert_contains "$output" "\"source\":\"${case_dir}/above/ws/go.work\"" "use --print --json cites go.work"
+
+run_gos "$case_dir" bash "$script" status
+assert_status 0 "$status" "status in workspace child" "$output"
+assert_contains "$output" "go1.27 (${case_dir}/above/ws/go.work" "status cites go.work"
+
+run_gos "$case_dir" bash "$script" status --json
+assert_status 0 "$status" "status --json in workspace child" "$output"
+assert_json "$output" "status --json in workspace child"
+assert_contains "$output" '"project":{"version":"go1.27","source":"'"${case_dir}/above/ws/go.work"'"' "status --json cites go.work"
+
+run_gos "$case_dir" bash "$script" doctor
+assert_status 0 "$status" "doctor in workspace child" "$output"
+assert_contains "$output" "ok - project: project requests go1.27 (from ${case_dir}/above/ws/go.work)" "doctor cites go.work"
+
+run_gos "$case_dir" bash "$script" doctor --json
+assert_status 0 "$status" "doctor --json in workspace child" "$output"
+assert_json "$output" "doctor --json in workspace child"
+assert_contains "$output" '"name":"project","status":"ok","message":"project requests go1.27 (from '"${case_dir}/above/ws/go.work"')"' "doctor --json cites go.work"
+
+run_gos "$case_dir" bash "$script" __project-version
+assert_status 0 "$status" "__project-version in workspace child" "$output"
+[ "$output" = "1.27" ] || fail "__project-version expected 1.27 from go.work, got: ${output}"
+
+# GOWORK=auto matches unset.
+GOWORK=auto run_gos "$case_dir" bash "$script" use --print --json
+assert_status 0 "$status" "use --print --json with GOWORK=auto" "$output"
+assert_contains "$output" '"version":"go1.27"' "GOWORK=auto version"
+assert_contains "$output" "\"source\":\"${case_dir}/above/ws/go.work\"" "GOWORK=auto source"
+
+# GOWORK=off falls back to child go.mod (1.25).
+GOWORK=off run_gos "$case_dir" bash "$script" use --print --json
+assert_status 0 "$status" "use --print --json with GOWORK=off" "$output"
+assert_contains "$output" '"version":"go1.25"' "GOWORK=off version from go.mod"
+assert_contains "$output" "\"source\":\"${case_dir}/above/ws/child/go.mod\"" "GOWORK=off source is go.mod"
+
+GOWORK=off run_gos "$case_dir" bash "$script" status --json
+assert_status 0 "$status" "status --json with GOWORK=off" "$output"
+assert_contains "$output" '"project":{"version":"go1.25","source":"'"${case_dir}/above/ws/child/go.mod"'"' "status --json with GOWORK=off"
+
+GOWORK=off run_gos "$case_dir" bash "$script" doctor --json
+assert_status 0 "$status" "doctor --json with GOWORK=off" "$output"
+assert_contains "$output" 'project requests go1.25 (from '"${case_dir}/above/ws/child/go.mod"')' "doctor --json with GOWORK=off"
+
+# Explicit GOWORK=/path/to/other.work overrides both parent go.work and child go.mod.
+GOWORK="${case_dir}/external/other.work" run_gos "$case_dir" bash "$script" use --print --json
+assert_status 0 "$status" "use --print --json with explicit GOWORK" "$output"
+assert_contains "$output" '"version":"go1.26.2"' "explicit GOWORK version"
+assert_contains "$output" "\"source\":\"${case_dir}/external/other.work\"" "explicit GOWORK source"
+
+GOWORK="${case_dir}/external/other.work" run_gos "$case_dir" bash "$script" doctor --json
+assert_status 0 "$status" "doctor --json with explicit GOWORK" "$output"
+assert_contains "$output" 'project requests go1.26.2 (from '"${case_dir}/external/other.work"')' "doctor --json with explicit GOWORK"
+
+# Relative GOWORK resolves from the current working directory.
+GOWORK="../../../../external/other.work" run_gos "$case_dir" bash "$script" use --print --json
+assert_status 0 "$status" "use --print --json with relative GOWORK" "$output"
+assert_contains "$output" '"version":"go1.26.2"' "relative GOWORK version"
+assert_contains "$output" "\"source\":\"${case_dir}/external/other.work\"" "relative GOWORK normalized source"
+
+# Unreadable/missing explicit GOWORK falls back to go.mod and warns in doctor.
+GOWORK="${case_dir}/external/missing.work" run_gos "$case_dir" bash "$script" use --print --json
+assert_status 0 "$status" "missing explicit GOWORK falls back to go.mod" "$output"
+assert_contains "$output" '"version":"go1.25"' "missing GOWORK fallback version"
+assert_contains "$output" "\"source\":\"${case_dir}/above/ws/child/go.mod\"" "missing GOWORK fallback source"
+
+GOWORK="${case_dir}/external/missing.work" run_gos "$case_dir" bash "$script" doctor --json
+assert_status 0 "$status" "doctor warns on unreadable GOWORK" "$output"
+assert_contains "$output" '"name":"gowork","status":"warn"' "doctor gowork warning"
+popd >/dev/null
+pass "go.work and GOWORK resolve consistently across use --print, status, doctor, and __project-version"
+
+# toolchain wins over go in go.work, handling comments, quotes, and CRLF.
+printf 'go "1.27" // workspace go\r\ntoolchain "go1.27.3"//pinned toolchain\r\nuse ./child\r\n' >"${case_dir}/above/ws/go.work"
+run_gos "$case_dir" bash "$script" use --print --json "${case_dir}/above/ws/child"
+assert_status 0 "$status" "go.work toolchain over go with quotes/comments/CRLF" "$output"
+assert_contains "$output" '"version":"go1.27.3"' "go.work toolchain wins over go"
+assert_contains "$output" "\"source\":\"${case_dir}/above/ws/go.work\"" "go.work toolchain source"
+
+# toolchain default falls back to go directive in go.work.
+printf 'go 1.27 // comment\ntoolchain default\nuse ./child\n' >"${case_dir}/above/ws/go.work"
+run_gos "$case_dir" bash "$script" use --print "${case_dir}/above/ws/child"
+assert_status 0 "$status" "go.work toolchain default falls back to go" "$output"
+[ "$output" = "go1.27" ] || fail "expected go1.27 when toolchain is default, got: ${output}"
+
+# go.work without a go/toolchain directive falls back to child go.mod, and
+# fails naming go.work when no go.mod exists.
+printf 'use ./child\n' >"${case_dir}/above/ws/go.work"
+run_gos "$case_dir" bash "$script" use --print --json "${case_dir}/above/ws/child"
+assert_status 0 "$status" "directive-less go.work falls back to go.mod" "$output"
+assert_contains "$output" '"version":"go1.25"' "directive-less go.work fallback version"
+assert_contains "$output" "\"source\":\"${case_dir}/above/ws/child/go.mod\"" "directive-less go.work fallback source"
+
+run_gos "$case_dir" bash "$script" use --print "${case_dir}/ws-empty-only"
+assert_nonzero_status "$status" "directive-less go.work without go.mod fails" "$output"
+assert_contains "$output" "could not read a Go version from ${case_dir}/ws-empty-only/go.work" "directive-less go.work names the file"
+
+# Workspace root with only go.work (no go.mod) resolves go.work.
+run_gos "$case_dir" bash "$script" use --print --json "${case_dir}/ws-only"
+assert_status 0 "$status" "go.work alone resolves" "$output"
+assert_contains "$output" '"version":"go1.27"' "go.work alone version"
+assert_contains "$output" "\"source\":\"${case_dir}/ws-only/go.work\"" "go.work alone source"
+
+# Precedence: .go-version and .tool-versions in child module or workspace root
+# win over go.work.
+printf 'go 1.27\n\nuse ./child\n' >"${case_dir}/above/ws/go.work"
+printf '1.25.4\n' >"${case_dir}/above/ws/child/.go-version"
+run_gos "$case_dir" bash "$script" use --print --json "${case_dir}/above/ws/child"
+assert_status 0 "$status" "child .go-version wins over parent go.work" "$output"
+assert_contains "$output" '"version":"go1.25.4"' "child .go-version version"
+assert_contains "$output" "\"source\":\"${case_dir}/above/ws/child/.go-version\"" "child .go-version source"
+rm -f "${case_dir}/above/ws/child/.go-version"
+
+printf 'golang 1.25.2\n' >"${case_dir}/above/ws/child/.tool-versions"
+run_gos "$case_dir" bash "$script" use --print --json "${case_dir}/above/ws/child"
+assert_status 0 "$status" "child .tool-versions wins over parent go.work" "$output"
+assert_contains "$output" '"version":"go1.25.2"' "child .tool-versions version"
+assert_contains "$output" "\"source\":\"${case_dir}/above/ws/child/.tool-versions\"" "child .tool-versions source"
+
+# Non-Go .tool-versions in child still defers to parent go.work.
+printf 'nodejs 24.0.0\n' >"${case_dir}/above/ws/child/.tool-versions"
+run_gos "$case_dir" bash "$script" use --print --json "${case_dir}/above/ws/child"
+assert_status 0 "$status" "non-Go .tool-versions defers to parent go.work" "$output"
+assert_contains "$output" '"version":"go1.27"' "non-Go .tool-versions defers to go.work"
+assert_contains "$output" "\"source\":\"${case_dir}/above/ws/go.work\"" "non-Go .tool-versions source is go.work"
+rm -f "${case_dir}/above/ws/child/.tool-versions"
+
+# .go-version in the same directory as go.work wins over go.work from both root
+# and child module.
+printf '1.26.0\n' >"${case_dir}/above/ws/.go-version"
+for check_dir in "${case_dir}/above/ws" "${case_dir}/above/ws/child"; do
+  run_gos "$case_dir" bash "$script" use --print --json "$check_dir"
+  assert_status 0 "$status" "workspace-root .go-version wins over go.work" "$output"
+  assert_contains "$output" '"version":"go1.26.0"' "workspace-root .go-version version"
+  assert_contains "$output" "\"source\":\"${case_dir}/above/ws/.go-version\"" "workspace-root .go-version source"
+done
+rm -f "${case_dir}/above/ws/.go-version"
+pass "go.work precedence, toolchain parsing, and fallback rules hold"
+
+# Auto-switch hooks (bash, zsh, fish) detect go.work, invalidate on go.work
+# edits and GOWORK changes, and stay spawn-free on unchanged prompts.
+ws_hook_dir="${case_dir}/hook-ws"
+mkdir -p "${ws_hook_dir}/child" "${ws_hook_dir}/versions/go1.21.6/bin" "${ws_hook_dir}/versions/go1.20.0/bin" "${ws_hook_dir}/versions/go1.22.1/bin" "${ws_hook_dir}/bin"
+for hook_ver in 1.20.0 1.21.6 1.22.1; do
+  printf '#!/usr/bin/env bash\necho "go version go%s darwin/arm64"\n' "$hook_ver" >"${ws_hook_dir}/versions/go${hook_ver}/bin/go"
+  chmod +x "${ws_hook_dir}/versions/go${hook_ver}/bin/go"
+done
+printf 'go 1.21\n\nuse ./child\n' >"${ws_hook_dir}/go.work"
+printf 'module example.com/hook-child\n\ngo 1.20\n' >"${ws_hook_dir}/child/go.mod"
+printf 'go 1.22.1\n' >"${ws_hook_dir}/alt.work"
+cat >"${ws_hook_dir}/bin/gos" <<WS_COUNTING_GOS
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${ws_hook_dir}/hook-calls.log"
+exec bash "$script" "\$@"
+WS_COUNTING_GOS
+chmod +x "${ws_hook_dir}/bin/gos"
+run_gos "$case_dir" bash "$script" env --auto
+assert_status 0 "$status" "env --auto for go.work hook test" "$output"
+printf '%s\n' "$output" >"${ws_hook_dir}/hook.sh"
+
+cat >"${ws_hook_dir}/check-gowork-hook.sh" <<'GOWORK_HOOK_CHECK'
+set -eu
+unset GOWORK
+cd "$2"
+source "$1"
+case "$GOS_AUTO_BIN" in */go1.21.6/bin) ;; *) exit 41 ;; esac
+# Unchanged prompts must hit the pure-shell fast path (no extra gos spawns).
+__gos_auto_switch
+__gos_auto_switch
+# Editing parent go.work in place invalidates the cache.
+printf 'go 1.22.1\n\nuse ./child\n' >../go.work
+__gos_auto_switch
+case "$GOS_AUTO_BIN" in */go1.22.1/bin) ;; *) exit 42 ;; esac
+# GOWORK=off invalidates and falls back to child go.mod (1.20 -> 1.20.0).
+export GOWORK=off
+__gos_auto_switch
+case "$GOS_AUTO_BIN" in */go1.20.0/bin) ;; *) exit 43 ;; esac
+# Explicit GOWORK file invalidates and uses that file.
+export GOWORK="$3"
+__gos_auto_switch
+case "$GOS_AUTO_BIN" in */go1.22.1/bin) ;; *) exit 44 ;; esac
+# Editing the explicit GOWORK file in place invalidates the cache.
+printf 'go 1.21.6\n' >"$3"
+__gos_auto_switch
+case "$GOS_AUTO_BIN" in */go1.21.6/bin) ;; *) exit 45 ;; esac
+# Unsetting GOWORK returns to parent go.work (1.22.1).
+unset GOWORK
+__gos_auto_switch
+case "$GOS_AUTO_BIN" in */go1.22.1/bin) ;; *) exit 46 ;; esac
+# A .go-version added in the workspace root wins over go.work.
+printf '1.20.0\n' >../.go-version
+__gos_auto_switch
+case "$GOS_AUTO_BIN" in */go1.20.0/bin) ;; *) exit 47 ;; esac
+rm -f ../.go-version
+__gos_auto_switch
+case "$GOS_AUTO_BIN" in */go1.22.1/bin) ;; *) exit 48 ;; esac
+GOWORK_HOOK_CHECK
+
+for hook_shell in bash zsh; do
+  command -v "$hook_shell" >/dev/null 2>&1 || continue
+  printf 'go 1.21\n\nuse ./child\n' >"${ws_hook_dir}/go.work"
+  printf 'go 1.22.1\n' >"${ws_hook_dir}/alt.work"
+  rm -f "${ws_hook_dir}/.go-version"
+  : >"${ws_hook_dir}/hook-calls.log"
+  PATH="${ws_hook_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="${case_dir}/go" GOS_VERSIONS_DIR="${ws_hook_dir}/versions" \
+    "$hook_shell" "${ws_hook_dir}/check-gowork-hook.sh" "${ws_hook_dir}/hook.sh" "${ws_hook_dir}/child" "${ws_hook_dir}/alt.work" \
+    || fail "${hook_shell} auto hook failed go.work/GOWORK invalidation"
+  ws_hook_calls=$(grep -c '__project-version' "${ws_hook_dir}/hook-calls.log" || true)
+  # 8 state transitions (initial, go.work edit, GOWORK=off, GOWORK=alt, alt edit,
+  # unset GOWORK, root .go-version added, root .go-version removed); 2 no-op prompts skipped.
+  [ "$ws_hook_calls" -eq 8 ] || fail "${hook_shell} go.work hook should spawn gos 8 times (not on no-op prompts), got ${ws_hook_calls}: $(cat "${ws_hook_dir}/hook-calls.log")"
+done
+
+if command -v fish >/dev/null 2>&1; then
+  run_gos "$case_dir" bash "$script" env --auto --fish
+  assert_status 0 "$status" "env --auto --fish for go.work hook test" "$output"
+  printf '%s\n' "$output" >"${ws_hook_dir}/hook.fish"
+  printf 'go 1.21\n\nuse ./child\n' >"${ws_hook_dir}/go.work"
+  printf 'go 1.22.1\n' >"${ws_hook_dir}/alt.work"
+  rm -f "${ws_hook_dir}/.go-version"
+  : >"${ws_hook_dir}/hook-calls.log"
+  # shellcheck disable=SC2016 # Fish expands $argv/$GOS_AUTO_BIN, not Bash.
+  PATH="${ws_hook_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="${case_dir}/go" GOS_VERSIONS_DIR="${ws_hook_dir}/versions" \
+    fish --no-config -c '
+      set -e GOWORK
+      cd "$argv[2]"
+      source "$argv[1]"
+      test "$GOS_AUTO_BIN" = "$argv[4]"; or exit 51
+      __gos_auto_switch
+      printf "go 1.22.1\n\nuse ./child\n" >../go.work
+      __gos_auto_switch
+      test "$GOS_AUTO_BIN" = "$argv[5]"; or exit 52
+      set -gx GOWORK off
+      __gos_auto_switch
+      test "$GOS_AUTO_BIN" = "$argv[6]"; or exit 53
+      set -gx GOWORK "$argv[3]"
+      __gos_auto_switch
+      test "$GOS_AUTO_BIN" = "$argv[5]"; or exit 54
+      printf "go 1.21.6\n" >"$argv[3]"
+      __gos_auto_switch
+      test "$GOS_AUTO_BIN" = "$argv[4]"; or exit 55
+    ' "${ws_hook_dir}/hook.fish" "${ws_hook_dir}/child" "${ws_hook_dir}/alt.work" \
+    "${ws_hook_dir}/versions/go1.21.6/bin" "${ws_hook_dir}/versions/go1.22.1/bin" "${ws_hook_dir}/versions/go1.20.0/bin" \
+    || fail "fish env --auto failed go.work/GOWORK invalidation"
+  fish_ws_calls=$(grep -c '__project-version' "${ws_hook_dir}/hook-calls.log" || true)
+  [ "$fish_ws_calls" -eq 5 ] || fail "fish go.work hook should spawn gos 5 times, got ${fish_ws_calls}"
+else
+  skip_assertion "fish go.work/GOWORK hook execution skipped: fish unavailable"
+fi
+pass "auto-switch hooks detect go.work, recompute on edits and GOWORK changes, and skip unchanged prompts"

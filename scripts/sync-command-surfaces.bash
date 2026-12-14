@@ -87,7 +87,7 @@ def markdown_command_description(value)
   markdown_cell(value)
     .gsub(/(?<![\w`])(--[A-Za-z0-9-]+)/, '`\\1`')
     .gsub(/(?<![\w`])(\.(?:go-version|tool-versions))(?![\w`])/, '`\\1`')
-    .gsub(/(?<![\w`])(go\.mod)(?![\w`])/, '`\\1`')
+    .gsub(/(?<![\w`])(go\.(?:mod|work))(?![\w`])/, '`\\1`')
 end
 
 
