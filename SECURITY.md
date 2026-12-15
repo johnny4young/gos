@@ -164,7 +164,10 @@ For `gos` installer assets:
   is left in place, and checksum requirements still follow `-ExpectedSha256`
   and `GOS_REQUIRE_CHECKSUM`.
 - `checksums.txt` is published with `gos.sh`, `install.sh`, `install.ps1`, and
-  `gos-windows.zip`.
+  `gos-windows.zip`, alongside the Sigstore attestation bundles
+  (`gos-assets.sigstore.json` and `checksums.txt.sigstore.json`). Published
+  releases are immutable so their tags and assets cannot be modified after
+  publication.
 - Release assets and `checksums.txt` receive GitHub artifact attestations.
   Verify one before trusting it, with the GitHub CLI:
 

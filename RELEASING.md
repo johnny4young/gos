@@ -116,10 +116,14 @@ the version-bump step that keeps package metadata aligned.
    - `install.ps1`
    - `gos-windows.zip`
    - `checksums.txt`
-2. Download `checksums.txt` and confirm it contains SHA256 entries for all
-   released assets listed above.
+   - `gos-assets.sigstore.json`
+   - `checksums.txt.sigstore.json`
+2. Download `checksums.txt` and confirm it contains SHA256 entries for the
+   released script and Windows archive assets (`gos.sh`, `install.sh`,
+   `install.ps1`, `gos-windows.zip`).
 3. Confirm GitHub artifact attestations exist for the release assets and
-   `checksums.txt`.
+   `checksums.txt`, the matching `.sigstore.json` bundles are attached, and the
+   published release is marked immutable.
 4. Smoke test the stable macOS/Linux installer in a temporary bin directory:
 
 ```bash

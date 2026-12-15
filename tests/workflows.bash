@@ -123,6 +123,7 @@ release = workflows.fetch(".github/workflows/release.yml")
 ci = workflows.fetch(".github/workflows/ci.yml")
 canary = workflows.fetch(".github/workflows/canary.yml")
 scorecard = workflows.fetch(".github/workflows/scorecard.yml")
+codeql = workflows.fetch(".github/workflows/codeql.yml")
 check_ci_tools = workflows.fetch(".github/workflows/check-ci-tools.yml")
 readme = file_text("README.md")
 releasing = file_text("RELEASING.md")
@@ -331,6 +332,33 @@ assert(scorecard_artifact&.dig("with", "path") == "results.sarif", "Scorecard ar
 scorecard_upload = step_named(scorecard_steps, "Upload to code scanning")
 assert(scorecard_upload&.dig("with", "sarif_file") == "results.sarif", "Scorecard code scanning upload must use results.sarif")
 
+codeql_on = workflow_on(codeql)
+assert(codeql_on.keys.map(&:to_s).sort == %w[pull_request push schedule], "CodeQL must run on push, pull_request, and schedule")
+assert(codeql_on.dig("push", "branches") == ["main"], "CodeQL push runs must target only main")
+assert(codeql_on["schedule"].is_a?(Array) && !codeql_on["schedule"].empty?, "CodeQL must keep a scheduled run")
+assert(codeql.dig("permissions", "contents") == "read", "CodeQL must default to read-only contents permission")
+codeql_jobs = codeql.fetch("jobs") { fail!("CodeQL workflow must define jobs") }
+codeql_analyze = codeql_jobs.fetch("analyze") { fail!("CodeQL workflow must define analyze job") }
+assert(codeql_analyze["runs-on"] == "ubuntu-latest", "CodeQL analyze must run on ubuntu-latest")
+assert(codeql_analyze.dig("strategy", "fail-fast") == false, "CodeQL analyze matrix must not fail fast")
+codeql_languages = codeql_analyze.dig("strategy", "matrix", "language") || []
+%w[actions python ruby].each do |lang|
+  assert(codeql_languages.include?(lang), "CodeQL matrix must include #{lang}")
+end
+assert(codeql_analyze["permissions"] == {
+  "actions" => "read",
+  "contents" => "read",
+  "security-events" => "write"
+}, "CodeQL analyze must keep its exact least-privilege permissions")
+codeql_steps = steps_for(codeql_jobs, "analyze")
+codeql_checkout = step_named(codeql_steps, "Checkout repository")
+assert(codeql_checkout&.dig("with", "persist-credentials") == false, "CodeQL checkout must not persist credentials")
+codeql_init = step_named(codeql_steps, "Initialize CodeQL")
+assert(codeql_init&.fetch("uses", "").start_with?("github/codeql-action/init@"), "CodeQL must initialize with github/codeql-action/init")
+assert(codeql_init&.dig("with", "build-mode") == "none", "CodeQL must use build-mode: none")
+codeql_run = step_named(codeql_steps, "Perform CodeQL Analysis")
+assert(codeql_run&.fetch("uses", "").start_with?("github/codeql-action/analyze@"), "CodeQL must analyze with github/codeql-action/analyze")
+
 release_on = workflow_on(release)
 assert(release_on.dig("workflow_dispatch", "inputs", "version"), "release workflow must keep workflow_dispatch version input")
 assert(release.dig("permissions", "contents") == "read", "release workflow must use read-only top-level contents permission")
@@ -437,9 +465,20 @@ assert(release_checkout.dig("with", "ref").to_s.include?("needs.validate-release
 release_files = release_steps
   .map { |step| step.dig("with", "files").to_s }
   .join("\n")
-%w[gos.sh install.sh install.ps1 gos-windows.zip checksums.txt].each do |asset|
+%w[gos.sh install.sh install.ps1 gos-windows.zip checksums.txt gos-assets.sigstore.json checksums.txt.sigstore.json].each do |asset|
   assert(release_files.include?(asset), "release workflow must upload #{asset}")
 end
+stage_bundles_step = step_named(release_steps, "Stage attestation bundles")
+assert(stage_bundles_step, "release workflow must stage Sigstore attestation bundles for upload")
+assert(stage_bundles_step.dig("env", "ASSETS_BUNDLE").to_s.include?("outputs.bundle-path"), "release workflow must read assets attestation bundle-path via env")
+assert(stage_bundles_step.dig("env", "CHECKSUMS_BUNDLE").to_s.include?("outputs.bundle-path"), "release workflow must read checksums attestation bundle-path via env")
+create_release_step = step_named(release_steps, "Create GitHub Release")
+assert(create_release_step&.dig("with", "draft") == true, "release workflow must create a draft release first for immutable releases")
+assert(create_release_step&.dig("with", "fail_on_unmatched_files") == true, "release workflow must fail if any expected release asset is missing")
+publish_release_step = step_named(release_steps, "Publish GitHub Release")
+assert(publish_release_step, "release workflow must explicitly publish the draft release after uploading assets")
+assert(publish_release_step.dig("env", "RELEASE_ID").to_s.include?("outputs.id"), "release publish step must target the created draft release id")
+assert(publish_release_step["run"].to_s.include?("-F draft=false"), "release publish step must clear draft status via GitHub API")
 assert(release_steps.any? { |step| step.dig("with", "subject-checksums").to_s == "checksums.txt" }, "release workflow must attest script assets from checksums.txt")
 assert(release_steps.any? { |step| step.dig("with", "subject-path").to_s.include?("checksums.txt") }, "release workflow must attest checksums.txt")
 release_runs = release_steps.map { |step| step["run"].to_s }.join("\n")
@@ -501,7 +540,7 @@ assert(!update_formula_runs.include?("HOMEBREW_TAP_TOKEN"), "update-formula must
 # A job without a timeout runs to the 6-hour default: one hung macOS job bills
 # thousands of minutes and a hung version-bump holds the release concurrency
 # group forever.
-[["ci", ci], ["release", release], ["canary", canary], ["scorecard", scorecard], ["check-ci-tools", check_ci_tools]].each do |name, workflow|
+[["ci", ci], ["release", release], ["canary", canary], ["scorecard", scorecard], ["codeql", codeql], ["check-ci-tools", check_ci_tools]].each do |name, workflow|
   workflow.fetch("jobs").each do |job_name, job|
     timeout = job["timeout-minutes"]
     assert(timeout.is_a?(Integer) && timeout.between?(1, 60), "#{name} job #{job_name} must set timeout-minutes between 1 and 60")

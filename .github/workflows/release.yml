@@ -335,29 +335,73 @@ jobs:
           } > checksums.txt
 
       - name: Attest script release assets
+        id: attest-assets
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-checksums: checksums.txt
 
       - name: Attest checksum manifest
+        id: attest-checksums
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: checksums.txt
 
+      # Attach the Sigstore bundles alongside the release assets so offline
+      # verifiers and automated scanners can inspect them directly.
+      - name: Stage attestation bundles
+        env:
+          ASSETS_BUNDLE: ${{ steps.attest-assets.outputs.bundle-path }}
+          CHECKSUMS_BUNDLE: ${{ steps.attest-checksums.outputs.bundle-path }}
+        run: |
+          : "${ASSETS_BUNDLE:?missing assets attestation bundle}"
+          : "${CHECKSUMS_BUNDLE:?missing checksums attestation bundle}"
+          cp "$ASSETS_BUNDLE" gos-assets.sigstore.json
+          cp "$CHECKSUMS_BUNDLE" checksums.txt.sigstore.json
+          test -s gos-assets.sigstore.json
+          test -s checksums.txt.sigstore.json
+
+      # Upload all assets to a draft first, then publish, so GitHub's
+      # immutable-release lock applies only after every asset is in place
+      # for both stable releases and pre-releases.
       - name: Create GitHub Release
+        id: create-release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           tag_name: ${{ needs.validate-release-ref.outputs.tag }}
+          draft: true
           # Pre-release tags (v1.2.3-rc1) must never become the release served
           # by releases/latest/download/, which stable installer users consume.
           prerelease: ${{ needs.validate-release-ref.outputs.is_prerelease == 'true' }}
+          fail_on_unmatched_files: true
           files: |
             gos.sh
             install.sh
             install.ps1
             gos-windows.zip
             checksums.txt
+            gos-assets.sigstore.json
+            checksums.txt.sigstore.json
           generate_release_notes: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.create-release.outputs.id }}
+          IS_PRERELEASE: ${{ needs.validate-release-ref.outputs.is_prerelease }}
+        run: |
+          : "${RELEASE_ID:?missing draft release id}"
+          if [[ ! "$RELEASE_ID" =~ ^[0-9]+$ ]]; then
+            printf '::error::Unexpected draft release id %q\n' "$RELEASE_ID"
+            exit 1
+          fi
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            make_latest="false"
+          else
+            make_latest="true"
+          fi
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            -f make_latest="$make_latest" >/dev/null
 
       # uses: johnny4young/gos@v1 follows the newest stable release of that
       # major. Pushes made with GITHUB_TOKEN never trigger workflows, so moving
