@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
 $toolsDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
-$url = 'https://github.com/johnny4young/gos/releases/download/v1.12.0/gos-windows.zip'
-$checksum = '92596f1c37156a91f740e30d7dd850e9fa6b637b2d939a50f41e4947b384a0bf'
+$url = 'https://github.com/johnny4young/gos/releases/download/v1.13.0/gos-windows.zip'
+$checksum = 'fe8db9d1bf998b37be7dfb8f6accff93afa1354dfb050f14c8f013614247e258'
 $zipPath = Join-Path $toolsDir 'gos-windows.zip'
 $installDir = Join-Path $toolsDir 'gos'
 $gosPath = Join-Path $installDir 'gos.sh'

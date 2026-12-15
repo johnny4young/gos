@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-15
+
 ### Added
 
 - GitHub Action outputs `go-path` (`GOPATH`), `go-mod-cache` (`GOMODCACHE`), `go-cache` (`GOCACHE`, empty when `GOCACHE=off`), `go-env-version` (`GOVERSION`), and `go-toolchain` (`GOTOOLCHAIN` setting from `go env`), published after installation and reused by `cache-go` without duplicating cache path resolution. A failing `go env` query leaves its output empty with a `::warning::`; only `cache-go: 'true'` fails the job on a failed or empty `GOMODCACHE`/`GOCACHE`, and multi-line values always fail it.
@@ -478,7 +480,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Homebrew formula
 
 
-[Unreleased]: https://github.com/johnny4young/gos/compare/v1.12.0...HEAD
+[Unreleased]: https://github.com/johnny4young/gos/compare/v1.13.0...HEAD
+[1.13.0]: https://github.com/johnny4young/gos/compare/v1.12.0...v1.13.0
 [1.12.0]: https://github.com/johnny4young/gos/compare/v1.11.1...v1.12.0
 [1.11.1]: https://github.com/johnny4young/gos/compare/v1.11.0...v1.11.1
 [1.11.0]: https://github.com/johnny4young/gos/compare/v1.10.0...v1.11.0
