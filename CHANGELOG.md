@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Changed
+
+- **Security:** Release builds now attach Sigstore attestation bundles (`gos-assets.sigstore.json` and `checksums.txt.sigstore.json`) as GitHub Release assets and publish via draft-then-publish for GitHub Immutable Releases compatibility, and CodeQL static analysis (`actions`, `python`, `ruby`) runs on pushes, pull requests, and weekly schedules.
+
 ## [1.13.0] - 2026-12-15
 
 ### Added
