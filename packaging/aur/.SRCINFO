@@ -1,6 +1,6 @@
 pkgbase = gos
 	pkgdesc = Install and switch Go versions in seconds. One script, zero dependencies.
-	pkgver = 1.12.0
+	pkgver = 1.13.0
 	pkgrel = 1
 	url = https://github.com/johnny4young/gos
 	arch = any
@@ -9,7 +9,7 @@ pkgbase = gos
 	depends = curl
 	optdepends = jq: faster release-metadata parsing
 	optdepends = coreutils: SHA-256 archive verification
-	source = gos-1.12.0.tar.gz::https://github.com/johnny4young/gos/archive/refs/tags/v1.12.0.tar.gz
-	sha256sums = 90493574097e1e0540ef6456ef461ed7593692e16d2b860139a8419fad927bb4
+	source = gos-1.13.0.tar.gz::https://github.com/johnny4young/gos/archive/refs/tags/v1.13.0.tar.gz
+	sha256sums = c108eb8e9aa8aace8e9d7d657d60c7adf691913d23727749dbd882608f4f8121
 
 pkgname = gos
