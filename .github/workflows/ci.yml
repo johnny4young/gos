@@ -69,7 +69,7 @@ jobs:
 
   smoke:
     name: Smoke (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && vars.USE_LOCAL_MACOS_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'tart-macos-26' || matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -185,8 +185,12 @@ jobs:
 
   action:
     name: Action (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    needs: smoke
+    runs-on: ${{ matrix.os == 'macos-latest' && vars.USE_LOCAL_MACOS_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'tart-macos-26' || matrix.os }}
     timeout-minutes: 15
+    env:
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
     strategy:
       fail-fast: false
       matrix:
