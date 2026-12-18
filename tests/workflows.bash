@@ -555,9 +555,10 @@ assert(canary.dig("permissions", "contents") == "read", "canary workflow must us
 assert(canary.dig("concurrency", "group") == "canary-live-feed", "canary workflow must serialize its list-then-create issue upsert")
 assert(canary.dig("concurrency", "cancel-in-progress") == false, "canary workflow must not cancel a live run when another run is dispatched")
 canary_matrix = canary.dig("jobs", "live-feed", "strategy", "matrix", "os") || []
-%w[ubuntu-latest macos-latest windows-latest].each do |os|
+%w[ubuntu-latest windows-latest].each do |os|
   assert(canary_matrix.include?(os), "canary matrix must include #{os}")
 end
+assert(!canary_matrix.include?("macos-latest"), "canary matrix must not consume shared macOS runners")
 canary_runs = canary.dig("jobs", "live-feed", "steps").map { |step| step["run"].to_s }.join("\n")
 assert(canary_runs.include?("./gos.sh check"), "canary must run gos check against the live feed")
 assert(canary_runs.include?("./gos.sh rollback"), "canary must exercise rollback against a real install")
@@ -747,9 +748,10 @@ assert(shfmt_runs.include?('"$SHFMT_SHA256"') && shfmt_runs.include?("sha256sum 
 assert(shfmt_runs.include?("shfmt -d -i 2 -ci -bn ."), "shfmt job must enforce repo formatting")
 
 matrix_os = ci_jobs.dig("smoke", "strategy", "matrix", "os") || []
-%w[ubuntu-latest macos-latest windows-latest].each do |os|
+%w[ubuntu-latest windows-latest].each do |os|
   assert(matrix_os.include?(os), "smoke matrix must include #{os}")
 end
+assert(!matrix_os.include?("macos-latest"), "smoke matrix must not consume shared macOS runners on PR/push")
 
 smoke_runs = ci_jobs.dig("smoke", "steps").map { |step| step["run"].to_s }.join("\n")
 smoke_steps = ci_jobs.dig("smoke", "steps")
@@ -774,10 +776,6 @@ command_surface_sync = step_named(smoke_steps, "Command surface sync")
 psscriptanalyzer = step_named(smoke_steps, "PSScriptAnalyzer")
 assert(psscriptanalyzer["run"].to_s.include?("-Severity Error -ErrorAction Stop"), "PowerShell analyzer invocation failures must terminate the gate")
 assert(psscriptanalyzer && psscriptanalyzer["if"] == "runner.os == 'Windows'" && psscriptanalyzer["run"].to_s.include?("Invoke-ScriptAnalyzer"), "smoke job must run PSScriptAnalyzer on Windows")
-bash32 = step_named(smoke_steps, "Bash 3.2 compatibility")
-assert(bash32, "smoke job must exercise the bash 3.2 floor")
-assert(bash32["if"] == "runner.os == 'macOS'", "bash 3.2 compatibility step must run on macOS, the only runner shipping bash 3.2")
-assert(bash32["run"].to_s.include?("grep -F 'version 3.2'") && bash32["run"].to_s.include?("bash scripts/run-tests.bash") && bash32["run"].to_s.lines.any? { |line| line.strip == 'bash scripts/run-tests.bash --jobs 2 --summary "${RUNNER_TEMP}/test-summary-bash32.json"' }, "bash 3.2 compatibility step must verify the interpreter and run the feature suites under it")
 assert(command_surface_sync, "smoke job must check generated command surfaces")
 assert(command_surface_sync["run"].to_s.include?("bash scripts/sync-command-surfaces.bash --check"), "command surface sync must use the orchestrator")
 

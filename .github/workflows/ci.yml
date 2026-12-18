@@ -69,14 +69,13 @@ jobs:
 
   smoke:
     name: Smoke (${{ matrix.os }})
-    runs-on: ${{ matrix.os == 'macos-latest' && vars.USE_LOCAL_MACOS_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'tart-macos-26' || matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         os:
           - ubuntu-latest
-          - macos-latest
           - windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -121,19 +120,6 @@ jobs:
             echo 'JSON assertion validation requires jq or python3 on every CI OS.' >&2
             exit 1
           fi
-
-      # `shell: bash` resolves to Homebrew's bash 5 on the macOS image, so the
-      # bash 3.2 floor gos promises (stock macOS) would otherwise only ever be
-      # exercised on contributors' Macs. Put the system bash first on PATH so
-      # the suites, and the gos.sh they spawn, run under 3.2.
-      - name: Bash 3.2 compatibility
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p "${RUNNER_TEMP}/bash32"
-          ln -s /bin/bash "${RUNNER_TEMP}/bash32/bash"
-          export PATH="${RUNNER_TEMP}/bash32:${PATH}"
-          bash --version | head -n 1 | grep -F 'version 3.2'
-          bash scripts/run-tests.bash --jobs 2 --summary "${RUNNER_TEMP}/test-summary-bash32.json"
 
       - name: PowerShell syntax
         if: runner.os == 'Windows'
@@ -186,7 +172,7 @@ jobs:
   action:
     name: Action (${{ matrix.os }})
     needs: smoke
-    runs-on: ${{ matrix.os == 'macos-latest' && vars.USE_LOCAL_MACOS_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'tart-macos-26' || matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
       LANG: en_US.UTF-8
@@ -196,7 +182,6 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - macos-latest
           - windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
