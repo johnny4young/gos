@@ -795,3 +795,60 @@ RACE_MV
 else
   skip_assertion "shared GOS_VERSIONS_DIR lock cases skipped: this filesystem has no real symlinks"
 fi
+
+# 9. Lock helpers: release keeps a replacement lock that has no pid yet, a
+# lock released mid-check is retried instead of reported, a crashed partial
+# download stays reclaimable from another host, and an exported HOSTNAME does
+# not change the recorded host.
+case_dir="${test_root}/lock-helpers"
+mkdir -p "$case_dir"
+run_gos "$case_dir" bash -c '
+  . "$1"
+  lock="$2/replaced.gos-lock"
+  _gos_acquire_lock_path "$lock" install true
+  rm -rf "$lock"
+  mkdir "$lock"
+  _gos_release_lock
+  [ -d "$lock" ]
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "release keeps a replacement lock without a pid" "$output"
+
+run_gos "$case_dir" bash -c '
+  . "$1"
+  lock="$2/released.gos-lock"
+  mkdir "$lock"
+  printf "%s\n" "$$" >"$lock/pid"
+  eval "$(declare -f _gos_lock_state | sed "1s/_gos_lock_state/_gos_real_lock_state/")"
+  _gos_lock_state() {
+    rm -rf "$1"
+    _gos_real_lock_state "$@"
+  }
+  GOS_LOCK_WAIT=0 _gos_acquire_lock_path "$lock" install true
+  [ "$GOS_LOCK_DIR" = "$lock" ] && [ -d "$lock" ]
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "acquire retries a lock released after mkdir failed" "$output"
+assert_not_contains "$output" "stale gos lock" "released lock must not be reported stale"
+
+run_gos "$case_dir" bash -c '
+  . "$1"
+  lock="$2/go.tar.gz.partial.lock"
+  _gos_acquire_partial_lock "$lock"
+  printf "99999999\n" >"$lock/pid"
+  _GOS_PARTIAL_LOCK_DIR=""
+  _gos_lock_host() { printf "other-container\n"; }
+  _gos_reclaim_stale_partial_lock "$lock"
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "crashed partial lock is reclaimable from another host" "$output"
+
+run_gos "$case_dir" bash -c '
+  . "$1"
+  lock="$2/host.gos-lock"
+  mkdir "$lock"
+  printf "%s\n" "$$" >"$lock/pid"
+  uname -n >"$lock/host"
+  HOSTNAME=exported-short-name
+  state=$(_gos_lock_state "$lock")
+  [ "${state%%|*}" = held ] || { echo "state=$state"; exit 1; }
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "exported HOSTNAME does not make a local lock foreign" "$output"
+pass "lock helpers keep replacement locks, retry released locks, reclaim crashed partials, and ignore an exported HOSTNAME"
