@@ -130,3 +130,157 @@ for active in $side_by_side_cases; do
   [ -x "${versions_dir}/go1.24.0/bin/go" ] || fail "side-by-side prune removed the active version"
   pass "side-by-side prune with ${active} activation link removes only residue links"
 done
+
+# Side-by-side version replacement residue and invalid directories under
+# GOS_VERSIONS_DIR: discovery ignores them, status/doctor surface replacement
+# residue, and prune --rollback probes each backup's own version tree.
+if [ -n "$side_by_side_cases" ]; then
+  schema_validator="${test_root}/validate-schema.py"
+  cat >"$schema_validator" <<'PY'
+import json, re, sys
+
+def kind_ok(value, kind):
+    return {
+        "null": value is None,
+        "boolean": isinstance(value, bool),
+        "integer": isinstance(value, int) and not isinstance(value, bool),
+        "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+        "string": isinstance(value, str),
+        "object": isinstance(value, dict),
+        "array": isinstance(value, list),
+    }[kind]
+
+def check(value, schema, path, errors):
+    kinds = schema.get("type")
+    if kinds is not None:
+        kinds = kinds if isinstance(kinds, list) else [kinds]
+        if not any(kind_ok(value, k) for k in kinds):
+            errors.append(f"{path}: expected {kinds}, got {json.dumps(value)[:80]}")
+            return
+    if "enum" in schema and value not in schema["enum"]:
+        errors.append(f"{path}: {json.dumps(value)} not in {schema['enum']}")
+    if "pattern" in schema and isinstance(value, str) and not re.search(schema["pattern"], value):
+        errors.append(f"{path}: {json.dumps(value)} does not match {schema['pattern']}")
+    if "minimum" in schema and isinstance(value, (int, float)) and not isinstance(value, bool) and value < schema["minimum"]:
+        errors.append(f"{path}: {value} below minimum {schema['minimum']}")
+    if isinstance(value, dict):
+        props = schema.get("properties", {})
+        for key, item in value.items():
+            if key in props:
+                check(item, props[key], f"{path}.{key}", errors)
+            elif schema.get("additionalProperties") is False:
+                errors.append(f"{path}: unexpected field {key}")
+        for key in schema.get("required", []):
+            if key not in value:
+                errors.append(f"{path}: missing required field {key}")
+    if isinstance(value, list) and "items" in schema:
+        for index, item in enumerate(value):
+            check(item, schema["items"], f"{path}[{index}]", errors)
+
+schema = json.load(open(sys.argv[1]))
+document = json.loads(sys.stdin.read())
+errors = []
+check(document, schema, "$", errors)
+for error in errors:
+    print(error)
+sys.exit(1 if errors else 0)
+PY
+
+  validate_against_schema() {
+    local schema_name="$1" document="$2" label="$3"
+    assert_json "$document" "$label"
+    if ! command -v python3 >/dev/null 2>&1; then
+      return 0
+    fi
+    local report
+    if ! report=$(printf '%s\n' "$document" | python3 "$schema_validator" "${repo_root}/docs/schema/${schema_name}.schema.json" 2>&1); then
+      fail "${label}: schema validation failed (${schema_name}): ${report}. Output: ${document}"
+    fi
+  }
+
+  case_dir="${test_root}/version-residue"
+  versions_dir="${case_dir}/versions"
+  create_old_install "${versions_dir}/go1.24.0" 1.24.0
+  create_old_install "${versions_dir}/go1.23.0" 1.23.0
+  create_old_install "${versions_dir}/go1.23.0.gos-backup.123" 1.23.0
+  create_old_install "${versions_dir}/go-invalid-dir" 1.22.0
+  ln -s "${versions_dir}/go1.24.0" "${case_dir}/go"
+
+  GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" list --installed
+  assert_status 0 "$status" "list --installed with residue" "$output"
+  assert_contains "$output" "go1.24.0" "list --installed active"
+  assert_contains "$output" "go1.23.0" "list --installed inactive"
+  assert_not_contains "$output" "gos-backup" "list --installed must ignore replacement backups"
+  assert_not_contains "$output" "invalid-dir" "list --installed must ignore non-version dirs"
+
+  GOS_TEST_VERSIONS_DIR="$versions_dir" GOS_TEST_STDERR_FILE="${case_dir}/list-stderr" \
+    run_gos "$case_dir" bash "$script" list --installed --json
+  assert_status 0 "$status" "list --installed --json with residue" "$output"
+  validate_against_schema list-installed "$output" "list-installed with residue"
+  assert_not_contains "$output" "gos-backup" "list --installed --json ignores backup"
+  assert_not_contains "$output" "invalid-dir" "list --installed --json ignores non-version dir"
+
+  GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" uninstall --inactive --dry-run
+  assert_status 0 "$status" "uninstall --inactive --dry-run with residue" "$output"
+  assert_contains "$output" "go1.23.0" "uninstall --inactive lists real inactive version"
+  assert_not_contains "$output" "gos-backup" "uninstall --inactive ignores replacement backup"
+  assert_not_contains "$output" "invalid-dir" "uninstall --inactive ignores non-version dir"
+  pass "version discovery excludes replacement backups and invalid directories"
+
+  GOS_TEST_VERSIONS_DIR="$versions_dir" GOS_TEST_STDERR_FILE="${case_dir}/status-stderr" \
+    run_gos "$case_dir" bash "$script" status --json
+  assert_status 0 "$status" "status --json with version residue" "$output"
+  validate_against_schema status "$output" "status with version residue"
+  assert_contains "$output" '"orphaned_backups":1' "status --json counts version residue"
+
+  GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" status
+  assert_status 0 "$status" "status text with version residue" "$output"
+  assert_contains "$output" "1 orphaned backup(s)" "status text reports version residue"
+
+  GOS_TEST_VERSIONS_DIR="$versions_dir" GOS_TEST_STDERR_FILE="${case_dir}/doctor-stderr" \
+    run_gos "$case_dir" bash "$script" doctor --json
+  validate_against_schema doctor "$output" "doctor with version residue"
+  assert_contains "$output" '"name":"residue","status":"warn","message":"1 orphaned backup(s)' "doctor --json flags version residue"
+  pass "status and doctor report version replacement residue and validate against schemas"
+
+  # When go1.23.0 is broken, prune --rollback must keep go1.23.0.gos-backup.123
+  # even though the active go1.24.0 is completely healthy.
+  cat >"${versions_dir}/go1.23.0/bin/go" <<'BROKEN_123'
+#!/usr/bin/env bash
+exit 7
+BROKEN_123
+  chmod +x "${versions_dir}/go1.23.0/bin/go"
+
+  GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" prune --rollback
+  assert_status 0 "$status" "prune keeps version backup when target broken" "$output"
+  assert_contains "$output" "Keeping orphaned backup at ${versions_dir}/go1.23.0.gos-backup.123: ${versions_dir}/go1.23.0 could not report its local version." "prune explains kept version backup"
+  [ -d "${versions_dir}/go1.23.0.gos-backup.123" ] || fail "prune removed version backup while target version was broken"
+
+  # Once go1.23.0 is healthy again, prune --rollback removes the backup.
+  create_old_install "${versions_dir}/go1.23.0" 1.23.0
+  GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" prune --rollback
+  assert_status 0 "$status" "prune removes version backup when target healthy" "$output"
+  assert_contains "$output" "Removed orphaned backup at ${versions_dir}/go1.23.0.gos-backup.123." "prune removes healthy version backup"
+  [ ! -e "${versions_dir}/go1.23.0.gos-backup.123" ] || fail "prune retained version backup after target recovered"
+  [ -x "${versions_dir}/go1.23.0/bin/go" ] || fail "prune harmed target version directory"
+  pass "prune --rollback probes each replacement backup against its own version tree"
+fi
+
+# GOS_VERSIONS_DIR validation: prune --rollback and rollback reject invalid
+# GOS_VERSIONS_DIR with exit 2, while cache-only prune still succeeds.
+for bad_kind in equal-install shallow; do
+  case_dir="${test_root}/invalid-versions-${bad_kind}"
+  create_old_install "${case_dir}/go"
+  bad_versions_dir="${case_dir}/go"
+  [ "$bad_kind" != shallow ] || bad_versions_dir="/versions"
+
+  GOS_TEST_VERSIONS_DIR="$bad_versions_dir" run_gos "$case_dir" bash "$script" prune --rollback
+  assert_status 2 "$status" "prune --rollback rejects ${bad_kind} GOS_VERSIONS_DIR" "$output"
+
+  GOS_TEST_VERSIONS_DIR="$bad_versions_dir" run_gos "$case_dir" bash "$script" rollback
+  assert_status 2 "$status" "rollback rejects ${bad_kind} GOS_VERSIONS_DIR" "$output"
+
+  GOS_TEST_VERSIONS_DIR="$bad_versions_dir" run_gos "$case_dir" bash "$script" prune
+  assert_status 0 "$status" "cache-only prune tolerates ${bad_kind} GOS_VERSIONS_DIR" "$output"
+done
+pass "rollback and prune --rollback validate GOS_VERSIONS_DIR without blocking cache-only prune"

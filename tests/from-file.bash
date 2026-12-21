@@ -221,3 +221,108 @@ assert_status 0 "$status" "repair backup cleanup failure" "$output"
 assert_contains "$output" 'could not remove replaced Go backup' "repair cleanup warning"
 [ "$(cat "${case_dir}/go/VERSION_MARKER")" = release-1.21.6-darwin/arm64 ] || fail "backup cleanup failure discarded the repaired tree"
 pass "failed backup cleanup preserves the committed repaired installation"
+
+# Restore real rm/mv and verify repeated/interrupted repair across flat and
+# side-by-side layouts: failed move/validation keeps old tree + rollback +
+# checksum checks intact, retry repairs cleanly, cleanup failure leaves
+# cleanable residue, and prune --rollback removes that residue safely.
+rm -f "${fake_bin}/rm" "${fake_bin}/mv"
+ln -s "$real_rm" "${fake_bin}/rm"
+ln -s "$real_mv" "${fake_bin}/mv"
+
+archive_120="${archive_dir}/go1.20.0.darwin-arm64.tar.gz"
+make_archive "$archive_120" 1.20.0 darwin/arm64
+digest_120=$("$real_shasum" -a 256 "$archive_120" | cut -d' ' -f1)
+
+for layout in flat versions; do
+  case_dir="${test_root}/repeated-repair-${layout}"
+  versions_dir=""
+  [ "$layout" != versions ] || versions_dir="${case_dir}/versions"
+
+  # Establish initial 1.20.0 then upgrade to 1.21.6 so a real rollback slot exists.
+  GOS_TEST_VERSIONS_DIR="$versions_dir" GOS_TEST_DOWNLOAD_MODE=fail-all \
+    run_gos "$case_dir" bash "$script" install 1.20.0 --from-file "$archive_120" --sha256 "$digest_120"
+  assert_status 0 "$status" "${layout} repeated repair base 1.20.0" "$output"
+  GOS_TEST_VERSIONS_DIR="$versions_dir" GOS_TEST_GO_VERSION=1.20.0 GOS_TEST_DOWNLOAD_MODE=fail-all \
+    run_gos "$case_dir" bash "$script" install 1.21.6 --from-file "$archive" --sha256 "$digest"
+  assert_status 0 "$status" "${layout} repeated repair upgrade 1.21.6" "$output"
+  [ -e "${case_dir}/go.gos-rollback" ] || [ -L "${case_dir}/go.gos-rollback" ] || fail "${layout}: expected rollback before repair"
+  printf 'damaged-%s\n' "$layout" >"${case_dir}/go/VERSION_MARKER"
+
+  # First repair attempt fails mid-activation via mv failure; old tree and rollback stay intact.
+  fail_target="${case_dir}/go"
+  [ "$layout" != versions ] || fail_target="${versions_dir}/go1.21.6"
+  rm -f "${fake_bin}/mv"
+  cat >"${fake_bin}/mv" <<SHMV_REPEAT
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${2:-}" = "${fail_target}" ] && [ ! -f "${case_dir}/repeat-mv-failed" ]; then
+  : >"${case_dir}/repeat-mv-failed"
+  exit 1
+fi
+exec "$real_mv" "\$@"
+SHMV_REPEAT
+  chmod +x "${fake_bin}/mv"
+
+  GOS_TEST_VERSIONS_DIR="$versions_dir" GOS_TEST_GO_VERSION=1.21.6 GOS_TEST_DOWNLOAD_MODE=fail-all \
+    run_gos "$case_dir" bash "$script" install 1.21.6 --from-file "$archive" --sha256 "$digest"
+  assert_status 1 "$status" "${layout} interrupted repair attempt" "$output"
+  [ "$(cat "${case_dir}/go/VERSION_MARKER")" = "damaged-${layout}" ] || fail "${layout}: interrupted repair lost old tree"
+  [ -e "${case_dir}/go.gos-rollback" ] || [ -L "${case_dir}/go.gos-rollback" ] || fail "${layout}: interrupted repair lost rollback"
+  [ "$(cat "${case_dir}/go.gos-rollback/VERSION_MARKER")" = "release-1.20.0-darwin/arm64" ] || fail "${layout}: rollback marker changed"
+
+  # Checksum protection remains enforced after the interrupted repair.
+  rm -f "${fake_bin}/mv"
+  ln -s "$real_mv" "${fake_bin}/mv"
+  GOS_TEST_VERSIONS_DIR="$versions_dir" GOS_TEST_GO_VERSION=1.21.6 GOS_TEST_DOWNLOAD_MODE=fail-all \
+    run_gos "$case_dir" bash "$script" install 1.21.6 --from-file "$archive" --sha256 "$digest_c"
+  assert_status 4 "$status" "${layout} bad digest after interrupted repair" "$output"
+  [ "$(cat "${case_dir}/go/VERSION_MARKER")" = "damaged-${layout}" ] || fail "${layout}: bad digest mutated damaged tree"
+
+  # Retry succeeds; in side-by-side mode, also simulate cleanup failure and clean via prune --rollback.
+  if [ "$layout" = versions ]; then
+    rm -f "${fake_bin}/rm"
+    cat >"${fake_bin}/rm" <<SHRM_REPEAT
+#!/usr/bin/env bash
+set -euo pipefail
+for path in "\$@"; do
+  case "\$path" in
+    "${versions_dir}/go1.21.6.gos-backup."*)
+      if [ ! -f "${case_dir}/repeat-rm-failed" ]; then
+        : >"${case_dir}/repeat-rm-failed"
+        exit 1
+      fi
+      ;;
+  esac
+done
+exec "$real_rm" "\$@"
+SHRM_REPEAT
+    chmod +x "${fake_bin}/rm"
+  fi
+
+  GOS_TEST_VERSIONS_DIR="$versions_dir" GOS_TEST_GO_VERSION=1.21.6 GOS_TEST_DOWNLOAD_MODE=fail-all \
+    run_gos "$case_dir" bash "$script" install 1.21.6 --from-file "$archive" --sha256 "$digest"
+  assert_status 0 "$status" "${layout} retry repair after failure" "$output"
+  [ "$(cat "${case_dir}/go/VERSION_MARKER")" = "release-1.21.6-darwin/arm64" ] || fail "${layout}: retry repair did not install clean tree"
+  if [ "$layout" = flat ]; then
+    [ "$(cat "${case_dir}/go.gos-rollback/VERSION_MARKER")" = "damaged-flat" ] || fail "flat: retry repair did not rotate previous install into rollback"
+  else
+    [ "$(cat "${case_dir}/go.gos-rollback/VERSION_MARKER")" = "release-1.20.0-darwin/arm64" ] || fail "versions: retry repair displaced prior rollback"
+  fi
+
+  if [ "$layout" = versions ]; then
+    assert_contains "$output" "could not remove replaced Go backup" "versions retry cleanup warning"
+    residue=$(find "$versions_dir" -maxdepth 1 -name "go1.21.6.gos-backup.*" -print)
+    [ -n "$residue" ] || fail "versions retry: expected preserved replacement backup residue"
+    GOS_TEST_VERSIONS_DIR="$versions_dir" GOS_TEST_GO_VERSION=1.21.6 \
+      run_gos "$case_dir" bash "$script" prune --rollback
+    assert_status 0 "$status" "versions prune cleans replacement residue" "$output"
+    assert_contains "$output" "Removed orphaned backup at ${versions_dir}/go1.21.6.gos-backup." "versions prune residue output"
+    residue=$(find "$versions_dir" -maxdepth 1 -name "go1.21.6.gos-backup.*" -print)
+    [ -z "$residue" ] || fail "versions prune did not remove replacement residue: ${residue}"
+    [ "$(cat "${case_dir}/go/VERSION_MARKER")" = "release-1.21.6-darwin/arm64" ] || fail "versions prune harmed repaired tree"
+    rm -f "${fake_bin}/rm"
+    ln -s "$real_rm" "${fake_bin}/rm"
+  fi
+done
+pass "repeated and interrupted repairs preserve rollback and checksum checks and recover cleanly"

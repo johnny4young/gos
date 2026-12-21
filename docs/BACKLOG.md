@@ -1,9 +1,8 @@
 # Active maintenance backlog
 
-Reviewed 2026-11-29 against main `d82443c`.
+Reviewed 2026-12-21 against main `4687a96` (tracked publicly in [#115](https://github.com/johnny4young/gos/issues/115)).
 This file is the one active repository backlog. Move completed items to the changelog
 or a linked merged PR; do not keep a second checklist in architecture or audit docs.
-The GitHub open-issue and open-PR lists were empty at this inspection.
 
 ## Evidence-driven resilience work
 
@@ -12,10 +11,8 @@ The GitHub open-issue and open-PR lists were empty at this inspection.
   `.partial.lock` directories; mutation locks remain scoped to the activation
   path, so record supported versions-tree sharing semantics before changing lock
   ownership.
-- Broaden activation failure tests to repeated/interrupted repair, without
-  weakening checksum or rollback protection.
-- Extend fault injection around cleanup failures and termination after validation;
-  distinguish preserved recovery residue from success and verify retry behavior.
+
+*(Repeated/interrupted repair coverage and post-validation termination/cleanup residue handling moved to `CHANGELOG.md` under `#115` PR 1.)*
 
 ## Keep, do not duplicate
 

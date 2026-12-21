@@ -216,6 +216,13 @@ if [ -n "${GOS_TEST_MV_FAIL_TARGET:-}" ] && [ "$target_path" = "$GOS_TEST_MV_FAI
   exit 1
 fi
 
+if [ -n "${GOS_TEST_MV_FAIL_ONCE_TARGET:-}" ] && [ "$target_path" = "$GOS_TEST_MV_FAIL_ONCE_TARGET" ] \
+  && [ ! -e "${GOS_TEST_MV_FAIL_ONCE_TARGET_MARKER:-}" ]; then
+  : >"$GOS_TEST_MV_FAIL_ONCE_TARGET_MARKER"
+  echo "fake mv once failure: $target_path" >&2
+  exit 1
+fi
+
 # Fail the first mv whose source matches the glob, then behave normally, so a
 # test can make one restore attempt fail and verify the EXIT trap retries it.
 if [ -n "${GOS_TEST_MV_FAIL_ONCE_SOURCE_GLOB:-}" ]; then
@@ -324,6 +331,19 @@ done
 if [ -n "${GOS_TEST_RM_FAIL_TARGET:-}" ] && [ "$target" = "$GOS_TEST_RM_FAIL_TARGET" ]; then
   echo "fake rm failure: $target" >&2
   exit 1
+fi
+
+if [ -n "${GOS_TEST_RM_KILL_AFTER_TARGET_GLOB:-}" ] \
+  && [ ! -e "${GOS_TEST_RM_KILL_AFTER_ONCE_MARKER:-}" ]; then
+  # shellcheck disable=SC2254 # The injected target glob is intentional.
+  case "$target" in
+    $GOS_TEST_RM_KILL_AFTER_TARGET_GLOB)
+      "$GOS_TEST_REAL_RM" "$@"
+      : >"$GOS_TEST_RM_KILL_AFTER_ONCE_MARKER"
+      kill -TERM "$(cat "${GOS_INSTALL_DIR}.gos-lock/pid")"
+      exit 0
+      ;;
+  esac
 fi
 
 if [ -n "${GOS_TEST_PROTECTED_PARENT:-}" ]; then
@@ -706,3 +726,254 @@ if [ -s "$tar_log" ]; then
   fail "parent creation failure: extraction should not run when the install parent cannot be locked"
 fi
 pass "parent directory creation failure aborts before download or activation"
+
+# Side-by-side post-validation TERM regression tests: once _gos_check_go_version
+# passes inside _gos_activate_install, the replacement is committed and TERM
+# during rollback save or same-link cleanup must not revert the new version tree.
+post_val_symlink_probe="${test_root}/post-val-symlink-probe"
+if ln -s "$script" "$post_val_symlink_probe" 2>/dev/null && [ -L "$post_val_symlink_probe" ]; then
+  rm -f "$post_val_symlink_probe"
+
+  # 1. TERM after saving *.gos-rollback while repairing an inactive version.
+  case_dir="${test_root}/term_after_validation_rollback_save"
+  install_dir="${case_dir}/usr/local/go"
+  versions_dir="${case_dir}/versions"
+  archive="${case_dir}/go1.21.6.darwin-arm64.tar.gz"
+  tar_log="${case_dir}/tar.log"
+  mkdir -p "$(dirname "$install_dir")" "$versions_dir"
+  : >"$tar_log"
+  printf 'fake local archive\n' >"$archive"
+  create_old_install "${versions_dir}/go1.20.0"
+  create_old_install "${versions_dir}/go1.21.6"
+  printf '#!/usr/bin/env bash\necho "go version go1.21.6 darwin/arm64"\n' >"${versions_dir}/go1.21.6/bin/go"
+  chmod +x "${versions_dir}/go1.21.6/bin/go"
+  ln -s "${versions_dir}/go1.20.0" "$install_dir"
+
+  set +e
+  output="$(
+    PATH="${fake_bin}:${original_path}" \
+      GOS_INSTALL_DIR="$install_dir" \
+      GOS_VERSIONS_DIR="$versions_dir" \
+      GOS_CACHE_DIR="${case_dir}/cache" \
+      GOS_TEST_TAR_LOG="$tar_log" \
+      GOS_TEST_EXTRACT_MODE="ok" \
+      GOS_TEST_REAL_MKDIR="$real_mkdir" \
+      GOS_TEST_REAL_MV="$real_mv" \
+      GOS_TEST_REAL_RM="$real_rm" \
+      GOS_TEST_REAL_LN="$real_ln" \
+      GOS_TEST_REAL_CHMOD="$real_chmod" \
+      GOS_TEST_MV_KILL_AFTER_TARGET_GLOB="*.gos-rollback" \
+      GOS_TEST_MV_KILL_AFTER_ONCE_MARKER="${case_dir}/mv-killed-after-once" \
+      bash "$script" install 1.21.6 --from-file "$archive" 2>&1
+  )"
+  status=$?
+  set -e
+  assert_status 143 "$status" "term after validation (rollback save)" "$output"
+  [ "$(cat "${versions_dir}/go1.21.6/VERSION_MARKER")" = "new" ] \
+    || fail "term after validation (rollback save): committed new version tree was reverted"
+  [ -L "$install_dir" ] && [ "$(readlink "$install_dir")" = "${versions_dir}/go1.21.6" ] \
+    || fail "term after validation (rollback save): active symlink did not stay on go1.21.6"
+  version_backups=$(find "$versions_dir" -maxdepth 1 -name "go1.21.6.gos-backup.*" -print)
+  [ -n "$version_backups" ] || fail "term after validation (rollback save): expected replacement backup residue"
+  [ ! -d "${install_dir}.gos-lock" ] || fail "term after validation (rollback save): lock left behind"
+  pass "post-validation TERM during rollback save preserves committed version tree"
+
+  # 2. TERM after rm -f of same-version symlink backup while repairing active version.
+  case_dir="${test_root}/term_after_validation_same_link_rm"
+  install_dir="${case_dir}/usr/local/go"
+  versions_dir="${case_dir}/versions"
+  archive="${case_dir}/go1.21.6.darwin-arm64.tar.gz"
+  tar_log="${case_dir}/tar.log"
+  mkdir -p "$(dirname "$install_dir")" "$versions_dir"
+  : >"$tar_log"
+  printf 'fake local archive\n' >"$archive"
+  create_old_install "${versions_dir}/go1.21.6"
+  printf '#!/usr/bin/env bash\necho "go version go1.21.6 darwin/arm64"\n' >"${versions_dir}/go1.21.6/bin/go"
+  chmod +x "${versions_dir}/go1.21.6/bin/go"
+  ln -s "${versions_dir}/go1.21.6" "$install_dir"
+
+  set +e
+  output="$(
+    PATH="${fake_bin}:${original_path}" \
+      GOS_INSTALL_DIR="$install_dir" \
+      GOS_VERSIONS_DIR="$versions_dir" \
+      GOS_CACHE_DIR="${case_dir}/cache" \
+      GOS_TEST_TAR_LOG="$tar_log" \
+      GOS_TEST_EXTRACT_MODE="ok" \
+      GOS_TEST_REAL_MKDIR="$real_mkdir" \
+      GOS_TEST_REAL_MV="$real_mv" \
+      GOS_TEST_REAL_RM="$real_rm" \
+      GOS_TEST_REAL_LN="$real_ln" \
+      GOS_TEST_REAL_CHMOD="$real_chmod" \
+      GOS_TEST_RM_KILL_AFTER_TARGET_GLOB="${install_dir}.gos-backup.*" \
+      GOS_TEST_RM_KILL_AFTER_ONCE_MARKER="${case_dir}/rm-killed-after-once" \
+      bash "$script" install 1.21.6 --from-file "$archive" 2>&1
+  )"
+  status=$?
+  set -e
+  assert_status 143 "$status" "term after validation (same-link rm)" "$output"
+  [ "$(cat "${versions_dir}/go1.21.6/VERSION_MARKER")" = "new" ] \
+    || fail "term after validation (same-link rm): committed new version tree was reverted"
+  [ -L "$install_dir" ] && [ "$(readlink "$install_dir")" = "${versions_dir}/go1.21.6" ] \
+    || fail "term after validation (same-link rm): active symlink did not stay on go1.21.6"
+  version_backups=$(find "$versions_dir" -maxdepth 1 -name "go1.21.6.gos-backup.*" -print)
+  [ -n "$version_backups" ] || fail "term after validation (same-link rm): expected replacement backup residue"
+  [ ! -d "${install_dir}.gos-lock" ] || fail "term after validation (same-link rm): lock left behind"
+  pass "post-validation TERM during same-link cleanup preserves committed version tree"
+
+  # 5a. activate=false replacement mv failure restores the previous tree synchronously.
+  case_dir="${test_root}/no_activate_mv_fail_restore"
+  install_dir="${case_dir}/usr/local/go"
+  versions_dir="${case_dir}/versions"
+  tar_log="${case_dir}/tar.log"
+  mkdir -p "$(dirname "$install_dir")" "${versions_dir}/go1.21.6/bin"
+  : >"$tar_log"
+  printf 'old-incomplete\n' >"${versions_dir}/go1.21.6/VERSION_MARKER"
+  set +e
+  output="$(
+    PATH="${fake_bin}:${original_path}" \
+      GOS_INSTALL_DIR="$install_dir" \
+      GOS_VERSIONS_DIR="$versions_dir" \
+      GOS_CACHE_DIR="${case_dir}/cache" \
+      GOS_TEST_TAR_LOG="$tar_log" \
+      GOS_TEST_EXTRACT_MODE="ok" \
+      GOS_TEST_REAL_MKDIR="$real_mkdir" \
+      GOS_TEST_REAL_MV="$real_mv" \
+      GOS_TEST_REAL_RM="$real_rm" \
+      GOS_TEST_REAL_LN="$real_ln" \
+      GOS_TEST_REAL_CHMOD="$real_chmod" \
+      GOS_TEST_MV_FAIL_ONCE_TARGET="${versions_dir}/go1.21.6" \
+      GOS_TEST_MV_FAIL_ONCE_TARGET_MARKER="${case_dir}/mv-once-failed" \
+      bash "$script" run 1.21.6 -- true 2>&1
+  )"
+  status=$?
+  set -e
+  assert_nonzero_status "$status" "activate=false mv fail restores backup" "$output"
+  [ "$(cat "${versions_dir}/go1.21.6/VERSION_MARKER")" = "old-incomplete" ] \
+    || fail "activate=false mv fail did not restore previous version dir"
+  version_backups=$(find "$versions_dir" -maxdepth 1 -name "go1.21.6.gos-backup.*" -print)
+  [ -z "$version_backups" ] || fail "activate=false mv fail left replacement backup behind: ${version_backups}"
+  [ ! -d "${install_dir}.gos-lock" ] || fail "activate=false mv fail left lock behind"
+  pass "activate=false replacement move failure restores previous version directory synchronously"
+
+  # 5b. Failed restore in activate=false does not abort trap cleanup (locks still
+  # release) and prevents subsequent gos each iterations from clobbering the armed backup.
+  case_dir="${test_root}/no_activate_restore_fail_loop"
+  install_dir="${case_dir}/usr/local/go"
+  versions_dir="${case_dir}/versions"
+  tar_log="${case_dir}/tar.log"
+  mkdir -p "$(dirname "$install_dir")" "${versions_dir}/go1.21.6/bin" "${versions_dir}/go1.20.0/bin"
+  : >"$tar_log"
+  printf 'old-1216\n' >"${versions_dir}/go1.21.6/VERSION_MARKER"
+  printf 'old-1200\n' >"${versions_dir}/go1.20.0/VERSION_MARKER"
+  set +e
+  output="$(
+    PATH="${fake_bin}:${original_path}" \
+      GOS_INSTALL_DIR="$install_dir" \
+      GOS_VERSIONS_DIR="$versions_dir" \
+      GOS_CACHE_DIR="${case_dir}/cache" \
+      GOS_TEST_TAR_LOG="$tar_log" \
+      GOS_TEST_EXTRACT_MODE="ok" \
+      GOS_TEST_REAL_MKDIR="$real_mkdir" \
+      GOS_TEST_REAL_MV="$real_mv" \
+      GOS_TEST_REAL_RM="$real_rm" \
+      GOS_TEST_REAL_LN="$real_ln" \
+      GOS_TEST_REAL_CHMOD="$real_chmod" \
+      GOS_TEST_MV_FAIL_TARGET="${versions_dir}/go1.21.6" \
+      bash "$script" each 1.21.6,1.20.0 -- true 2>&1
+  )"
+  status=$?
+  set -e
+  assert_nonzero_status "$status" "activate=false restore fail loop" "$output"
+  assert_contains "$output" "could not restore ${versions_dir}/go1.21.6.gos-backup." "failed restore warning"
+  assert_contains "$output" "pending replacement backup still armed at ${versions_dir}/go1.21.6.gos-backup." "loop guard rejects clobbering armed backup"
+  [ "$(cat "${versions_dir}/go1.20.0/VERSION_MARKER")" = "old-1200" ] \
+    || fail "loop guard did not protect second version directory"
+  version_backups=$(find "$versions_dir" -maxdepth 1 -name "go1.21.6.gos-backup.*" -print)
+  [ -n "$version_backups" ] || fail "failed restore did not preserve original backup directory"
+  [ ! -d "${install_dir}.gos-lock" ] || fail "failed restore aborted cleanup before releasing lock"
+  pass "failed replacement restore releases locks and blocks later loop iterations from overwriting armed backup"
+else
+  skip_assertion "post-validation TERM cases skipped: this filesystem has no real symlinks"
+fi
+
+# 3. Post-validation rollback rotation mv failure degrades to warnings and keeps
+# the validated rollback active; subsequent prune --rollback cleans up residue.
+case_dir="${test_root}/rollback_rotation_mv_fail"
+install_dir="${case_dir}/usr/local/go"
+mkdir -p "$(dirname "$install_dir")"
+create_old_install "$install_dir"
+mkdir -p "${install_dir}.gos-rollback/bin"
+printf '#!/usr/bin/env bash\necho "go version go1.19.0 darwin/arm64"\n' >"${install_dir}.gos-rollback/bin/go"
+chmod +x "${install_dir}.gos-rollback/bin/go"
+printf 'rollback-119\n' >"${install_dir}.gos-rollback/VERSION_MARKER"
+set +e
+output="$(
+  PATH="${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="$install_dir" \
+    GOS_CACHE_DIR="${case_dir}/cache" \
+    GOS_TEST_REAL_MKDIR="$real_mkdir" \
+    GOS_TEST_REAL_MV="$real_mv" \
+    GOS_TEST_REAL_RM="$real_rm" \
+    GOS_TEST_REAL_LN="$real_ln" \
+    GOS_TEST_REAL_CHMOD="$real_chmod" \
+    GOS_TEST_MV_FAIL_TARGET="${install_dir}.gos-rollback" \
+    bash "$script" rollback 2>&1
+)"
+status=$?
+set -e
+assert_status 0 "$status" "rollback post-validation rotation mv failure" "$output"
+assert_contains "$output" "Rolled back! go version go1.19.0 darwin/arm64" "rollback completed message"
+assert_contains "$output" "Warning: failed to save rollback installation" "rollback rotation warning"
+assert_contains "$output" "previous Go installation remains at: ${install_dir}.gos-current." "preserved current backup path"
+assert_not_contains "$output" "Rollback available: gos rollback" "no false rollback availability on rotation failure"
+[ "$(cat "${install_dir}/VERSION_MARKER")" = "rollback-119" ] || fail "rollback did not keep validated tree active"
+current_backups=$(find "$(dirname "$install_dir")" -maxdepth 1 -name "go.gos-current.*" -print)
+[ -n "$current_backups" ] || fail "expected preserved go.gos-current.<pid> residue"
+set +e
+output="$(
+  PATH="${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="$install_dir" \
+    GOS_CACHE_DIR="${case_dir}/cache" \
+    GOS_TEST_REAL_MKDIR="$real_mkdir" \
+    GOS_TEST_REAL_MV="$real_mv" \
+    GOS_TEST_REAL_RM="$real_rm" \
+    GOS_TEST_REAL_LN="$real_ln" \
+    GOS_TEST_REAL_CHMOD="$real_chmod" \
+    bash "$script" prune --rollback 2>&1
+)"
+status=$?
+set -e
+assert_status 0 "$status" "prune cleans preserved rollback current residue" "$output"
+current_backups=$(find "$(dirname "$install_dir")" -maxdepth 1 -name "go.gos-current.*" -print)
+[ -z "$current_backups" ] || fail "prune --rollback did not clean preserved current residue: ${current_backups}"
+pass "post-validation rollback rotation failure degrades cleanly and prune --rollback cleans residue"
+
+# 4. Rollback when GOS_INSTALL_DIR did not exist beforehand produces no spurious
+# rotation warnings or Rollback available message.
+case_dir="${test_root}/rollback_without_prior_install"
+install_dir="${case_dir}/usr/local/go"
+mkdir -p "${install_dir}.gos-rollback/bin"
+printf '#!/usr/bin/env bash\necho "go version go1.19.0 darwin/arm64"\n' >"${install_dir}.gos-rollback/bin/go"
+chmod +x "${install_dir}.gos-rollback/bin/go"
+printf 'rollback-119\n' >"${install_dir}.gos-rollback/VERSION_MARKER"
+set +e
+output="$(
+  PATH="${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="$install_dir" \
+    GOS_CACHE_DIR="${case_dir}/cache" \
+    GOS_TEST_REAL_MKDIR="$real_mkdir" \
+    GOS_TEST_REAL_MV="$real_mv" \
+    GOS_TEST_REAL_RM="$real_rm" \
+    GOS_TEST_REAL_LN="$real_ln" \
+    GOS_TEST_REAL_CHMOD="$real_chmod" \
+    bash "$script" rollback 2>&1
+)"
+status=$?
+set -e
+assert_status 0 "$status" "rollback without prior GOS_INSTALL_DIR" "$output"
+assert_contains "$output" "Rolled back! go version go1.19.0 darwin/arm64" "rollback without prior install output"
+assert_not_contains "$output" "Warning:" "rollback without prior install must not warn"
+assert_not_contains "$output" "Rollback available:" "rollback without prior install has no new rollback"
+[ "$(cat "${install_dir}/VERSION_MARKER")" = "rollback-119" ] || fail "rollback without prior install did not restore tree"
+pass "rollback without a prior GOS_INSTALL_DIR succeeds without spurious warnings"
