@@ -580,12 +580,11 @@ if [ "$(id -u)" -ne 0 ]; then
     assert_contains "$output" "sudo ln -s ${sbs_versions_dir}/go1.21.6 ${install_dir}" "protected parent side-by-side link sudo"
     sudo_in_versions_dir=$(printf '%s\n' "$output" | grep -E "^sudo (mkdir|mv|rm) .*${sbs_versions_dir}" || true)
     [ -z "$sudo_in_versions_dir" ] || fail "protected parent side-by-side: sudo was used inside the user-owned versions dir: ${sudo_in_versions_dir}"
-    [ ! -e "${sbs_versions_dir}.gos-lock" ] || fail "protected parent side-by-side: versions lock left behind"
+    [ ! -e "${sbs_versions_dir}/.gos-lock" ] || fail "protected parent side-by-side: versions lock left behind"
     pass "sudo follows the path being written, not the install slot"
 
-    # Read-only parent of a user-owned GOS_VERSIONS_DIR: sibling versions lock
-    # escalates via _gos_sudo_for while moves inside GOS_VERSIONS_DIR and into
-    # the user-owned GOS_INSTALL_DIR stay unprivileged.
+    # Read-only parent of a user-owned GOS_VERSIONS_DIR: the in-tree versions
+    # lock and every write inside the tree or the install slot need no sudo.
     case_dir="${test_root}/protected_versions_parent"
     install_dir="${case_dir}/home/go"
     versions_parent="${case_dir}/opt"
@@ -615,12 +614,10 @@ if [ "$(id -u)" -ne 0 ]; then
     chmod u+w "$versions_parent"
     assert_status 0 "$status" "protected versions parent" "$output"
     assert_new_install_active "$install_dir" "protected versions parent"
-    assert_contains "$output" "sudo mkdir ${versions_dir}.gos-lock" "protected versions parent lock mkdir sudo"
-    assert_contains "$output" "sudo rm -rf ${versions_dir}.gos-lock" "protected versions parent lock release sudo"
-    sudo_on_install=$(printf '%s\n' "$output" | grep -E "^sudo .*${install_dir}" || true)
-    [ -z "$sudo_on_install" ] || fail "protected versions parent: unexpected sudo on user-owned install slot: ${sudo_on_install}"
-    [ ! -e "${versions_dir}.gos-lock" ] || fail "protected versions parent: versions lock left behind"
-    pass "sibling versions lock escalates via _gos_sudo_for when GOS_VERSIONS_DIR parent is read-only"
+    sudo_used=$(printf '%s\n' "$output" | grep -E "^sudo " || true)
+    [ -z "$sudo_used" ] || fail "protected versions parent: unexpected sudo: ${sudo_used}"
+    [ ! -e "${versions_dir}/.gos-lock" ] || fail "protected versions parent: versions lock left behind"
+    pass "the versions lock needs no sudo when only the GOS_VERSIONS_DIR parent is read-only"
   else
     skip_assertion "mixed-layout sudo case skipped: this filesystem has no real symlinks"
   fi

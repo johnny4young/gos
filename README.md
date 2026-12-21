@@ -718,7 +718,7 @@ gos rejects root-level version directories and any versions root equal to or
 inside the active install slot, because activation moves that slot atomically.
 
 Multiple `GOS_INSTALL_DIR` roots can share one `GOS_VERSIONS_DIR`: mutating
-commands serialize via `${GOS_VERSIONS_DIR}.gos-lock` (fail-fast exit `5`).
+commands serialize via `$GOS_VERSIONS_DIR/.gos-lock` (fail-fast exit `5`).
 Note that `gos uninstall` and `gos uninstall --inactive` only know about the
 invoking root's active and rollback symlinks, so running `gos uninstall --inactive`
 from one root will remove versions that another root still uses.
@@ -902,7 +902,7 @@ scripts. It does not test network reachability or the Windows launcher. Use the 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `go version` still shows the old Go after `gos install` | Another Go is earlier on `PATH` (Homebrew, a manual install) | `gos which` shows which binary wins; put `$GOS_INSTALL_DIR/bin` first, or `eval "$(gos env)"` |
-| `Error: another gos operation is running` | A previous gos was interrupted, or one is running | `gos status` and `gos doctor` show the lock path and pid; remove `${GOS_INSTALL_DIR:-/usr/local/go}.gos-lock` (or `${GOS_VERSIONS_DIR}.gos-lock` in side-by-side mode) only after verifying no gos operation is running (strip any trailing slash from the path first) |
+| `Error: another gos operation is running` | A previous gos was interrupted, or one is running | `gos status` and `gos doctor` show the lock path and pid; remove `${GOS_INSTALL_DIR:-/usr/local/go}.gos-lock` (or `$GOS_VERSIONS_DIR/.gos-lock` in side-by-side mode) only after verifying no gos operation is running (strip any trailing slash from the path first) |
 | `Residue:` or `Orphaned backup found` in `gos status` | An install was interrupted between renames | `gos prune --rollback` removes residue only after the active binary successfully reports its local Go version; repair a broken active install first (`gos prune --rollback` also discards the rollback copy, so use `gos rollback` before pruning if that copy is your working Go) |
 | `Rollback: broken link` | The side-by-side version the rollback pointed at was uninstalled | `gos prune --rollback`; the next install creates a new rollback |
 | Password prompt on every install | `GOS_INSTALL_DIR` is root-owned (`/usr/local/go`) | Set `GOS_INSTALL_DIR` under your home directory; gos only escalates for the directory it writes |

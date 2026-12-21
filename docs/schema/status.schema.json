@@ -153,7 +153,36 @@
         "object",
         "null"
       ],
-      "description": "Mutation lock, or null when none is held.",
+      "description": "Activation-root mutation lock (GOS_INSTALL_DIR.gos-lock), or null when none is held.",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "pid"
+      ],
+      "properties": {
+        "state": {
+          "type": "string",
+          "description": "held when the owning process is alive (or unknown), stale otherwise.",
+          "enum": [
+            "held",
+            "stale"
+          ]
+        },
+        "pid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Owning process id, or null when unknown."
+        }
+      }
+    },
+    "versions_lock": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Side-by-side versions-tree lock (GOS_VERSIONS_DIR/.gos-lock), or null when none is held or the layout is flat.",
       "additionalProperties": false,
       "required": [
         "state",

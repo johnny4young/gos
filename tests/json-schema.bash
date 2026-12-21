@@ -222,7 +222,13 @@ case_dir="$versions_case"
 GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json status --json
 assert_schema status "$output" "status (lock held)"
 assert_contains "$output" '"lock":{"state":"held"' "status lock object"
-rm -rf "${versions_case}/go.gos-lock"
+assert_contains "$output" '"versions_lock":null' "status versions_lock null"
+mkdir -p "${versions_case}/versions/.gos-lock"
+printf '99999999\n' >"${versions_case}/versions/.gos-lock/pid"
+GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json status --json
+assert_schema status "$output" "status (versions lock stale)"
+assert_contains "$output" '"versions_lock":{"state":"stale","pid":99999999}' "status versions_lock object"
+rm -rf "${versions_case}/go.gos-lock" "${versions_case}/versions/.gos-lock"
 pass "side-by-side, project, and lock variants of status validate"
 
 # Error documents, one per class.
