@@ -266,6 +266,24 @@ BROKEN_123
   pass "prune --rollback probes each replacement backup against its own version tree"
 fi
 
+# An install slot nested in GOS_VERSIONS_DIR keeps its residue tied to the
+# active-install guard, and a go[0-9]* slot name is not listed twice.
+case_dir="${test_root}/install-inside-versions"
+sdk_dir="${case_dir}/sdk"
+create_old_install "${sdk_dir}/go1"
+printf '#!/usr/bin/env bash\nexit 7\n' >"${sdk_dir}/go1/bin/go"
+create_old_install "${sdk_dir}/go1.gos-current.1"
+create_old_install "${sdk_dir}/go1.gos-backup.2"
+GOS_TEST_INSTALL_DIR="${sdk_dir}/go1" GOS_TEST_VERSIONS_DIR="$sdk_dir" \
+  GOS_TEST_STDERR_FILE="${case_dir}/status-stderr" run_gos "$case_dir" bash "$script" status --json
+assert_contains "$output" '"orphaned_backups":2' "nested install slot residue is counted once"
+GOS_TEST_INSTALL_DIR="${sdk_dir}/go1" GOS_TEST_VERSIONS_DIR="$sdk_dir" \
+  run_gos "$case_dir" bash "$script" prune --rollback --dry-run
+assert_status 0 "$status" "prune with nested install slot" "$output"
+assert_not_contains "$output" "Would remove orphaned backup" "nested install residue needs a healthy active Go"
+assert_contains "$output" "Keeping orphaned backup at ${sdk_dir}/go1.gos-current.1: the active Go" "nested install residue uses the active-install guard"
+pass "install slot nested in GOS_VERSIONS_DIR keeps residue under the active-install guard"
+
 # GOS_VERSIONS_DIR validation: prune --rollback and rollback reject invalid
 # GOS_VERSIONS_DIR with exit 2, while cache-only prune still succeeds.
 for bad_kind in equal-install shallow; do

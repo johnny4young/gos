@@ -212,6 +212,9 @@ is_protected_parent_op() {
 }
 
 if [ -n "${GOS_TEST_MV_FAIL_TARGET:-}" ] && [ "$target_path" = "$GOS_TEST_MV_FAIL_TARGET" ]; then
+  if [ -n "${GOS_TEST_MV_FAIL_LOCK_LOG:-}" ]; then
+    if [ -d "${GOS_INSTALL_DIR}.gos-lock" ]; then echo held; else echo free; fi >>"$GOS_TEST_MV_FAIL_LOCK_LOG"
+  fi
   echo "fake mv failure: $target_path" >&2
   exit 1
 fi
@@ -871,16 +874,16 @@ if ln -s "$script" "$post_val_symlink_probe" 2>/dev/null && [ -L "$post_val_syml
   done
   pass "pre-commit replacement failures restore and disarm before the next gos each iteration"
 
-  # 5b. Failed restore in activate=false does not abort trap cleanup (locks still
-  # release) and prevents subsequent gos each iterations from clobbering the armed backup.
+  # 5b. A failed restore keeps the lock for the EXIT trap's retry, releases it
+  # afterwards, and blocks later gos each iterations from disarming the backup.
   case_dir="${test_root}/no_activate_restore_fail_loop"
   install_dir="${case_dir}/usr/local/go"
   versions_dir="${case_dir}/versions"
   tar_log="${case_dir}/tar.log"
-  mkdir -p "$(dirname "$install_dir")" "${versions_dir}/go1.21.6/bin" "${versions_dir}/go1.20.0/bin"
+  mkdir -p "$(dirname "$install_dir")" "${versions_dir}/go1.21.6/bin"
   : >"$tar_log"
   printf 'old-1216\n' >"${versions_dir}/go1.21.6/VERSION_MARKER"
-  printf 'old-1200\n' >"${versions_dir}/go1.20.0/VERSION_MARKER"
+  : >"${case_dir}/lock.log"
   set +e
   output="$(
     PATH="${fake_bin}:${original_path}" \
@@ -895,6 +898,7 @@ if ln -s "$script" "$post_val_symlink_probe" 2>/dev/null && [ -L "$post_val_syml
       GOS_TEST_REAL_LN="$real_ln" \
       GOS_TEST_REAL_CHMOD="$real_chmod" \
       GOS_TEST_MV_FAIL_TARGET="${versions_dir}/go1.21.6" \
+      GOS_TEST_MV_FAIL_LOCK_LOG="${case_dir}/lock.log" \
       bash "$script" each 1.21.6,1.20.0 -- true 2>&1
   )"
   status=$?
@@ -902,8 +906,9 @@ if ln -s "$script" "$post_val_symlink_probe" 2>/dev/null && [ -L "$post_val_syml
   assert_nonzero_status "$status" "activate=false restore fail loop" "$output"
   assert_contains "$output" "could not restore ${versions_dir}/go1.21.6.gos-backup." "failed restore warning"
   assert_contains "$output" "pending replacement backup still armed at ${versions_dir}/go1.21.6.gos-backup." "loop guard rejects clobbering armed backup"
-  [ "$(cat "${versions_dir}/go1.20.0/VERSION_MARKER")" = "old-1200" ] \
-    || fail "loop guard did not protect second version directory"
+  [ ! -e "${versions_dir}/go1.20.0" ] || fail "loop guard let a later iteration install and disarm the backup"
+  [ "$(tr '\n' ' ' <"${case_dir}/lock.log")" = "held held held " ] \
+    || fail "replacement restore attempts must hold the lock: $(tr '\n' ' ' <"${case_dir}/lock.log")"
   version_backups=$(find "$versions_dir" -maxdepth 1 -name "go1.21.6.gos-backup.*" -print)
   [ -n "$version_backups" ] || fail "failed restore did not preserve original backup directory"
   [ ! -d "${install_dir}.gos-lock" ] || fail "failed restore aborted cleanup before releasing lock"

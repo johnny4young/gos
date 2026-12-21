@@ -3064,6 +3064,8 @@ _gos_orphaned_backups() {
   if _gos_versions_dir_is_valid && [ -d "$GOS_VERSIONS_DIR" ]; then
     for orphan in "${GOS_VERSIONS_DIR}"/go[0-9]*.gos-backup.*; do
       [ -d "$orphan" ] || [ -L "$orphan" ] || continue
+      # An install slot nested here (named go1, say) was already listed above.
+      case "$orphan" in "${GOS_INSTALL_DIR}".gos-*) continue ;; esac
       printf '%s\0' "$orphan"
     done
   fi
@@ -3611,6 +3613,12 @@ _gos_install_version() {
   local ext tmp_dir stage_dir staged_go_dir version_dir replacement_backup=""
 
   _gos_validate_version "$version" || return 1
+  # A gos each/bisect iteration whose restore failed still owns the trap's
+  # replacement state; a later install would otherwise clear it unrestored.
+  if [ -n "$GOS_REPLACEMENT_BACKUP" ]; then
+    _gos_error "pending replacement backup still armed at ${GOS_REPLACEMENT_BACKUP}; restore it before retrying."
+    return 1
+  fi
 
   # Side-by-side fast path: the requested version is already installed, so
   # switching is just a symlink flip — no network, no extraction.
@@ -3694,10 +3702,6 @@ _gos_install_version() {
     fi
     # Preserve a previous copy until replacement and activation both succeed.
     if [ -e "$version_dir" ] || [ -L "$version_dir" ]; then
-      if [ -n "$GOS_REPLACEMENT_BACKUP" ]; then
-        _gos_error "pending replacement backup still armed at ${GOS_REPLACEMENT_BACKUP}; restore it before retrying."
-        return 1
-      fi
       replacement_backup="${version_dir}.gos-backup.$$"
       _gos_require_free_backup_path "$replacement_backup" || return 1
       GOS_REPLACEMENT_TARGET="$version_dir"
@@ -4663,7 +4667,8 @@ _gos_ensure_version_dir() {
     _gos_acquire_lock || return 1
     # Another gos may have installed it before this one got the lock.
     if ! _gos_require_version_dir_arch "$version" || ! _gos_install_version "$version" true false; then
-      _gos_release_lock
+      # An unrestored replacement is retried by the EXIT trap, under this lock.
+      [ -n "$GOS_REPLACEMENT_BACKUP" ] || _gos_release_lock
       return 1
     fi
     _gos_release_lock
