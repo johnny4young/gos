@@ -144,8 +144,11 @@ a diagnostic alone cannot identify the toolchain, and a warning does not reject
 otherwise valid stdout.
 
 Commands that mutate a Go installation hold `GOS_INSTALL_DIR.gos-lock/` (a
-`mkdir` lock with the pid inside) so concurrent installs, switches, and
-rollbacks fail fast instead of racing. In side-by-side mode, mutating commands
+`mkdir` lock with `pid` and `host` files inside) so concurrent installs,
+switches, and rollbacks fail fast instead of racing (or wait up to
+`GOS_LOCK_WAIT` seconds while another process holds the lock locally; stale and
+foreign-host locks always fail fast). On release, `_gos_release_lock` verifies
+the lock still belongs to this process (`pid` and `host`) before removing it. In side-by-side mode, mutating commands
 also acquire `GOS_VERSIONS_DIR/.gos-lock/` in fixed order
 (`GOS_INSTALL_DIR.gos-lock` -> `GOS_VERSIONS_DIR/.gos-lock`, releasing in
 reverse order and rolling back the first lock on contention) so multiple
@@ -159,10 +162,12 @@ inside the tree still take it, escalating if needed, before any check or removal
 An install rechecks for the version once it holds the lock, only installs
 create a missing tree, and `prune --rollback` keeps any tree residue it did not
 list while holding the lock. Known trade-off of the read-only skip: a switch
-there does not block a privileged uninstall or replacement from another root,
-which can leave the switched root's link dangling. Stale detection checks the
+there does not block a privileged uninstall or replacement from another root, though activation re-checks the symlink target after the swap and
+fails with exit 1 if the target disappeared mid-switch. Stale detection checks the
 lock's pid on the local host only, so sharing one tree across containers or
-hosts is not supported: a live lock from another host can look stale. Version discovery only matches
+hosts is not supported; locks whose recorded `host` differs from the local host
+are reported as `unknown` (never `stale`) so `status`/`doctor` do not suggest
+removing a live foreign lock. Version discovery only matches
 `go*` entries, so the lock is never listed as a version; `gos self-uninstall
 --all` locks each path only if its parent already exists and drops the
 versions lock right before `rmdir "$GOS_VERSIONS_DIR"`. `gos status --json`
@@ -352,9 +357,9 @@ gos has no database; its state is the filesystem:
 | `$GOS_INSTALL_DIR` | Active Go: a real directory (flat) or a symlink into the versions tree (side-by-side). |
 | `$GOS_INSTALL_DIR.gos-rollback` | The previous installation, target of `gos rollback`. A dangling link here means its version was uninstalled (`gos prune --rollback` clears it). |
 | `$GOS_INSTALL_DIR.gos-backup.<pid>`, `.gos-current.<pid>` | Transient slots of an activation in progress; crash residue if left behind (`gos status`/`doctor` report it; `gos prune --rollback` removes it only after the active binary successfully reports a recognizable local Go version). |
-| `$GOS_INSTALL_DIR.gos-lock/pid` | The activation-root mutation lock. |
-| `$GOS_VERSIONS_DIR/.gos-lock/pid` | The shared side-by-side versions-tree mutation lock (acquired after `$GOS_INSTALL_DIR.gos-lock`, released first). |
-| `<resolved gos script>.gos-lock/pid` | The path-scoped self-update lock. |
+| `$GOS_INSTALL_DIR.gos-lock/{pid,host}` | The activation-root mutation lock. |
+| `$GOS_VERSIONS_DIR/.gos-lock/{pid,host}` | The shared side-by-side versions-tree mutation lock (acquired after `$GOS_INSTALL_DIR.gos-lock`, released first). |
+| `<resolved gos script>.gos-lock/{pid,host}` | The path-scoped self-update lock. |
 | `$GOS_VERSIONS_DIR/go<version>/` | Installed versions in side-by-side mode. |
 | `$GOS_VERSIONS_DIR/go<version>.gos-backup.<pid>` | Transient backup of a version directory being replaced in place; crash residue if left behind (`gos status`/`doctor` report it, `gos list --installed` ignores it, and `gos prune --rollback` removes it only when its matching `go<version>` has `VERSION`, `src` and `pkg` and its `bin/go` reports a valid local version). |
 | `$GOS_CACHE_DIR/go*.tar.gz`, `go*.zip`, `*.partial`, `*.partial.*`, `*.partial.lock` | Verified archive cache, resumable partial downloads, per-archive partial locks, and temporary cache publication files (also reclaimed by prune). |

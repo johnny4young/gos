@@ -636,6 +636,7 @@ With `--json`, a failed command prints one `{"error":{"code":"usage|network|veri
 | `GOS_ALLOW_UNSUPPORTED_OS` | `gos` | unset | Set to 1 to bypass macOS minimum-version checks when resolving latest or installing Go releases that require a newer macOS version. Set to 0 or leave unset to enforce them. |
 | `GOS_REQUIRE_ATTESTATION` | `gos` | unset | Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update and gos self-verify. When unset or 0, unavailable attestation verification warns during self-update and reports unavailable in self-verify; an explicit verification failure always aborts with exit 4. |
 | `GOS_FEED_TTL` | `gos` | `600` | Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata. |
+| `GOS_LOCK_WAIT` | `gos` | `0` | Non-negative integer seconds mutating commands wait for a held mutation lock before failing with exit 5. Set to 0 (default) to fail fast; stale and foreign-host locks always fail fast. Invalid values fail with exit 2 and are reported by gos doctor. |
 | `GOS_NO_COLOR` | `gos` | unset | Set to 1 to disable interactive color and symbol styling. |
 | `NO_COLOR` | `gos` | unset | The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS\_NO\_COLOR=1). |
 | `TERM` | `gos` | from the terminal | TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json. |
@@ -719,8 +720,10 @@ inside the active install slot, because activation moves that slot atomically.
 
 Multiple `GOS_INSTALL_DIR` roots on one host can share one `GOS_VERSIONS_DIR`:
 mutating commands serialize via `$GOS_VERSIONS_DIR/.gos-lock` (fail-fast exit
-`5`). Lock staleness is judged by pid on the local host, so do not share a tree
-across containers or hosts.
+`5` by default, or set `GOS_LOCK_WAIT=<seconds>` to wait for a locally held
+lock in parallel CI matrices). Lock staleness is judged by pid and host on the
+local machine (locks from another host are reported as `unknown`), so do not
+share a tree across containers or hosts.
 Note that `gos uninstall` and `gos uninstall --inactive` only know about the
 invoking root's active and rollback symlinks, so running `gos uninstall --inactive`
 from one root will remove versions that another root still uses.
@@ -904,7 +907,7 @@ scripts. It does not test network reachability or the Windows launcher. Use the 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `go version` still shows the old Go after `gos install` | Another Go is earlier on `PATH` (Homebrew, a manual install) | `gos which` shows which binary wins; put `$GOS_INSTALL_DIR/bin` first, or `eval "$(gos env)"` |
-| `Error: another gos operation is running` | A previous gos was interrupted, or one is running | `gos status` and `gos doctor` show the lock path and pid; remove `${GOS_INSTALL_DIR:-/usr/local/go}.gos-lock` (or `$GOS_VERSIONS_DIR/.gos-lock` in side-by-side mode) only after verifying no gos operation is running (strip any trailing slash from the path first) |
+| `Error: another gos operation is running` | A previous gos was interrupted, or one is running | `gos status` and `gos doctor` show the lock path, host, and pid; set `GOS_LOCK_WAIT=<seconds>` to wait for concurrent local operations, or remove `${GOS_INSTALL_DIR:-/usr/local/go}.gos-lock` (`$GOS_VERSIONS_DIR/.gos-lock` in side-by-side mode) only after verifying no gos operation is running (strip any trailing slash from the path first) |
 | `Residue:` or `Orphaned backup found` in `gos status` | An install was interrupted between renames | `gos prune --rollback` removes residue only after the active binary successfully reports its local Go version; repair a broken active install first (`gos prune --rollback` also discards the rollback copy, so use `gos rollback` before pruning if that copy is your working Go) |
 | `Rollback: broken link` | The side-by-side version the rollback pointed at was uninstalled | `gos prune --rollback`; the next install creates a new rollback |
 | Password prompt on every install | `GOS_INSTALL_DIR` is root-owned (`/usr/local/go`) | Set `GOS_INSTALL_DIR` under your home directory; gos only escalates for the directory it writes |

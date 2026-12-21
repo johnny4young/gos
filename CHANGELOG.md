@@ -6,12 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- `GOS_LOCK_WAIT` environment variable (non-negative integer seconds, default `0` = fail-fast) to let mutating commands wait for a locally held mutation lock before failing with exit `5` (useful for parallel CI matrices sharing `GOS_VERSIONS_DIR`; stale and foreign-host locks still fail fast, and `gos doctor` reports `lock-wait`).
+
 ### Changed
 
 - **Security:** Release builds now attach Sigstore attestation bundles (`gos-assets.sigstore.json` and `checksums.txt.sigstore.json`) as GitHub Release assets and publish via draft-then-publish for GitHub Immutable Releases compatibility, and CodeQL static analysis (`actions`, `python`, `ruby`) runs on pushes, pull requests, and weekly schedules.
 - `gos rollback` and `gos prune --rollback` now validate `GOS_VERSIONS_DIR` before mutating files or locks (exit `2` on invalid paths), while cache-only `gos prune` continues to run without failing on an unrelated invalid `GOS_VERSIONS_DIR`.
+- Mutation locks now record both `pid` and `host`, verify ownership (`pid` and `host`) before releasing so a process never deletes a replacement lock acquired by another process, and classify foreign-host locks as `"unknown"` instead of `"stale"` (added `"unknown"` to `lock.state` and `versions_lock.state` in `docs/schema/status.schema.json`; `gos status`, `gos doctor`, and lock errors no longer suggest `rm -rf` on locks owned by another host).
 
 ### Fixed
+
+- Switching to an installed version or rolling back against a read-only `GOS_VERSIONS_DIR` (where the versions lock is skipped) now re-checks the symlink target after activation and exits `1` with an actionable error if a concurrent privileged removal left the install slot dangling or incomplete.
 
 - Concurrent mutations from distinct `GOS_INSTALL_DIR` roots sharing one `GOS_VERSIONS_DIR` no longer race: in side-by-side mode, mutating commands now acquire `${GOS_INSTALL_DIR}.gos-lock` followed by `$GOS_VERSIONS_DIR/.gos-lock` (fail-fast exit `5` / `"code":"lock"` with immediate rollback of the first lock on contention and reverse-order release). The versions lock lives inside the tree, so symlinked or bind-mounted paths to it on one host share one lock, a read-only parent needs no sudo, and switching to an installed version in a tree the user cannot write skips it; stale detection is per host, so sharing a tree across containers or hosts is not supported. `gos status` reports `Versions lock:` in text output and a separate `versions_lock` object in `--json` (the `lock` field keeps meaning the install lock), and `gos doctor` emits a `versions-lock` check.
 - Side-by-side version replacement now disarms replacement-backup restoration immediately after post-activation `go version` validation passes (and after the rename commits for non-activating installs), closing a `TERM` window where an interruption during rollback rotation or backup cleanup could revert a newly validated version tree; pre-commit replacement failures now restore synchronously without letting a failed restore abort trap cleanup or leak armed state across `gos each`/`gos bisect` iterations, and a restore that still fails keeps the mutation lock until the EXIT trap retries it.

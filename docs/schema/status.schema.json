@@ -162,10 +162,11 @@
       "properties": {
         "state": {
           "type": "string",
-          "description": "held when the owning process is alive (or unknown), stale otherwise.",
+          "description": "held when the owning process is alive on this host (or pid is missing), unknown when owned by another host, stale otherwise.",
           "enum": [
             "held",
-            "stale"
+            "stale",
+            "unknown"
           ]
         },
         "pid": {
@@ -191,10 +192,11 @@
       "properties": {
         "state": {
           "type": "string",
-          "description": "held when the owning process is alive (or unknown), stale otherwise.",
+          "description": "held when the owning process is alive on this host (or pid is missing), unknown when owned by another host, stale otherwise.",
           "enum": [
             "held",
-            "stale"
+            "stale",
+            "unknown"
           ]
         },
         "pid": {
