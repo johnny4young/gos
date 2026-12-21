@@ -2102,8 +2102,10 @@ _gos_lock_dir() {
   printf '%s.gos-lock' "$GOS_INSTALL_DIR"
 }
 
+# Inside the tree, so every path that reaches it (symlink, bind mount) shares
+# one lock and its creation never needs write access to the parent.
 _gos_versions_lock_dir() {
-  printf '%s.gos-lock' "$GOS_VERSIONS_DIR"
+  printf '%s/.gos-lock' "$GOS_VERSIONS_DIR"
 }
 
 _gos_release_lock() {
@@ -2115,6 +2117,23 @@ _gos_release_lock() {
     _gos_sudo_for "$GOS_LOCK_DIR" rm -rf "$GOS_LOCK_DIR" 2>/dev/null || rm -rf "$GOS_LOCK_DIR" 2>/dev/null || true
   fi
   GOS_LOCK_DIR=""
+}
+
+# Print a status lock object from _gos_lock_state fields, or null for none.
+_gos_json_lock() {
+  local state="$1" pid="$2"
+  if [ "$state" = "none" ]; then
+    printf 'null'
+    return 0
+  fi
+  printf '{"state":'
+  _gos_json_string "$state"
+  printf ',"pid":'
+  case "$pid" in
+    '' | *[!0-9]*) printf 'null' ;;
+    *) printf '%s' "$pid" ;;
+  esac
+  printf '}'
 }
 
 _gos_pid_is_running() {
@@ -6087,7 +6106,6 @@ cmd_status() {
   local project_matches="null" rollback_available="false" rollback_version="" rollback_state rollback_target stats cache_count cache_bytes
   local orphan orphaned_backups=0 lock_dir lock_pid="" lock_state="none"
   local versions_lock_dir="" versions_lock_pid="" versions_lock_state="none"
-  local json_lock_state="none" json_lock_pid=""
   local supported_minors="" active_support="unknown" active_supported_json="null" project_support="unknown"
   local support_newest="" support_older="" active_minor="" project_minor=""
 
@@ -6160,18 +6178,6 @@ cmd_status() {
     versions_lock_pid="${versions_lock_state#*|}"
     versions_lock_state="${versions_lock_state%%|*}"
   fi
-  # Precedence for the single JSON lock field: stale > held > none (install
-  # lock breaks ties) so a stale shared versions lock is never hidden behind
-  # an active install lock.
-  json_lock_state="$lock_state"
-  json_lock_pid="$lock_pid"
-  if [ "$versions_lock_state" = "stale" ] && [ "$lock_state" != "stale" ]; then
-    json_lock_state="stale"
-    json_lock_pid="$versions_lock_pid"
-  elif [ "$versions_lock_state" = "held" ] && [ "$lock_state" = "none" ]; then
-    json_lock_state="held"
-    json_lock_pid="$versions_lock_pid"
-  fi
 
   stats=$(_gos_cache_archive_stats)
   cache_count="${stats%%|*}"
@@ -6234,18 +6240,9 @@ cmd_status() {
     printf ',"cache":{"dir":'
     _gos_json_string "$GOS_CACHE_DIR"
     printf ',"archives":%s,"bytes":%s},"orphaned_backups":%s,"lock":' "$cache_count" "$cache_bytes" "$orphaned_backups"
-    if [ "$json_lock_state" = "none" ]; then
-      printf 'null'
-    else
-      printf '{"state":'
-      _gos_json_string "$json_lock_state"
-      printf ',"pid":'
-      case "$json_lock_pid" in
-        '' | *[!0-9]*) printf 'null' ;;
-        *) printf '%s' "$json_lock_pid" ;;
-      esac
-      printf '}'
-    fi
+    _gos_json_lock "$lock_state" "$lock_pid"
+    printf ',"versions_lock":'
+    _gos_json_lock "$versions_lock_state" "$versions_lock_pid"
     printf ',"gos_version":'
     _gos_json_string "$GOS_VERSION"
     printf '}\n'
@@ -7517,6 +7514,12 @@ cmd_self_uninstall() {
         fi
         echo "${verb} installed version: ${version_dir}"
       done 3< <(_gos_installed_versions)
+      # The versions lock lives inside the tree; drop it first so rmdir can
+      # succeed (a lock taken meanwhile by another gos keeps the dir).
+      if [ -n "$GOS_VERSIONS_LOCK_DIR" ]; then
+        _gos_sudo_for "$GOS_VERSIONS_LOCK_DIR" rm -rf "$GOS_VERSIONS_LOCK_DIR" 2>/dev/null || true
+        GOS_VERSIONS_LOCK_DIR=""
+      fi
       if [ "$dry_run" = "true" ]; then
         echo "Would remove empty versions directory if empty: ${GOS_VERSIONS_DIR}"
       elif _gos_sudo_for "$GOS_VERSIONS_DIR" rmdir "$GOS_VERSIONS_DIR" 2>/dev/null; then
