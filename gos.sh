@@ -164,8 +164,6 @@ GOS_ARCHIVE_FROM_FILE=""
 GOS_ARCHIVE_SHA256=""
 GOS_LOCK_DIR=""
 GOS_VERSIONS_LOCK_DIR=""
-_GOS_LOCK_PID_WRITTEN="false"
-_GOS_VERSIONS_LOCK_PID_WRITTEN="false"
 _GOS_PARTIAL_LOCK_DIR=""
 unset _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN
 
@@ -1114,15 +1112,6 @@ _gos_validate_lock_wait() {
       return 1
       ;;
   esac
-}
-
-_gos_lock_wait_seconds() {
-  local wait="$GOS_LOCK_WAIT"
-  _gos_validate_lock_wait >/dev/null 2>&1 || return 1
-  while [ "${#wait}" -gt 1 ] && [ "${wait#0}" != "$wait" ]; do
-    wait="${wait#0}"
-  done
-  printf '%s\n' "${wait:-0}"
 }
 
 _gos_feed_ttl_seconds() {
@@ -2149,18 +2138,15 @@ _gos_lock_host() {
   printf '%s\n' "$host"
 }
 
+# A missing pid file counts as ours: the sudo tee that writes it can fail.
 _gos_lock_owned_by_self() {
-  local lock_dir="$1" pid_written="${2:-true}"
+  local lock_dir="$1"
   local recorded_pid="" recorded_host="" local_host=""
   [ -d "$lock_dir" ] || return 1
   if [ -f "${lock_dir}/pid" ]; then
     recorded_pid=$(sed -n '1p' "${lock_dir}/pid" 2>/dev/null || true)
     recorded_pid="${recorded_pid%$'\r'}"
     [ "$recorded_pid" = "$$" ] || return 1
-  elif [ "$pid_written" = "true" ]; then
-    # Our pid was recorded on acquire, so a missing pid file means the lock
-    # directory was replaced by another process.
-    return 1
   fi
   if [ -f "${lock_dir}/host" ]; then
     recorded_host=$(sed -n '1p' "${lock_dir}/host" 2>/dev/null || true)
@@ -2174,19 +2160,17 @@ _gos_lock_owned_by_self() {
 }
 
 _gos_release_lock_dir() {
-  local lock_dir="$1" pid_written="${2:-true}"
+  local lock_dir="$1"
   [ -n "$lock_dir" ] && [ -d "$lock_dir" ] || return 0
-  _gos_lock_owned_by_self "$lock_dir" "$pid_written" || return 0
+  _gos_lock_owned_by_self "$lock_dir" || return 0
   _gos_sudo_for "$lock_dir" rm -rf "$lock_dir" 2>/dev/null || rm -rf "$lock_dir" 2>/dev/null || true
 }
 
 _gos_release_lock() {
-  _gos_release_lock_dir "$GOS_VERSIONS_LOCK_DIR" "$_GOS_VERSIONS_LOCK_PID_WRITTEN"
+  _gos_release_lock_dir "$GOS_VERSIONS_LOCK_DIR"
   GOS_VERSIONS_LOCK_DIR=""
-  _GOS_VERSIONS_LOCK_PID_WRITTEN="false"
-  _gos_release_lock_dir "$GOS_LOCK_DIR" "$_GOS_LOCK_PID_WRITTEN"
+  _gos_release_lock_dir "$GOS_LOCK_DIR"
   GOS_LOCK_DIR=""
-  _GOS_LOCK_PID_WRITTEN="false"
 }
 
 # Print a status lock object from _gos_lock_state fields, or null for none.
@@ -2300,9 +2284,10 @@ _gos_report_existing_lock() {
 _gos_acquire_lock_path() {
   local lock_dir="$1" slot="$2" create_parent="${3:-true}"
   local lock_parent pid_file host_file wait_seconds deadline waited="false"
-  local lock_raw lock_state local_host="" pid_written="false"
+  local lock_raw lock_state local_host=""
   _gos_validate_lock_wait || return 1
-  wait_seconds=$(_gos_lock_wait_seconds) || return 1
+  # Force base 10 so leading zeros are not read as octal.
+  wait_seconds=$((10#$GOS_LOCK_WAIT))
   lock_parent=$(_gos_dirname "$lock_dir")
   pid_file="${lock_dir}/pid"
   host_file="${lock_dir}/host"
@@ -2344,10 +2329,8 @@ _gos_acquire_lock_path() {
 
   if [ "$slot" = "versions" ]; then
     GOS_VERSIONS_LOCK_DIR="$lock_dir"
-    _GOS_VERSIONS_LOCK_PID_WRITTEN="false"
   else
     GOS_LOCK_DIR="$lock_dir"
-    _GOS_LOCK_PID_WRITTEN="false"
   fi
   local_host=$(_gos_lock_host)
   # The brace group applies 2>/dev/null before the inner redirection is tried:
@@ -2356,25 +2339,17 @@ _gos_acquire_lock_path() {
   # directory created by root (the sudo escalation under a protected parent
   # like /usr/local).
   if { printf '%s\n' "$$" >"$pid_file"; } 2>/dev/null; then
-    pid_written="true"
     if [ -n "$local_host" ]; then
       { printf '%s\n' "$local_host" >"$host_file"; } 2>/dev/null || true
     fi
   else
     _gos_init_os
     if [ "$(_gos_os)" != "windows" ] && command -v sudo &>/dev/null; then
-      if printf '%s\n' "$$" | sudo tee "$pid_file" >/dev/null 2>&1; then
-        pid_written="true"
-      fi
+      printf '%s\n' "$$" | sudo tee "$pid_file" >/dev/null 2>&1 || true
       if [ -n "$local_host" ]; then
         printf '%s\n' "$local_host" | sudo tee "$host_file" >/dev/null 2>&1 || true
       fi
     fi
-  fi
-  if [ "$slot" = "versions" ]; then
-    _GOS_VERSIONS_LOCK_PID_WRITTEN="$pid_written"
-  else
-    _GOS_LOCK_PID_WRITTEN="$pid_written"
   fi
 }
 
@@ -7696,9 +7671,8 @@ cmd_self_uninstall() {
       # The versions lock lives inside the tree; drop it first so rmdir can
       # succeed (a lock taken meanwhile by another gos keeps the dir).
       if [ -n "$GOS_VERSIONS_LOCK_DIR" ]; then
-        _gos_release_lock_dir "$GOS_VERSIONS_LOCK_DIR" "$_GOS_VERSIONS_LOCK_PID_WRITTEN"
+        _gos_release_lock_dir "$GOS_VERSIONS_LOCK_DIR"
         GOS_VERSIONS_LOCK_DIR=""
-        _GOS_VERSIONS_LOCK_PID_WRITTEN="false"
       fi
       if [ "$dry_run" = "true" ]; then
         echo "Would remove empty versions directory if empty: ${GOS_VERSIONS_DIR}"

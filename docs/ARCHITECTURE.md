@@ -148,8 +148,8 @@ Commands that mutate a Go installation hold `GOS_INSTALL_DIR.gos-lock/` (a
 switches, and rollbacks fail fast instead of racing (or wait up to
 `GOS_LOCK_WAIT` seconds while another process holds the lock locally; stale and
 foreign-host locks always fail fast). On release, `_gos_release_lock` verifies
-the lock still belongs to this process (`pid` and `host`) before removing it. In side-by-side mode, mutating commands
-also acquire `GOS_VERSIONS_DIR/.gos-lock/` in fixed order
+the lock still belongs to this process (`pid` and `host`) before removing it.
+In side-by-side mode, mutating commands also acquire `GOS_VERSIONS_DIR/.gos-lock/` in fixed order
 (`GOS_INSTALL_DIR.gos-lock` -> `GOS_VERSIONS_DIR/.gos-lock`, releasing in
 reverse order and rolling back the first lock on contention) so multiple
 activation roots sharing one `GOS_VERSIONS_DIR` cannot race on shared version
@@ -162,8 +162,9 @@ inside the tree still take it, escalating if needed, before any check or removal
 An install rechecks for the version once it holds the lock, only installs
 create a missing tree, and `prune --rollback` keeps any tree residue it did not
 list while holding the lock. Known trade-off of the read-only skip: a switch
-there does not block a privileged uninstall or replacement from another root, though activation re-checks the symlink target after the swap and
-fails with exit 1 if the target disappeared mid-switch. Stale detection checks the
+there does not block a privileged uninstall or replacement from another root,
+though activation re-checks the symlink target after the swap and fails with
+exit 1 if the target disappeared mid-switch. Stale detection checks the
 lock's pid on the local host only, so sharing one tree across containers or
 hosts is not supported; locks whose recorded `host` differs from the local host
 are reported as `unknown` (never `stale`) so `status`/`doctor` do not suggest

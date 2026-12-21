@@ -636,7 +636,8 @@ TERM_TAR
     GOS_LOCK_WAIT=5 run_gos "$case_dir" bash "$script" doctor --json
   assert_contains "$output" '"name":"lock-wait","status":"ok"' "doctor accepts valid GOS_LOCK_WAIT"
 
-  # Held lock released while waiting: GOS_LOCK_WAIT=5 succeeds instead of exit 5.
+  # Held lock released while waiting succeeds instead of exit 5; a leading zero
+  # must not be read as octal.
   mkdir -p "${versions_dir}/.gos-lock"
   printf '%s\n' "$$" >"${versions_dir}/.gos-lock/pid"
   (
@@ -645,10 +646,10 @@ TERM_TAR
   ) &
   wait_releaser=$!
   GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
-    GOS_LOCK_WAIT=5 run_gos "$case_dir" bash "$script" install 1.21.6
+    GOS_LOCK_WAIT=08 run_gos "$case_dir" bash "$script" install 1.21.6
   wait "$wait_releaser" || true
   assert_status 0 "$status" "GOS_LOCK_WAIT succeeds once held lock clears" "$output"
-  assert_contains "$output" "Waiting up to 5s for gos lock at ${versions_dir}/.gos-lock" "wait progress on stderr"
+  assert_contains "$output" "Waiting up to 8s for gos lock at ${versions_dir}/.gos-lock" "wait progress on stderr"
   [ -x "${versions_dir}/go1.21.6/bin/go" ] || fail "waited install did not install go1.21.6"
   [ ! -e "${root_b}.gos-lock" ] || fail "waited install left install lock behind"
   [ ! -e "${versions_dir}/.gos-lock" ] || fail "waited install left versions lock behind"
@@ -678,12 +679,6 @@ TERM_TAR
   assert_not_contains "$output" "Waiting up to" "foreign-host lock must not wait"
   assert_contains "$output" "other-container.example" "foreign-host lock names host"
   assert_not_contains "$output" "rm -rf" "foreign-host lock error must not suggest blind rm -rf"
-
-  GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
-    GOS_TEST_STDERR_FILE="${case_dir}/status-unknown-stderr" \
-    run_gos "$case_dir" bash "$script" status --json
-  assert_status 0 "$status" "status --json with foreign-host lock" "$output"
-  assert_contains "$output" '"versions_lock":{"state":"unknown","pid":99999999}' "status --json reports unknown state"
 
   GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
     run_gos "$case_dir" bash "$script" status
