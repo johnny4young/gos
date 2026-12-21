@@ -583,6 +583,10 @@ canary_failure_step = canary.dig("jobs", "live-feed", "steps").find { |step| ste
 assert(canary_failure_step, "canary must open or update a tracking issue when it fails")
 assert(canary_failure_step["run"].to_s.include?("gh issue create"), "canary failure step must create an issue")
 assert(canary_failure_step["run"].to_s.include?("gh issue comment"), "canary failure step must update an existing open issue instead of duplicating it")
+canary_success_step = canary.dig("jobs", "live-feed", "steps").find { |step| step["if"].to_s == "success()" }
+assert(canary_success_step, "canary must close its resolved tracking issue when it succeeds")
+assert(canary_success_step["run"].to_s.include?("gh issue close"), "canary success step must close matching open issues")
+assert(canary_success_step["timeout-minutes"].is_a?(Integer), "canary issue closer must have its own timeout")
 canary_live_steps = canary.dig("jobs", "live-feed", "steps").select { |step| step["run"].to_s.include?("./gos.sh") }
 assert(!canary_live_steps.empty?, "canary must define live gos command steps")
 canary_live_steps.each do |step|
