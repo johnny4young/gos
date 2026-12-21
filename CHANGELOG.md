@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- Shared `GOS_VERSIONS_DIR` mutation lock (`${GOS_VERSIONS_DIR}.gos-lock`): in side-by-side mode, mutating commands now acquire `${GOS_INSTALL_DIR}.gos-lock` followed by `${GOS_VERSIONS_DIR}.gos-lock` (fail-fast exit `5` / `"code":"lock"` with immediate rollback of the first lock on contention, and reverse-order release via per-path `_gos_sudo_for`), preventing races when distinct `GOS_INSTALL_DIR` roots share one `GOS_VERSIONS_DIR`. `gos status` now reports `Versions lock:` in text output and uses `stale` > `held` > `none` precedence for its JSON `lock` field, and `gos doctor` emits a `versions-lock` check.
+
 ### Changed
 
 - **Security:** Release builds now attach Sigstore attestation bundles (`gos-assets.sigstore.json` and `checksums.txt.sigstore.json`) as GitHub Release assets and publish via draft-then-publish for GitHub Immutable Releases compatibility, and CodeQL static analysis (`actions`, `python`, `ruby`) runs on pushes, pull requests, and weekly schedules.

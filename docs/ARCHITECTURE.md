@@ -145,10 +145,23 @@ otherwise valid stdout.
 
 Commands that mutate a Go installation hold `GOS_INSTALL_DIR.gos-lock/` (a
 `mkdir` lock with the pid inside) so concurrent installs, switches, and
-rollbacks fail fast instead of racing. `gos self-update` instead locks the
-resolved gos script path (`gos.sh.gos-lock/`): shells with different
-`GOS_INSTALL_DIR` values can still replace the same script. Read-only commands
-and dry runs never take a lock.
+rollbacks fail fast instead of racing. In side-by-side mode, mutating commands
+also acquire a sibling lock at `GOS_VERSIONS_DIR.gos-lock/` in fixed order
+(`GOS_INSTALL_DIR.gos-lock` -> `GOS_VERSIONS_DIR.gos-lock`, releasing in
+reverse order and rolling back the first lock on contention) so multiple
+activation roots sharing one `GOS_VERSIONS_DIR` cannot race on shared version
+trees. Keeping the versions lock as a sibling preserves `rmdir "$GOS_VERSIONS_DIR"`
+during `gos self-uninstall --all` (which locks each path independently only if
+its parent already exists); if `GOS_VERSIONS_DIR` is user-owned under a
+root-owned parent, creating/removing `GOS_VERSIONS_DIR.gos-lock` escalates on
+that parent via `_gos_sudo_for`. Sharing `GOS_VERSIONS_DIR` across multiple
+activation roots serializes concurrent mutations, but `gos uninstall` and
+especially `gos uninstall --inactive` only inspect the invoking root's
+`GOS_INSTALL_DIR` and rollback slot — running `gos uninstall --inactive` from
+root A removes versions that root B still points at. `gos self-update` instead
+locks only the resolved gos script path (`gos.sh.gos-lock/`): shells with
+different `GOS_INSTALL_DIR` values can still replace the same script. Read-only
+commands and dry runs never take a lock.
 
 The PowerShell bootstrap installs gos itself, separately from the Go activation
 transaction above. It stages incoming files and a `.gos-owned-files` receipt in
@@ -327,7 +340,8 @@ gos has no database; its state is the filesystem:
 | `$GOS_INSTALL_DIR` | Active Go: a real directory (flat) or a symlink into the versions tree (side-by-side). |
 | `$GOS_INSTALL_DIR.gos-rollback` | The previous installation, target of `gos rollback`. A dangling link here means its version was uninstalled (`gos prune --rollback` clears it). |
 | `$GOS_INSTALL_DIR.gos-backup.<pid>`, `.gos-current.<pid>` | Transient slots of an activation in progress; crash residue if left behind (`gos status`/`doctor` report it; `gos prune --rollback` removes it only after the active binary successfully reports a recognizable local Go version). |
-| `$GOS_INSTALL_DIR.gos-lock/pid` | The mutation lock. |
+| `$GOS_INSTALL_DIR.gos-lock/pid` | The activation-root mutation lock. |
+| `$GOS_VERSIONS_DIR.gos-lock/pid` | The shared side-by-side versions-tree mutation lock (acquired after `$GOS_INSTALL_DIR.gos-lock`, released first). |
 | `<resolved gos script>.gos-lock/pid` | The path-scoped self-update lock. |
 | `$GOS_VERSIONS_DIR/go<version>/` | Installed versions in side-by-side mode. |
 | `$GOS_VERSIONS_DIR/go<version>.gos-backup.<pid>` | Transient backup of a version directory being replaced in place; crash residue if left behind (`gos status`/`doctor` report it, `gos list --installed` ignores it, and `gos prune --rollback` removes it only when its matching `go<version>` has `VERSION`, `src` and `pkg` and its `bin/go` reports a valid local version). |

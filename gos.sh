@@ -160,6 +160,7 @@ GOS_COMPLETED_PARTIAL=""
 GOS_ARCHIVE_FROM_FILE=""
 GOS_ARCHIVE_SHA256=""
 GOS_LOCK_DIR=""
+GOS_VERSIONS_LOCK_DIR=""
 _GOS_PARTIAL_LOCK_DIR=""
 unset _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN
 
@@ -2101,7 +2102,15 @@ _gos_lock_dir() {
   printf '%s.gos-lock' "$GOS_INSTALL_DIR"
 }
 
+_gos_versions_lock_dir() {
+  printf '%s.gos-lock' "$GOS_VERSIONS_DIR"
+}
+
 _gos_release_lock() {
+  if [ -n "$GOS_VERSIONS_LOCK_DIR" ] && [ -d "$GOS_VERSIONS_LOCK_DIR" ]; then
+    _gos_sudo_for "$GOS_VERSIONS_LOCK_DIR" rm -rf "$GOS_VERSIONS_LOCK_DIR" 2>/dev/null || rm -rf "$GOS_VERSIONS_LOCK_DIR" 2>/dev/null || true
+  fi
+  GOS_VERSIONS_LOCK_DIR=""
   if [ -n "$GOS_LOCK_DIR" ] && [ -d "$GOS_LOCK_DIR" ]; then
     _gos_sudo_for "$GOS_LOCK_DIR" rm -rf "$GOS_LOCK_DIR" 2>/dev/null || rm -rf "$GOS_LOCK_DIR" 2>/dev/null || true
   fi
@@ -2173,19 +2182,20 @@ _gos_report_existing_lock() {
   return 1
 }
 
-_gos_acquire_lock() {
-  local lock_dir="${1:-}" lock_parent pid_file
-  [ -n "$lock_dir" ] || lock_dir=$(_gos_lock_dir)
+_gos_acquire_lock_path() {
+  local lock_dir="$1" slot="$2" create_parent="${3:-true}"
+  local lock_parent pid_file
   lock_parent=$(_gos_dirname "$lock_dir")
   pid_file="${lock_dir}/pid"
 
-  if [ -n "$GOS_LOCK_DIR" ]; then
-    return 0
-  fi
-
-  if [ ! -d "$lock_parent" ] && ! _gos_ensure_dir "$lock_parent"; then
-    _gos_error "failed to create parent directory for gos lock: ${lock_parent}"
-    return 1
+  if [ ! -d "$lock_parent" ]; then
+    if [ "$create_parent" != "true" ]; then
+      return 0
+    fi
+    if ! _gos_ensure_dir "$lock_parent"; then
+      _gos_error "failed to create parent directory for gos lock: ${lock_parent}"
+      return 1
+    fi
   fi
 
   if mkdir "$lock_dir" 2>/dev/null; then
@@ -2203,7 +2213,11 @@ _gos_acquire_lock() {
     return 1
   fi
 
-  GOS_LOCK_DIR="$lock_dir"
+  if [ "$slot" = "versions" ]; then
+    GOS_VERSIONS_LOCK_DIR="$lock_dir"
+  else
+    GOS_LOCK_DIR="$lock_dir"
+  fi
   # The brace group applies 2>/dev/null before the inner redirection is tried:
   # bash reports a failed redirection on the stderr in effect at that moment, so
   # `>"$pid_file" 2>/dev/null` still leaks "Permission denied" for a lock
@@ -2213,6 +2227,28 @@ _gos_acquire_lock() {
     _gos_init_os
     if [ "$(_gos_os)" != "windows" ] && command -v sudo &>/dev/null; then
       printf '%s\n' "$$" | sudo tee "$pid_file" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+_gos_acquire_lock() {
+  local lock_dir="${1:-}" versions_lock_dir
+  if [ -n "$lock_dir" ]; then
+    [ -z "$GOS_LOCK_DIR" ] || return 0
+    _gos_acquire_lock_path "$lock_dir" install true
+    return $?
+  fi
+
+  if [ -z "$GOS_LOCK_DIR" ]; then
+    _gos_acquire_lock_path "$(_gos_lock_dir)" install true || return 1
+  fi
+
+  if _gos_versions_dir_is_valid && [ -z "$GOS_VERSIONS_LOCK_DIR" ]; then
+    versions_lock_dir=$(_gos_versions_lock_dir)
+    [ "$versions_lock_dir" = "$GOS_LOCK_DIR" ] && return 0
+    if ! _gos_acquire_lock_path "$versions_lock_dir" versions true; then
+      _gos_release_lock
+      return 1
     fi
   fi
 }
@@ -6052,6 +6088,8 @@ cmd_status() {
   local active go_path source layout layout_target resolved project_version project_source project_resolved
   local project_matches="null" rollback_available="false" rollback_version="" rollback_state rollback_target stats cache_count cache_bytes
   local orphan orphaned_backups=0 lock_dir lock_pid="" lock_state="none"
+  local versions_lock_dir="" versions_lock_pid="" versions_lock_state="none"
+  local json_lock_state="none" json_lock_pid=""
   local supported_minors="" active_support="unknown" active_supported_json="null" project_support="unknown"
   local support_newest="" support_older="" active_minor="" project_minor=""
 
@@ -6115,9 +6153,31 @@ cmd_status() {
     orphaned_backups=$((orphaned_backups + 1))
   done < <(_gos_orphaned_backups)
   lock_dir=$(_gos_lock_dir)
-  lock_state=$(_gos_lock_state)
+  lock_state=$(_gos_lock_state "$lock_dir")
   lock_pid="${lock_state#*|}"
   lock_state="${lock_state%%|*}"
+  if _gos_versions_dir_is_valid; then
+    versions_lock_dir=$(_gos_versions_lock_dir)
+    if [ "$versions_lock_dir" != "$lock_dir" ]; then
+      versions_lock_state=$(_gos_lock_state "$versions_lock_dir")
+      versions_lock_pid="${versions_lock_state#*|}"
+      versions_lock_state="${versions_lock_state%%|*}"
+    else
+      versions_lock_dir=""
+    fi
+  fi
+  # Precedence for the single JSON lock field: stale > held > none (install
+  # lock breaks ties) so a stale shared versions lock is never hidden behind
+  # an active install lock.
+  json_lock_state="$lock_state"
+  json_lock_pid="$lock_pid"
+  if [ "$versions_lock_state" = "stale" ] && [ "$lock_state" != "stale" ]; then
+    json_lock_state="stale"
+    json_lock_pid="$versions_lock_pid"
+  elif [ "$versions_lock_state" = "held" ] && [ "$lock_state" = "none" ]; then
+    json_lock_state="held"
+    json_lock_pid="$versions_lock_pid"
+  fi
 
   stats=$(_gos_cache_archive_stats)
   cache_count="${stats%%|*}"
@@ -6180,15 +6240,15 @@ cmd_status() {
     printf ',"cache":{"dir":'
     _gos_json_string "$GOS_CACHE_DIR"
     printf ',"archives":%s,"bytes":%s},"orphaned_backups":%s,"lock":' "$cache_count" "$cache_bytes" "$orphaned_backups"
-    if [ "$lock_state" = "none" ]; then
+    if [ "$json_lock_state" = "none" ]; then
       printf 'null'
     else
       printf '{"state":'
-      _gos_json_string "$lock_state"
+      _gos_json_string "$json_lock_state"
       printf ',"pid":'
-      case "$lock_pid" in
+      case "$json_lock_pid" in
         '' | *[!0-9]*) printf 'null' ;;
-        *) printf '%s' "$lock_pid" ;;
+        *) printf '%s' "$json_lock_pid" ;;
       esac
       printf '}'
     fi
@@ -6257,6 +6317,11 @@ cmd_status() {
     printf 'Lock:         held by PID %s\n' "${lock_pid:-unknown}"
   elif [ "$lock_state" = "stale" ]; then
     _gos_print_styled_value 33 'Lock:         ' 'stale' " (remove with: rm -rf \"${lock_dir}\")"
+  fi
+  if [ "$versions_lock_state" = "held" ]; then
+    printf 'Versions lock: held by PID %s\n' "${versions_lock_pid:-unknown}"
+  elif [ "$versions_lock_state" = "stale" ]; then
+    _gos_print_styled_value 33 'Versions lock: ' 'stale' " (remove with: rm -rf \"${versions_lock_dir}\")"
   fi
   printf 'Cache:        %s archive(s), %s in %s\n' "$cache_count" "$(_gos_format_bytes "$cache_bytes")" "$GOS_CACHE_DIR"
   printf 'gos:          v%s\n' "$GOS_VERSION"
@@ -7336,13 +7401,22 @@ cmd_self_uninstall() {
     script_skip_reason="could not resolve the running gos script path"
   fi
 
-  # Take the mutation lock before any writes when --all will touch managed Go
-  # paths (and only if the install parent already exists, never creating dirs).
+  # Take each mutation lock whose parent directory already exists (never
+  # creating directories during uninstall).
   if [ "$remove_all" = "true" ] && [ "$dry_run" != "true" ]; then
-    local install_parent
-    install_parent=$(_gos_dirname "$GOS_INSTALL_DIR")
-    if [ -d "$install_parent" ]; then
-      _gos_acquire_lock || return 1
+    local install_lock_dir versions_lock_dir
+    install_lock_dir=$(_gos_lock_dir)
+    _gos_acquire_lock_path "$install_lock_dir" install false || return 1
+    if _gos_versions_dir_is_valid; then
+      versions_lock_dir=$(_gos_versions_lock_dir)
+      if [ "$versions_lock_dir" != "$install_lock_dir" ]; then
+        if ! _gos_acquire_lock_path "$versions_lock_dir" versions false; then
+          _gos_release_lock
+          return 1
+        fi
+      fi
+    fi
+    if [ -n "$GOS_LOCK_DIR" ] || [ -n "$GOS_VERSIONS_LOCK_DIR" ]; then
       took_lock="true"
     fi
   fi
@@ -8063,7 +8137,7 @@ cmd_doctor() {
 
   local doctor_lock_dir doctor_lock_state doctor_lock_pid
   doctor_lock_dir=$(_gos_lock_dir)
-  doctor_lock_state=$(_gos_lock_state)
+  doctor_lock_state=$(_gos_lock_state "$doctor_lock_dir")
   doctor_lock_pid="${doctor_lock_state#*|}"
   doctor_lock_state="${doctor_lock_state%%|*}"
   case "$doctor_lock_state" in
@@ -8071,6 +8145,21 @@ cmd_doctor() {
     held) _gos_doctor_check "ok" "lock" "another gos operation is running (pid ${doctor_lock_pid:-unknown})" ;;
     *) _gos_doctor_check "warn" "lock" "a stale lock at ${doctor_lock_dir} blocks mutating commands" "Remove it if no gos install/update is active: rm -rf \"${doctor_lock_dir}\"" ;;
   esac
+
+  if _gos_versions_dir_is_valid; then
+    local doctor_versions_lock_dir doctor_versions_lock_state doctor_versions_lock_pid
+    doctor_versions_lock_dir=$(_gos_versions_lock_dir)
+    if [ "$doctor_versions_lock_dir" != "$doctor_lock_dir" ]; then
+      doctor_versions_lock_state=$(_gos_lock_state "$doctor_versions_lock_dir")
+      doctor_versions_lock_pid="${doctor_versions_lock_state#*|}"
+      doctor_versions_lock_state="${doctor_versions_lock_state%%|*}"
+      case "$doctor_versions_lock_state" in
+        none) _gos_doctor_check "ok" "versions-lock" "no gos versions lock is present" ;;
+        held) _gos_doctor_check "ok" "versions-lock" "another gos operation is using ${GOS_VERSIONS_DIR} (pid ${doctor_versions_lock_pid:-unknown})" ;;
+        *) _gos_doctor_check "warn" "versions-lock" "a stale versions lock at ${doctor_versions_lock_dir} blocks mutating commands" "Remove it if no gos install/update is active: rm -rf \"${doctor_versions_lock_dir}\"" ;;
+      esac
+    fi
+  fi
 
   if _gos_has_checksum_parser; then
     _gos_doctor_check "ok" "checksum-metadata" "jq or python3 is available"
