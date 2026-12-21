@@ -146,7 +146,7 @@ otherwise valid stdout.
 Commands that mutate a Go installation hold `GOS_INSTALL_DIR.gos-lock/` (a
 `mkdir` lock with `pid` and `host` files inside) so concurrent installs,
 switches, and rollbacks fail fast instead of racing (or wait up to
-`GOS_LOCK_WAIT` seconds while another process holds the lock locally; stale and
+`GOS_LOCK_WAIT` seconds per lock while another process holds it locally; stale and
 foreign-host locks always fail fast). On release, `_gos_release_lock` verifies
 the lock still belongs to this process (`pid` and `host`) before removing it.
 In side-by-side mode, mutating commands also acquire `GOS_VERSIONS_DIR/.gos-lock/` in fixed order
