@@ -7603,7 +7603,7 @@ cmd_prune() {
   # go<version>.gos-backup.<pid> under GOS_VERSIONS_DIR. Remove each copy only
   # when its corresponding Go tree is healthy, and only with --rollback.
   local orphan orphans_removed=0 orphans_found=0 active_version="" active_checked="false"
-  local target_dir target_version
+  local target_dir target_version target_problem
   while IFS= read -r -d '' orphan; do
     orphans_found=$((orphans_found + 1))
     if [ "$prune_rollback" != "true" ]; then
@@ -7625,6 +7625,13 @@ cmd_prune() {
       *)
         target_dir="${orphan%.gos-backup.*}"
         target_version=$(_gos_go_version_of "${target_dir}/bin/go") || target_version=""
+        target_problem="could not report its local version"
+        # A half-copied or half-deleted tree can still run bin/go, so also
+        # require the top-level entries every Go distribution ships.
+        if [ -n "$target_version" ] \
+          && { [ ! -f "${target_dir}/VERSION" ] || [ ! -d "${target_dir}/src" ] || [ ! -d "${target_dir}/pkg" ]; }; then
+          target_version="" target_problem="is missing VERSION, src or pkg"
+        fi
         ;;
     esac
     if [ -n "$target_version" ]; then
@@ -7634,7 +7641,7 @@ cmd_prune() {
       orphans_removed=$((orphans_removed + 1))
       _gos_json_enabled || echo "${removal_verb} orphaned backup at ${orphan}."
     elif [ -n "$target_dir" ]; then
-      _gos_json_enabled || echo "Keeping orphaned backup at ${orphan}: ${target_dir} could not report its local version. Repair or restore ${target_dir} before retrying gos prune --rollback."
+      _gos_json_enabled || echo "Keeping orphaned backup at ${orphan}: ${target_dir} ${target_problem}. Repair or restore ${target_dir} before retrying gos prune --rollback."
     else
       _gos_json_enabled || echo "Keeping orphaned backup at ${orphan}: the active Go could not report its local version. Repair the active install before retrying gos prune --rollback."
     fi

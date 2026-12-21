@@ -256,8 +256,20 @@ BROKEN_123
   assert_contains "$output" "Keeping orphaned backup at ${versions_dir}/go1.23.0.gos-backup.123: ${versions_dir}/go1.23.0 could not report its local version." "prune explains kept version backup"
   [ -d "${versions_dir}/go1.23.0.gos-backup.123" ] || fail "prune removed version backup while target version was broken"
 
-  # Once go1.23.0 is healthy again, prune --rollback removes the backup.
+  # A runnable bin/go in a tree missing VERSION, src or pkg (half-copied or
+  # half-deleted) does not make the backup expendable.
   create_old_install "${versions_dir}/go1.23.0" 1.23.0
+  for prune_args in "--rollback --dry-run" "--rollback"; do
+    # shellcheck disable=SC2086 # Split the flag list on purpose.
+    GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" prune $prune_args
+    assert_status 0 "$status" "prune ${prune_args} with incomplete target" "$output"
+    assert_contains "$output" "Keeping orphaned backup at ${versions_dir}/go1.23.0.gos-backup.123: ${versions_dir}/go1.23.0 is missing VERSION, src or pkg." "prune ${prune_args} keeps backup of incomplete target"
+    [ -d "${versions_dir}/go1.23.0.gos-backup.123" ] || fail "prune ${prune_args} removed backup of incomplete target"
+  done
+
+  # Once go1.23.0 is complete and healthy again, prune --rollback removes the backup.
+  mkdir -p "${versions_dir}/go1.23.0/src" "${versions_dir}/go1.23.0/pkg"
+  printf 'go1.23.0\n' >"${versions_dir}/go1.23.0/VERSION"
   GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" prune --rollback
   assert_status 0 "$status" "prune removes version backup when target healthy" "$output"
   assert_contains "$output" "Removed orphaned backup at ${versions_dir}/go1.23.0.gos-backup.123." "prune removes healthy version backup"

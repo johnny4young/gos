@@ -125,7 +125,8 @@ SHASH
 chmod +x "${fake_bin}/sha256sum"
 make_archive() {
   local destination="$1" version="$2" platform="$3"
-  mkdir -p "${test_root}/payload/go/bin"
+  mkdir -p "${test_root}/payload/go/bin" "${test_root}/payload/go/src" "${test_root}/payload/go/pkg"
+  printf 'go%s\n' "$version" >"${test_root}/payload/go/VERSION"
   printf '#!/usr/bin/env bash\nprintf "go version go%s %s\\n"\n' "$version" "$platform" >"${test_root}/payload/go/bin/go"
   chmod +x "${test_root}/payload/go/bin/go"
   printf 'release-%s-%s\n' "$version" "$platform" >"${test_root}/payload/go/VERSION_MARKER"
