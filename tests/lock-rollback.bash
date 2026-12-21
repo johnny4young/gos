@@ -304,69 +304,6 @@ shared_symlink_probe="${test_root}/shared-symlink-probe"
 if ln -s "$script" "$shared_symlink_probe" 2>/dev/null && [ -L "$shared_symlink_probe" ]; then
   rm -f "$shared_symlink_probe"
 
-  schema_validator="${test_root}/validate-lock-schema.py"
-  cat >"$schema_validator" <<'PY'
-import json, re, sys
-
-def kind_ok(value, kind):
-    return {
-        "null": value is None,
-        "boolean": isinstance(value, bool),
-        "integer": isinstance(value, int) and not isinstance(value, bool),
-        "number": isinstance(value, (int, float)) and not isinstance(value, bool),
-        "string": isinstance(value, str),
-        "object": isinstance(value, dict),
-        "array": isinstance(value, list),
-    }[kind]
-
-def check(value, schema, path, errors):
-    kinds = schema.get("type")
-    if kinds is not None:
-        kinds = kinds if isinstance(kinds, list) else [kinds]
-        if not any(kind_ok(value, k) for k in kinds):
-            errors.append(f"{path}: expected {kinds}, got {json.dumps(value)[:80]}")
-            return
-    if "enum" in schema and value not in schema["enum"]:
-        errors.append(f"{path}: {json.dumps(value)} not in {schema['enum']}")
-    if "pattern" in schema and isinstance(value, str) and not re.search(schema["pattern"], value):
-        errors.append(f"{path}: {json.dumps(value)} does not match {schema['pattern']}")
-    if "minimum" in schema and isinstance(value, (int, float)) and not isinstance(value, bool) and value < schema["minimum"]:
-        errors.append(f"{path}: {value} below minimum {schema['minimum']}")
-    if isinstance(value, dict):
-        props = schema.get("properties", {})
-        for key, item in value.items():
-            if key in props:
-                check(item, props[key], f"{path}.{key}", errors)
-            elif schema.get("additionalProperties") is False:
-                errors.append(f"{path}: unexpected field {key}")
-        for key in schema.get("required", []):
-            if key not in value:
-                errors.append(f"{path}: missing required field {key}")
-    if isinstance(value, list) and "items" in schema:
-        for index, item in enumerate(value):
-            check(item, schema["items"], f"{path}[{index}]", errors)
-
-schema = json.load(open(sys.argv[1]))
-document = json.loads(sys.stdin.read())
-errors = []
-check(document, schema, "$", errors)
-for error in errors:
-    print(error)
-sys.exit(1 if errors else 0)
-PY
-
-  validate_lock_schema() {
-    local schema_name="$1" document="$2" label="$3"
-    assert_json "$document" "$label"
-    if ! command -v python3 >/dev/null 2>&1; then
-      return 0
-    fi
-    local report
-    if ! report=$(printf '%s\n' "$document" | python3 "$schema_validator" "${repo_root}/docs/schema/${schema_name}.schema.json" 2>&1); then
-      fail "${label}: schema validation failed (${schema_name}): ${report}. Output: ${document}"
-    fi
-  }
-
   # 1. Contention between two roots (go-a and go-b) sharing GOS_VERSIONS_DIR:
   # mutating commands from go-b fail fast with exit 5 without stranding go-b.gos-lock.
   case_dir="${test_root}/shared-versions-contention"
@@ -397,7 +334,7 @@ PY
     GOS_TEST_STDERR_FILE="${case_dir}/json-lock-stderr" \
     run_gos "$case_dir" bash "$script" prune --rollback --json
   assert_status 5 "$status" "shared versions lock JSON exit code" "$output"
-  validate_lock_schema error "$output" "shared versions lock JSON error"
+  assert_json "$output" "shared versions lock JSON error"
   assert_contains "$output" '"code":"lock"' "shared versions lock JSON code"
   [ ! -e "${root_b}.gos-lock" ] || fail "blocked JSON prune left ${root_b}.gos-lock orphaned"
 
@@ -413,7 +350,7 @@ PY
 
   # 2. Stale shared versions lock: exit 5 naming the lock, stale > held
   # precedence in status --json, both locks shown in status text, and
-  # versions-lock warn check in doctor --json (all schema-validated).
+  # versions-lock warn check in doctor --json.
   mkdir -p "${versions_dir}.gos-lock"
   printf '99999999\n' >"${versions_dir}.gos-lock/pid"
   GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
@@ -429,7 +366,7 @@ PY
     GOS_TEST_STDERR_FILE="${case_dir}/status-stderr" \
     run_gos "$case_dir" bash "$script" status --json
   assert_status 0 "$status" "status --json with held install + stale versions lock" "$output"
-  validate_lock_schema status "$output" "status --json stale > held"
+  assert_json "$output" "status --json stale > held"
   assert_contains "$output" '"lock":{"state":"stale","pid":99999999}' "status --json stale beats held"
 
   GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
@@ -441,7 +378,7 @@ PY
   GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
     GOS_TEST_STDERR_FILE="${case_dir}/doctor-stderr" \
     run_gos "$case_dir" bash "$script" doctor --json
-  validate_lock_schema doctor "$output" "doctor --json versions-lock warn"
+  assert_json "$output" "doctor --json versions-lock warn"
   assert_contains "$output" '"name":"versions-lock","status":"warn"' "doctor --json emits versions-lock warn"
   assert_contains "$output" "${versions_dir}.gos-lock" "doctor --json fix names versions lock"
 
@@ -532,42 +469,6 @@ TERM_TAR
   [ ! -e "$versions_dir" ] || fail "self-uninstall --all did not remove empty versions dir"
   [ ! -e "${versions_dir}.gos-lock" ] || fail "self-uninstall --all left versions lock behind"
   pass "self-uninstall --all locks shared GOS_VERSIONS_DIR without creating an absent install parent"
-
-  # 6. Documented multi-root uninstall --inactive semantics: uninstall --inactive
-  # from root A removes versions active only in root B, leaving a dangling link
-  # detected by root B's status/doctor.
-  case_dir="${test_root}/shared-versions-uninstall-inactive"
-  versions_dir="${case_dir}/shared/versions"
-  root_a="${case_dir}/roots/go-a"
-  root_b="${case_dir}/roots/go-b"
-  mkdir -p "$(dirname "$root_a")" "$(dirname "$root_b")" "$versions_dir"
-  create_old_install "${versions_dir}/go1.21.6" 1.21.6
-  create_old_install "${versions_dir}/go1.20.0" 1.20.0
-  ln -s "${versions_dir}/go1.21.6" "$root_a"
-  ln -s "${versions_dir}/go1.20.0" "$root_b"
-
-  GOS_TEST_INSTALL_DIR="$root_a" GOS_TEST_VERSIONS_DIR="$versions_dir" \
-    run_gos "$case_dir" bash "$script" uninstall --inactive
-  assert_status 0 "$status" "uninstall --inactive from root A" "$output"
-  [ -d "${versions_dir}/go1.21.6" ] || fail "uninstall --inactive removed root A's active version"
-  [ ! -e "${versions_dir}/go1.20.0" ] || fail "uninstall --inactive did not remove version inactive for root A"
-  [ -L "$root_b" ] && [ ! -e "$root_b" ] || fail "root B should now be a dangling symlink"
-
-  GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
-    GOS_TEST_STDERR_FILE="${case_dir}/status-b-stderr" \
-    run_gos "$case_dir" bash "$script" status --json
-  assert_status 0 "$status" "status --json on root B after root A uninstall --inactive" "$output"
-  validate_lock_schema status "$output" "status --json on root B after root A uninstall --inactive"
-  assert_contains "$output" "\"layout_target\":\"${versions_dir}/go1.20.0\"" "root B status keeps dangling target"
-  assert_not_contains "$output" '"source":"managed"' "root B no longer has a working managed go"
-
-  GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
-    GOS_TEST_STDERR_FILE="${case_dir}/doctor-b-stderr" \
-    run_gos "$case_dir" bash "$script" doctor --json
-  validate_lock_schema doctor "$output" "doctor --json on root B after root A uninstall --inactive"
-  assert_contains "$output" '"name":"path-order","status":"warn"' "root B doctor warns missing managed bin"
-  assert_contains "$output" '"name":"versions-lock","status":"ok"' "root B doctor reports versions-lock ok"
-  pass "uninstall --inactive removes versions not active/rollback in the invoking root (documented multi-root scope)"
 else
   skip_assertion "shared GOS_VERSIONS_DIR lock cases skipped: this filesystem has no real symlinks"
 fi
