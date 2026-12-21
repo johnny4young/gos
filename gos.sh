@@ -5273,9 +5273,6 @@ _gos_installed_versions() {
       entry="${entry%/}"
       [ -x "${entry}/bin/go" ] || continue
       base="${entry##*/}"
-      case "$base" in
-        *.gos-backup.*) continue ;;
-      esac
       version="${base#go}"
       _gos_version_syntax_is_valid "$version" || continue
       printf '%s\n' "$version"
@@ -7601,50 +7598,38 @@ cmd_prune() {
   # go<version>.gos-backup.<pid> under GOS_VERSIONS_DIR. Remove each copy only
   # when its corresponding Go tree is healthy, and only with --rollback.
   local orphan orphans_removed=0 orphans_found=0 active_version="" active_checked="false"
-  local versions_dir_valid="false" is_version_residue target_dir target_version
-  if _gos_versions_dir_is_valid; then
-    versions_dir_valid="true"
-  fi
+  local target_dir target_version
   while IFS= read -r -d '' orphan; do
     orphans_found=$((orphans_found + 1))
     if [ "$prune_rollback" != "true" ]; then
       _gos_json_enabled || echo "Orphaned backup found at ${orphan} (remove it with: gos prune --rollback)."
       continue
     fi
-    is_version_residue="false"
-    if [ "$versions_dir_valid" = "true" ]; then
-      case "$orphan" in
-        "${GOS_VERSIONS_DIR}/"*) is_version_residue="true" ;;
-      esac
-    fi
-    if [ "$is_version_residue" = "true" ]; then
-      target_dir="${orphan%.gos-backup.*}"
-      target_version=$(_gos_go_version_of "${target_dir}/bin/go") || target_version=""
-      if [ -n "$target_version" ]; then
-        if [ "$dry_run" != "true" ]; then
-          _gos_sudo_for "$orphan" rm -rf "$orphan" || return 1
+    case "$orphan" in
+      "${GOS_INSTALL_DIR}".gos-*)
+        if [ "$active_checked" = "false" ]; then
+          # Executable mode alone does not prove the runtime works (wrong arch,
+          # missing loader, or a partially installed binary). Probe once, only when
+          # residue exists; the shared helper forces GOTOOLCHAIN=local and rejects
+          # a nonzero exit or malformed output.
+          active_checked="true"
+          active_version=$(_gos_go_version_of "${GOS_INSTALL_DIR}/bin/go") || active_version=""
         fi
-        orphans_removed=$((orphans_removed + 1))
-        _gos_json_enabled || echo "${removal_verb} orphaned backup at ${orphan}."
-      else
-        _gos_json_enabled || echo "Keeping orphaned backup at ${orphan}: ${target_dir} could not report its local version. Repair or restore ${target_dir} before retrying gos prune --rollback."
-      fi
-      continue
-    fi
-    if [ "$active_checked" = "false" ]; then
-      # Executable mode alone does not prove the runtime works (wrong arch,
-      # missing loader, or a partially installed binary). Probe once, only when
-      # residue exists; the shared helper forces GOTOOLCHAIN=local and rejects
-      # a nonzero exit or malformed output.
-      active_checked="true"
-      active_version=$(_gos_go_version_of "${GOS_INSTALL_DIR}/bin/go") || active_version=""
-    fi
-    if [ -n "$active_version" ]; then
+        target_dir="" target_version="$active_version"
+        ;;
+      *)
+        target_dir="${orphan%.gos-backup.*}"
+        target_version=$(_gos_go_version_of "${target_dir}/bin/go") || target_version=""
+        ;;
+    esac
+    if [ -n "$target_version" ]; then
       if [ "$dry_run" != "true" ]; then
         _gos_sudo_for "$orphan" rm -rf "$orphan" || return 1
       fi
       orphans_removed=$((orphans_removed + 1))
       _gos_json_enabled || echo "${removal_verb} orphaned backup at ${orphan}."
+    elif [ -n "$target_dir" ]; then
+      _gos_json_enabled || echo "Keeping orphaned backup at ${orphan}: ${target_dir} could not report its local version. Repair or restore ${target_dir} before retrying gos prune --rollback."
     else
       _gos_json_enabled || echo "Keeping orphaned backup at ${orphan}: the active Go could not report its local version. Repair the active install before retrying gos prune --rollback."
     fi
