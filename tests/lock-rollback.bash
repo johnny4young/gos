@@ -474,6 +474,57 @@ RACE_SUDO
     assert_not_contains "$output" "Downloading" "install does not download a version installed meanwhile"
     [ ! -e "${versions_dir}/.gos-lock" ] || fail "recheck install left the versions lock behind"
     pass "an install rechecks the tree once it holds the versions lock"
+
+    # Root A starts a replacement (lock + backup) after root B's prune decided
+    # the tree needed no lock: B must leave that backup alone. The fake rm
+    # stages A's work when prune deletes the cached archive.
+    race_dir="${case_dir}/race"
+    race_versions="${race_dir}/versions"
+    mkdir -p "$race_versions" "${race_dir}/bin" "${race_dir}/cache"
+    create_old_install "${race_versions}/go1.21.6" 1.21.6
+    mkdir -p "${race_versions}/go1.21.6/src" "${race_versions}/go1.21.6/pkg"
+    printf 'go1.21.6\n' >"${race_versions}/go1.21.6/VERSION"
+    : >"${race_dir}/cache/go1.19.0.darwin-arm64.tar.gz"
+    cat >"${race_dir}/bin/rm" <<'RACE_RM'
+#!/usr/bin/env bash
+case "${2:-}" in
+  *.tar.gz)
+    chmod u+w "$GOS_TEST_RO_TREE"
+    mkdir "${GOS_TEST_RO_TREE}/.gos-lock" && printf '%s\n' "$GOS_TEST_HOLDER_PID" >"${GOS_TEST_RO_TREE}/.gos-lock/pid"
+    cp -R "${GOS_TEST_RO_TREE}/go1.21.6" "${GOS_TEST_RO_TREE}/go1.21.6.gos-backup.999"
+    chmod u-w "$GOS_TEST_RO_TREE"
+    ;;
+esac
+exec /bin/rm "$@"
+RACE_RM
+    cat >"${race_dir}/bin/sudo" <<'LIFT_SUDO'
+#!/usr/bin/env bash
+chmod u+w "$GOS_TEST_RO_TREE"
+"$@"
+status=$?
+chmod u-w "$GOS_TEST_RO_TREE"
+exit "$status"
+LIFT_SUDO
+    chmod +x "${race_dir}/bin/rm" "${race_dir}/bin/sudo"
+    chmod 555 "$race_versions"
+    GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$race_versions" GOS_TEST_CACHE_DIR="${race_dir}/cache" \
+      run_gos "$race_dir" env PATH="${race_dir}/bin:${fake_bin}:${original_path}" \
+      GOS_TEST_RO_TREE="$race_versions" GOS_TEST_HOLDER_PID="$$" \
+      bash "$script" prune --rollback
+    chmod 755 "$race_versions"
+    assert_status 0 "$status" "prune --rollback racing another root's replacement" "$output"
+    [ -d "${race_versions}/go1.21.6.gos-backup.999" ] || fail "prune removed a backup another gos created under its versions lock"
+    assert_contains "$output" "Keeping orphaned backup at ${race_versions}/go1.21.6.gos-backup.999" "prune explains the kept backup"
+    rm -rf "${race_versions}/.gos-lock" "${race_versions}/go1.21.6.gos-backup.999"
+
+    # Without residue or a usable sudo, the read-only tree still allows prune.
+    printf '#!/usr/bin/env bash\nexit 1\n' >"${race_dir}/bin/sudo"
+    chmod 555 "$race_versions"
+    GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$race_versions" GOS_TEST_CACHE_DIR="${race_dir}/cache" \
+      run_gos "$race_dir" env PATH="${race_dir}/bin:${fake_bin}:${original_path}" bash "$script" prune --rollback
+    chmod 755 "$race_versions"
+    assert_status 0 "$status" "prune --rollback in a clean read-only tree without sudo" "$output"
+    pass "prune --rollback never removes tree residue it did not list under the versions lock"
   else
     skip_assertion "read-only shared tree case skipped: the read-only bit is not enforced here"
   fi

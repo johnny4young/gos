@@ -7718,6 +7718,12 @@ cmd_prune() {
         target_dir="" target_version="$active_version"
         ;;
       *)
+        # Residue that appeared after the locking decision above may belong to
+        # another gos mid-replacement; only touch the tree under its lock.
+        if [ "$dry_run" != "true" ] && [ -z "$GOS_VERSIONS_LOCK_DIR" ]; then
+          _gos_json_enabled || echo "Keeping orphaned backup at ${orphan}: it appeared while gos held no lock on ${GOS_VERSIONS_DIR}. Retry gos prune --rollback."
+          continue
+        fi
         target_dir="${orphan%.gos-backup.*}"
         target_version=$(_gos_go_version_of "${target_dir}/bin/go") || target_version=""
         target_problem="could not report its local version"
