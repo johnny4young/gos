@@ -120,6 +120,7 @@ that replaces it. That install, like `gos use` and `gos latest`, also activates 
   - [GitHub Actions](#github-actions)
   - [Manual Shell Config](#manual-shell-configuration)
 - [Usage](#usage)
+  - [Agent-ready CLI](#agent-ready-cli)
 - [Shell Completions](#shell-completions)
 - [Exit codes](#exit-codes)
 - [Configuration](#configuration)
@@ -169,7 +170,7 @@ Done. That's the whole setup.
 - **Resumable downloads** — an interrupted archive download resumes from where it stopped instead of restarting the whole transfer
 - **Test and bisect across versions** — `gos each 1.22,1.23,1.24 -- go test ./...` runs a command across side-by-side versions, and `gos bisect --good 1.22 --bad 1.24 -- go test ./...` binary-searches for the first failing Go release
 - **TTY diagnostics styling** — interactive `gos doctor` plus stderr `Error:`/`Warning:` lines use color and symbols; pipes, `NO_COLOR`, `GOS_NO_COLOR=1`, and JSON stay plain
-- **Machine-readable output** — `--json` is available for `check`, `current`, `list`, `platforms`, `status`, `which`, `verify`, `self-verify`, `env`, `doctor`, `prune`, `version`, and `use --print`; every document has a [JSON Schema](docs/schema/README.md)
+- **Agent-ready machine-readable output** — `--json` is available across 13 public commands (`check`, `current`, `list`, `platforms`, `status`, `which`, `verify`, `self-verify`, `env`, `doctor`, `prune`, `version`, `use --print`) plus CLI introspection (`__commands`, `__env`); every document has a CI-validated [JSON Schema](docs/schema/README.md) with no daemon, plugins, or MCP server required (see [Agent-ready CLI](#agent-ready-cli))
 - **Helpful when you mistype** — unknown commands suggest close matches (`gos isntall` → `install`), and `<command> --help` or `gos help <command>` shows one command's usage
 - **Auto-detects everything** — OS (`darwin`, `linux`, `windows`, plus FreeBSD/OpenBSD/NetBSD/DragonFly) and architecture (`amd64`, `arm64`, `armv6l`, `386`, `riscv64`, `loong64`, `ppc64le`, `ppc64`, `s390x`)
 - **Cross-platform** — macOS, Linux, BSD, and Windows (Git Bash / WSL)
@@ -565,6 +566,26 @@ or a Go entry in `.tool-versions`) wins over it only from these directories:
 gos pin 1.24.1   # writes .go-version
 gos use          # installs/switches to that version
 ```
+
+### Agent-ready CLI
+
+Coding agents (Claude Code, Codex, and custom automation) can drive `gos` directly through its `--json` contract without running a daemon, installing plugins, or configuring a separate MCP server. All 13 JSON-capable public commands — plus `gos __commands --json` and `gos __env --json` for surface discovery — emit a single JSON document validated in CI against strict [JSON Schemas](docs/schema/README.md), with typed [exit codes](#exit-codes) (`0`–`5`) and structured `{"error":{"code":"...","message":"..."}}` output on stdout whenever a command fails.
+
+```bash
+# 1. Inspect local state and project pin offline, without mutating toolchains
+gos status --json
+gos use --print --json
+gos doctor --json
+
+# 2. Check for Go updates and security-support status without installing
+gos check --json
+
+# 3. Run commands against the project's pinned version (or a matrix) without changing the active Go
+gos run -- go test ./...
+gos each 1.24,1.25 -- go test ./...
+```
+
+Read-only commands (`status`, `current`, `which`, `use --print`, `list`, `platforms`, `check`, `doctor`, `verify`, `self-verify`, `env`, `version`, and `prune --dry-run`) never modify your active toolchain; mutating commands (`install`, `latest`, `use`, `rollback`, `uninstall`, `prune`) take `.gos-lock` so concurrent agents fail fast with exit `5` (`"code":"lock"`) instead of racing.
 
 ---
 
