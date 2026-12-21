@@ -258,12 +258,7 @@ _gos_cleanup_tmp() {
     fi
   fi
   # A local repair of an existing version directory has its own transaction.
-  if [ -n "$GOS_REPLACEMENT_BACKUP" ] && { [ -e "$GOS_REPLACEMENT_BACKUP" ] || [ -L "$GOS_REPLACEMENT_BACKUP" ]; }; then
-    if ! _gos_sudo_for "$GOS_REPLACEMENT_TARGET" rm -rf "$GOS_REPLACEMENT_TARGET" \
-      || ! _gos_sudo_for "$GOS_REPLACEMENT_TARGET" mv "$GOS_REPLACEMENT_BACKUP" "$GOS_REPLACEMENT_TARGET"; then
-      _gos_warning "could not restore ${GOS_REPLACEMENT_BACKUP}; move it back to ${GOS_REPLACEMENT_TARGET} manually."
-    fi
-  fi
+  _gos_restore_replacement_backup || true
   _gos_discard_completed_partial
   _gos_release_partial_lock
   if [ -n "$_GOS_SELF_UPDATE_STAGED" ] && [ -e "$_GOS_SELF_UPDATE_STAGED" ]; then
@@ -889,6 +884,12 @@ _gos_validate_cache_dir() {
 
 _gos_versions_mode() {
   [ -n "$GOS_VERSIONS_DIR" ]
+}
+
+# Validate GOS_VERSIONS_DIR in a subshell so diagnostic callers do not mutate
+# classified error globals when GOS_VERSIONS_DIR is invalid.
+_gos_versions_dir_is_valid() {
+  _gos_versions_mode && (_gos_validate_versions_dir) >/dev/null 2>&1
 }
 
 # Fail with the standard message when a side-by-side-only feature is used in
@@ -3037,16 +3038,35 @@ _gos_restore_backup() {
   fi
 }
 
+_gos_restore_replacement_backup() {
+  if [ -n "$GOS_REPLACEMENT_BACKUP" ] && { [ -e "$GOS_REPLACEMENT_BACKUP" ] || [ -L "$GOS_REPLACEMENT_BACKUP" ]; }; then
+    if ! _gos_sudo_for "$GOS_REPLACEMENT_TARGET" rm -rf "$GOS_REPLACEMENT_TARGET" \
+      || ! _gos_sudo_for "$GOS_REPLACEMENT_TARGET" mv "$GOS_REPLACEMENT_BACKUP" "$GOS_REPLACEMENT_TARGET"; then
+      _gos_warning "could not restore ${GOS_REPLACEMENT_BACKUP}; move it back to ${GOS_REPLACEMENT_TARGET} manually."
+      return 1
+    fi
+    GOS_REPLACEMENT_BACKUP=""
+    GOS_REPLACEMENT_TARGET=""
+  fi
+  return 0
+}
+
 # Crash residue: interrupted activations can strand *.gos-backup.<pid> /
-# *.gos-current.<pid> siblings of the install slot. Prints each existing one
-# (directories and symlinks, dangling included), NUL-delimited so even a
-# newline in a crash-residue filename remains part of one path.
+# *.gos-current.<pid> siblings of the install slot, and interrupted repairs
+# can strand go<version>.gos-backup.<pid> under GOS_VERSIONS_DIR. Prints each
+# existing one (directories and symlinks, dangling included), NUL-delimited.
 _gos_orphaned_backups() {
   local orphan
   for orphan in "${GOS_INSTALL_DIR}.gos-backup."* "${GOS_INSTALL_DIR}.gos-current."*; do
     [ -d "$orphan" ] || [ -L "$orphan" ] || continue
     printf '%s\0' "$orphan"
   done
+  if _gos_versions_dir_is_valid && [ -d "$GOS_VERSIONS_DIR" ]; then
+    for orphan in "${GOS_VERSIONS_DIR}"/go[0-9]*.gos-backup.*; do
+      [ -d "$orphan" ] || [ -L "$orphan" ] || continue
+      printf '%s\0' "$orphan"
+    done
+  fi
 }
 
 # Size of a regular file in bytes (0 on failure), portable across stat flavors.
@@ -3204,6 +3224,12 @@ _gos_activate_install() {
     return 1
   fi
 
+  # Activation is validated and committed; post-validation interruptions must
+  # not revert the replacement tree or activation slot.
+  GOS_REPLACEMENT_BACKUP=""
+  GOS_REPLACEMENT_TARGET=""
+  GOS_ACTIVATION_BACKUP=""
+
   if [ -L "$backup_dir" ] && [ "$backup_dir" -ef "$GOS_INSTALL_DIR" ]; then
     # Same version dir relinked: this link restores nothing, so it must not
     # displace an older rollback.
@@ -3211,9 +3237,6 @@ _gos_activate_install() {
   elif [ -n "$backup_dir" ]; then
     _gos_save_rollback_backup "$backup_dir"
   fi
-  # The new install is validated and in place and the backup has been consumed
-  # (saved as rollback or restored); the trap no longer needs to act.
-  GOS_ACTIVATION_BACKUP=""
 
   _gos_progress "Done! ${_gos_checked_version}"
 }
@@ -3282,13 +3305,13 @@ _gos_activate_rollback() {
     return 1
   fi
 
-  if [ -e "$current_backup" ] || [ -L "$current_backup" ]; then
-    _gos_sudo rm -rf "$rollback_dir"
-    _gos_sudo mv "$current_backup" "$rollback_dir"
-  fi
-  # The rollback is validated and in place; the displaced install is either
-  # the new rollback or gone, so the trap has nothing left to repair.
+  # The rollback is validated and in place; post-validation rotation failures
+  # degrade to warnings instead of aborting or reverting it.
   GOS_ACTIVATION_BACKUP=""
+
+  if [ -e "$current_backup" ] || [ -L "$current_backup" ]; then
+    _gos_save_rollback_backup "$current_backup"
+  fi
 
   echo "Rolled back! ${_gos_checked_version}"
 }
@@ -3585,7 +3608,7 @@ _gos_install_version() {
   local version=$1
   local include_all_checksums="${2:-false}"
   local activate="${3:-true}"
-  local ext tmp_dir stage_dir staged_go_dir version_dir
+  local ext tmp_dir stage_dir staged_go_dir version_dir replacement_backup=""
 
   _gos_validate_version "$version" || return 1
 
@@ -3671,22 +3694,35 @@ _gos_install_version() {
     fi
     # Preserve a previous copy until replacement and activation both succeed.
     if [ -e "$version_dir" ] || [ -L "$version_dir" ]; then
-      local replacement_backup="${version_dir}.gos-backup.$$"
+      if [ -n "$GOS_REPLACEMENT_BACKUP" ]; then
+        _gos_error "pending replacement backup still armed at ${GOS_REPLACEMENT_BACKUP}; restore it before retrying."
+        return 1
+      fi
+      replacement_backup="${version_dir}.gos-backup.$$"
       _gos_require_free_backup_path "$replacement_backup" || return 1
       GOS_REPLACEMENT_TARGET="$version_dir"
       GOS_REPLACEMENT_BACKUP="$replacement_backup"
       if ! _gos_sudo_for "$version_dir" mv "$version_dir" "$replacement_backup"; then
+        GOS_REPLACEMENT_BACKUP=""
+        GOS_REPLACEMENT_TARGET=""
+        replacement_backup=""
         _gos_error "failed to back up existing ${version_dir}."
         return 1
       fi
     fi
     if ! _gos_sudo_for "$version_dir" mv "$staged_go_dir" "$version_dir"; then
       _gos_error "failed to move new Go installation into ${GOS_VERSIONS_DIR}."
+      _gos_restore_replacement_backup || true
       return 1
     fi
     if [ "$activate" = "true" ]; then
-      _gos_activate_install link "$version_dir" || return 1
+      if ! _gos_activate_install link "$version_dir"; then
+        _gos_restore_replacement_backup || true
+        return 1
+      fi
     else
+      GOS_REPLACEMENT_BACKUP=""
+      GOS_REPLACEMENT_TARGET=""
       _gos_progress "Installed go${version} at ${version_dir}."
     fi
   else
@@ -3694,14 +3730,9 @@ _gos_install_version() {
     _gos_activate_install move "$staged_go_dir" || return 1
   fi
 
-  if [ -n "$GOS_REPLACEMENT_BACKUP" ]; then
-    # Activation has committed. A cleanup failure must not roll back to an
-    # old tree that rm may already have partially deleted.
-    local completed_backup="$GOS_REPLACEMENT_BACKUP"
-    GOS_REPLACEMENT_BACKUP=""
-    GOS_REPLACEMENT_TARGET=""
-    _gos_sudo_for "$completed_backup" rm -rf "$completed_backup" \
-      || _gos_warning "could not remove replaced Go backup at ${completed_backup}."
+  if [ -n "$replacement_backup" ]; then
+    _gos_sudo_for "$replacement_backup" rm -rf "$replacement_backup" \
+      || _gos_warning "could not remove replaced Go backup at ${replacement_backup}."
   fi
   rm -rf "$tmp_dir"
   GOS_TMP_DIR=""
@@ -5242,7 +5273,12 @@ _gos_installed_versions() {
       entry="${entry%/}"
       [ -x "${entry}/bin/go" ] || continue
       base="${entry##*/}"
-      printf '%s\n' "${base#go}"
+      case "$base" in
+        *.gos-backup.*) continue ;;
+      esac
+      version="${base#go}"
+      _gos_version_syntax_is_valid "$version" || continue
+      printf '%s\n' "$version"
     done
     return 0
   fi
@@ -7404,7 +7440,7 @@ cmd_self_uninstall() {
     fi
     while IFS= read -r -d '' orphan <&3; do
       if [ "$dry_run" != "true" ]; then
-        _gos_sudo rm -rf "$orphan" || return 1
+        _gos_sudo_for "$orphan" rm -rf "$orphan" || return 1
       fi
       echo "${verb} orphaned backup: ${orphan}"
     done 3< <(_gos_orphaned_backups)
@@ -7472,6 +7508,10 @@ cmd_prune() {
         ;;
     esac
   done
+
+  if [ "$prune_rollback" = "true" ]; then
+    _gos_validate_versions_dir || return 1
+  fi
 
   # A dry run mutates nothing, so it must not take (or be blocked by) the
   # mutation lock either.
@@ -7557,14 +7597,38 @@ cmd_prune() {
   fi
 
   # Crash residue: interrupted activations can strand *.gos-backup.<pid> /
-  # *.gos-current.<pid> siblings. Only remove them when the active install is
-  # healthy (they may be the sole surviving copy otherwise), and only with
-  # --rollback, which already means "discard my safety copies".
+  # *.gos-current.<pid> siblings, and interrupted repairs can strand
+  # go<version>.gos-backup.<pid> under GOS_VERSIONS_DIR. Remove each copy only
+  # when its corresponding Go tree is healthy, and only with --rollback.
   local orphan orphans_removed=0 orphans_found=0 active_version="" active_checked="false"
+  local versions_dir_valid="false" is_version_residue target_dir target_version
+  if _gos_versions_dir_is_valid; then
+    versions_dir_valid="true"
+  fi
   while IFS= read -r -d '' orphan; do
     orphans_found=$((orphans_found + 1))
     if [ "$prune_rollback" != "true" ]; then
       _gos_json_enabled || echo "Orphaned backup found at ${orphan} (remove it with: gos prune --rollback)."
+      continue
+    fi
+    is_version_residue="false"
+    if [ "$versions_dir_valid" = "true" ]; then
+      case "$orphan" in
+        "${GOS_VERSIONS_DIR}/"*) is_version_residue="true" ;;
+      esac
+    fi
+    if [ "$is_version_residue" = "true" ]; then
+      target_dir="${orphan%.gos-backup.*}"
+      target_version=$(_gos_go_version_of "${target_dir}/bin/go") || target_version=""
+      if [ -n "$target_version" ]; then
+        if [ "$dry_run" != "true" ]; then
+          _gos_sudo_for "$orphan" rm -rf "$orphan" || return 1
+        fi
+        orphans_removed=$((orphans_removed + 1))
+        _gos_json_enabled || echo "${removal_verb} orphaned backup at ${orphan}."
+      else
+        _gos_json_enabled || echo "Keeping orphaned backup at ${orphan}: ${target_dir} could not report its local version. Repair or restore ${target_dir} before retrying gos prune --rollback."
+      fi
       continue
     fi
     if [ "$active_checked" = "false" ]; then
@@ -7577,7 +7641,7 @@ cmd_prune() {
     fi
     if [ -n "$active_version" ]; then
       if [ "$dry_run" != "true" ]; then
-        _gos_sudo rm -rf "$orphan" || return 1
+        _gos_sudo_for "$orphan" rm -rf "$orphan" || return 1
       fi
       orphans_removed=$((orphans_removed + 1))
       _gos_json_enabled || echo "${removal_verb} orphaned backup at ${orphan}."
@@ -9359,7 +9423,7 @@ main() {
       ;;
     pin) cmd_pin "$@" ;;
     rollback)
-      _gos_preflight install-dir || return 1
+      _gos_preflight install-dir versions-dir || return 1
       cmd_rollback "$@"
       ;;
     prune)

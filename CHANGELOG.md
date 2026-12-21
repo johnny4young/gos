@@ -9,6 +9,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Changed
 
 - **Security:** Release builds now attach Sigstore attestation bundles (`gos-assets.sigstore.json` and `checksums.txt.sigstore.json`) as GitHub Release assets and publish via draft-then-publish for GitHub Immutable Releases compatibility, and CodeQL static analysis (`actions`, `python`, `ruby`) runs on pushes, pull requests, and weekly schedules.
+- `gos rollback` and `gos prune --rollback` now validate `GOS_VERSIONS_DIR` before mutating files or locks (exit `2` on invalid paths), while cache-only `gos prune` continues to run without failing on an unrelated invalid `GOS_VERSIONS_DIR`.
+
+### Fixed
+
+- Side-by-side version replacement now disarms replacement-backup restoration immediately after post-activation `go version` validation passes (and after the rename commits for non-activating installs), closing a `TERM` window where an interruption during rollback rotation or backup cleanup could revert a newly validated version tree; pre-commit replacement failures now restore synchronously without letting a failed restore abort trap cleanup or leak armed state across `gos each`/`gos bisect` iterations.
+- `gos rollback` now degrades post-validation rollback-slot rotation failures to warnings (preserving the validated rollback and displaced backup path) instead of aborting with a nonzero exit code.
+- Interrupted side-by-side replacement backups (`$GOS_VERSIONS_DIR/go<version>.gos-backup.<pid>`) and invalid directories under `GOS_VERSIONS_DIR` are now excluded from `gos list --installed` (including `--json`), `gos uninstall --inactive`, and `gos self-uninstall --all` version discovery, and replacement backups are now reported by `gos status`/`gos doctor` and cleaned by `gos prune --rollback` (probing each backup's own version directory) and `gos self-uninstall --all` with per-path privilege escalation.
 
 ## [1.13.0] - 2026-12-15
 
