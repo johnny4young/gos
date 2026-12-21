@@ -418,6 +418,7 @@ if ln -s "$script" "$shared_symlink_probe" 2>/dev/null && [ -L "$shared_symlink_
     GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
       run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" bash "$script" use 1.21.6
     use_status="$status" use_output="$output"
+    ln -s "${versions_dir}/go1.21.6" "${root_b}.gos-rollback"
     for cmd_args in "install 1.22.0" "uninstall 1.20.0" "prune --rollback"; do
       # shellcheck disable=SC2086 # Intentional word splitting for subcommand arguments.
       GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
@@ -429,7 +430,50 @@ if ln -s "$script" "$shared_symlink_probe" 2>/dev/null && [ -L "$shared_symlink_
     chmod 755 "$versions_dir"
     assert_status 0 "$use_status" "use of an installed version in a read-only shared tree" "$use_output"
     [ "$(readlink "$root_b")" = "${versions_dir}/go1.21.6" ] || fail "use did not activate the read-only tree's go1.21.6"
+    [ -L "${root_b}.gos-rollback" ] || fail "prune --rollback removed the rollback before failing on the versions lock"
     pass "a read-only shared tree allows switching without the versions lock; tree writers still take it"
+
+    # A missing tree under a read-only parent: commands that write nothing into
+    # the tree neither create it nor ask for sudo.
+    missing_versions="${case_dir}/ro-parent/versions"
+    mkdir -p "$(dirname "$missing_versions")"
+    chmod 555 "$(dirname "$missing_versions")"
+    GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$missing_versions" \
+      run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" bash "$script" prune --rollback
+    prune_status="$status" prune_output="$output"
+    GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$missing_versions" \
+      run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" bash "$script" uninstall 1.21.6
+    chmod 755 "$(dirname "$missing_versions")"
+    assert_status 0 "$prune_status" "prune --rollback with a missing versions tree" "$prune_output"
+    assert_not_contains "$output" "gos lock" "uninstall with a missing versions tree skips the versions lock"
+    [ ! -e "$missing_versions" ] || fail "a command that writes nothing created the missing versions tree"
+    pass "a missing versions tree is left alone by commands that do not install"
+
+    # Root A finishes go1.20.0 while root B waits for the tree lock (the sudo
+    # stub installs it just before creating the lock): B must reuse it.
+    create_old_install "${case_dir}/staged/go1.20.0" 1.20.0
+    cat >"${case_dir}/bin/sudo" <<'RACE_SUDO'
+#!/usr/bin/env bash
+chmod u+w "$GOS_TEST_RO_TREE"
+if [ "${1:-}" = mkdir ] && [ "${2:-}" = "${GOS_TEST_RO_TREE}/.gos-lock" ] && [ ! -e "${GOS_TEST_RO_TREE}/go1.20.0" ]; then
+  cp -R "$GOS_TEST_STAGED" "${GOS_TEST_RO_TREE}/go1.20.0"
+fi
+"$@"
+status=$?
+chmod u-w "$GOS_TEST_RO_TREE"
+exit "$status"
+RACE_SUDO
+    chmod 555 "$versions_dir"
+    GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
+      run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+      GOS_TEST_RO_TREE="$versions_dir" GOS_TEST_STAGED="${case_dir}/staged/go1.20.0" \
+      bash "$script" install 1.20.0
+    chmod 755 "$versions_dir"
+    assert_status 0 "$status" "install after another root finished the same version" "$output"
+    assert_contains "$output" "Using installed go1.20.0" "install rechecks the tree under the versions lock"
+    assert_not_contains "$output" "Downloading" "install does not download a version installed meanwhile"
+    [ ! -e "${versions_dir}/.gos-lock" ] || fail "recheck install left the versions lock behind"
+    pass "an install rechecks the tree once it holds the versions lock"
   else
     skip_assertion "read-only shared tree case skipped: the read-only bit is not enforced here"
   fi
