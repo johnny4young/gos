@@ -314,3 +314,17 @@ for bad_kind in equal-install shallow; do
   assert_status 0 "$status" "cache-only prune tolerates ${bad_kind} GOS_VERSIONS_DIR" "$output"
 done
 pass "rollback and prune --rollback validate GOS_VERSIONS_DIR without blocking cache-only prune"
+
+# prune --rollback reads its residue listing to the end: leaving it early breaks
+# the producer's pipe, and with SIGPIPE ignored (as on CI runners) bash 5 then
+# prints a write error into the JSON output.
+case_dir="${test_root}/prune-listing-drain"
+mkdir -p "${case_dir}/go.gos-backup.1" "${case_dir}/go.gos-backup.2"
+(
+  trap '' PIPE
+  GOS_TEST_STDERR_FILE="${case_dir}/stderr" run_gos "$case_dir" bash "$script" prune --rollback --json
+  assert_status 0 "$status" "flat prune --rollback with install residue" "$output"
+  assert_json "$output" "flat prune --rollback with install residue"
+)
+assert_file_not_contains "${case_dir}/stderr" "Broken pipe"
+pass "prune --rollback drains its residue listing"

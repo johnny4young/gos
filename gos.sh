@@ -7605,15 +7605,16 @@ cmd_prune() {
   if [ "$prune_rollback" = "true" ] && [ "$dry_run" != "true" ]; then
     _gos_acquire_lock || return 1
     # Version-tree residue is probed and removed below; lock the tree first.
-    local residue
-    while _gos_versions_mode && IFS= read -r -d '' residue; do
-      case "$residue" in
-        "${GOS_VERSIONS_DIR}"/*)
-          _gos_acquire_versions_lock || return 1
-          break
-          ;;
-      esac
-    done < <(_gos_orphaned_backups)
+    # Drain the whole listing: leaving it early breaks the producer's pipe.
+    if _gos_versions_mode; then
+      local residue tree_residue="false"
+      while IFS= read -r -d '' residue; do
+        case "$residue" in "${GOS_VERSIONS_DIR}"/*) tree_residue="true" ;; esac
+      done < <(_gos_orphaned_backups)
+      if [ "$tree_residue" = "true" ]; then
+        _gos_acquire_versions_lock || return 1
+      fi
+    fi
   fi
   removal_verb=$(_gos_action_verb "$dry_run" "Removed" "Would remove")
 
