@@ -142,6 +142,9 @@ GOS_ARCH="${GOS_ARCH:-}"
 # Discovery-only Go downloads feed cache TTL in seconds. Set to 0 to disable
 # the on-disk feed cache and force discovery commands to fetch every run.
 GOS_FEED_TTL="${GOS_FEED_TTL:-600}"
+# Seconds to wait for a held mutation lock before failing with exit 5.
+# 0 (default) fails fast; stale and foreign-host locks always fail fast.
+GOS_LOCK_WAIT="${GOS_LOCK_WAIT:-0}"
 # Opt-in side-by-side layout: when set, each Go version is installed under
 # $GOS_VERSIONS_DIR/go<version> and GOS_INSTALL_DIR becomes a symlink to the
 # active one, making version switches instant and enabling gos uninstall.
@@ -161,6 +164,8 @@ GOS_ARCHIVE_FROM_FILE=""
 GOS_ARCHIVE_SHA256=""
 GOS_LOCK_DIR=""
 GOS_VERSIONS_LOCK_DIR=""
+_GOS_LOCK_PID_WRITTEN="false"
+_GOS_VERSIONS_LOCK_PID_WRITTEN="false"
 _GOS_PARTIAL_LOCK_DIR=""
 unset _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN
 
@@ -185,7 +190,7 @@ _gos_reclaim_stale_partial_lock() {
   mkdir "$reclaim_dir" 2>/dev/null || return 1
   case "$(_gos_lock_state "$lock_dir")" in
     stale\|*)
-      rm -f "${lock_dir}/pid" 2>/dev/null || true
+      rm -f "${lock_dir}/pid" "${lock_dir}/host" 2>/dev/null || true
       rmdir "$lock_dir" 2>/dev/null || {
         rmdir "$reclaim_dir" 2>/dev/null || true
         return 1
@@ -199,13 +204,17 @@ _gos_reclaim_stale_partial_lock() {
 }
 
 _gos_acquire_partial_lock() {
-  local lock_dir="$1"
+  local lock_dir="$1" local_host=""
   if ! mkdir "$lock_dir" 2>/dev/null; then
     _gos_reclaim_stale_partial_lock "$lock_dir" || return 1
     mkdir "$lock_dir" 2>/dev/null || return 1
   fi
   _GOS_PARTIAL_LOCK_DIR="$lock_dir"
   { printf '%s\n' "$$" >"${lock_dir}/pid"; } 2>/dev/null || true
+  local_host=$(_gos_lock_host)
+  if [ -n "$local_host" ]; then
+    { printf '%s\n' "$local_host" >"${lock_dir}/host"; } 2>/dev/null || true
+  fi
 }
 
 _gos_release_partial_lock() {
@@ -213,7 +222,7 @@ _gos_release_partial_lock() {
   if [ -n "$_GOS_PARTIAL_LOCK_DIR" ] && [ -d "$_GOS_PARTIAL_LOCK_DIR" ] && [ ! -L "$_GOS_PARTIAL_LOCK_DIR" ]; then
     [ -f "${_GOS_PARTIAL_LOCK_DIR}/pid" ] && owner=$(sed -n '1p' "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true)
     if [ -z "$owner" ] || [ "$owner" = "$$" ]; then
-      rm -f "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true
+      rm -f "${_GOS_PARTIAL_LOCK_DIR}/pid" "${_GOS_PARTIAL_LOCK_DIR}/host" 2>/dev/null || true
       rmdir "$_GOS_PARTIAL_LOCK_DIR" 2>/dev/null || true
     fi
   fi
@@ -1096,6 +1105,24 @@ _gos_validate_feed_ttl() {
       return 1
       ;;
   esac
+}
+
+_gos_validate_lock_wait() {
+  case "$GOS_LOCK_WAIT" in
+    '' | *[!0-9]*)
+      _gos_fail usage "GOS_LOCK_WAIT='${GOS_LOCK_WAIT}' must be a non-negative integer number of seconds."
+      return 1
+      ;;
+  esac
+}
+
+_gos_lock_wait_seconds() {
+  local wait="$GOS_LOCK_WAIT"
+  _gos_validate_lock_wait >/dev/null 2>&1 || return 1
+  while [ "${#wait}" -gt 1 ] && [ "${wait#0}" != "$wait" ]; do
+    wait="${wait#0}"
+  done
+  printf '%s\n' "${wait:-0}"
 }
 
 _gos_feed_ttl_seconds() {
@@ -2108,15 +2135,58 @@ _gos_versions_lock_dir() {
   printf '%s/.gos-lock' "$GOS_VERSIONS_DIR"
 }
 
+_gos_lock_host() {
+  local host="${HOSTNAME:-}"
+  if [ -z "$host" ] && command -v hostname >/dev/null 2>&1; then
+    host=$(hostname 2>/dev/null) || host=""
+  fi
+  if [ -z "$host" ] && command -v uname >/dev/null 2>&1; then
+    host=$(uname -n 2>/dev/null) || host=""
+  fi
+  host="${host%$'\r'}"
+  host="${host%%$'\n'*}"
+  host="${host//|/}"
+  printf '%s\n' "$host"
+}
+
+_gos_lock_owned_by_self() {
+  local lock_dir="$1" pid_written="${2:-true}"
+  local recorded_pid="" recorded_host="" local_host=""
+  [ -d "$lock_dir" ] || return 1
+  if [ -f "${lock_dir}/pid" ]; then
+    recorded_pid=$(sed -n '1p' "${lock_dir}/pid" 2>/dev/null || true)
+    recorded_pid="${recorded_pid%$'\r'}"
+    [ "$recorded_pid" = "$$" ] || return 1
+  elif [ "$pid_written" = "true" ]; then
+    # Our pid was recorded on acquire, so a missing pid file means the lock
+    # directory was replaced by another process.
+    return 1
+  fi
+  if [ -f "${lock_dir}/host" ]; then
+    recorded_host=$(sed -n '1p' "${lock_dir}/host" 2>/dev/null || true)
+    recorded_host="${recorded_host%$'\r'}"
+    local_host=$(_gos_lock_host)
+    if [ -n "$recorded_host" ] && [ -n "$local_host" ] && [ "$recorded_host" != "$local_host" ]; then
+      return 1
+    fi
+  fi
+  return 0
+}
+
+_gos_release_lock_dir() {
+  local lock_dir="$1" pid_written="${2:-true}"
+  [ -n "$lock_dir" ] && [ -d "$lock_dir" ] || return 0
+  _gos_lock_owned_by_self "$lock_dir" "$pid_written" || return 0
+  _gos_sudo_for "$lock_dir" rm -rf "$lock_dir" 2>/dev/null || rm -rf "$lock_dir" 2>/dev/null || true
+}
+
 _gos_release_lock() {
-  if [ -n "$GOS_VERSIONS_LOCK_DIR" ] && [ -d "$GOS_VERSIONS_LOCK_DIR" ]; then
-    _gos_sudo_for "$GOS_VERSIONS_LOCK_DIR" rm -rf "$GOS_VERSIONS_LOCK_DIR" 2>/dev/null || rm -rf "$GOS_VERSIONS_LOCK_DIR" 2>/dev/null || true
-  fi
+  _gos_release_lock_dir "$GOS_VERSIONS_LOCK_DIR" "$_GOS_VERSIONS_LOCK_PID_WRITTEN"
   GOS_VERSIONS_LOCK_DIR=""
-  if [ -n "$GOS_LOCK_DIR" ] && [ -d "$GOS_LOCK_DIR" ]; then
-    _gos_sudo_for "$GOS_LOCK_DIR" rm -rf "$GOS_LOCK_DIR" 2>/dev/null || rm -rf "$GOS_LOCK_DIR" 2>/dev/null || true
-  fi
+  _GOS_VERSIONS_LOCK_PID_WRITTEN="false"
+  _gos_release_lock_dir "$GOS_LOCK_DIR" "$_GOS_LOCK_PID_WRITTEN"
   GOS_LOCK_DIR=""
+  _GOS_LOCK_PID_WRITTEN="false"
 }
 
 # Print a status lock object from _gos_lock_state fields, or null for none.
@@ -2149,36 +2219,51 @@ _gos_pid_is_running() {
 }
 
 # Describe the mutation lock once for status, doctor, and acquisition:
-# prints "<state>|<pid>" with state none, held, or stale. A lock directory
-# whose pid file is missing (the sudo tee that writes it can fail) is
-# reported as held with an unknown pid: telling the user to rm -rf a live
-# lock is worse than asking them to check.
+# prints "<state>|<pid>|<host>" with state none, held, stale, or unknown.
+# A lock whose recorded host differs from this host is reported as unknown
+# rather than stale so status/doctor never suggest removing a live foreign lock.
 _gos_lock_state() {
-  local lock_dir="${1:-}" pid=""
+  local lock_dir="${1:-}" pid="" lock_host="" local_host=""
   [ -n "$lock_dir" ] || lock_dir=$(_gos_lock_dir)
   if [ ! -d "$lock_dir" ]; then
-    printf 'none|\n'
+    printf 'none||\n'
     return 0
   fi
   [ -f "${lock_dir}/pid" ] && pid=$(sed -n '1p' "${lock_dir}/pid" 2>/dev/null || true)
+  pid="${pid%$'\r'}"
   case "$pid" in
-    '' | *[!0-9]*)
-      printf 'held|\n'
-      return 0
-      ;;
+    '' | *[!0-9]*) pid="" ;;
   esac
+  if [ -f "${lock_dir}/host" ]; then
+    lock_host=$(sed -n '1p' "${lock_dir}/host" 2>/dev/null || true)
+    lock_host="${lock_host%$'\r'}"
+    lock_host="${lock_host//|/}"
+  fi
+  if [ -n "$lock_host" ]; then
+    local_host=$(_gos_lock_host)
+    if [ -n "$local_host" ] && [ "$lock_host" != "$local_host" ]; then
+      printf 'unknown|%s|%s\n' "$pid" "$lock_host"
+      return 0
+    fi
+  fi
+  if [ -z "$pid" ]; then
+    printf 'held||%s\n' "$lock_host"
+    return 0
+  fi
   if _gos_pid_is_running "$pid"; then
-    printf 'held|%s\n' "$pid"
+    printf 'held|%s|%s\n' "$pid" "$lock_host"
   else
-    printf 'stale|%s\n' "$pid"
+    printf 'stale|%s|%s\n' "$pid" "$lock_host"
   fi
 }
 
 _gos_report_existing_lock() {
-  local lock_dir="$1" state pid
-  state=$(_gos_lock_state "$lock_dir")
-  pid="${state#*|}"
-  state="${state%%|*}"
+  local lock_dir="$1" raw state rest pid host
+  raw=$(_gos_lock_state "$lock_dir")
+  state="${raw%%|*}"
+  rest="${raw#*|}"
+  pid="${rest%%|*}"
+  host="${rest#*|}"
 
   case "$state" in
     held)
@@ -2189,6 +2274,17 @@ _gos_report_existing_lock() {
         echo "If no gos install/update is active, remove the lock manually: rm -rf \"${lock_dir}\"" >&2
       fi
       echo "Lock: ${lock_dir}" >&2
+      return 1
+      ;;
+    unknown)
+      if [ -n "$pid" ]; then
+        _gos_fail lock "another gos operation may be running on host ${host:-unknown} (pid ${pid})."
+      else
+        _gos_fail lock "another gos operation may be running on host ${host:-unknown}."
+      fi
+      echo "Cannot verify whether a pid on another host or container is still active." >&2
+      echo "Lock: ${lock_dir}" >&2
+      echo "Verify no gos operation is running on ${host:-that host} before removing it manually." >&2
       return 1
       ;;
   esac
@@ -2203,9 +2299,13 @@ _gos_report_existing_lock() {
 
 _gos_acquire_lock_path() {
   local lock_dir="$1" slot="$2" create_parent="${3:-true}"
-  local lock_parent pid_file
+  local lock_parent pid_file host_file wait_seconds deadline waited="false"
+  local lock_raw lock_state local_host="" pid_written="false"
+  _gos_validate_lock_wait || return 1
+  wait_seconds=$(_gos_lock_wait_seconds) || return 1
   lock_parent=$(_gos_dirname "$lock_dir")
   pid_file="${lock_dir}/pid"
+  host_file="${lock_dir}/host"
 
   if [ ! -d "$lock_parent" ]; then
     if [ "$create_parent" != "true" ]; then
@@ -2217,36 +2317,64 @@ _gos_acquire_lock_path() {
     fi
   fi
 
-  if mkdir "$lock_dir" 2>/dev/null; then
-    :
-  elif [ -d "$lock_dir" ]; then
-    _gos_report_existing_lock "$lock_dir"
-    return 1
-  elif _gos_sudo_for "$lock_dir" mkdir "$lock_dir" 2>/dev/null; then
-    :
-  elif [ -d "$lock_dir" ]; then
-    _gos_report_existing_lock "$lock_dir"
-    return 1
-  else
-    _gos_error "could not create gos lock at ${lock_dir}."
-    return 1
-  fi
+  deadline=$((SECONDS + wait_seconds))
+  while :; do
+    if mkdir "$lock_dir" 2>/dev/null; then
+      break
+    elif [ ! -d "$lock_dir" ] && _gos_sudo_for "$lock_dir" mkdir "$lock_dir" 2>/dev/null; then
+      break
+    elif [ -d "$lock_dir" ]; then
+      lock_raw=$(_gos_lock_state "$lock_dir")
+      lock_state="${lock_raw%%|*}"
+      if [ "$lock_state" = "held" ] && [ "$SECONDS" -lt "$deadline" ]; then
+        if [ "$waited" = "false" ]; then
+          echo "Waiting up to ${wait_seconds}s for gos lock at ${lock_dir}..." >&2
+          waited="true"
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+        continue
+      fi
+      _gos_report_existing_lock "$lock_dir"
+      return 1
+    else
+      _gos_error "could not create gos lock at ${lock_dir}."
+      return 1
+    fi
+  done
 
   if [ "$slot" = "versions" ]; then
     GOS_VERSIONS_LOCK_DIR="$lock_dir"
+    _GOS_VERSIONS_LOCK_PID_WRITTEN="false"
   else
     GOS_LOCK_DIR="$lock_dir"
+    _GOS_LOCK_PID_WRITTEN="false"
   fi
+  local_host=$(_gos_lock_host)
   # The brace group applies 2>/dev/null before the inner redirection is tried:
   # bash reports a failed redirection on the stderr in effect at that moment, so
   # `>"$pid_file" 2>/dev/null` still leaks "Permission denied" for a lock
   # directory created by root (the sudo escalation under a protected parent
   # like /usr/local).
-  if ! { printf '%s\n' "$$" >"$pid_file"; } 2>/dev/null; then
+  if { printf '%s\n' "$$" >"$pid_file"; } 2>/dev/null; then
+    pid_written="true"
+    if [ -n "$local_host" ]; then
+      { printf '%s\n' "$local_host" >"$host_file"; } 2>/dev/null || true
+    fi
+  else
     _gos_init_os
     if [ "$(_gos_os)" != "windows" ] && command -v sudo &>/dev/null; then
-      printf '%s\n' "$$" | sudo tee "$pid_file" >/dev/null 2>&1 || true
+      if printf '%s\n' "$$" | sudo tee "$pid_file" >/dev/null 2>&1; then
+        pid_written="true"
+      fi
+      if [ -n "$local_host" ]; then
+        printf '%s\n' "$local_host" | sudo tee "$host_file" >/dev/null 2>&1 || true
+      fi
     fi
+  fi
+  if [ "$slot" = "versions" ]; then
+    _GOS_VERSIONS_LOCK_PID_WRITTEN="$pid_written"
+  else
+    _GOS_LOCK_PID_WRITTEN="$pid_written"
   fi
 }
 
@@ -3216,6 +3344,24 @@ _gos_require_free_backup_path() {
   fi
 }
 
+# Re-check the symlink target after switching against a read-only versions tree
+# without holding its lock so a concurrent privileged removal cannot exit 0.
+_gos_verify_unlocked_switch_target() {
+  _gos_versions_mode || return 0
+  [ -z "$GOS_VERSIONS_LOCK_DIR" ] || return 0
+  [ -L "$GOS_INSTALL_DIR" ] || return 0
+  if [ ! -d "$GOS_INSTALL_DIR" ] || [ ! -x "${GOS_INSTALL_DIR}/bin/go" ]; then
+    local target="" rb_state=""
+    target=$(readlink "$GOS_INSTALL_DIR" 2>/dev/null) || target=""
+    _gos_error "target of ${GOS_INSTALL_DIR} (${target:-unknown}) disappeared or became incomplete during activation."
+    rb_state=$(_gos_rollback_state)
+    if [ "${rb_state%%|*}" = "ok" ]; then
+      echo "Restore the previous Go installation with: gos rollback" >&2
+    fi
+    return 1
+  fi
+}
+
 # Activate a new Go installation transactionally: back up whatever occupies
 # GOS_INSTALL_DIR, put the new tree in place, validate it runs, and either save
 # the displaced install for rollback or restore it on any failure. The single
@@ -3306,6 +3452,8 @@ _gos_activate_install() {
     _gos_save_rollback_backup "$backup_dir"
   fi
 
+  _gos_verify_unlocked_switch_target || return 1
+
   _gos_progress "Done! ${_gos_checked_version}"
 }
 
@@ -3380,6 +3528,8 @@ _gos_activate_rollback() {
   if [ -e "$current_backup" ] || [ -L "$current_backup" ]; then
     _gos_save_rollback_backup "$current_backup"
   fi
+
+  _gos_verify_unlocked_switch_target || return 1
 
   echo "Rolled back! ${_gos_checked_version}"
 }
@@ -6125,8 +6275,8 @@ cmd_self_verify() {
 cmd_status() {
   local active go_path source layout layout_target resolved project_version project_source project_resolved
   local project_matches="null" rollback_available="false" rollback_version="" rollback_state rollback_target stats cache_count cache_bytes
-  local orphan orphaned_backups=0 lock_dir lock_pid="" lock_state="none"
-  local versions_lock_dir="" versions_lock_pid="" versions_lock_state="none"
+  local orphan orphaned_backups=0 lock_dir lock_raw lock_rest lock_pid="" lock_host="" lock_state="none"
+  local versions_lock_dir="" versions_lock_raw versions_lock_rest versions_lock_pid="" versions_lock_host="" versions_lock_state="none"
   local supported_minors="" active_support="unknown" active_supported_json="null" project_support="unknown"
   local support_newest="" support_older="" active_minor="" project_minor=""
 
@@ -6190,14 +6340,18 @@ cmd_status() {
     orphaned_backups=$((orphaned_backups + 1))
   done < <(_gos_orphaned_backups)
   lock_dir=$(_gos_lock_dir)
-  lock_state=$(_gos_lock_state "$lock_dir")
-  lock_pid="${lock_state#*|}"
-  lock_state="${lock_state%%|*}"
+  lock_raw=$(_gos_lock_state "$lock_dir")
+  lock_state="${lock_raw%%|*}"
+  lock_rest="${lock_raw#*|}"
+  lock_pid="${lock_rest%%|*}"
+  lock_host="${lock_rest#*|}"
   if _gos_versions_dir_is_valid; then
     versions_lock_dir=$(_gos_versions_lock_dir)
-    versions_lock_state=$(_gos_lock_state "$versions_lock_dir")
-    versions_lock_pid="${versions_lock_state#*|}"
-    versions_lock_state="${versions_lock_state%%|*}"
+    versions_lock_raw=$(_gos_lock_state "$versions_lock_dir")
+    versions_lock_state="${versions_lock_raw%%|*}"
+    versions_lock_rest="${versions_lock_raw#*|}"
+    versions_lock_pid="${versions_lock_rest%%|*}"
+    versions_lock_host="${versions_lock_rest#*|}"
   fi
 
   stats=$(_gos_cache_archive_stats)
@@ -6327,11 +6481,15 @@ cmd_status() {
   fi
   if [ "$lock_state" = "held" ]; then
     printf 'Lock:         held by PID %s\n' "${lock_pid:-unknown}"
+  elif [ "$lock_state" = "unknown" ]; then
+    _gos_print_styled_value 33 'Lock:         ' 'unknown' " (host ${lock_host:-unknown}, PID ${lock_pid:-unknown}; verify on that host before removing)"
   elif [ "$lock_state" = "stale" ]; then
     _gos_print_styled_value 33 'Lock:         ' 'stale' " (remove with: rm -rf \"${lock_dir}\")"
   fi
   if [ "$versions_lock_state" = "held" ]; then
     printf 'Versions lock: held by PID %s\n' "${versions_lock_pid:-unknown}"
+  elif [ "$versions_lock_state" = "unknown" ]; then
+    _gos_print_styled_value 33 'Versions lock: ' 'unknown' " (host ${versions_lock_host:-unknown}, PID ${versions_lock_pid:-unknown}; verify on that host before removing)"
   elif [ "$versions_lock_state" = "stale" ]; then
     _gos_print_styled_value 33 'Versions lock: ' 'stale' " (remove with: rm -rf \"${versions_lock_dir}\")"
   fi
@@ -7436,7 +7594,7 @@ cmd_self_uninstall() {
         *.partial)
           if [ -d "${file}.lock" ] && [ ! -L "${file}.lock" ]; then
             case "$(_gos_lock_state "${file}.lock")" in
-              held\|*)
+              held\|* | unknown\|*)
                 echo "Skipping active download: ${file}"
                 continue
                 ;;
@@ -7452,7 +7610,7 @@ cmd_self_uninstall() {
     for lock_dir in "$GOS_CACHE_DIR"/go[0-9]*.*.partial.lock; do
       [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || continue
       case "$(_gos_lock_state "$lock_dir")" in
-        held\|*)
+        held\|* | unknown\|*)
           echo "Skipping active download lock: ${lock_dir}"
           continue
           ;;
@@ -7538,8 +7696,9 @@ cmd_self_uninstall() {
       # The versions lock lives inside the tree; drop it first so rmdir can
       # succeed (a lock taken meanwhile by another gos keeps the dir).
       if [ -n "$GOS_VERSIONS_LOCK_DIR" ]; then
-        _gos_sudo_for "$GOS_VERSIONS_LOCK_DIR" rm -rf "$GOS_VERSIONS_LOCK_DIR" 2>/dev/null || true
+        _gos_release_lock_dir "$GOS_VERSIONS_LOCK_DIR" "$_GOS_VERSIONS_LOCK_PID_WRITTEN"
         GOS_VERSIONS_LOCK_DIR=""
+        _GOS_VERSIONS_LOCK_PID_WRITTEN="false"
       fi
       if [ "$dry_run" = "true" ]; then
         echo "Would remove empty versions directory if empty: ${GOS_VERSIONS_DIR}"
@@ -7642,7 +7801,7 @@ cmd_prune() {
         *.partial)
           if [ -d "${file}.lock" ] && [ ! -L "${file}.lock" ]; then
             case "$(_gos_lock_state "${file}.lock")" in
-              held\|*) continue ;;
+              held\|* | unknown\|*) continue ;;
             esac
           fi
           ;;
@@ -8144,6 +8303,13 @@ cmd_doctor() {
     _gos_doctor_check "problem" "feed-ttl" "$feed_ttl_error" "Set GOS_FEED_TTL to a non-negative integer number of seconds."
   fi
 
+  local lock_wait_error
+  if lock_wait_error=$(_gos_validate_lock_wait 2>&1); then
+    _gos_doctor_check "ok" "lock-wait" "mutation lock wait is ${GOS_LOCK_WAIT} second(s)"
+  else
+    _gos_doctor_check "problem" "lock-wait" "$lock_wait_error" "Set GOS_LOCK_WAIT to a non-negative integer number of seconds."
+  fi
+
   if [ "$cache_dir_valid" = "true" ]; then
     _gos_doctor_check "ok" "cache-dir" "archives and feed metadata cache under ${GOS_CACHE_DIR}"
   else
@@ -8163,26 +8329,32 @@ cmd_doctor() {
     _gos_doctor_check "warn" "residue" "${doctor_orphans} orphaned backup(s) from interrupted installs are using disk space" "Remove them with: gos prune --rollback"
   fi
 
-  local doctor_lock_dir doctor_lock_state doctor_lock_pid
+  local doctor_lock_dir doctor_lock_raw doctor_lock_rest doctor_lock_state doctor_lock_pid doctor_lock_host
   doctor_lock_dir=$(_gos_lock_dir)
-  doctor_lock_state=$(_gos_lock_state "$doctor_lock_dir")
-  doctor_lock_pid="${doctor_lock_state#*|}"
-  doctor_lock_state="${doctor_lock_state%%|*}"
+  doctor_lock_raw=$(_gos_lock_state "$doctor_lock_dir")
+  doctor_lock_state="${doctor_lock_raw%%|*}"
+  doctor_lock_rest="${doctor_lock_raw#*|}"
+  doctor_lock_pid="${doctor_lock_rest%%|*}"
+  doctor_lock_host="${doctor_lock_rest#*|}"
   case "$doctor_lock_state" in
     none) _gos_doctor_check "ok" "lock" "no gos operation lock is present" ;;
     held) _gos_doctor_check "ok" "lock" "another gos operation is running (pid ${doctor_lock_pid:-unknown})" ;;
+    unknown) _gos_doctor_check "warn" "lock" "a lock at ${doctor_lock_dir} is owned by host ${doctor_lock_host:-unknown} (pid ${doctor_lock_pid:-unknown}) and cannot be verified locally" "Verify no gos operation is running on ${doctor_lock_host:-that host} before removing ${doctor_lock_dir}." ;;
     *) _gos_doctor_check "warn" "lock" "a stale lock at ${doctor_lock_dir} blocks mutating commands" "Remove it if no gos install/update is active: rm -rf \"${doctor_lock_dir}\"" ;;
   esac
 
   if _gos_versions_dir_is_valid; then
-    local doctor_versions_lock_dir doctor_versions_lock_state doctor_versions_lock_pid
+    local doctor_versions_lock_dir doctor_versions_lock_raw doctor_versions_lock_rest doctor_versions_lock_state doctor_versions_lock_pid doctor_versions_lock_host
     doctor_versions_lock_dir=$(_gos_versions_lock_dir)
-    doctor_versions_lock_state=$(_gos_lock_state "$doctor_versions_lock_dir")
-    doctor_versions_lock_pid="${doctor_versions_lock_state#*|}"
-    doctor_versions_lock_state="${doctor_versions_lock_state%%|*}"
+    doctor_versions_lock_raw=$(_gos_lock_state "$doctor_versions_lock_dir")
+    doctor_versions_lock_state="${doctor_versions_lock_raw%%|*}"
+    doctor_versions_lock_rest="${doctor_versions_lock_raw#*|}"
+    doctor_versions_lock_pid="${doctor_versions_lock_rest%%|*}"
+    doctor_versions_lock_host="${doctor_versions_lock_rest#*|}"
     case "$doctor_versions_lock_state" in
       none) _gos_doctor_check "ok" "versions-lock" "no gos versions lock is present" ;;
       held) _gos_doctor_check "ok" "versions-lock" "another gos operation is using ${GOS_VERSIONS_DIR} (pid ${doctor_versions_lock_pid:-unknown})" ;;
+      unknown) _gos_doctor_check "warn" "versions-lock" "a versions lock at ${doctor_versions_lock_dir} is owned by host ${doctor_versions_lock_host:-unknown} (pid ${doctor_versions_lock_pid:-unknown}) and cannot be verified locally" "Verify no gos operation is running on ${doctor_versions_lock_host:-that host} before removing ${doctor_versions_lock_dir}." ;;
       *) _gos_doctor_check "warn" "versions-lock" "a stale versions lock at ${doctor_versions_lock_dir} blocks mutating commands" "Remove it if no gos install/update is active: rm -rf \"${doctor_versions_lock_dir}\"" ;;
     esac
   fi
@@ -9027,6 +9199,7 @@ GOS_GOPROXY_URL|gos|https://proxy.golang.org|HTTPS base URL for the Go module pr
 GOS_ALLOW_UNSUPPORTED_OS|gos|unset|Set to 1 to bypass macOS minimum-version checks when resolving latest or installing Go releases that require a newer macOS version. Set to 0 or leave unset to enforce them.
 GOS_REQUIRE_ATTESTATION|gos|unset|Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update and gos self-verify. When unset or 0, unavailable attestation verification warns during self-update and reports unavailable in self-verify; an explicit verification failure always aborts with exit 4.
 GOS_FEED_TTL|gos|600|Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata.
+GOS_LOCK_WAIT|gos|0|Non-negative integer seconds mutating commands wait for a held mutation lock before failing with exit 5. Set to 0 (default) to fail fast; stale and foreign-host locks always fail fast. Invalid values fail with exit 2 and are reported by gos doctor.
 GOS_NO_COLOR|gos|unset|Set to 1 to disable interactive color and symbol styling.
 NO_COLOR|gos|unset|The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS_NO_COLOR=1).
 TERM|gos|from the terminal|TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json.

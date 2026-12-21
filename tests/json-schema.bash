@@ -228,6 +228,10 @@ printf '99999999\n' >"${versions_case}/versions/.gos-lock/pid"
 GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json status --json
 assert_schema status "$output" "status (versions lock stale)"
 assert_contains "$output" '"versions_lock":{"state":"stale","pid":99999999}' "status versions_lock object"
+printf 'other-host.example\n' >"${versions_case}/versions/.gos-lock/host"
+GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json status --json
+assert_schema status "$output" "status (versions lock unknown)"
+assert_contains "$output" '"versions_lock":{"state":"unknown","pid":99999999}' "status versions_lock unknown object"
 rm -rf "${versions_case}/go.gos-lock" "${versions_case}/versions/.gos-lock"
 pass "side-by-side, project, and lock variants of status validate"
 
@@ -242,9 +246,14 @@ assert_schema error "$output" "error (network)"
 GOS_TEST_PARSERS=none run_json verify --json
 assert_status 4 "$status" "verification error document" "$output"
 assert_schema error "$output" "error (verification)"
-# No JSON-capable command takes the mutation lock, so the lock class only
-# reaches stdout as text; the enum keeps it for completeness.
-pass "error documents validate for the usage, network, and verification classes"
+mkdir -p "${case_dir}/go.gos-lock"
+printf '%s\n' "$$" >"${case_dir}/go.gos-lock/pid"
+run_json prune --rollback --json
+assert_status 5 "$status" "lock error document" "$output"
+assert_schema error "$output" "error (lock)"
+assert_contains "$output" '"code":"lock"' "lock error code"
+rm -rf "${case_dir}/go.gos-lock"
+pass "error documents validate for the usage, network, verification, and lock classes"
 
 # The validator itself must reject drift, or the suite proves nothing.
 if printf '{"gos_version":"1.0.0","extra":true}\n' | python3 "$validator" "${schema_dir}/version.schema.json" >/dev/null 2>&1; then

@@ -613,6 +613,190 @@ TERM_TAR
   [ ! -e "$versions_dir" ] || fail "self-uninstall --all did not remove empty versions dir"
   [ ! -e "${versions_dir}/.gos-lock" ] || fail "self-uninstall --all left versions lock behind"
   pass "self-uninstall --all locks shared GOS_VERSIONS_DIR without creating an absent install parent"
+
+  # 6. GOS_LOCK_WAIT validation, bounded wait across parallel roots, timeout,
+  # and immediate fail-fast on stale/foreign-host locks.
+  case_dir="${test_root}/lock-wait"
+  versions_dir="${case_dir}/shared/versions"
+  root_b="${case_dir}/roots/go-b"
+  mkdir -p "$(dirname "$root_b")" "$versions_dir"
+
+  GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
+    GOS_LOCK_WAIT=bogus run_gos "$case_dir" bash "$script" install 1.21.6
+  assert_status 2 "$status" "invalid GOS_LOCK_WAIT rejected with exit 2" "$output"
+  assert_contains "$output" "GOS_LOCK_WAIT='bogus' must be a non-negative integer number of seconds." "invalid GOS_LOCK_WAIT message"
+
+  GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
+    GOS_TEST_STDERR_FILE="${case_dir}/doctor-wait-bad-stderr" \
+    GOS_LOCK_WAIT=-5 run_gos "$case_dir" bash "$script" doctor --json
+  assert_contains "$output" '"name":"lock-wait","status":"problem"' "doctor flags invalid GOS_LOCK_WAIT"
+
+  GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
+    GOS_TEST_STDERR_FILE="${case_dir}/doctor-wait-ok-stderr" \
+    GOS_LOCK_WAIT=5 run_gos "$case_dir" bash "$script" doctor --json
+  assert_contains "$output" '"name":"lock-wait","status":"ok"' "doctor accepts valid GOS_LOCK_WAIT"
+
+  # Held lock released while waiting: GOS_LOCK_WAIT=5 succeeds instead of exit 5.
+  mkdir -p "${versions_dir}/.gos-lock"
+  printf '%s\n' "$$" >"${versions_dir}/.gos-lock/pid"
+  (
+    sleep 0.6
+    rm -rf "${versions_dir}/.gos-lock"
+  ) &
+  wait_releaser=$!
+  GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
+    GOS_LOCK_WAIT=5 run_gos "$case_dir" bash "$script" install 1.21.6
+  wait "$wait_releaser" || true
+  assert_status 0 "$status" "GOS_LOCK_WAIT succeeds once held lock clears" "$output"
+  assert_contains "$output" "Waiting up to 5s for gos lock at ${versions_dir}/.gos-lock" "wait progress on stderr"
+  [ -x "${versions_dir}/go1.21.6/bin/go" ] || fail "waited install did not install go1.21.6"
+  [ ! -e "${root_b}.gos-lock" ] || fail "waited install left install lock behind"
+  [ ! -e "${versions_dir}/.gos-lock" ] || fail "waited install left versions lock behind"
+
+  # Held lock that does not clear before GOS_LOCK_WAIT expires exits 5 cleanly.
+  mkdir -p "${versions_dir}/.gos-lock"
+  printf '%s\n' "$$" >"${versions_dir}/.gos-lock/pid"
+  GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
+    GOS_LOCK_WAIT=1 run_gos "$case_dir" bash "$script" install 1.21.6
+  assert_status 5 "$status" "GOS_LOCK_WAIT times out with exit 5" "$output"
+  [ ! -e "${root_b}.gos-lock" ] || fail "timed-out GOS_LOCK_WAIT left install lock behind"
+  rm -rf "${versions_dir}/.gos-lock"
+
+  # Stale and foreign-host locks always fail fast even with a large GOS_LOCK_WAIT.
+  mkdir -p "${versions_dir}/.gos-lock"
+  printf '99999999\n' >"${versions_dir}/.gos-lock/pid"
+  GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
+    GOS_LOCK_WAIT=30 run_gos "$case_dir" bash "$script" install 1.21.6
+  assert_status 5 "$status" "stale lock fails fast under GOS_LOCK_WAIT" "$output"
+  assert_not_contains "$output" "Waiting up to" "stale lock must not wait"
+  assert_contains "$output" "stale gos lock found" "stale lock error"
+
+  printf 'other-container.example\n' >"${versions_dir}/.gos-lock/host"
+  GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
+    GOS_LOCK_WAIT=30 run_gos "$case_dir" bash "$script" install 1.21.6
+  assert_status 5 "$status" "foreign-host lock fails fast under GOS_LOCK_WAIT" "$output"
+  assert_not_contains "$output" "Waiting up to" "foreign-host lock must not wait"
+  assert_contains "$output" "other-container.example" "foreign-host lock names host"
+  assert_not_contains "$output" "rm -rf" "foreign-host lock error must not suggest blind rm -rf"
+
+  GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
+    GOS_TEST_STDERR_FILE="${case_dir}/status-unknown-stderr" \
+    run_gos "$case_dir" bash "$script" status --json
+  assert_status 0 "$status" "status --json with foreign-host lock" "$output"
+  assert_contains "$output" '"versions_lock":{"state":"unknown","pid":99999999}' "status --json reports unknown state"
+
+  GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
+    run_gos "$case_dir" bash "$script" status
+  assert_status 0 "$status" "status text with foreign-host lock" "$output"
+  assert_contains "$output" "Versions lock: unknown (host other-container.example, PID 99999999" "status text reports unknown host"
+  assert_not_contains "$output" "rm -rf" "status text must not suggest rm -rf on foreign-host lock"
+
+  GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
+    GOS_TEST_STDERR_FILE="${case_dir}/doctor-unknown-stderr" \
+    run_gos "$case_dir" bash "$script" doctor --json
+  assert_contains "$output" '"name":"versions-lock","status":"warn"' "doctor warns on foreign-host versions lock"
+  assert_contains "$output" "other-container.example" "doctor names foreign host"
+  assert_not_contains "$output" "rm -rf" "doctor must not suggest rm -rf on foreign-host lock"
+  rm -rf "${versions_dir}/.gos-lock"
+  pass "GOS_LOCK_WAIT waits on locally held locks and fails fast on stale or foreign-host locks"
+
+  # 7. Ownership check on release: _gos_release_lock must not delete a lock
+  # whose pid/host now belongs to another process.
+  case_dir="${test_root}/lock-release-ownership"
+  versions_dir="${case_dir}/shared/versions"
+  root_b="${case_dir}/roots/go-b"
+  mkdir -p "$(dirname "$root_b")" "$versions_dir" "${case_dir}/bin"
+  cat >"${case_dir}/bin/tar" <<'STEAL_TAR'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  -t*) exec "$GOS_TEST_ORIG_TAR" "$@" ;;
+esac
+# Simulate a manual lock deletion followed by another process acquiring both locks.
+[ -f "${GOS_INSTALL_DIR}.gos-lock/host" ] || exit 93
+[ -f "${GOS_VERSIONS_DIR}/.gos-lock/host" ] || exit 94
+printf '99999\n' >"${GOS_INSTALL_DIR}.gos-lock/pid"
+printf '99999\n' >"${GOS_VERSIONS_DIR}/.gos-lock/pid"
+exit 1
+STEAL_TAR
+  chmod +x "${case_dir}/bin/tar"
+  GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
+    run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_TEST_ORIG_TAR="${fake_bin}/tar" \
+    bash "$script" install 1.21.6
+  assert_nonzero_status "$status" "ownership release check simulated failure" "$output"
+  [ -d "${root_b}.gos-lock" ] && [ "$(cat "${root_b}.gos-lock/pid")" = "99999" ] \
+    || fail "_gos_release_lock deleted another process's install lock"
+  [ -d "${versions_dir}/.gos-lock" ] && [ "$(cat "${versions_dir}/.gos-lock/pid")" = "99999" ] \
+    || fail "_gos_release_lock deleted another process's versions lock"
+  rm -rf "${root_b}.gos-lock" "${versions_dir}/.gos-lock"
+  pass "_gos_release_lock verifies lock ownership and never deletes another process's lock"
+
+  # 8. Read-only switch race: if a concurrent privileged removal deletes the
+  # target of an unlocked switch mid-activation, use and rollback exit 1 instead
+  # of silently returning 0 with a dangling symlink.
+  case_dir="${test_root}/readonly-switch-race"
+  versions_dir="${case_dir}/shared/versions"
+  root_b="${case_dir}/roots/go-b"
+  mkdir -p "$(dirname "$root_b")" "$versions_dir" "${case_dir}/bin" "${case_dir}/probe"
+  if ! readonly_bit_enforced "${case_dir}/probe"; then
+    skip_assertion "read-only switch race case skipped: this filesystem does not enforce the read-only bit"
+  else
+    create_old_install "${versions_dir}/go1.20.0" 1.20.0
+    create_old_install "${versions_dir}/go1.21.6" 1.21.6
+    ln -s "${versions_dir}/go1.20.0" "$root_b"
+
+    # After _gos_check_go_version passes, saving *.gos-rollback triggers this mv
+    # shim, which removes the switched-to version tree as a privileged writer.
+    cat >"${case_dir}/bin/mv" <<'RACE_MV'
+#!/usr/bin/env bash
+set -euo pipefail
+target="${2:-}"
+case "$target" in
+  *.gos-rollback)
+    if [ -n "${GOS_TEST_RACE_REMOVE_DIR:-}" ] && [ -d "$GOS_TEST_RACE_REMOVE_DIR" ]; then
+      "$GOS_TEST_REAL_CHMOD" 755 "$GOS_TEST_RACE_VERSIONS_DIR"
+      rm -rf "$GOS_TEST_RACE_REMOVE_DIR"
+      "$GOS_TEST_REAL_CHMOD" 555 "$GOS_TEST_RACE_VERSIONS_DIR"
+    fi
+    ;;
+esac
+exec "$GOS_TEST_REAL_MV" "$@"
+RACE_MV
+    chmod +x "${case_dir}/bin/mv"
+    chmod 555 "$versions_dir"
+
+    GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
+      run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+      GOS_TEST_REAL_MV="$real_mv" \
+      GOS_TEST_REAL_CHMOD="$real_chmod" \
+      GOS_TEST_RACE_VERSIONS_DIR="$versions_dir" \
+      GOS_TEST_RACE_REMOVE_DIR="${versions_dir}/go1.21.6" \
+      bash "$script" use 1.21.6
+    chmod 755 "$versions_dir"
+    assert_status 1 "$status" "read-only use detects vanished target" "$output"
+    assert_contains "$output" "disappeared or became incomplete during activation" "read-only use vanished target error"
+    assert_contains "$output" "Restore the previous Go installation with: gos rollback" "read-only use rollback hint"
+
+    # Same check for gos rollback against a read-only versions tree.
+    create_old_install "${versions_dir}/go1.21.6" 1.21.6
+    rm -f "$root_b" "${root_b}.gos-rollback"
+    ln -s "${versions_dir}/go1.21.6" "$root_b"
+    ln -s "${versions_dir}/go1.20.0" "${root_b}.gos-rollback"
+    chmod 555 "$versions_dir"
+
+    GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
+      run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+      GOS_TEST_REAL_MV="$real_mv" \
+      GOS_TEST_REAL_CHMOD="$real_chmod" \
+      GOS_TEST_RACE_VERSIONS_DIR="$versions_dir" \
+      GOS_TEST_RACE_REMOVE_DIR="${versions_dir}/go1.20.0" \
+      bash "$script" rollback
+    chmod 755 "$versions_dir"
+    assert_status 1 "$status" "read-only rollback detects vanished target" "$output"
+    assert_contains "$output" "disappeared or became incomplete during activation" "read-only rollback vanished target error"
+    pass "unlocked switches against read-only GOS_VERSIONS_DIR fail instead of exiting 0 on a vanished target"
+  fi
 else
   skip_assertion "shared GOS_VERSIONS_DIR lock cases skipped: this filesystem has no real symlinks"
 fi
