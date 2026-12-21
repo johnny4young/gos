@@ -174,22 +174,18 @@ if [ -n "${GOS_TEST_MKDIR_FAIL_PATH:-}" ] && [ "$target" = "$GOS_TEST_MKDIR_FAIL
   exit 1
 fi
 
-if [ -n "${GOS_TEST_PROTECTED_PARENT:-}" ]; then
-  case "$target" in
-    "${GOS_TEST_PROTECTED_PARENT}"/*)
-      if [ "${GOS_TEST_UNDER_SUDO:-}" != "1" ]; then
-        echo "fake mkdir permission denied: $target" >&2
-        exit 1
-      fi
-      "$GOS_TEST_REAL_CHMOD" u+w "$GOS_TEST_PROTECTED_PARENT"
-      set +e
-      "$GOS_TEST_REAL_MKDIR" "$@"
-      status=$?
-      set -e
-      "$GOS_TEST_REAL_CHMOD" u-w "$GOS_TEST_PROTECTED_PARENT"
-      exit "$status"
-      ;;
-  esac
+if [ -n "${GOS_TEST_PROTECTED_PARENT:-}" ] && [ "$(dirname "$target")" = "$GOS_TEST_PROTECTED_PARENT" ]; then
+  if [ "${GOS_TEST_UNDER_SUDO:-}" != "1" ]; then
+    echo "fake mkdir permission denied: $target" >&2
+    exit 1
+  fi
+  "$GOS_TEST_REAL_CHMOD" u+w "$GOS_TEST_PROTECTED_PARENT"
+  set +e
+  "$GOS_TEST_REAL_MKDIR" "$@"
+  status=$?
+  set -e
+  "$GOS_TEST_REAL_CHMOD" u-w "$GOS_TEST_PROTECTED_PARENT"
+  exit "$status"
 fi
 
 exec "$GOS_TEST_REAL_MKDIR" "$@"
@@ -205,10 +201,7 @@ target_path="${2:-}"
 is_protected_parent_op() {
   local path="$1"
   [ -n "${GOS_TEST_PROTECTED_PARENT:-}" ] || return 1
-  case "$path" in
-    "${GOS_TEST_PROTECTED_PARENT}"/*) return 0 ;;
-    *) return 1 ;;
-  esac
+  [ "$(dirname "$path")" = "$GOS_TEST_PROTECTED_PARENT" ]
 }
 
 if [ -n "${GOS_TEST_MV_FAIL_TARGET:-}" ] && [ "$target_path" = "$GOS_TEST_MV_FAIL_TARGET" ]; then
@@ -349,22 +342,18 @@ if [ -n "${GOS_TEST_RM_KILL_AFTER_TARGET_GLOB:-}" ] \
   esac
 fi
 
-if [ -n "${GOS_TEST_PROTECTED_PARENT:-}" ]; then
-  case "$target" in
-    "${GOS_TEST_PROTECTED_PARENT}"/*)
-      if [ "${GOS_TEST_UNDER_SUDO:-}" != "1" ]; then
-        echo "fake rm permission denied: $target" >&2
-        exit 1
-      fi
-      "$GOS_TEST_REAL_CHMOD" u+w "$GOS_TEST_PROTECTED_PARENT"
-      set +e
-      "$GOS_TEST_REAL_RM" "$@"
-      status=$?
-      set -e
-      "$GOS_TEST_REAL_CHMOD" u-w "$GOS_TEST_PROTECTED_PARENT"
-      exit "$status"
-      ;;
-  esac
+if [ -n "${GOS_TEST_PROTECTED_PARENT:-}" ] && [ "$(dirname "$target")" = "$GOS_TEST_PROTECTED_PARENT" ]; then
+  if [ "${GOS_TEST_UNDER_SUDO:-}" != "1" ]; then
+    echo "fake rm permission denied: $target" >&2
+    exit 1
+  fi
+  "$GOS_TEST_REAL_CHMOD" u+w "$GOS_TEST_PROTECTED_PARENT"
+  set +e
+  "$GOS_TEST_REAL_RM" "$@"
+  status=$?
+  set -e
+  "$GOS_TEST_REAL_CHMOD" u-w "$GOS_TEST_PROTECTED_PARENT"
+  exit "$status"
 fi
 
 exec "$GOS_TEST_REAL_RM" "$@"
@@ -591,7 +580,47 @@ if [ "$(id -u)" -ne 0 ]; then
     assert_contains "$output" "sudo ln -s ${sbs_versions_dir}/go1.21.6 ${install_dir}" "protected parent side-by-side link sudo"
     sudo_in_versions_dir=$(printf '%s\n' "$output" | grep -E "^sudo (mkdir|mv|rm) .*${sbs_versions_dir}" || true)
     [ -z "$sudo_in_versions_dir" ] || fail "protected parent side-by-side: sudo was used inside the user-owned versions dir: ${sudo_in_versions_dir}"
+    [ ! -e "${sbs_versions_dir}.gos-lock" ] || fail "protected parent side-by-side: versions lock left behind"
     pass "sudo follows the path being written, not the install slot"
+
+    # Read-only parent of a user-owned GOS_VERSIONS_DIR: sibling versions lock
+    # escalates via _gos_sudo_for while moves inside GOS_VERSIONS_DIR and into
+    # the user-owned GOS_INSTALL_DIR stay unprivileged.
+    case_dir="${test_root}/protected_versions_parent"
+    install_dir="${case_dir}/home/go"
+    versions_parent="${case_dir}/opt"
+    versions_dir="${versions_parent}/versions"
+    tar_log="${case_dir}/tar.log"
+    mkdir -p "$(dirname "$install_dir")" "$versions_dir"
+    : >"$tar_log"
+    chmod u-w "$versions_parent"
+    set +e
+    output="$(
+      PATH="${fake_bin}:${original_path}" \
+        GOS_INSTALL_DIR="$install_dir" \
+        GOS_VERSIONS_DIR="$versions_dir" \
+        GOS_CACHE_DIR="${case_dir}/cache" \
+        GOS_TEST_TAR_LOG="$tar_log" \
+        GOS_TEST_EXTRACT_MODE="ok" \
+        GOS_TEST_REAL_MKDIR="$real_mkdir" \
+        GOS_TEST_REAL_MV="$real_mv" \
+        GOS_TEST_REAL_RM="$real_rm" \
+        GOS_TEST_REAL_LN="$real_ln" \
+        GOS_TEST_REAL_CHMOD="$real_chmod" \
+        GOS_TEST_PROTECTED_PARENT="$versions_parent" \
+        bash "$script" install 1.21.6 2>&1
+    )"
+    status=$?
+    set -e
+    chmod u+w "$versions_parent"
+    assert_status 0 "$status" "protected versions parent" "$output"
+    assert_new_install_active "$install_dir" "protected versions parent"
+    assert_contains "$output" "sudo mkdir ${versions_dir}.gos-lock" "protected versions parent lock mkdir sudo"
+    assert_contains "$output" "sudo rm -rf ${versions_dir}.gos-lock" "protected versions parent lock release sudo"
+    sudo_on_install=$(printf '%s\n' "$output" | grep -E "^sudo .*${install_dir}" || true)
+    [ -z "$sudo_on_install" ] || fail "protected versions parent: unexpected sudo on user-owned install slot: ${sudo_on_install}"
+    [ ! -e "${versions_dir}.gos-lock" ] || fail "protected versions parent: versions lock left behind"
+    pass "sibling versions lock escalates via _gos_sudo_for when GOS_VERSIONS_DIR parent is read-only"
   else
     skip_assertion "mixed-layout sudo case skipped: this filesystem has no real symlinks"
   fi
