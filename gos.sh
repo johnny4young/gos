@@ -2232,7 +2232,7 @@ _gos_acquire_lock_path() {
 }
 
 _gos_acquire_lock() {
-  local lock_dir="${1:-}" versions_lock_dir
+  local lock_dir="${1:-}"
   if [ -n "$lock_dir" ]; then
     [ -z "$GOS_LOCK_DIR" ] || return 0
     _gos_acquire_lock_path "$lock_dir" install true
@@ -2243,10 +2243,8 @@ _gos_acquire_lock() {
     _gos_acquire_lock_path "$(_gos_lock_dir)" install true || return 1
   fi
 
-  if _gos_versions_dir_is_valid && [ -z "$GOS_VERSIONS_LOCK_DIR" ]; then
-    versions_lock_dir=$(_gos_versions_lock_dir)
-    [ "$versions_lock_dir" = "$GOS_LOCK_DIR" ] && return 0
-    if ! _gos_acquire_lock_path "$versions_lock_dir" versions true; then
+  if [ -z "$GOS_VERSIONS_LOCK_DIR" ] && _gos_versions_dir_is_valid; then
+    if ! _gos_acquire_lock_path "$(_gos_versions_lock_dir)" versions true; then
       _gos_release_lock
       return 1
     fi
@@ -6158,13 +6156,9 @@ cmd_status() {
   lock_state="${lock_state%%|*}"
   if _gos_versions_dir_is_valid; then
     versions_lock_dir=$(_gos_versions_lock_dir)
-    if [ "$versions_lock_dir" != "$lock_dir" ]; then
-      versions_lock_state=$(_gos_lock_state "$versions_lock_dir")
-      versions_lock_pid="${versions_lock_state#*|}"
-      versions_lock_state="${versions_lock_state%%|*}"
-    else
-      versions_lock_dir=""
-    fi
+    versions_lock_state=$(_gos_lock_state "$versions_lock_dir")
+    versions_lock_pid="${versions_lock_state#*|}"
+    versions_lock_state="${versions_lock_state%%|*}"
   fi
   # Precedence for the single JSON lock field: stale > held > none (install
   # lock breaks ties) so a stale shared versions lock is never hidden behind
@@ -7404,17 +7398,10 @@ cmd_self_uninstall() {
   # Take each mutation lock whose parent directory already exists (never
   # creating directories during uninstall).
   if [ "$remove_all" = "true" ] && [ "$dry_run" != "true" ]; then
-    local install_lock_dir versions_lock_dir
-    install_lock_dir=$(_gos_lock_dir)
-    _gos_acquire_lock_path "$install_lock_dir" install false || return 1
-    if _gos_versions_dir_is_valid; then
-      versions_lock_dir=$(_gos_versions_lock_dir)
-      if [ "$versions_lock_dir" != "$install_lock_dir" ]; then
-        if ! _gos_acquire_lock_path "$versions_lock_dir" versions false; then
-          _gos_release_lock
-          return 1
-        fi
-      fi
+    _gos_acquire_lock_path "$(_gos_lock_dir)" install false || return 1
+    if _gos_versions_dir_is_valid && ! _gos_acquire_lock_path "$(_gos_versions_lock_dir)" versions false; then
+      _gos_release_lock
+      return 1
     fi
     if [ -n "$GOS_LOCK_DIR" ] || [ -n "$GOS_VERSIONS_LOCK_DIR" ]; then
       took_lock="true"
@@ -8149,16 +8136,14 @@ cmd_doctor() {
   if _gos_versions_dir_is_valid; then
     local doctor_versions_lock_dir doctor_versions_lock_state doctor_versions_lock_pid
     doctor_versions_lock_dir=$(_gos_versions_lock_dir)
-    if [ "$doctor_versions_lock_dir" != "$doctor_lock_dir" ]; then
-      doctor_versions_lock_state=$(_gos_lock_state "$doctor_versions_lock_dir")
-      doctor_versions_lock_pid="${doctor_versions_lock_state#*|}"
-      doctor_versions_lock_state="${doctor_versions_lock_state%%|*}"
-      case "$doctor_versions_lock_state" in
-        none) _gos_doctor_check "ok" "versions-lock" "no gos versions lock is present" ;;
-        held) _gos_doctor_check "ok" "versions-lock" "another gos operation is using ${GOS_VERSIONS_DIR} (pid ${doctor_versions_lock_pid:-unknown})" ;;
-        *) _gos_doctor_check "warn" "versions-lock" "a stale versions lock at ${doctor_versions_lock_dir} blocks mutating commands" "Remove it if no gos install/update is active: rm -rf \"${doctor_versions_lock_dir}\"" ;;
-      esac
-    fi
+    doctor_versions_lock_state=$(_gos_lock_state "$doctor_versions_lock_dir")
+    doctor_versions_lock_pid="${doctor_versions_lock_state#*|}"
+    doctor_versions_lock_state="${doctor_versions_lock_state%%|*}"
+    case "$doctor_versions_lock_state" in
+      none) _gos_doctor_check "ok" "versions-lock" "no gos versions lock is present" ;;
+      held) _gos_doctor_check "ok" "versions-lock" "another gos operation is using ${GOS_VERSIONS_DIR} (pid ${doctor_versions_lock_pid:-unknown})" ;;
+      *) _gos_doctor_check "warn" "versions-lock" "a stale versions lock at ${doctor_versions_lock_dir} blocks mutating commands" "Remove it if no gos install/update is active: rm -rf \"${doctor_versions_lock_dir}\"" ;;
+    esac
   fi
 
   if _gos_has_checksum_parser; then
@@ -8911,7 +8896,7 @@ cmd_completions() {
     return 1
   fi
   # Brace-grouped so the redirection failure itself is silenced too, leaving
-  # only the message below. See _gos_acquire_lock for the ordering rule.
+  # only the message below. See _gos_acquire_lock_path for the ordering rule.
   if ! { "$emitter" >"$target"; } 2>/dev/null; then
     _gos_error "could not write completion file: ${target}"
     return 1

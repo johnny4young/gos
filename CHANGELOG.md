@@ -6,10 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
-### Added
-
-- Shared `GOS_VERSIONS_DIR` mutation lock (`${GOS_VERSIONS_DIR}.gos-lock`): in side-by-side mode, mutating commands now acquire `${GOS_INSTALL_DIR}.gos-lock` followed by `${GOS_VERSIONS_DIR}.gos-lock` (fail-fast exit `5` / `"code":"lock"` with immediate rollback of the first lock on contention, and reverse-order release via per-path `_gos_sudo_for`), preventing races when distinct `GOS_INSTALL_DIR` roots share one `GOS_VERSIONS_DIR`. `gos status` now reports `Versions lock:` in text output and uses `stale` > `held` > `none` precedence for its JSON `lock` field, and `gos doctor` emits a `versions-lock` check.
-
 ### Changed
 
 - **Security:** Release builds now attach Sigstore attestation bundles (`gos-assets.sigstore.json` and `checksums.txt.sigstore.json`) as GitHub Release assets and publish via draft-then-publish for GitHub Immutable Releases compatibility, and CodeQL static analysis (`actions`, `python`, `ruby`) runs on pushes, pull requests, and weekly schedules.
@@ -17,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Concurrent mutations from distinct `GOS_INSTALL_DIR` roots sharing one `GOS_VERSIONS_DIR` no longer race: in side-by-side mode, mutating commands now acquire `${GOS_INSTALL_DIR}.gos-lock` followed by `${GOS_VERSIONS_DIR}.gos-lock` (fail-fast exit `5` / `"code":"lock"` with immediate rollback of the first lock on contention and reverse-order release). `gos status` now reports `Versions lock:` in text output and uses `stale` > `held` > `none` precedence for its JSON `lock` field, and `gos doctor` emits a `versions-lock` check.
 - Side-by-side version replacement now disarms replacement-backup restoration immediately after post-activation `go version` validation passes (and after the rename commits for non-activating installs), closing a `TERM` window where an interruption during rollback rotation or backup cleanup could revert a newly validated version tree; pre-commit replacement failures now restore synchronously without letting a failed restore abort trap cleanup or leak armed state across `gos each`/`gos bisect` iterations, and a restore that still fails keeps the mutation lock until the EXIT trap retries it.
 - `gos rollback` now degrades post-validation rollback-slot rotation failures to warnings (preserving the validated rollback and displaced backup path) instead of aborting with a nonzero exit code.
 - Interrupted side-by-side replacement backups (`$GOS_VERSIONS_DIR/go<version>.gos-backup.<pid>`) and invalid directories under `GOS_VERSIONS_DIR` are now excluded from `gos list --installed` (including `--json`), `gos uninstall --inactive`, and `gos self-uninstall --all` version discovery, and replacement backups are now reported by `gos status`/`gos doctor` and cleaned by `gos prune --rollback` (probing each backup's own version directory, which must also have `VERSION`, `src` and `pkg`) and `gos self-uninstall --all` with per-path privilege escalation.

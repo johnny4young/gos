@@ -1,6 +1,6 @@
 # Active maintenance backlog
 
-Reviewed 2026-12-21 against main `5b5659a` (tracking issue [#115](https://github.com/johnny4young/gos/issues/115) closed across PR #116 and PR 2).
+Reviewed 2026-12-21 against main `5b5659a` (tracking issue [#115](https://github.com/johnny4young/gos/issues/115) closed across #116 and #122).
 This file is the one active repository backlog. Move completed items to the changelog
 or a linked merged PR; do not keep a second checklist in architecture or audit docs.
 
