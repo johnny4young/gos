@@ -2262,20 +2262,22 @@ _gos_acquire_lock() {
     _gos_acquire_lock_path "$(_gos_lock_dir)" install true || return 1
   fi
 
-  # A tree this user cannot write is only read from here (switching to an
-  # installed version); writers take the lock below, escalating if needed.
+  # A missing tree or one this user cannot write is only read from here
+  # (switching to an installed version); writers take the lock themselves.
   if [ -d "$GOS_VERSIONS_DIR" ] && [ ! -w "$GOS_VERSIONS_DIR" ]; then
     return 0
   fi
   _gos_acquire_versions_lock
 }
 
-# Take the versions-tree lock before writing into GOS_VERSIONS_DIR; on
+# Take the versions-tree lock before writing into GOS_VERSIONS_DIR, escalating
+# if needed; only installs pass create=true to create a missing tree. On
 # contention also drop the install lock taken before it.
 _gos_acquire_versions_lock() {
+  local create="${1:-false}"
   [ -z "$GOS_VERSIONS_LOCK_DIR" ] || return 0
   _gos_versions_dir_is_valid || return 0
-  if ! _gos_acquire_lock_path "$(_gos_versions_lock_dir)" versions true; then
+  if ! _gos_acquire_lock_path "$(_gos_versions_lock_dir)" versions "$create"; then
     _gos_release_lock
     return 1
   fi
@@ -3697,12 +3699,19 @@ _gos_install_version() {
       fi
       return 0
     fi
+    # Recheck under the tree lock: another gos may have installed it meanwhile.
+    if [ -z "$GOS_VERSIONS_LOCK_DIR" ]; then
+      _gos_acquire_versions_lock true || return 1
+      if [ -n "$GOS_VERSIONS_LOCK_DIR" ]; then
+        _gos_install_version "$version" "$include_all_checksums" "$activate"
+        return
+      fi
+    fi
   fi
 
   if [ "$activate" != "true" ]; then
     _gos_require_versions_mode "installing without activation" || return 1
   fi
-  _gos_acquire_versions_lock || return 1
   # Guard only what is about to be downloaded; installed toolchains stay usable.
   _gos_check_platform_support "$version" || return 1
 
@@ -7595,6 +7604,16 @@ cmd_prune() {
   # mutation lock either.
   if [ "$prune_rollback" = "true" ] && [ "$dry_run" != "true" ]; then
     _gos_acquire_lock || return 1
+    # Version-tree residue is probed and removed below; lock the tree first.
+    local residue
+    while _gos_versions_mode && IFS= read -r -d '' residue; do
+      case "$residue" in
+        "${GOS_VERSIONS_DIR}"/*)
+          _gos_acquire_versions_lock || return 1
+          break
+          ;;
+      esac
+    done < <(_gos_orphaned_backups)
   fi
   removal_verb=$(_gos_action_verb "$dry_run" "Removed" "Would remove")
 
@@ -7712,9 +7731,6 @@ cmd_prune() {
     esac
     if [ -n "$target_version" ]; then
       if [ "$dry_run" != "true" ]; then
-        if [ -n "$target_dir" ]; then
-          _gos_acquire_versions_lock || return 1
-        fi
         _gos_sudo_for "$orphan" rm -rf "$orphan" || return 1
       fi
       orphans_removed=$((orphans_removed + 1))

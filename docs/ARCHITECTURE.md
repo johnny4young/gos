@@ -155,7 +155,9 @@ on one host (a symlink or bind mount) takes the same lock, and a user-owned
 versions dir under a root-owned parent needs no sudo for it. When the tree is
 not writable by the user, commands that only switch to an installed version
 skip the versions lock; installs, uninstalls and `prune --rollback` removals
-inside the tree still take it, escalating if needed. Stale detection checks the
+inside the tree still take it, escalating if needed, before any check or removal.
+An install rechecks for the version once it holds the lock, and only installs
+create a missing tree. Stale detection checks the
 lock's pid on the local host only, so sharing one tree across containers or
 hosts is not supported: a live lock from another host can look stale. Version discovery only matches
 `go*` entries, so the lock is never listed as a version; `gos self-uninstall
