@@ -717,8 +717,10 @@ Keep `GOS_INSTALL_DIR` and `GOS_VERSIONS_DIR` as siblings.
 gos rejects root-level version directories and any versions root equal to or
 inside the active install slot, because activation moves that slot atomically.
 
-Multiple `GOS_INSTALL_DIR` roots can share one `GOS_VERSIONS_DIR`: mutating
-commands serialize via `$GOS_VERSIONS_DIR/.gos-lock` (fail-fast exit `5`).
+Multiple `GOS_INSTALL_DIR` roots on one host can share one `GOS_VERSIONS_DIR`:
+mutating commands serialize via `$GOS_VERSIONS_DIR/.gos-lock` (fail-fast exit
+`5`). Lock staleness is judged by pid on the local host, so do not share a tree
+across containers or hosts.
 Note that `gos uninstall` and `gos uninstall --inactive` only know about the
 invoking root's active and rollback symlinks, so running `gos uninstall --inactive`
 from one root will remove versions that another root still uses.
