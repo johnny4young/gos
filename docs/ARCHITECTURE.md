@@ -158,7 +158,9 @@ skip the versions lock; installs, uninstalls and `prune --rollback` removals
 inside the tree still take it, escalating if needed, before any check or removal.
 An install rechecks for the version once it holds the lock, only installs
 create a missing tree, and `prune --rollback` keeps any tree residue it did not
-list while holding the lock. Stale detection checks the
+list while holding the lock. Known trade-off of the read-only skip: a switch
+there does not block a privileged uninstall or replacement from another root,
+which can leave the switched root's link dangling. Stale detection checks the
 lock's pid on the local host only, so sharing one tree across containers or
 hosts is not supported: a live lock from another host can look stale. Version discovery only matches
 `go*` entries, so the lock is never listed as a version; `gos self-uninstall
