@@ -400,6 +400,40 @@ if ln -s "$script" "$shared_symlink_probe" 2>/dev/null && [ -L "$shared_symlink_
   rm -rf "${root_b}.gos-lock" "${versions_dir}/.gos-lock"
   pass "stale shared versions lock blocks mutations and is surfaced by status and doctor with stale > held precedence"
 
+  # A read-only, pre-populated shared tree with no usable sudo: switching to an
+  # installed version skips the versions lock; installing into it still needs it.
+  case_dir="${test_root}/shared-versions-readonly"
+  versions_dir="${case_dir}/shared/versions"
+  root_b="${case_dir}/roots/go-b"
+  mkdir -p "$(dirname "$root_b")" "$versions_dir" "${case_dir}/bin"
+  if readonly_bit_enforced "$versions_dir"; then
+    create_old_install "${versions_dir}/go1.21.6" 1.21.6
+    create_old_install "${versions_dir}/go1.21.6.gos-backup.123" 1.21.6
+    # prune --rollback only removes a backup whose version tree looks complete.
+    mkdir -p "${versions_dir}/go1.21.6/src" "${versions_dir}/go1.21.6/pkg"
+    printf 'go1.21.6\n' >"${versions_dir}/go1.21.6/VERSION"
+    printf '#!/usr/bin/env bash\necho "sudo: a password is required" >&2\nexit 1\n' >"${case_dir}/bin/sudo"
+    chmod +x "${case_dir}/bin/sudo"
+    chmod 555 "$versions_dir"
+    GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
+      run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" bash "$script" use 1.21.6
+    use_status="$status" use_output="$output"
+    for cmd_args in "install 1.22.0" "uninstall 1.20.0" "prune --rollback"; do
+      # shellcheck disable=SC2086 # Intentional word splitting for subcommand arguments.
+      GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$versions_dir" \
+        run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" bash "$script" $cmd_args
+      assert_nonzero_status "$status" "${cmd_args} in a read-only shared tree without sudo" "$output"
+      assert_contains "$output" "could not create gos lock at ${versions_dir}/.gos-lock" "${cmd_args} still takes the versions lock"
+      [ ! -e "${root_b}.gos-lock" ] || fail "failed read-only ${cmd_args} left ${root_b}.gos-lock behind"
+    done
+    chmod 755 "$versions_dir"
+    assert_status 0 "$use_status" "use of an installed version in a read-only shared tree" "$use_output"
+    [ "$(readlink "$root_b")" = "${versions_dir}/go1.21.6" ] || fail "use did not activate the read-only tree's go1.21.6"
+    pass "a read-only shared tree allows switching without the versions lock; tree writers still take it"
+  else
+    skip_assertion "read-only shared tree case skipped: the read-only bit is not enforced here"
+  fi
+
   # 3. gos run / gos each installing a missing version in shared GOS_VERSIONS_DIR
   # respect the versions lock and release both locks before exec/completion.
   case_dir="${test_root}/shared-versions-run-each"

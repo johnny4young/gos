@@ -151,8 +151,13 @@ also acquire `GOS_VERSIONS_DIR/.gos-lock/` in fixed order
 reverse order and rolling back the first lock on contention) so multiple
 activation roots sharing one `GOS_VERSIONS_DIR` cannot race on shared version
 trees. The versions lock lives inside the tree, so every path that reaches it
-(a symlink or bind mount) takes the same lock, and a user-owned versions dir
-under a root-owned parent needs no sudo for it. Version discovery only matches
+on one host (a symlink or bind mount) takes the same lock, and a user-owned
+versions dir under a root-owned parent needs no sudo for it. When the tree is
+not writable by the user, commands that only switch to an installed version
+skip the versions lock; installs, uninstalls and `prune --rollback` removals
+inside the tree still take it, escalating if needed. Stale detection checks the
+lock's pid on the local host only, so sharing one tree across containers or
+hosts is not supported: a live lock from another host can look stale. Version discovery only matches
 `go*` entries, so the lock is never listed as a version; `gos self-uninstall
 --all` locks each path only if its parent already exists and drops the
 versions lock right before `rmdir "$GOS_VERSIONS_DIR"`. `gos status --json`
