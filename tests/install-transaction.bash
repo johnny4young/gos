@@ -821,40 +821,55 @@ if ln -s "$script" "$post_val_symlink_probe" 2>/dev/null && [ -L "$post_val_syml
   [ ! -d "${install_dir}.gos-lock" ] || fail "term after validation (same-link rm): lock left behind"
   pass "post-validation TERM during same-link cleanup preserves committed version tree"
 
-  # 5a. activate=false replacement mv failure restores the previous tree synchronously.
-  case_dir="${test_root}/no_activate_mv_fail_restore"
-  install_dir="${case_dir}/usr/local/go"
-  versions_dir="${case_dir}/versions"
-  tar_log="${case_dir}/tar.log"
-  mkdir -p "$(dirname "$install_dir")" "${versions_dir}/go1.21.6/bin"
-  : >"$tar_log"
-  printf 'old-incomplete\n' >"${versions_dir}/go1.21.6/VERSION_MARKER"
-  set +e
-  output="$(
-    PATH="${fake_bin}:${original_path}" \
-      GOS_INSTALL_DIR="$install_dir" \
-      GOS_VERSIONS_DIR="$versions_dir" \
-      GOS_CACHE_DIR="${case_dir}/cache" \
-      GOS_TEST_TAR_LOG="$tar_log" \
-      GOS_TEST_EXTRACT_MODE="ok" \
-      GOS_TEST_REAL_MKDIR="$real_mkdir" \
-      GOS_TEST_REAL_MV="$real_mv" \
-      GOS_TEST_REAL_RM="$real_rm" \
-      GOS_TEST_REAL_LN="$real_ln" \
-      GOS_TEST_REAL_CHMOD="$real_chmod" \
-      GOS_TEST_MV_FAIL_ONCE_TARGET="${versions_dir}/go1.21.6" \
-      GOS_TEST_MV_FAIL_ONCE_TARGET_MARKER="${case_dir}/mv-once-failed" \
-      bash "$script" run 1.21.6 -- true 2>&1
-  )"
-  status=$?
-  set -e
-  assert_nonzero_status "$status" "activate=false mv fail restores backup" "$output"
-  [ "$(cat "${versions_dir}/go1.21.6/VERSION_MARKER")" = "old-incomplete" ] \
-    || fail "activate=false mv fail did not restore previous version dir"
-  version_backups=$(find "$versions_dir" -maxdepth 1 -name "go1.21.6.gos-backup.*" -print)
-  [ -z "$version_backups" ] || fail "activate=false mv fail left replacement backup behind: ${version_backups}"
-  [ ! -d "${install_dir}.gos-lock" ] || fail "activate=false mv fail left lock behind"
-  pass "activate=false replacement move failure restores previous version directory synchronously"
+  # 5a. A pre-commit replacement failure (staged move or initial backup move)
+  # leaves the version dir intact and disarmed, so later gos each iterations run.
+  for fault in staged-move backup-move; do
+    case_dir="${test_root}/no_activate_${fault}_fail"
+    install_dir="${case_dir}/usr/local/go"
+    versions_dir="${case_dir}/versions"
+    tar_log="${case_dir}/tar.log"
+    mkdir -p "$(dirname "$install_dir")" "${versions_dir}/go1.21.6/bin" "${versions_dir}/go1.20.0/bin"
+    : >"$tar_log"
+    printf 'old-incomplete\n' >"${versions_dir}/go1.21.6/VERSION_MARKER"
+    printf 'old-1200\n' >"${versions_dir}/go1.20.0/VERSION_MARKER"
+    fail_once_target="" fail_once_source=""
+    if [ "$fault" = "staged-move" ]; then
+      fail_once_target="${versions_dir}/go1.21.6"
+    else
+      fail_once_source="${versions_dir}/go1.21.6"
+    fi
+    set +e
+    output="$(
+      PATH="${fake_bin}:${original_path}" \
+        GOS_INSTALL_DIR="$install_dir" \
+        GOS_VERSIONS_DIR="$versions_dir" \
+        GOS_CACHE_DIR="${case_dir}/cache" \
+        GOS_TEST_TAR_LOG="$tar_log" \
+        GOS_TEST_EXTRACT_MODE="ok" \
+        GOS_TEST_REAL_MKDIR="$real_mkdir" \
+        GOS_TEST_REAL_MV="$real_mv" \
+        GOS_TEST_REAL_RM="$real_rm" \
+        GOS_TEST_REAL_LN="$real_ln" \
+        GOS_TEST_REAL_CHMOD="$real_chmod" \
+        GOS_TEST_MV_FAIL_ONCE_TARGET="$fail_once_target" \
+        GOS_TEST_MV_FAIL_ONCE_TARGET_MARKER="${case_dir}/mv-once-failed" \
+        GOS_TEST_MV_FAIL_ONCE_SOURCE_GLOB="$fail_once_source" \
+        GOS_TEST_MV_FAIL_ONCE_MARKER="${case_dir}/mv-once-failed" \
+        bash "$script" each 1.21.6,1.20.0 -- true 2>&1
+    )"
+    status=$?
+    set -e
+    assert_nonzero_status "$status" "${fault} failure in gos each" "$output"
+    assert_not_contains "$output" "pending replacement backup still armed" "${fault} failure must disarm the replacement"
+    [ "$(cat "${versions_dir}/go1.21.6/VERSION_MARKER")" = "old-incomplete" ] \
+      || fail "${fault} failure did not keep the previous version dir"
+    [ "$(cat "${versions_dir}/go1.20.0/VERSION_MARKER")" = "new" ] \
+      || fail "${fault} failure blocked the next gos each iteration. Output: ${output}"
+    version_backups=$(find "$versions_dir" -maxdepth 1 -name "go1.2*.gos-backup.*" -print)
+    [ -z "$version_backups" ] || fail "${fault} failure left replacement backup behind: ${version_backups}"
+    [ ! -d "${install_dir}.gos-lock" ] || fail "${fault} failure left lock behind"
+  done
+  pass "pre-commit replacement failures restore and disarm before the next gos each iteration"
 
   # 5b. Failed restore in activate=false does not abort trap cleanup (locks still
   # release) and prevents subsequent gos each iterations from clobbering the armed backup.
