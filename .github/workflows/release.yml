@@ -13,8 +13,8 @@ on:
 permissions:
   contents: read
 
-# Serialize releases: two overlapping runs would race the version-bump push
-# and could tag the wrong commit.
+# Serialize releases: two overlapping runs would race the release branch push
+# and the major tag.
 concurrency:
   group: release
   cancel-in-progress: false
