@@ -103,7 +103,7 @@ fish --no-config --no-execute completions/gos.fish
 6. On that PR, select **Approve workflows to run** (PRs opened with
    `GITHUB_TOKEN` wait for approval), wait for the required checks, and merge
    it. If `main` moves first, or the `CHANGELOG.md` date is no longer today,
-   rerun the `Release` workflow instead of updating the branch. The rerun
+   start a new `Release` run from `main` instead of updating the branch. It
    replaces the branch, but stops if it has manual commits. Select
    `overwrite_release_branch` to discard them.
 7. Push the release tag on that PR's merge commit, so nothing merged later

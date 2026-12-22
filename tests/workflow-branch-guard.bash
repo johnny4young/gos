@@ -37,7 +37,8 @@ unset ALLOW_OVERWRITE
 commit Maintainer Maintainer "feat: base"
 base="$(git rev-parse HEAD)"
 commit Maintainer Maintainer "docs: move main"
-git push -q origin HEAD:refs/heads/main
+git tag v1.2.2
+git push -q origin HEAD:refs/heads/main v1.2.2
 git fetch -q origin
 
 guard
@@ -53,6 +54,15 @@ assert_status 0 "$status" "workflow commit" "$output"
 [ "$output" = "$tip" ] || fail "workflow commit: expected ${tip}, got ${output}"
 pass "a branch behind main with only workflow commits can be replaced"
 
+git clone -q --depth 1 --no-tags --branch main "file://${tmp_dir}/remote.git" "${tmp_dir}/shallow"
+cd "${tmp_dir}/shallow"
+guard
+assert_status 0 "$status" "shallow clone" "$output"
+[ "$output" = "$tip" ] || fail "shallow clone: expected ${tip}, got ${output}"
+[ -z "$(git tag)" ] || fail "shallow clone: the guard must not fetch tags"
+cd "${tmp_dir}/repo"
+pass "a shallow clone gets main's history without tags"
+
 commit Maintainer GitHub "docs: edit the release notes"
 push_branch
 guard
@@ -65,11 +75,14 @@ pass "a manual commit blocks the replacement"
 export ALLOW_OVERWRITE=false
 guard
 assert_status 1 "$status" "overwrite declined" "$output"
-assert_contains "$output" "overwrite_release_branch" "overwrite declined"
+assert_contains "$output" "start a new Release run from main with overwrite_release_branch" "overwrite declined"
+assert_not_contains "$output" "--delete" "overwrite declined"
 export ALLOW_OVERWRITE=true
 guard
 assert_status 0 "$status" "overwrite allowed" "$output"
-[ "$output" = "$tip" ] || fail "overwrite allowed: expected ${tip}, got ${output}"
+assert_contains "$output" "docs: edit the release notes" "overwrite allowed"
+[ "$(bash "${repo_root}/scripts/guard-workflow-branch.bash" "$branch" 2>/dev/null)" = "$tip" ] \
+  || fail "overwrite allowed: stdout must be only ${tip}"
 unset ALLOW_OVERWRITE
 pass "only an explicit overwrite replaces manual commits"
 

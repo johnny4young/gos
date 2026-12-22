@@ -533,7 +533,7 @@ assert(update_aur.dig("permissions", "pull-requests") == "write", "update-aur op
 end
 update_aur_runs = steps_for(release_jobs, "update-aur").map { |step| step["run"].to_s }.join("\n")
 update_aur_checkout = steps_for(release_jobs, "update-aur").find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
-assert(update_aur_checkout.dig("with", "fetch-depth") == 0, "update-aur must check out full history for the branch guard")
+assert(!update_aur_checkout.fetch("with").key?("fetch-depth") && !update_aur_checkout.fetch("with").key?("fetch-tags"), "update-aur must not fetch tags, or tests/packaging.bash accepts an older release")
 assert(update_aur_runs.include?("scripts/update-aur.bash"), "update-aur must use scripts/update-aur.bash")
 { "release" => [publish_release_step["run"], "--method PATCH"], "update-aur" => [update_aur_runs, "scripts/update-aur.bash"] }.each do |job_name, (run, action)|
   tag_check = run.index('commits/refs/tags/${TAG}" --jq .sha)" != "$GITHUB_SHA"')
