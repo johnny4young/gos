@@ -9,6 +9,11 @@ on:
       version:
         description: 'Version to release (e.g. 1.1.0). Release notes use CHANGELOG.md Unreleased bullets or git commits since the previous tag.'
         required: true
+      overwrite_release_branch:
+        description: 'Allow overwriting an existing release/vX.Y.Z branch that contains manual commits.'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -120,6 +125,7 @@ jobs:
         env:
           VERSION: ${{ needs.validate-release-ref.outputs.version }}
           TAG: ${{ needs.validate-release-ref.outputs.tag }}
+          ALLOW_OVERWRITE: ${{ github.event.inputs.overwrite_release_branch || 'false' }}
         run: |
           : "${VERSION:?missing release version}"
           : "${TAG:?missing release tag}"
@@ -130,6 +136,20 @@ jobs:
           fi
 
           bash scripts/update-changelog.bash --check "$VERSION"
+
+          guard_args=(
+            --branch "release/${TAG}"
+            --expected-subject "release: ${TAG}"
+            --allowed-path gos.sh
+            --allowed-path CHANGELOG.md
+            --allowed-path packaging/chocolatey/gos.nuspec
+            --allowed-path packaging/chocolatey/tools/chocolateyInstall.ps1
+            --allowed-path packaging/winget/johnny4young.gos.yaml
+          )
+          if [ "$ALLOW_OVERWRITE" = "true" ]; then
+            guard_args+=(--allow-overwrite)
+          fi
+          bash scripts/guard-workflow-branch.bash "${guard_args[@]}" >/dev/null
 
   version-bump:
     name: Version Bump
@@ -149,7 +169,7 @@ jobs:
       - name: Configure git user
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Update version in gos.sh
         env:
@@ -191,6 +211,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.validate-release-ref.outputs.version }}
           TAG: ${{ needs.validate-release-ref.outputs.tag }}
+          ALLOW_OVERWRITE: ${{ github.event.inputs.overwrite_release_branch || 'false' }}
         run: |
           : "${VERSION:?missing release version}"
           : "${TAG:?missing release tag}"
@@ -201,10 +222,23 @@ jobs:
             exit 1
           fi
           BRANCH="release/${TAG}"
+          guard_args=(
+            --branch "$BRANCH"
+            --expected-subject "release: ${TAG}"
+            --allowed-path gos.sh
+            --allowed-path CHANGELOG.md
+            --allowed-path packaging/chocolatey/gos.nuspec
+            --allowed-path packaging/chocolatey/tools/chocolateyInstall.ps1
+            --allowed-path packaging/winget/johnny4young.gos.yaml
+          )
+          if [ "$ALLOW_OVERWRITE" = "true" ]; then
+            guard_args+=(--allow-overwrite)
+          fi
+          REMOTE_SHA=$(bash scripts/guard-workflow-branch.bash "${guard_args[@]}")
           git checkout -B "$BRANCH"
           git add gos.sh CHANGELOG.md packaging/chocolatey/gos.nuspec packaging/chocolatey/tools/chocolateyInstall.ps1 packaging/winget/johnny4young.gos.yaml
           git commit -m "release: ${TAG}"
-          git push -f origin "HEAD:${BRANCH}"
+          git push --force-with-lease="refs/heads/${BRANCH}:${REMOTE_SHA}" origin "HEAD:refs/heads/${BRANCH}"
 
           PR_BODY=$(cat <<EOF
           Automated release preparation for \`${TAG}\`.
@@ -502,6 +536,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: main
+          fetch-depth: 0
           persist-credentials: true
 
       - name: Update PKGBUILD and .SRCINFO from the release tarball
@@ -526,9 +561,16 @@ jobs:
             exit 0
           fi
           BRANCH="chore/aur-${TAG}"
+          guard_args=(
+            --branch "$BRANCH"
+            --expected-subject "chore(aur): point the package at ${TAG}"
+            --allowed-path packaging/aur/PKGBUILD
+            --allowed-path packaging/aur/.SRCINFO
+          )
+          REMOTE_SHA=$(bash scripts/guard-workflow-branch.bash "${guard_args[@]}")
           git checkout -B "$BRANCH"
           git commit -m "chore(aur): point the package at ${TAG}"
-          git push -f origin "HEAD:${BRANCH}"
+          git push --force-with-lease="refs/heads/${BRANCH}:${REMOTE_SHA}" origin "HEAD:refs/heads/${BRANCH}"
 
           PR_BODY="Automated AUR metadata update pointing \`packaging/aur/PKGBUILD\` and \`packaging/aur/.SRCINFO\` at \`${TAG}\`. Select **Approve workflows to run**, then merge once CI passes."
           # --head also matches forks that reuse the branch name.
