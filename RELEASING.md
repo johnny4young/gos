@@ -121,7 +121,7 @@ git fetch origin main && git tag vX.Y.Z "$(gh pr view release/vX.Y.Z --json merg
    - `update-formula` regenerates `Formula/gos.rb` from the in-repo template
      (`packaging/Formula/gos.rb`) and pushes it to `johnny4young/homebrew-tap`
      over `TAP_DEPLOY_KEY` via `scripts/update-homebrew-tap.sh`.
-   - `update-aur` opens the `chore/aur-vX.Y.Z` PR updating `PKGBUILD`/`.SRCINFO`
+   - `update-aur` opens the `chore/aur-vX.Y.Z` PR updating `PKGBUILD`/`.SRCINFO`;
      approve its workflows and merge once green.
 
 Do not manually create the tag before merging the `release: vX.Y.Z` PR. That
