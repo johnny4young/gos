@@ -147,8 +147,15 @@ Commands that mutate a Go installation hold `GOS_INSTALL_DIR.gos-lock/` (a
 `mkdir` lock with `pid` and `host` files inside) so concurrent installs,
 switches, and rollbacks fail fast instead of racing (or wait up to
 `GOS_LOCK_WAIT` seconds per lock while another process holds it locally; stale and
-foreign-host locks always fail fast). On release, `_gos_release_lock` verifies
-the lock still belongs to this process (`pid` and `host`) before removing it.
+foreign-host locks always fail fast, and unreadable locks retry briefly for up to
+2 seconds when `GOS_LOCK_WAIT` is positive before failing with exit `5`). When
+creating missing parent directories or locks as root (`EUID=0`) or via `sudo`,
+`gos` sets `0755` explicitly on each created directory and publishes `host` before
+`pid` via `0644` temp files renamed into place so a restrictive root `umask`
+(`027`/`077`) never leaves locks or parents unreadable to non-root readers. On
+release, `_gos_release_lock` verifies the lock still belongs to this process
+(`pid` and `host`), falling back to `sudo cat` when an owned lock is unreadable
+and failing closed if `host` is foreign or cannot be read.
 In side-by-side mode, mutating commands also acquire `GOS_VERSIONS_DIR/.gos-lock/` in fixed order
 (`GOS_INSTALL_DIR.gos-lock` -> `GOS_VERSIONS_DIR/.gos-lock`, releasing in
 reverse order and rolling back the first lock on contention) so multiple
@@ -166,9 +173,11 @@ there does not block a privileged uninstall or replacement from another root,
 though activation re-checks the symlink target after the swap and fails with
 exit 1 if the target disappeared mid-switch. Stale detection checks the
 lock's pid on the local host only, so sharing one tree across containers or
-hosts is not supported; locks whose recorded `host` differs from the local host
-are reported as `unknown` (never `stale`) so `status`/`doctor` do not suggest
-removing a live foreign lock. Version discovery only matches
+hosts is not supported; `_gos_lock_state` never invokes `sudo`, reporting locks
+whose recorded `host` differs from the local host as `unknown` and locks whose
+directory or `pid`/`host` files cannot be read as `unreadable` (both surfaced in
+`docs/schema/status.schema.json`) so `status`, `doctor`, and lock errors never
+suggest blind `rm -rf`. Version discovery only matches
 `go*` entries, so the lock is never listed as a version; `gos self-uninstall
 --all` locks each path only if its parent already exists and drops the
 versions lock right before `rmdir "$GOS_VERSIONS_DIR"`. `gos status --json`

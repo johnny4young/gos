@@ -162,11 +162,12 @@
       "properties": {
         "state": {
           "type": "string",
-          "description": "held when the owning process is alive on this host (or pid is missing), unknown when owned by another host, stale otherwise.",
+          "description": "held when the owning process is alive on this host (or pid is missing), unknown when owned by another host, unreadable when lock metadata cannot be read, stale otherwise.",
           "enum": [
             "held",
             "stale",
-            "unknown"
+            "unknown",
+            "unreadable"
           ]
         },
         "pid": {
@@ -192,11 +193,12 @@
       "properties": {
         "state": {
           "type": "string",
-          "description": "held when the owning process is alive on this host (or pid is missing), unknown when owned by another host, stale otherwise.",
+          "description": "held when the owning process is alive on this host (or pid is missing), unknown when owned by another host, unreadable when lock metadata cannot be read, stale otherwise.",
           "enum": [
             "held",
             "stale",
-            "unknown"
+            "unknown",
+            "unreadable"
           ]
         },
         "pid": {
