@@ -184,11 +184,27 @@ while IFS= read -r packaged; do
 done <<<"$aur_sources"
 
 # The AUR package must track the released gos version: 1.9.0 shipped with
-# the PKGBUILD still at 1.8.0 because nothing compared them.
+# the PKGBUILD still at 1.8.0 because nothing compared them. During an untagged
+# release-prep PR, PKGBUILD still points at the immediately preceding stable
+# release until the tag tarball exists for update-aur to hash.
 gos_version="$(sed -n 's/^GOS_VERSION="\([^"]*\)"$/\1/p' gos.sh)"
 [ -n "$gos_version" ] || fail "could not read GOS_VERSION from gos.sh"
-[ "$pkgbuild_ver" = "$gos_version" ] \
-  || fail "AUR PKGBUILD pkgver (${pkgbuild_ver}) must match GOS_VERSION (${gos_version}); run scripts/update-aur.bash ${gos_version}"
+if [ "$pkgbuild_ver" != "$gos_version" ]; then
+  prev_stable_ver="$(awk -v cur="$gos_version" '
+    /^## \[/ {
+      v = $0
+      sub(/^## \[/, "", v)
+      sub(/\].*/, "", v)
+      if (v == cur) { seen = 1; next }
+      if (seen && v ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) { print v; exit }
+    }
+  ' CHANGELOG.md)"
+  if ! grep -Fq "## [${gos_version}] - " CHANGELOG.md \
+    || git rev-parse -q --verify "refs/tags/v${gos_version}" >/dev/null 2>&1 \
+    || [ "$pkgbuild_ver" != "$prev_stable_ver" ]; then
+    fail "AUR PKGBUILD pkgver (${pkgbuild_ver}) must match GOS_VERSION (${gos_version}); run scripts/update-aur.bash ${gos_version}"
+  fi
+fi
 
 # scripts/update-aur.bash rewrites both files transactionally from a version
 # and the release tarball digest.
