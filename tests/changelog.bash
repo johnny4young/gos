@@ -85,11 +85,11 @@ current_changelog_requires_unreleased_notes_when_ahead_of_latest_tag() {
 
   notes=$(unreleased_notes "$changelog")
   if ! grep -Eq '^- ' <<<"$notes"; then
-    local gos_version
+    local gos_version head_subject
     gos_version=$(sed -n 's/^GOS_VERSION="\([^"]*\)"$/\1/p' "$repo_root/gos.sh")
-    if [ -n "$gos_version" ] \
-      && [ "v${gos_version}" != "$latest_tag" ] \
-      && ! git -C "$repo_root" rev-parse -q --verify "refs/tags/v${gos_version}" >/dev/null 2>&1 \
+    head_subject=$(git -C "$repo_root" log -1 --format=%s)
+    # Only the release commit itself carries its notes outside Unreleased.
+    if [[ "$head_subject " == "release: v${gos_version} "* ]] \
       && grep -Fq "## [${gos_version}] - " "$changelog"; then
       printf 'ok - current changelog has promoted notes for untagged v%s\n' "$gos_version"
       return 0

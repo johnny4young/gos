@@ -417,7 +417,6 @@ assert(job_needs(version_bump).include?("release-preflight"), "version-bump must
 assert(version_bump["if"].to_s.include?("workflow_dispatch"), "version-bump must only run for manual releases")
 assert(version_bump.dig("permissions", "contents") == "write", "version-bump must scope contents: write to its job")
 assert(version_bump.dig("permissions", "pull-requests") == "write", "version-bump must scope pull-requests: write to open the release PR")
-assert(version_bump.dig("permissions", "actions") == "write", "version-bump must scope actions: write to dispatch CI on the release PR")
 version_bump_steps = steps_for(release_jobs, "version-bump")
 version_bump_checkout = version_bump_steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
 assert(version_bump_checkout, "version-bump must checkout the repository")
@@ -434,8 +433,6 @@ assert(version_update_run.include?("exactly one GOS_VERSION assignment"), "versi
 open_release_pr_run = step_named(version_bump_steps, "Open release pull request")["run"].to_s
 assert(open_release_pr_run.include?('grep -Fxc "GOS_VERSION=\"${VERSION}\""'), "version-bump must verify exactly one stamped GOS_VERSION before commit")
 assert(open_release_pr_run.include?("gh pr create"), "version-bump must open a PR instead of pushing directly to protected main")
-assert(open_release_pr_run.include?("gh workflow run ci.yml"), "version-bump must dispatch CI on the release PR branch")
-assert(!open_release_pr_run.include?("git push --atomic origin main"), "version-bump must not push directly to protected main")
 
 smoke_job = release_jobs.fetch("smoke-test")
 assert(job_needs(smoke_job).include?("validate-release-ref"), "smoke-test must depend on validate-release-ref")
@@ -520,9 +517,8 @@ assert(job_needs(update_aur).include?("release"), "update-aur must run after the
 assert(update_aur["if"].to_s.include?("is_prerelease != 'true'"), "update-aur must skip pre-releases")
 assert(update_aur.dig("permissions", "contents") == "write", "update-aur pushes a branch and needs contents: write")
 assert(update_aur.dig("permissions", "pull-requests") == "write", "update-aur opens a PR and needs pull-requests: write")
-assert(update_aur.dig("permissions", "actions") == "write", "update-aur dispatches CI on its PR branch and needs actions: write")
-# Tag-push runs skip the manual-only ancestors. A status function prevents
-# that expected skip from silently suppressing successful-release updates.
+# A status function plus explicit results keeps cancelled or failed releases
+# from reaching package updates.
 %w[update-formula update-aur].each do |job_name|
   condition = release_jobs.fetch(job_name).fetch("if").to_s
   assert(condition.include?("!cancelled()"), "#{job_name} must override implicit success and honor cancellation")
@@ -534,8 +530,12 @@ update_aur_runs = steps_for(release_jobs, "update-aur").map { |step| step["run"]
 assert(update_aur_runs.include?("scripts/update-aur.bash"), "update-aur must use scripts/update-aur.bash")
 assert(update_aur_runs.include?("bash tests/packaging.bash"), "update-aur must verify the bumped files before committing")
 assert(update_aur_runs.include?("gh pr create"), "update-aur must open a PR instead of pushing directly to protected main")
-assert(update_aur_runs.include?("gh workflow run ci.yml"), "update-aur must dispatch CI on the AUR PR branch")
-assert(!update_aur_runs.include?("git push origin HEAD:main"), "update-aur must not push directly to protected main")
+%w[version-bump update-aur].each do |job_name|
+  runs = steps_for(release_jobs, job_name).map { |step| step["run"].to_s }.join("\n")
+  assert(!runs.match?(%r{git push\b[^\n&|;]*[\s:/]main\b}), "#{job_name} must not push directly to protected main")
+  assert(runs.include?("map(select(.isCrossRepository | not))"), "#{job_name} must not update a fork PR that reuses its branch name")
+  assert(runs.include?("Approve workflows to run"), "#{job_name} must tell the maintainer to approve CI on its PR")
+end
 assert(update_formula_runs.include?("--kind formula"), "update-formula must publish a formula to the tap")
 assert(update_formula_runs.include?("--template packaging/Formula/gos.rb"), "update-formula must regenerate the formula from the in-repo template")
 update_formula_env = update_formula_steps.flat_map { |step| (step["env"] || {}).to_a }
@@ -632,7 +632,6 @@ assert(!check_ci_tools_runs.include?("--search"), "check-ci-tools workflow must 
 ci_on = workflow_on(ci)
 assert(ci_on.key?("pull_request"), "CI must run on pull_request")
 assert(ci_on.dig("push", "branches")&.include?("main"), "CI must run on pushes to main")
-assert(ci_on.key?("workflow_dispatch"), "CI must support workflow_dispatch for automated release/AUR PRs")
 assert(steps_for(ci.fetch("jobs"), "smoke").any? { |step| step["run"].to_s.include?("refs/tags/v*:refs/tags/v*") }, "CI smoke must fetch release tags so the AUR drift check sees published versions")
 assert(ci.dig("permissions", "contents") == "read", "CI must use read-only contents permission")
 assert(ci.dig("defaults", "run", "shell") == "bash", "CI must default to bash shell")

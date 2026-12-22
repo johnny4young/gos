@@ -44,4 +44,5 @@ chmod 755 "$stage_dir/gos/gos.sh"
 
 mkdir -p "$(dirname "$out_path")"
 rm -f "$out_path"
-(cd "$stage_dir" && COPYFILE_DISABLE=1 zip -X -qr "$out_path" gos)
+# Sorted names, not zip -r: directory read order differs between runner images.
+(cd "$stage_dir" && find gos | LC_ALL=C sort | COPYFILE_DISABLE=1 zip -X -q "$out_path" -@)

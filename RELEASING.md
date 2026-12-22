@@ -9,10 +9,10 @@ commands, and changelog links aligned.
 - Start every release with the manual `workflow_dispatch` run of `Release` from
   `main`, using a version without the `v` prefix (for example `1.5.0`). It opens
   a `release/vX.Y.Z` pull request updating `gos.sh`, `CHANGELOG.md`, and Windows
-  package metadata and dispatches CI on it so `main`'s branch-protection ruleset
-  is enforced with zero bypasses.
+  package metadata, so `main`'s branch-protection ruleset is enforced with zero
+  bypasses.
 - Once the release PR is green and merged into `main`, push the `vX.Y.Z` tag
-  pointing at the merged commit on `main`. That tag push runs `smoke-test`,
+  on its merge commit. That tag push runs `smoke-test`,
   `release`, `update-formula`, and `update-aur` (which opens a follow-up
   `chore/aur-vX.Y.Z` pull request).
 - PowerShell is the canonical Windows install path. Chocolatey and Winget
@@ -99,14 +99,17 @@ fish --no-config --no-execute completions/gos.fish
      `Unreleased` bullets or fallback git commit subjects.
    - `version-bump` updates `gos.sh`, promotes `Unreleased` notes into the
      release section, updates Chocolatey and Winget metadata, pushes
-     `release/vX.Y.Z`, opens the `release: vX.Y.Z` PR against `main`, and
-     dispatches `CI` on that branch.
-6. Wait for all required CI checks on the `release: vX.Y.Z` PR to pass, then
-   merge it into `main`.
-7. Push the release tag pointing at the merged commit on `main`:
+     `release/vX.Y.Z`, and opens the `release: vX.Y.Z` PR against `main`.
+6. On that PR, select **Approve workflows to run** (PRs opened with
+   `GITHUB_TOKEN` wait for approval), wait for the required checks, and merge
+   it. If `main` moves first, or the `CHANGELOG.md` date is no longer today,
+   rerun the `Release` workflow instead of updating the branch. The rerun
+   replaces the branch, including any manual commits on it.
+7. Push the release tag on that PR's merge commit, so nothing merged later
+   ships in the release:
 
 ```bash
-git fetch origin main && git tag vX.Y.Z origin/main && git push origin vX.Y.Z
+git fetch origin main && git tag vX.Y.Z "$(gh pr view release/vX.Y.Z --json mergeCommit --jq .mergeCommit.oid)" && git push origin vX.Y.Z
 ```
 
 8. Watch the tag-push `Release` run complete:
@@ -119,7 +122,7 @@ git fetch origin main && git tag vX.Y.Z origin/main && git push origin vX.Y.Z
      (`packaging/Formula/gos.rb`) and pushes it to `johnny4young/homebrew-tap`
      over `TAP_DEPLOY_KEY` via `scripts/update-homebrew-tap.sh`.
    - `update-aur` opens the `chore/aur-vX.Y.Z` PR updating `PKGBUILD`/`.SRCINFO`
-     and dispatches `CI` on it; merge once green.
+     approve its workflows and merge once green.
 
 Do not manually create the tag before merging the `release: vX.Y.Z` PR. That
 bypasses the version-bump PR that keeps `gos.sh`, `CHANGELOG.md`, and package
@@ -181,8 +184,8 @@ bash tests/packaging.bash
    `release` job moves it for stable releases only.
 9. Confirm the `update-aur` job opened the `chore(aur): point the package at
    vX.Y.Z` PR (it runs `scripts/update-aur.bash` against the release tarball
-   and `tests/packaging.bash`), wait for CI, and merge it into `main`
-   promptly: once the tag exists, `tests/packaging.bash` fails every other CI
+   and `tests/packaging.bash`), approve its workflows, wait for CI, and merge
+   it into `main` promptly: once the tag exists, `tests/packaging.bash` fails every other CI
    run until `pkgver` matches `GOS_VERSION`. That merge keeps the AUR metadata
    in sync in the repository only. **The AUR package is not published yet**,
    so skip the push to `ssh://aur@aur.archlinux.org/gos.git` until the channel
@@ -204,8 +207,17 @@ git commit -am "chore(aur): point the package at vX.Y.Z"
 
 ## Recovery Notes
 
-- If the workflow fails before the tag is pushed, fix the branch and rerun the
-  manual release.
+- If the release-prep run fails, or `main` needs a fix before the release PR
+  merges, fix `main` and rerun the manual release.
+- If the release PR is merged but untagged and needs a fix, merge it through a
+  pull request and tag that merge commit. If it touches `gos.sh`, `LICENSE`, or
+  `packaging/windows/`, restamp the checksum in the same PR. To abandon the
+  version instead, release a higher one.
+- If the `release` job fails after the tag is pushed, rerun the failed jobs. If
+  that cannot succeed and nothing was published, delete the tag
+  (`git push origin :refs/tags/vX.Y.Z`) and any draft release, then fix as
+  above. While the tag exists, `tests/packaging.bash` fails on every pull
+  request.
 - If package metadata is stale, rebuild the Windows asset checksum with
   `scripts/build-windows-package.bash` and regenerate metadata with
   `scripts/update-packaging.bash`.
