@@ -6,11 +6,15 @@ commands, and changelog links aligned.
 
 ## Release Model
 
-- Prefer the manual `workflow_dispatch` release from `main`, using a version
-  without the `v` prefix, for example `1.5.0`.
-- Tag pushes are supported only for already-prepared `v*` tags. The manual flow
-  is the normal path because it updates the version, changelog, and package
-  metadata before creating the tag.
+- Start every release with the manual `workflow_dispatch` run of `Release` from
+  `main`, using a version without the `v` prefix (for example `1.5.0`). It opens
+  a `release/vX.Y.Z` pull request updating `gos.sh`, `CHANGELOG.md`, and Windows
+  package metadata and dispatches CI on it so `main`'s branch-protection ruleset
+  is enforced with zero bypasses.
+- Once the release PR is green and merged into `main`, push the `vX.Y.Z` tag
+  pointing at the merged commit on `main`. That tag push runs `smoke-test`,
+  `release`, `update-formula`, and `update-aur` (which opens a follow-up
+  `chore/aur-vX.Y.Z` pull request).
 - PowerShell is the canonical Windows install path. Chocolatey and Winget
   metadata are maintained as package-manager tracks, but their public install
   commands stay out of the README until those registry packages are accepted.
@@ -88,25 +92,38 @@ fish --no-config --no-execute completions/gos.fish
 2. Select the `Release` workflow.
 3. Choose `Run workflow` from `main`.
 4. Enter the version without `v`, for example `1.5.0`.
-5. Watch all jobs complete:
-   - `validate-release-ref` validates the version or tag.
-   - `release-preflight` fails manual releases before any mutation if the run
-     is not from `main`, the tag already exists, or changelog notes cannot be
-     resolved from `Unreleased` bullets or fallback git commit subjects.
-   - `version-bump` updates `gos.sh`, promotes `Unreleased` notes (or
-     helper-generated fallback notes when no bullets are present) into the
-     release section, updates Chocolatey metadata and Winget metadata, then
-     commits and tags the release.
-   - `smoke-test` checks the release tag on Linux, macOS, and Windows.
-   - `release` patches installers, builds `gos-windows.zip`, creates checksums,
-     publishes attestations, and uploads release assets.
-   - `update-formula` regenerates `Formula/gos.rb` from the in-repo template
-     (`packaging/Formula/gos.rb`) with the released version, source-tarball URL,
-     and checksum, then pushes it to the central tap `johnny4young/homebrew-tap`
-     over `TAP_DEPLOY_KEY` via `scripts/update-homebrew-tap.sh`.
+5. Watch the release-prep run complete:
+   - `validate-release-ref` validates the version.
+   - `release-preflight` fails before any mutation if the run is not from `main`,
+     the tag already exists, or changelog notes cannot be resolved from
+     `Unreleased` bullets or fallback git commit subjects.
+   - `version-bump` updates `gos.sh`, promotes `Unreleased` notes into the
+     release section, updates Chocolatey and Winget metadata, pushes
+     `release/vX.Y.Z`, opens the `release: vX.Y.Z` PR against `main`, and
+     dispatches `CI` on that branch.
+6. Wait for all required CI checks on the `release: vX.Y.Z` PR to pass, then
+   merge it into `main`.
+7. Push the release tag pointing at the merged commit on `main`:
 
-Do not manually create the tag before the normal manual release. That bypasses
-the version-bump step that keeps package metadata aligned.
+```bash
+git fetch origin main && git tag vX.Y.Z origin/main && git push origin vX.Y.Z
+```
+
+8. Watch the tag-push `Release` run complete:
+   - `validate-release-ref` confirms the tag points at a commit on `main`.
+   - `smoke-test` checks the release tag on Linux, macOS, and Windows.
+   - `release` patches installers, builds deterministic `gos-windows.zip`,
+     verifies package metadata, creates checksums, publishes attestations,
+     publishes the immutable GitHub Release, and moves the `v1` major tag.
+   - `update-formula` regenerates `Formula/gos.rb` from the in-repo template
+     (`packaging/Formula/gos.rb`) and pushes it to `johnny4young/homebrew-tap`
+     over `TAP_DEPLOY_KEY` via `scripts/update-homebrew-tap.sh`.
+   - `update-aur` opens the `chore/aur-vX.Y.Z` PR updating `PKGBUILD`/`.SRCINFO`
+     and dispatches `CI` on it; merge once green.
+
+Do not manually create the tag before merging the `release: vX.Y.Z` PR. That
+bypasses the version-bump PR that keeps `gos.sh`, `CHANGELOG.md`, and package
+metadata aligned.
 
 ## Post-Release Checks
 
@@ -162,17 +179,16 @@ bash tests/packaging.bash
 8. Confirm the `v1` major tag now points at the release (`git ls-remote
    origin refs/tags/v1`); `uses: johnny4young/gos@v1` follows it. The
    `release` job moves it for stable releases only.
-9. Confirm the `update-aur` job committed `chore(aur): point the package at
-   vX.Y.Z` to `main` (it runs `scripts/update-aur.bash` against the release
-   tarball and `tests/packaging.bash`; `tests/packaging.bash` fails on `main`
-   until `pkgver` matches `GOS_VERSION`). That keeps the AUR metadata in sync
-   in the repository only. **The AUR package is not published yet**, so skip
-   the push to `ssh://aur@aur.archlinux.org/gos.git` until the channel is
-   launched (`packaging/README.md`); the same applies to Chocolatey and
-   Winget, whose metadata the release also updates without submitting it.
-   Pre-releases intentionally skip the AUR bump and must not be substituted
-   into the stable-only command below. For a stable release whose job failed
-   or was unavailable, repair the cause and rerun it, or bump manually:
+9. Confirm the `update-aur` job opened the `chore(aur): point the package at
+   vX.Y.Z` PR (it runs `scripts/update-aur.bash` against the release tarball
+   and `tests/packaging.bash`), wait for CI, and merge it into `main`. That
+   keeps the AUR metadata in sync in the repository only. **The AUR package is
+   not published yet**, so skip the push to `ssh://aur@aur.archlinux.org/gos.git`
+   until the channel is launched (`packaging/README.md`); the same applies to
+   Chocolatey and Winget, whose metadata the release also updates without
+   submitting it. Pre-releases intentionally skip the AUR bump and must not be
+   substituted into the stable-only command below. For a stable release whose
+   job failed or was unavailable, repair the cause and rerun it, or bump via a PR:
 
 ```bash
 scripts/update-aur.bash X.Y.Z

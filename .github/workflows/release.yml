@@ -139,6 +139,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+      pull-requests: write
+      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -180,24 +182,14 @@ jobs:
           VERSION: ${{ needs.validate-release-ref.outputs.version }}
         run: |
           : "${VERSION:?missing release version}"
-          bash scripts/build-windows-package.bash gos-windows.zip
-          WINDOWS_SHA=$(sha256sum gos-windows.zip | cut -d' ' -f1)
+          bash scripts/build-windows-package.bash /tmp/gos-windows.zip
+          WINDOWS_SHA=$(sha256sum /tmp/gos-windows.zip | cut -d' ' -f1)
+          rm -f /tmp/gos-windows.zip
           bash scripts/update-packaging.bash "$VERSION" "$WINDOWS_SHA"
 
-      # The release job publishes this exact zip instead of rebuilding it:
-      # zip output is only bit-identical across runners when their Info-ZIP
-      # builds match, so a rebuild can drift from the checksum stamped into
-      # the committed package metadata.
-      - name: Upload Windows package artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: gos-windows-zip
-          path: gos-windows.zip
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Commit and tag
+      - name: Open release pull request
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.validate-release-ref.outputs.version }}
           TAG: ${{ needs.validate-release-ref.outputs.tag }}
         run: |
@@ -209,17 +201,37 @@ jobs:
             printf '::error::gos.sh must contain exactly one GOS_VERSION=%s assignment; found %s\n' "$VERSION" "$version_count"
             exit 1
           fi
+          BRANCH="release/${TAG}"
+          git checkout -B "$BRANCH"
           git add gos.sh CHANGELOG.md packaging/chocolatey/gos.nuspec packaging/chocolatey/tools/chocolateyInstall.ps1 packaging/winget/johnny4young.gos.yaml
           git commit -m "release: ${TAG}"
-          git tag "$TAG"
-          # Atomic push of exactly the branch and the new tag: a half-pushed
-          # release (main updated, tag missing) cannot be retried cleanly.
-          git push --atomic origin main "$TAG"
+          git push -f origin "HEAD:${BRANCH}"
+
+          PR_BODY=$(cat <<EOF
+          Automated release preparation for \`${TAG}\`.
+
+          ### Next steps after CI is green
+          1. Merge this pull request into \`main\`.
+          2. Tag and push \`${TAG}\` to trigger asset publication, attestations, Homebrew tap, and AUR PR:
+          \`\`\`bash
+          git fetch origin main && git tag ${TAG} origin/main && git push origin ${TAG}
+          \`\`\`
+          EOF
+          )
+          existing_pr=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing_pr" ]; then
+            gh pr edit "$existing_pr" --title "release: ${TAG}" --body "$PR_BODY"
+          else
+            gh pr create --base main --head "$BRANCH" --title "release: ${TAG}" --body "$PR_BODY"
+          fi
+          # GITHUB_TOKEN PR creation does not trigger pull_request workflows;
+          # dispatch CI explicitly so required status checks run on the PR head.
+          gh workflow run ci.yml --ref "$BRANCH"
 
   smoke-test:
     name: Smoke Test
-    needs: [validate-release-ref, release-preflight, version-bump]
-    if: always() && needs.validate-release-ref.result == 'success' && (needs.release-preflight.result == 'success' || needs.release-preflight.result == 'skipped') && (needs.version-bump.result == 'success' || needs.version-bump.result == 'skipped')
+    needs: [validate-release-ref]
+    if: github.event_name == 'push' && needs.validate-release-ref.result == 'success'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -229,7 +241,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # On workflow_dispatch, fetch the newly pushed tag to get updated code
           ref: ${{ needs.validate-release-ref.outputs.tag }}
 
       - name: Make script executable
@@ -250,8 +261,8 @@ jobs:
 
   release:
     name: Create Release
-    needs: [validate-release-ref, release-preflight, version-bump, smoke-test]
-    if: always() && needs.validate-release-ref.result == 'success' && (needs.release-preflight.result == 'success' || needs.release-preflight.result == 'skipped') && (needs.version-bump.result == 'success' || needs.version-bump.result == 'skipped') && needs.smoke-test.result == 'success'
+    needs: [validate-release-ref, smoke-test]
+    if: github.event_name == 'push' && needs.validate-release-ref.result == 'success' && needs.smoke-test.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -280,18 +291,9 @@ jobs:
           grep -Fq "GOS_EXPECTED_SHA256=\"${GOS_SHA}\"" install.sh
           printf 'Patched install.sh with TAG=%s and SHA256=%s\n' "$TAG" "$GOS_SHA"
 
-      # Manual releases reuse the exact zip whose checksum version-bump
-      # stamped into the package metadata. Tag-push releases have no bump job,
-      # so they rebuild locally and rely on the tag's metadata being prepared
-      # against an identical zip.
-      - name: Download Windows package asset
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: gos-windows-zip
-
+      # scripts/build-windows-package.bash produces a deterministic zip whose
+      # digest matches the metadata stamped into the release PR before tagging.
       - name: Build Windows package asset
-        if: github.event_name != 'workflow_dispatch'
         run: |
           bash scripts/build-windows-package.bash gos-windows.zip
 
@@ -489,17 +491,16 @@ jobs:
     name: Point the AUR package at the release
     needs: [validate-release-ref, release]
     # The AUR digest covers the source tarball GitHub generates for the tag,
-    # so this can only run once the release exists. It commits the bumped
-    # PKGBUILD/.SRCINFO to main; publishing to aur.archlinux.org stays a
-    # maintainer step (packaging/README.md), so no AUR credential lives here.
-    # Tag pushes intentionally skip the manual preflight/bump ancestors.
-    # Override implicit success(), but still require a successful release and
-    # never continue package updates after cancellation.
+    # so this can only run once the release exists. It opens a PR updating
+    # PKGBUILD/.SRCINFO against protected main; publishing to aur.archlinux.org
+    # stays a maintainer step (packaging/README.md), so no AUR credential lives here.
     if: ${{ !cancelled() && needs.validate-release-ref.result == 'success' && needs.release.result == 'success' && needs.validate-release-ref.outputs.is_prerelease != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
+      pull-requests: write
+      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -508,6 +509,7 @@ jobs:
 
       - name: Update PKGBUILD and .SRCINFO from the release tarball
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.validate-release-ref.outputs.tag }}
         run: |
           : "${TAG:?missing release tag}"
@@ -521,6 +523,17 @@ jobs:
             echo "AUR package already points at ${TAG}."
             exit 0
           fi
+          BRANCH="chore/aur-${TAG}"
+          git checkout -B "$BRANCH"
           git commit -m "chore(aur): point the package at ${TAG}"
-          git push origin HEAD:main
-          echo "::notice::AUR files updated on main; publish them from a checkout of ssh://aur@aur.archlinux.org/gos.git (packaging/README.md)."
+          git push -f origin "HEAD:${BRANCH}"
+
+          PR_BODY="Automated AUR metadata update pointing \`packaging/aur/PKGBUILD\` and \`packaging/aur/.SRCINFO\` at \`${TAG}\`."
+          existing_pr=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing_pr" ]; then
+            gh pr edit "$existing_pr" --title "chore(aur): point the package at ${TAG}" --body "$PR_BODY"
+          else
+            gh pr create --base main --head "$BRANCH" --title "chore(aur): point the package at ${TAG}" --body "$PR_BODY"
+          fi
+          gh workflow run ci.yml --ref "$BRANCH"
+          echo "::notice::Opened AUR metadata PR for ${TAG}; merge once CI is green and publish from a checkout of ssh://aur@aur.archlinux.org/gos.git (packaging/README.md)."
