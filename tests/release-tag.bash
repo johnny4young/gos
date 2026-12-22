@@ -39,13 +39,31 @@ git config user.email "test@example.com"
 git config commit.gpgSign false
 git config tag.gpgSign false
 commit() {
+  git add -A
   git commit -q --allow-empty -m "$1"
   git rev-parse HEAD
 }
+add_note() {
+  awk -v heading="$1" -v note="$2" '{ print } index($0, heading) == 1 { print "\n" note }' CHANGELOG.md >CHANGELOG.next
+  mv CHANGELOG.next CHANGELOG.md
+}
+# Larger than a pipe buffer, so a reader that stops early breaks git show.
+{
+  printf '# Changelog\n\n## [Unreleased]\n\n- Add a feature.\n\n## [1.2.2] - 2026-01-01\n\n'
+  awk 'BEGIN { for (i = 0; i < 4000; i++) print "- Older note that pads the changelog past the pipe buffer." }'
+} >CHANGELOG.md
 before="$(commit "feat: before the release")"
+GOS_PREVIOUS_TAG=v1.2.2 bash "${repo_root}/scripts/update-changelog.bash" 1.2.3 >/dev/null
 release="$(commit "release: v1.2.3")"
+add_note "## [1.2.3] - " "- Fix the release."
 fix="$(commit "fix: after the release PR")"
-git update-ref refs/remotes/origin/main "$fix"
+add_note "## [Unreleased]" "- Add something else."
+unreleased_note="$(commit "feat: noted for the next version")"
+printf '# Changelog\n' >CHANGELOG.md
+no_heading="$(commit "docs: drop the Unreleased heading")"
+rm CHANGELOG.md
+no_changelog="$(commit "docs: drop the changelog")"
+git update-ref refs/remotes/origin/main "$no_changelog"
 off_main="$(commit "fix: not merged")"
 
 # The fork PR comes first, so an unfiltered lookup would pick it.
@@ -80,6 +98,18 @@ tag_recovery "$fix" "$release"
 validate
 assert_status 0 "$status" "confirmed recovery tag" "$output"
 pass "a confirmed recovery tag is accepted"
+
+tag_recovery "$unreleased_note" "$release"
+validate
+assert_status 1 "$status" "recovery with Unreleased notes" "$output"
+assert_contains "$output" "move them to the [1.2.3] section" "recovery with Unreleased notes"
+for commit in "$no_heading" "$no_changelog"; do
+  tag_recovery "$commit" "$release"
+  validate
+  assert_status 1 "$status" "recovery without an Unreleased section" "$output"
+  assert_contains "$output" "no [Unreleased] section to check" "recovery without an Unreleased section"
+done
+pass "a recovery tag needs an empty Unreleased section"
 
 tag_recovery "$before" "$release"
 validate

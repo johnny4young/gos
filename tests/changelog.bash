@@ -61,8 +61,12 @@ file_mode() {
   stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
 }
 
+version_notes() {
+  awk -v heading="## [$1] - " '/^## \[/ { inside = index($0, heading) == 1 } inside && /^- /'
+}
+
 current_changelog_requires_unreleased_notes_when_ahead_of_latest_tag() {
-  local changelog latest_tag notes commit_count
+  local repo_root="${1:-$repo_root}" changelog latest_tag notes commit_count
   changelog="$repo_root/CHANGELOG.md"
 
   latest_tag=$(git -C "$repo_root" describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null || true)
@@ -85,7 +89,7 @@ current_changelog_requires_unreleased_notes_when_ahead_of_latest_tag() {
 
   notes=$(unreleased_notes "$changelog")
   if ! grep -Eq '^- ' <<<"$notes"; then
-    local gos_version release_commit
+    local gos_version release_commit released_notes
     gos_version=$(sed -n 's/^GOS_VERSION="\([^"]*\)"$/\1/p' "$repo_root/gos.sh")
     # Promoted notes cover HEAD only when nothing but merges follows the release commit.
     release_commit=$(git -C "$repo_root" log -1 -E --format=%H \
@@ -96,11 +100,85 @@ current_changelog_requires_unreleased_notes_when_ahead_of_latest_tag() {
       printf 'ok - current changelog has promoted notes for untagged v%s\n' "$gos_version"
       return 0
     fi
+    # Until the tag exists, a later fix ships in that version and is noted there.
+    if [ -n "$release_commit" ] \
+      && ! git -C "$repo_root" rev-parse -q --verify "refs/tags/v${gos_version}" >/dev/null; then
+      released_notes=$(git -C "$repo_root" show "${release_commit}:CHANGELOG.md" | version_notes "$gos_version")
+      notes=$(version_notes "$gos_version" <"$changelog")
+      if [ -n "$notes" ] && grep -Fxqv -f <(printf '%s\n' "$released_notes") <<<"$notes"; then
+        printf 'ok - current changelog adds post-release notes to untagged v%s\n' "$gos_version"
+        return 0
+      fi
+    fi
     printf 'not ok - CHANGELOG.md has %s post-%s commit(s), but Unreleased has no bullet notes\n' "$commit_count" "$latest_tag" >&2
     exit 1
   fi
 
   printf 'ok - current changelog keeps post-tag notes under Unreleased\n'
+}
+
+test_guard_accepts_fix_notes_in_the_untagged_version() {
+  local tmp_dir repo output
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "$tmp_dir"' RETURN
+  repo="$tmp_dir/repo"
+  git init -q "$repo"
+  git -C "$repo" config user.name "Test User"
+  git -C "$repo" config user.email "test@example.com"
+  git -C "$repo" config commit.gpgSign false
+  git -C "$repo" config tag.gpgSign false
+
+  guard_commit() {
+    git -C "$repo" add -A
+    git -C "$repo" commit -q --allow-empty -m "$1"
+  }
+  guard() {
+    output="$(current_changelog_requires_unreleased_notes_when_ahead_of_latest_tag "$1" 2>&1)"
+  }
+  guard_rejects() {
+    if guard "$repo"; then
+      fail "$1: guard should fail. Output: $output"
+    fi
+    assert_contains "$output" "Unreleased has no bullet notes" "$1"
+  }
+
+  write_fixture "$repo/CHANGELOG.md"
+  printf 'GOS_VERSION="1.0.0"\n' >"$repo/gos.sh"
+  guard_commit "feat: before the release"
+  git -C "$repo" tag v1.0.0
+  printf 'GOS_VERSION="1.1.0"\n' >"$repo/gos.sh"
+  GOS_CHANGELOG_FILE="$repo/CHANGELOG.md" GOS_PREVIOUS_TAG="v1.0.0" bash "$script" "1.1.0"
+  guard_commit "release: v1.1.0"
+
+  guard_commit "fix: without a note"
+  guard_rejects "fix without a note"
+
+  sed 's/^- Fix a release-visible issue\.$/&\
+- Fix the release before its tag./' "$repo/CHANGELOG.md" >"$tmp_dir/next"
+  cp "$tmp_dir/next" "$repo/CHANGELOG.md"
+  guard_commit "fix: with a note"
+  guard "$repo" || fail "fix noted in the untagged version: $output"
+  assert_contains "$output" "untagged v1.1.0" "fix noted in the untagged version"
+
+  git -C "$repo" tag -a v1.1.0 -m "Release v1.1.0"
+  guard "$repo" || fail "tagged fix: $output"
+  sed 's/^- Fix the release before its tag\.$/&\
+- Fix something after the tag./' "$repo/CHANGELOG.md" >"$tmp_dir/next"
+  cp "$tmp_dir/next" "$repo/CHANGELOG.md"
+  guard_commit "fix: after the tag"
+  guard_rejects "note added to a tagged version"
+
+  git -C "$repo" checkout -q -b stale v1.1.0~1
+  cp "$tmp_dir/next" "$repo/CHANGELOG.md"
+  guard_commit "fix: branch that predates the tag"
+  guard_rejects "note for a tagged version on a branch without the tag"
+
+  git clone -q --no-local --depth 1 --no-tags "$repo" "$tmp_dir/shallow"
+  [ "$(git -C "$tmp_dir/shallow" rev-list --count HEAD)" -eq 1 ] || fail "clone is not shallow"
+  GOS_TEST_ASSERTION_SKIP_FILE="" guard "$tmp_dir/shallow" || fail "shallow clone: $output"
+  assert_contains "$output" "skip - " "shallow clone skips the guard"
+
+  printf 'ok - guard accepts fix notes in the untagged version only until it is tagged\n'
 }
 
 test_promotes_unreleased_notes() {
@@ -484,6 +562,7 @@ CHANGELOG
 }
 
 current_changelog_requires_unreleased_notes_when_ahead_of_latest_tag
+test_guard_accepts_fix_notes_in_the_untagged_version
 test_promotes_unreleased_notes
 test_invalid_release_date_fails_without_mutation
 test_unsafe_previous_tag_fails_without_mutation
