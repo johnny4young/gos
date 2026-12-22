@@ -29,6 +29,23 @@ fi
 # cat-file rejects lightweight tags, so a commit message cannot confirm one.
 if git merge-base --is-ancestor "$release_commit" "$tag_commit" \
   && git cat-file tag "refs/tags/${tag}" 2>/dev/null | grep -Fx "Release-Recovery: ${release_commit}" >/dev/null; then
+  # awk reads to the end: exiting early would break the pipe under pipefail.
+  unreleased="$(git show "${tag_commit}:CHANGELOG.md" | awk '
+    /^## \[/ { inside = ($0 == "## [Unreleased]"); found = found || inside }
+    inside && /^- / { notes = 1 }
+    END { print (!found ? "missing" : (notes ? "notes" : "empty")) }
+  ')" || unreleased="missing"
+  case "$unreleased" in
+    empty) ;;
+    notes)
+      printf '::error::CHANGELOG.md at %s has notes under [Unreleased]; move them to the [%s] section and tag that commit\n' "$tag_commit" "${tag#v}" >&2
+      exit 1
+      ;;
+    *)
+      printf '::error::CHANGELOG.md at %s has no [Unreleased] section to check\n' "$tag_commit" >&2
+      exit 1
+      ;;
+  esac
   printf 'Release tag %s is a confirmed recovery of %s\n' "$tag" "$release_commit"
   exit 0
 fi
