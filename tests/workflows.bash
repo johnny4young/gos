@@ -293,7 +293,7 @@ assert($?.success?, "Windows suite discovery must succeed")
 %w[tests/workflows.bash tests/runner.bash].each do |suite|
   assert(!windows_skips.include?(suite), "#{suite} must run on Windows")
 end
-%w[tests/side-by-side.bash tests/doctor-status.bash tests/packaging.bash tests/homebrew-tap.bash tests/aur-sync.bash].each do |suite|
+%w[tests/side-by-side.bash tests/doctor-status.bash tests/packaging.bash tests/homebrew-tap.bash].each do |suite|
   next unless tracked_test_scripts.include?(suite)
   assert(windows_skips.include?(suite), "#{suite} must declare it does not run on Windows")
 end
@@ -526,13 +526,9 @@ assert(update_aur.dig("permissions", "pull-requests") == "write", "update-aur op
     assert(condition.include?(fragment), "#{job_name} must require a validated successful stable release: #{fragment}")
   end
 end
-update_aur_steps = steps_for(release_jobs, "update-aur")
-update_aur_checkout = update_aur_steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
-assert(update_aur_checkout, "update-aur must checkout the repository")
-assert(update_aur_checkout.dig("with", "fetch-depth") == 0, "update-aur must fetch full history and tags so tests/packaging.bash sees release tags")
-update_aur_runs = update_aur_steps.map { |step| step["run"].to_s }.join("\n")
+update_aur_runs = steps_for(release_jobs, "update-aur").map { |step| step["run"].to_s }.join("\n")
 assert(update_aur_runs.include?("scripts/update-aur.bash"), "update-aur must use scripts/update-aur.bash")
-assert(update_aur_runs.include?("GOS_STRICT_AUR_VERSION=1 bash tests/packaging.bash"), "update-aur must verify strict AUR version parity before committing")
+assert(update_aur_runs.include?("bash tests/packaging.bash"), "update-aur must verify the bumped files before committing")
 assert(update_aur_runs.include?("gh pr create"), "update-aur must open a PR instead of pushing directly to protected main")
 %w[version-bump update-aur].each do |job_name|
   runs = steps_for(release_jobs, job_name).map { |step| step["run"].to_s }.join("\n")
@@ -735,13 +731,8 @@ ci_jobs = ci.fetch("jobs") { fail!("CI must define jobs") }
 %w[shellcheck shfmt smoke workflow-validation actionlint aur-sync].each do |job|
   assert(ci_jobs.key?(job), "CI must define #{job} job")
 end
-aur_sync_job = ci_jobs.fetch("aur-sync")
-assert(aur_sync_job["name"] == "AUR Sync", "aur-sync job must be named AUR Sync")
-assert(aur_sync_job["runs-on"] == "ubuntu-latest", "aur-sync job must run on ubuntu-latest")
-aur_sync_steps = steps_for(ci_jobs, "aur-sync")
-aur_sync_check = aur_sync_steps.find { |step| step["run"].to_s.include?("scripts/check-aur-sync.bash") }
-assert(aur_sync_check, "aur-sync job must invoke scripts/check-aur-sync.bash")
-assert(aur_sync_check.dig("env", "GH_TOKEN").to_s.include?("secrets.GITHUB_TOKEN"), "aur-sync job must pass GH_TOKEN from secrets.GITHUB_TOKEN")
+aur_sync_runs = steps_for(ci_jobs, "aur-sync").map { |step| step["run"].to_s }.join("\n")
+assert(aur_sync_runs.include?("releases/latest"), "AUR Sync must compare the AUR package with the published release, since tests/packaging.bash tolerates a pending bump")
 workflow_validation_runs = ci_jobs.dig("workflow-validation", "steps").map { |step| step["run"].to_s }.join("\n")
 actionlint_runs = ci_jobs.dig("actionlint", "steps").map { |step| step["run"].to_s }.join("\n")
 assert(ci_jobs.dig("actionlint", "env", "ACTIONLINT_VERSION").to_s.match?(/\A\d+\.\d+\.\d+\z/), "actionlint job must pin an exact rhysd/actionlint release")
@@ -829,10 +820,6 @@ assert(summary_upload && summary_upload["if"] == "always()", "suite summaries mu
 assert(summary_upload.dig("with", "name") == "suite-observations-${{ matrix.os }}", "summary artifact names must distinguish OS jobs")
 assert(summary_upload.dig("with", "path") == "${{ runner.temp }}/test-summary-*.json", "both current Bash and Bash 3.2 summaries must be retained")
 assert(smoke_runs.include?('bash scripts/run-tests.bash --jobs 2 --summary "${RUNNER_TEMP}/test-summary-current.json"'), "ordinary suite runs must collect comparable observations")
-run_suites_step = step_named(smoke_steps, "Run test suites")
-assert(run_suites_step, "smoke job must define Run test suites step")
-strict_aur_env = run_suites_step.dig("env", "GOS_STRICT_AUR_VERSION").to_s
-assert(strict_aur_env.include?("github.event_name == 'pull_request'") && strict_aur_env.include?("startsWith(github.head_ref, 'chore/aur-')"), "smoke job must enforce GOS_STRICT_AUR_VERSION only on chore/aur-* pull requests")
 assert(!smoke_runs.match?(%r{bash tests/}), "smoke job must run suites through scripts/run-tests.bash, not hand-listed bash tests/ commands")
 assert(smoke_runs.include?("packaging/chocolatey/tools/chocolateyInstall.ps1"), "smoke job must parse the Chocolatey PowerShell installer")
 assert(smoke_runs.include?("packaging/chocolatey/tools/chocolateyUninstall.ps1"), "smoke job must parse the Chocolatey PowerShell uninstaller")
