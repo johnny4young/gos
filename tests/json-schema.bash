@@ -232,6 +232,19 @@ printf 'other-host.example\n' >"${versions_case}/versions/.gos-lock/host"
 GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json status --json
 assert_schema status "$output" "status (versions lock unknown)"
 assert_contains "$output" '"versions_lock":{"state":"unknown","pid":99999999}' "status versions_lock unknown object"
+mkdir -p "${versions_case}/probe"
+if readonly_bit_enforced "${versions_case}/probe"; then
+  chmod 000 "${versions_case}/go.gos-lock" "${versions_case}/versions/.gos-lock"
+  GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json status --json
+  unreadable_status="$status" unreadable_output="$output"
+  chmod 755 "${versions_case}/go.gos-lock" "${versions_case}/versions/.gos-lock"
+  assert_status 0 "$unreadable_status" "status --json (locks unreadable)" "$unreadable_output"
+  assert_schema status "$unreadable_output" "status (locks unreadable)"
+  assert_contains "$unreadable_output" '"lock":{"state":"unreadable","pid":null}' "status unreadable lock object"
+  assert_contains "$unreadable_output" '"versions_lock":{"state":"unreadable","pid":null}' "status unreadable versions_lock object"
+else
+  skip_assertion "status unreadable lock schema case skipped: this filesystem does not enforce the read-only bit"
+fi
 rm -rf "${versions_case}/go.gos-lock" "${versions_case}/versions/.gos-lock"
 pass "side-by-side, project, and lock variants of status validate"
 

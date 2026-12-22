@@ -455,7 +455,11 @@ if ln -s "$script" "$shared_symlink_probe" 2>/dev/null && [ -L "$shared_symlink_
     cat >"${case_dir}/bin/sudo" <<'RACE_SUDO'
 #!/usr/bin/env bash
 chmod u+w "$GOS_TEST_RO_TREE"
-if [ "${1:-}" = mkdir ] && [ "${2:-}" = "${GOS_TEST_RO_TREE}/.gos-lock" ] && [ ! -e "${GOS_TEST_RO_TREE}/go1.20.0" ]; then
+last_arg=""
+for arg in "$@"; do
+  last_arg="$arg"
+done
+if [ "${1:-}" = mkdir ] && [ "$last_arg" = "${GOS_TEST_RO_TREE}/.gos-lock" ] && [ ! -e "${GOS_TEST_RO_TREE}/go1.20.0" ]; then
   cp -R "$GOS_TEST_STAGED" "${GOS_TEST_RO_TREE}/go1.20.0"
 fi
 "$@"
@@ -852,3 +856,384 @@ run_gos "$case_dir" bash -c '
 ' bash "$sourceable_script" "$case_dir"
 assert_status 0 "$status" "exported HOSTNAME does not make a local lock foreign" "$output"
 pass "lock helpers keep replacement locks, retry released locks, reclaim crashed partials, and ignore an exported HOSTNAME"
+
+# 10. Mode-explicit sudo/root directory and lock creation, sudo ownership
+# fallback, unreadable lock classification, and transient unreadable grace wait.
+
+# Unit test: root execution (EUID=0) under umask 077 creates 0755 parents,
+# 0755 lock dirs, and 0644 host/pid metadata.
+case_dir="${test_root}/lock-root-umask"
+mkdir -p "$case_dir"
+run_gos "$case_dir" bash -c '
+  set -euo pipefail
+  . "$1"
+  _gos_is_root() { return 0; }
+  umask 077
+  target_dir="$2/root-tree/nested/versions"
+  _gos_ensure_dir "$target_dir"
+  lock="$target_dir/.gos-lock"
+  _gos_acquire_lock_path "$lock" versions true
+  mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null; }
+  printf "root=%s nested=%s versions=%s lock=%s host=%s pid=%s\n" \
+    "$(mode_of "$2/root-tree")" \
+    "$(mode_of "$2/root-tree/nested")" \
+    "$(mode_of "$target_dir")" \
+    "$(mode_of "$lock")" \
+    "$(mode_of "$lock/host")" \
+    "$(mode_of "$lock/pid")"
+  _gos_release_lock
+  [ ! -e "$lock" ]
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "root-mode dir and lock creation under umask 077" "$output"
+assert_contains "$output" "root=755 nested=755 versions=755 lock=755 host=644 pid=644" "root-mode explicit permissions under umask 077"
+pass "root-mode directory and lock creation enforce 0755/0644 permissions under umask 077"
+
+case_dir="${test_root}/lock-sudo-umask"
+mkdir -p "${case_dir}/probe"
+if ! readonly_bit_enforced "${case_dir}/probe"; then
+  skip_assertion "sudo lock umask and unreadable cases skipped: this filesystem does not enforce the read-only bit"
+else
+  # 10a. Fake sudo under umask 077 with an existing protected parent and a
+  # missing nested protected GOS_VERSIONS_DIR: creates 0755 parents, 0755 locks,
+  # and 0644 host/pid metadata, releases locks, and allows a second mutation.
+  ro_parent="${case_dir}/ro-parent"
+  ro_versions="${ro_parent}/nested/versions"
+  ro_install="${ro_parent}/go"
+  mkdir -p "$ro_parent" "${case_dir}/bin"
+  cat >"${case_dir}/bin/sudo" <<'UMASK_SUDO'
+#!/usr/bin/env bash
+set -uo pipefail
+umask 077
+printf '%s\n' "$*" >>"$GOS_TEST_SUDO_LOG"
+# Lift u+w on any read-only dirs under GOS_TEST_RO_ROOT so the command can run.
+while IFS= read -r dir; do
+  [ -n "$dir" ] || continue
+  if [ ! -w "$dir" ]; then
+    "$GOS_TEST_REAL_CHMOD" u+w "$dir" 2>/dev/null || true
+  fi
+done < <(find "$GOS_TEST_RO_ROOT" -type d 2>/dev/null)
+set +e
+"$@"
+status=$?
+set -e
+# Strip only u-w on directories under GOS_TEST_RO_ROOT so 0755 becomes 0555
+# (preserving group/other readability bits to expose any 0700 regression).
+while IFS= read -r dir; do
+  [ -n "$dir" ] || continue
+  "$GOS_TEST_REAL_CHMOD" u-w "$dir" 2>/dev/null || true
+done < <(find "$GOS_TEST_RO_ROOT" -type d 2>/dev/null)
+exit "$status"
+UMASK_SUDO
+  cat >"${case_dir}/bin/tar" <<'INSPECT_TAR'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  -t*) exec "$GOS_TEST_ORIG_TAR" "$@" ;;
+esac
+mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null; }
+printf 'nested=%s versions=%s ilock=%s ihost=%s ipid=%s vlock=%s vhost=%s vpid=%s\n' \
+  "$(mode_of "${GOS_TEST_RO_ROOT}/nested")" \
+  "$(mode_of "${GOS_VERSIONS_DIR}")" \
+  "$(mode_of "${GOS_INSTALL_DIR}.gos-lock")" \
+  "$(mode_of "${GOS_INSTALL_DIR}.gos-lock/host")" \
+  "$(mode_of "${GOS_INSTALL_DIR}.gos-lock/pid")" \
+  "$(mode_of "${GOS_VERSIONS_DIR}/.gos-lock")" \
+  "$(mode_of "${GOS_VERSIONS_DIR}/.gos-lock/host")" \
+  "$(mode_of "${GOS_VERSIONS_DIR}/.gos-lock/pid")" \
+  >"$GOS_TEST_MODES_FILE"
+exec "$GOS_TEST_ORIG_TAR" "$@"
+INSPECT_TAR
+  chmod +x "${case_dir}/bin/sudo" "${case_dir}/bin/tar"
+  chmod 555 "$ro_parent"
+  GOS_TEST_INSTALL_DIR="$ro_install" GOS_TEST_VERSIONS_DIR="$ro_versions" \
+    run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_TEST_REAL_CHMOD="$real_chmod" \
+    GOS_TEST_RO_ROOT="$ro_parent" \
+    GOS_TEST_SUDO_LOG="${case_dir}/sudo.log" \
+    GOS_TEST_MODES_FILE="${case_dir}/modes.txt" \
+    GOS_TEST_ORIG_TAR="${fake_bin}/tar" \
+    bash "$script" install 1.21.6
+  install_status="$status" install_output="$output"
+  if [ "$install_status" -eq 0 ]; then
+    GOS_TEST_INSTALL_DIR="$ro_install" GOS_TEST_VERSIONS_DIR="$ro_versions" \
+      run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+      GOS_TEST_REAL_CHMOD="$real_chmod" \
+      GOS_TEST_RO_ROOT="$ro_parent" \
+      GOS_TEST_SUDO_LOG="${case_dir}/sudo.log" \
+      GOS_TEST_MODES_FILE="${case_dir}/modes2.txt" \
+      GOS_TEST_ORIG_TAR="${fake_bin}/tar" \
+      bash "$script" install 1.20.0
+    second_status="$status" second_output="$output"
+  else
+    second_status=1 second_output="skipped because first install failed"
+  fi
+  find "$ro_parent" -type d -exec "$real_chmod" u+w {} + 2>/dev/null || true
+  assert_status 0 "$install_status" "sudo install under umask 077" "$install_output"
+  assert_file "${case_dir}/modes.txt"
+  recorded_modes="$(<"${case_dir}/modes.txt")"
+  assert_contains "$recorded_modes" "nested=555 versions=555 ilock=555 ihost=644 ipid=644 vlock=555 vhost=644 vpid=644" "sudo umask 077 lock and parent modes"
+  [ ! -e "${ro_install}.gos-lock" ] || fail "sudo umask 077 install left install lock behind"
+  [ ! -e "${ro_versions}/.gos-lock" ] || fail "sudo umask 077 install left versions lock behind"
+  assert_status 0 "$second_status" "second mutating command after sudo umask 077 install" "$second_output"
+  pass "sudo under umask 077 creates readable 0755 parents/locks and 0644 metadata and releases locks cleanly"
+
+  # 10b. _gos_lock_owned_by_self sudo cat fallback on 000 lock_dir and 000 pid,
+  # plus keeping readable/unreadable locks owned by another PID or foreign host
+  # and failing closed when sudo cat fails on host.
+  fb_dir="${test_root}/lock-sudo-fallback"
+  mkdir -p "${fb_dir}/bin"
+  cat >"${fb_dir}/bin/sudo" <<'FALLBACK_SUDO'
+#!/usr/bin/env bash
+set -uo pipefail
+printf '%s\n' "$*" >>"$GOS_TEST_SUDO_LOG"
+if [ "${GOS_TEST_FAIL_HOST_CAT:-0}" = "1" ] && [ "${1:-}" = "cat" ]; then
+  case "${2:-}" in
+    */host) exit 1 ;;
+  esac
+fi
+lock=""
+for arg in "$@"; do
+  case "$arg" in
+    *.gos-lock) lock="$arg" ;;
+    *.gos-lock/*) lock="${arg%/*}" ;;
+  esac
+done
+saved_dir_mode=""
+saved_pid_mode=""
+saved_host_mode=""
+mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null; }
+if [ -n "$lock" ] && [ -d "$lock" ]; then
+  saved_dir_mode=$(mode_of "$lock")
+  "$GOS_TEST_REAL_CHMOD" 755 "$lock" 2>/dev/null || true
+  if [ -f "${lock}/pid" ]; then
+    saved_pid_mode=$(mode_of "${lock}/pid")
+    "$GOS_TEST_REAL_CHMOD" 644 "${lock}/pid" 2>/dev/null || true
+  fi
+  if [ -f "${lock}/host" ]; then
+    saved_host_mode=$(mode_of "${lock}/host")
+    "$GOS_TEST_REAL_CHMOD" 644 "${lock}/host" 2>/dev/null || true
+  fi
+fi
+set +e
+"$@"
+status=$?
+set -e
+if [ -n "$lock" ] && [ -d "$lock" ]; then
+  [ -z "$saved_pid_mode" ] || [ ! -f "${lock}/pid" ] || "$GOS_TEST_REAL_CHMOD" "$saved_pid_mode" "${lock}/pid" 2>/dev/null || true
+  [ -z "$saved_host_mode" ] || [ ! -f "${lock}/host" ] || "$GOS_TEST_REAL_CHMOD" "$saved_host_mode" "${lock}/host" 2>/dev/null || true
+  [ -z "$saved_dir_mode" ] || "$GOS_TEST_REAL_CHMOD" "$saved_dir_mode" "$lock" 2>/dev/null || true
+fi
+exit "$status"
+FALLBACK_SUDO
+  chmod +x "${fb_dir}/bin/sudo"
+
+  # Own 000 lock_dir and own 000 pid are released via sudo cat fallback;
+  # pid_written=false never deletes an unreadable lock.
+  : >"${fb_dir}/sudo.log"
+  run_gos "$fb_dir" env PATH="${fb_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_TEST_REAL_CHMOD="$real_chmod" GOS_TEST_SUDO_LOG="${fb_dir}/sudo.log" \
+    bash -c '
+      set -euo pipefail
+      . "$1"
+      host=$(_gos_lock_host)
+      lock_dir_000="$2/own-dir.gos-lock"
+      mkdir "$lock_dir_000"
+      printf "%s\n" "$$" >"$lock_dir_000/pid"
+      printf "%s\n" "$host" >"$lock_dir_000/host"
+      chmod 000 "$lock_dir_000"
+      # pid_written=false must refuse without invoking sudo.
+      if _gos_lock_owned_by_self "$lock_dir_000" false; then
+        chmod 755 "$lock_dir_000"
+        echo "pid_written=false unexpectedly matched" >&2
+        exit 1
+      fi
+      [ ! -s "$GOS_TEST_SUDO_LOG" ] || { chmod 755 "$lock_dir_000"; echo "sudo called when pid_written=false" >&2; exit 1; }
+      _gos_release_lock_dir "$lock_dir_000" true
+      [ ! -e "$lock_dir_000" ] || { chmod 755 "$lock_dir_000"; echo "own 000 lock dir not released" >&2; exit 1; }
+
+      lock_pid_000="$2/own-pid.gos-lock"
+      mkdir "$lock_pid_000"
+      printf "%s\n" "$$" >"$lock_pid_000/pid"
+      printf "%s\n" "$host" >"$lock_pid_000/host"
+      chmod 000 "$lock_pid_000/pid"
+      _gos_release_lock_dir "$lock_pid_000" true
+      [ ! -e "$lock_pid_000" ] || { chmod 644 "$lock_pid_000/pid"; echo "own 000 pid lock not released" >&2; exit 1; }
+    ' bash "$sourceable_script" "$fb_dir"
+  assert_status 0 "$status" "sudo cat fallback releases own 000 lock_dir and 000 pid" "$output"
+  assert_file_contains "${fb_dir}/sudo.log" "cat ${fb_dir}/own-dir.gos-lock/pid"
+  assert_file_contains "${fb_dir}/sudo.log" "cat ${fb_dir}/own-pid.gos-lock/pid"
+
+  # Readable and unreadable locks owned by another PID are kept.
+  : >"${fb_dir}/sudo-other.log"
+  run_gos "$fb_dir" env PATH="${fb_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_TEST_REAL_CHMOD="$real_chmod" GOS_TEST_SUDO_LOG="${fb_dir}/sudo-other.log" \
+    bash -c '
+      set -euo pipefail
+      . "$1"
+      other_readable="$2/other-readable.gos-lock"
+      mkdir "$other_readable"
+      printf "99999\n" >"$other_readable/pid"
+      _gos_release_lock_dir "$other_readable" true
+      [ -d "$other_readable" ] || { echo "readable foreign-pid lock deleted" >&2; exit 1; }
+
+      other_dir_000="$2/other-dir.gos-lock"
+      mkdir "$other_dir_000"
+      printf "99999\n" >"$other_dir_000/pid"
+      chmod 000 "$other_dir_000"
+      _gos_release_lock_dir "$other_dir_000" true
+      chmod 755 "$other_dir_000"
+      [ -d "$other_dir_000" ] && [ "$(cat "$other_dir_000/pid")" = "99999" ] || { echo "000-dir foreign-pid lock deleted" >&2; exit 1; }
+
+      other_pid_000="$2/other-pid.gos-lock"
+      mkdir "$other_pid_000"
+      printf "99999\n" >"$other_pid_000/pid"
+      chmod 000 "$other_pid_000/pid"
+      _gos_release_lock_dir "$other_pid_000" true
+      chmod 644 "$other_pid_000/pid"
+      [ -d "$other_pid_000" ] && [ "$(cat "$other_pid_000/pid")" = "99999" ] || { echo "000-pid foreign-pid lock deleted" >&2; exit 1; }
+    ' bash "$sourceable_script" "$fb_dir"
+  assert_status 0 "$status" "release preserves readable and unreadable locks of another PID" "$output"
+
+  # 0755 lock with matching 0644 pid ($$) and mode-000 foreign host: fails
+  # ownership check via sudo cat host and keeps the lock; also fails closed
+  # when sudo cat on host errors.
+  : >"${fb_dir}/sudo-host.log"
+  run_gos "$fb_dir" env PATH="${fb_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_TEST_REAL_CHMOD="$real_chmod" GOS_TEST_SUDO_LOG="${fb_dir}/sudo-host.log" \
+    bash -c '
+      set -euo pipefail
+      . "$1"
+      foreign_host_lock="$2/foreign-host.gos-lock"
+      mkdir "$foreign_host_lock"
+      printf "%s\n" "$$" >"$foreign_host_lock/pid"
+      printf "other-host.example\n" >"$foreign_host_lock/host"
+      chmod 000 "$foreign_host_lock/host"
+      if _gos_lock_owned_by_self "$foreign_host_lock" true; then
+        chmod 644 "$foreign_host_lock/host"
+        echo "foreign 000 host unexpectedly matched" >&2
+        exit 1
+      fi
+      _gos_release_lock_dir "$foreign_host_lock" true
+      chmod 644 "$foreign_host_lock/host"
+      [ -d "$foreign_host_lock" ] || { echo "foreign 000 host lock deleted" >&2; exit 1; }
+
+      # Fail-closed when sudo cat on unreadable host fails.
+      same_host_fail="$2/host-cat-fail.gos-lock"
+      mkdir "$same_host_fail"
+      printf "%s\n" "$$" >"$same_host_fail/pid"
+      printf "%s\n" "$(_gos_lock_host)" >"$same_host_fail/host"
+      chmod 000 "$same_host_fail/host"
+      if GOS_TEST_FAIL_HOST_CAT=1 _gos_lock_owned_by_self "$same_host_fail" true; then
+        chmod 644 "$same_host_fail/host"
+        echo "failed sudo cat host did not fail closed" >&2
+        exit 1
+      fi
+      GOS_TEST_FAIL_HOST_CAT=1 _gos_release_lock_dir "$same_host_fail" true
+      chmod 644 "$same_host_fail/host"
+      [ -d "$same_host_fail" ] || { echo "lock deleted when sudo cat host failed" >&2; exit 1; }
+    ' bash "$sourceable_script" "$fb_dir"
+  assert_status 0 "$status" "sudo cat host check rejects foreign 000 host and fails closed on error" "$output"
+  assert_file_contains "${fb_dir}/sudo-host.log" "cat ${fb_dir}/foreign-host.gos-lock/host"
+  pass "_gos_lock_owned_by_self falls back to sudo cat safely for unreadable locks and fails closed on foreign or unreadable host"
+
+  # 10c. Unreadable lock across status, status --json, doctor, install (GOS_LOCK_WAIT=30
+  # fails in < 5s), and prune/self-uninstall partial locks — never invokes sudo.
+  unread_dir="${test_root}/lock-unreadable"
+  mkdir -p "${unread_dir}/bin" "${unread_dir}/cache" "${unread_dir}/go.gos-lock"
+  printf '99999999\n' >"${unread_dir}/go.gos-lock/pid"
+  printf 'other-host.example\n' >"${unread_dir}/go.gos-lock/host"
+  cat >"${unread_dir}/bin/sudo" <<'FAIL_SUDO'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GOS_TEST_SUDO_LOG"
+exit 99
+FAIL_SUDO
+  chmod +x "${unread_dir}/bin/sudo"
+  : >"${unread_dir}/sudo.log"
+
+  # First verify an unreadable host file alone is reported as unreadable (not stale).
+  chmod 000 "${unread_dir}/go.gos-lock/host"
+  run_gos "$unread_dir" env PATH="${unread_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_TEST_SUDO_LOG="${unread_dir}/sudo.log" bash "$script" status --json
+  host_unread_status="$status" host_unread_output="$output"
+  chmod 644 "${unread_dir}/go.gos-lock/host"
+  assert_status 0 "$host_unread_status" "status --json with 000 host file" "$host_unread_output"
+  assert_contains "$host_unread_output" '"lock":{"state":"unreadable","pid":null}' "000 host file reports unreadable, not stale"
+  [ ! -s "${unread_dir}/sudo.log" ] || fail "status --json invoked sudo on 000 host file"
+
+  # Now test 000 lock directory across status, doctor, and GOS_LOCK_WAIT=30 install.
+  chmod 000 "${unread_dir}/go.gos-lock"
+  run_gos "$unread_dir" env PATH="${unread_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_TEST_SUDO_LOG="${unread_dir}/sudo.log" bash "$script" status
+  st_status="$status" st_output="$output"
+  GOS_TEST_STDERR_FILE="${unread_dir}/status-json-stderr" \
+    run_gos "$unread_dir" env PATH="${unread_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_TEST_SUDO_LOG="${unread_dir}/sudo.log" bash "$script" status --json
+  stj_status="$status" stj_output="$output"
+  GOS_TEST_STDERR_FILE="${unread_dir}/doctor-json-stderr" \
+    run_gos "$unread_dir" env PATH="${unread_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_TEST_SUDO_LOG="${unread_dir}/sudo.log" bash "$script" doctor --json
+  doc_status="$status" doc_output="$output"
+
+  wait_start="$SECONDS"
+  GOS_LOCK_WAIT=30 run_gos "$unread_dir" env PATH="${unread_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_TEST_SUDO_LOG="${unread_dir}/sudo.log" bash "$script" install 1.21.6
+  wait_status="$status" wait_output="$output"
+  wait_elapsed=$((SECONDS - wait_start))
+
+  GOS_LOCK_WAIT=0 run_gos "$unread_dir" env PATH="${unread_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_TEST_SUDO_LOG="${unread_dir}/sudo.log" bash "$script" install 1.21.6
+  nowait_status="$status" nowait_output="$output"
+
+  # Also ensure prune skips a .partial whose .partial.lock is unreadable.
+  : >"${unread_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial"
+  mkdir -p "${unread_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial.lock"
+  chmod 000 "${unread_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial.lock"
+  run_gos "$unread_dir" env PATH="${unread_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_TEST_SUDO_LOG="${unread_dir}/sudo.log" bash "$script" prune
+  prune_status="$status" prune_output="$output"
+  partial_kept="false"
+  [ -f "${unread_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial" ] && partial_kept="true"
+  chmod 755 "${unread_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial.lock"
+  chmod 755 "${unread_dir}/go.gos-lock"
+
+  assert_status 0 "$st_status" "status on unreadable lock" "$st_output"
+  assert_contains "$st_output" "Lock:         unreadable (cannot read ${unread_dir}/go.gos-lock; check permissions or inspect with sudo)" "status unreadable message"
+  assert_not_contains "$st_output" "rm -rf" "status unreadable must not suggest rm -rf"
+  assert_status 0 "$stj_status" "status --json on unreadable lock" "$stj_output"
+  assert_contains "$stj_output" '"lock":{"state":"unreadable","pid":null}' "status --json unreadable lock object"
+  assert_status 0 "$doc_status" "doctor --json on unreadable lock" "$doc_output"
+  assert_contains "$doc_output" '"name":"lock","status":"warn"' "doctor --json unreadable lock warn"
+  assert_contains "$doc_output" "unreadable" "doctor --json mentions unreadable"
+  assert_not_contains "$doc_output" "rm -rf" "doctor --json unreadable must not suggest rm -rf"
+  assert_status 5 "$wait_status" "install with GOS_LOCK_WAIT=30 fails on unreadable lock" "$wait_output"
+  [ "$wait_elapsed" -lt 5 ] || fail "GOS_LOCK_WAIT=30 waited ${wait_elapsed}s on unreadable lock (expected < 5s)"
+  assert_contains "$wait_output" "gos lock at ${unread_dir}/go.gos-lock cannot be read." "unreadable lock error message"
+  assert_contains "$wait_output" "sudo ls -la \"${unread_dir}/go.gos-lock\"" "unreadable lock sudo inspection hint"
+  assert_not_contains "$wait_output" "no pid recorded" "unreadable lock must not claim no pid recorded"
+  assert_not_contains "$wait_output" "rm -rf" "unreadable lock must not suggest blind rm -rf"
+  assert_status 5 "$nowait_status" "install with GOS_LOCK_WAIT=0 fails fast on unreadable lock" "$nowait_output"
+  assert_status 0 "$prune_status" "prune with unreadable partial lock" "$prune_output"
+  [ "$partial_kept" = "true" ] || fail "prune deleted a .partial file with an unreadable lock"
+  [ ! -s "${unread_dir}/sudo.log" ] || fail "unreadable lock checks must never invoke sudo: $(<"${unread_dir}/sudo.log")"
+  pass "unreadable locks report unreadable across status/doctor/install without sudo and respect the short grace cap"
+
+  # 10d. Transient unreadable lock that clears within the 2s grace period while
+  # GOS_LOCK_WAIT=5: gos waits and succeeds instead of aborting immediately.
+  trans_dir="${test_root}/lock-unreadable-transient"
+  mkdir -p "${trans_dir}/go.gos-lock"
+  chmod 000 "${trans_dir}/go.gos-lock"
+  (
+    sleep 0.6
+    "$real_chmod" 755 "${trans_dir}/go.gos-lock"
+    rm -rf "${trans_dir}/go.gos-lock"
+  ) &
+  trans_releaser=$!
+  GOS_LOCK_WAIT=5 run_gos "$trans_dir" bash "$script" install 1.21.6
+  wait "$trans_releaser" || true
+  if [ -d "${trans_dir}/go.gos-lock" ]; then
+    chmod 755 "${trans_dir}/go.gos-lock" 2>/dev/null || true
+  fi
+  assert_status 0 "$status" "transient unreadable lock clears during GOS_LOCK_WAIT grace period" "$output"
+  [ ! -e "${trans_dir}/go.gos-lock" ] || fail "transient unreadable install left lock behind"
+  pass "GOS_LOCK_WAIT retries transient unreadable locks during the short grace period"
+fi
