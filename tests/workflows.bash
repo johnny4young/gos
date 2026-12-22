@@ -293,7 +293,7 @@ assert($?.success?, "Windows suite discovery must succeed")
 %w[tests/workflows.bash tests/runner.bash].each do |suite|
   assert(!windows_skips.include?(suite), "#{suite} must run on Windows")
 end
-%w[tests/side-by-side.bash tests/doctor-status.bash tests/packaging.bash tests/homebrew-tap.bash].each do |suite|
+%w[tests/side-by-side.bash tests/doctor-status.bash tests/packaging.bash tests/homebrew-tap.bash tests/release-tag.bash].each do |suite|
   next unless tracked_test_scripts.include?(suite)
   assert(windows_skips.include?(suite), "#{suite} must declare it does not run on Windows")
 end
@@ -370,12 +370,15 @@ release_jobs = release.fetch("jobs") { fail!("release workflow must define jobs"
 end
 
 validate_job = release_jobs.fetch("validate-release-ref")
+assert(validate_job.dig("permissions", "contents") == "read", "validate-release-ref must request contents: read")
+assert(validate_job.dig("permissions", "pull-requests") == "read", "validate-release-ref must request pull-requests: read")
 assert(validate_job.dig("outputs", "version") == "${{ steps.release-ref.outputs.version }}", "validate-release-ref must expose version output")
 assert(validate_job.dig("outputs", "tag") == "${{ steps.release-ref.outputs.tag }}", "validate-release-ref must expose tag output")
 validate_steps = steps_for(release_jobs, "validate-release-ref")
 validate_step = step_named(validate_steps, "Validate release ref")
 assert(validate_step, "validate-release-ref must validate the release ref")
 validate_env = validate_step["env"] || {}
+assert(validate_env["GH_TOKEN"].to_s.include?("secrets.GITHUB_TOKEN"), "validate-release-ref must pass GH_TOKEN for release PR lookup")
 assert(validate_env["INPUT_VERSION"].to_s.include?("github.event.inputs.version"), "validate-release-ref must read manual input via env")
 assert(validate_env["REF_NAME"].to_s.include?("github.ref_name"), "validate-release-ref must read tag ref via env")
 validate_run = validate_step["run"].to_s
@@ -384,6 +387,7 @@ validate_run = validate_step["run"].to_s
   "workflow_dispatch)",
   "Manual releases must be run from main",
   "push)",
+  "scripts/validate-release-tag.bash",
   "version=%s",
   "tag=%s",
   "GITHUB_OUTPUT"
@@ -1149,6 +1153,7 @@ end
 major_tag_step = release_jobs.fetch("release").fetch("steps").find { |step| step["name"] == "Move the major version tag" }
 assert(major_tag_step, "release job must move the major version tag for uses: johnny4young/gos@v1")
 assert(major_tag_step["if"].to_s.include?("is_prerelease != 'true'"), "the major tag must only follow stable releases")
+assert(major_tag_step["run"].include?('git tag -f "$major" "refs/tags/${TAG}^{commit}"'), "the major tag step must dereference annotated release tags to their commit")
 assert(major_tag_step["run"].include?('git push -f origin "refs/tags/${major}"'), "the major tag step must push the tag explicitly")
 
 # Shared Windows PowerShell helpers duplicated between install.ps1 and

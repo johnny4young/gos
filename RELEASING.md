@@ -113,7 +113,9 @@ git fetch origin main && git tag vX.Y.Z "$(gh pr view release/vX.Y.Z --json merg
 ```
 
 8. Watch the tag-push `Release` run complete:
-   - `validate-release-ref` confirms the tag points at a commit on `main`.
+   - `validate-release-ref` confirms the tag points at the merged
+     `release/vX.Y.Z` pull request's merge commit on `main` (or an explicitly
+     annotated recovery commit after it).
    - `smoke-test` checks the release tag on Linux, macOS, and Windows.
    - `release` patches installers, builds deterministic `gos-windows.zip`,
      verifies package metadata, creates checksums, publishes attestations,
@@ -210,9 +212,15 @@ git commit -am "chore(aur): point the package at vX.Y.Z"
 - If the release-prep run fails, or `main` needs a fix before the release PR
   merges, fix `main` and rerun the manual release.
 - If the release PR is merged but untagged and needs a fix, merge it through a
-  pull request and tag that merge commit. If it touches `gos.sh`, `LICENSE`, or
-  `packaging/windows/`, restamp the checksum in the same PR. To abandon the
-  version instead, release a higher one.
+  pull request (restamping the Windows checksum in the same PR if it touches
+  `gos.sh`, `LICENSE`, or `packaging/windows/`) and push an annotated recovery
+  tag confirming the original `release/vX.Y.Z` merge commit:
+
+  ```bash
+  git tag -a vX.Y.Z <fix-merge-commit> -m "Release vX.Y.Z" -m "Release-Recovery: $(gh pr view release/vX.Y.Z --json mergeCommit --jq .mergeCommit.oid)" && git push origin vX.Y.Z
+  ```
+
+  To abandon the version instead, release a higher one.
 - If the `release` job fails after the tag is pushed, rerun the failed jobs. If
   that cannot succeed and nothing was published, delete the tag
   (`git push origin :refs/tags/vX.Y.Z`) and any draft release, then fix as
