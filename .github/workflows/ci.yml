@@ -81,6 +81,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      # The AUR drift check needs release tags to tell a release PR from a
+      # published version, and the shallow checkout has none.
+      - name: Fetch release tags
+        if: runner.os == 'Linux'
+        run: |
+          git fetch --depth=1 origin '+refs/tags/v*:refs/tags/v*'
+
       # A failing third-party apt source (packages.microsoft.com 403s) makes
       # `apt-get update` exit 100 although the Ubuntu indexes refreshed; warn and
       # let `apt-get install` be the gate.

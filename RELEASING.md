@@ -181,14 +181,16 @@ bash tests/packaging.bash
    `release` job moves it for stable releases only.
 9. Confirm the `update-aur` job opened the `chore(aur): point the package at
    vX.Y.Z` PR (it runs `scripts/update-aur.bash` against the release tarball
-   and `tests/packaging.bash`), wait for CI, and merge it into `main`. That
-   keeps the AUR metadata in sync in the repository only. **The AUR package is
-   not published yet**, so skip the push to `ssh://aur@aur.archlinux.org/gos.git`
-   until the channel is launched (`packaging/README.md`); the same applies to
-   Chocolatey and Winget, whose metadata the release also updates without
-   submitting it. Pre-releases intentionally skip the AUR bump and must not be
-   substituted into the stable-only command below. For a stable release whose
-   job failed or was unavailable, repair the cause and rerun it, or bump via a PR:
+   and `tests/packaging.bash`), wait for CI, and merge it into `main`
+   promptly: once the tag exists, `tests/packaging.bash` fails every other CI
+   run until `pkgver` matches `GOS_VERSION`. That merge keeps the AUR metadata
+   in sync in the repository only. **The AUR package is not published yet**,
+   so skip the push to `ssh://aur@aur.archlinux.org/gos.git` until the channel
+   is launched (`packaging/README.md`); the same applies to Chocolatey and
+   Winget, whose metadata the release also updates without submitting it.
+   Pre-releases intentionally skip the AUR bump and must not be substituted
+   into the stable-only command below. For a stable release whose job failed
+   or was unavailable, repair the cause and rerun it, or bump via a PR:
 
 ```bash
 scripts/update-aur.bash X.Y.Z

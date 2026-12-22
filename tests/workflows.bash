@@ -633,6 +633,7 @@ ci_on = workflow_on(ci)
 assert(ci_on.key?("pull_request"), "CI must run on pull_request")
 assert(ci_on.dig("push", "branches")&.include?("main"), "CI must run on pushes to main")
 assert(ci_on.key?("workflow_dispatch"), "CI must support workflow_dispatch for automated release/AUR PRs")
+assert(steps_for(ci.fetch("jobs"), "smoke").any? { |step| step["run"].to_s.include?("refs/tags/v*:refs/tags/v*") }, "CI smoke must fetch release tags so the AUR drift check sees published versions")
 assert(ci.dig("permissions", "contents") == "read", "CI must use read-only contents permission")
 assert(ci.dig("defaults", "run", "shell") == "bash", "CI must default to bash shell")
 
