@@ -184,9 +184,14 @@ bash tests/packaging.bash
    `release` job moves it for stable releases only.
 9. Confirm the `update-aur` job opened the `chore(aur): point the package at
    vX.Y.Z` PR (it runs `scripts/update-aur.bash` against the release tarball
-   and `tests/packaging.bash`), approve its workflows, wait for CI, and merge
-   it into `main` promptly: once the tag exists, `tests/packaging.bash` fails every other CI
-   run until `pkgver` matches `GOS_VERSION`. That merge keeps the AUR metadata
+   and `GOS_STRICT_AUR_VERSION=1 bash tests/packaging.bash`), approve its
+   workflows, wait for CI, and merge it into `main` promptly: unrelated PRs are
+   no longer blocked during the one-release tag-to-AUR window (`Smoke
+   (ubuntu-latest)` warns while `pkgver` still matches the previous stable
+   tag), while the non-required `AUR Sync` job flags post-release drift once
+   the GitHub release is published and `Smoke (ubuntu-latest)` enforces strict
+   parity (`GOS_STRICT_AUR_VERSION=1`) on `chore/aur-*` PRs and across more
+   than one stable release. That merge keeps the AUR metadata
    in sync in the repository only. **The AUR package is not published yet**,
    so skip the push to `ssh://aur@aur.archlinux.org/gos.git` until the channel
    is launched (`packaging/README.md`); the same applies to Chocolatey and
@@ -197,7 +202,7 @@ bash tests/packaging.bash
 
 ```bash
 scripts/update-aur.bash X.Y.Z
-bash tests/packaging.bash
+GOS_STRICT_AUR_VERSION=1 bash tests/packaging.bash
 git commit -am "chore(aur): point the package at vX.Y.Z"
 ```
 10. Confirm README install commands still match published channels and do not
@@ -216,8 +221,9 @@ git commit -am "chore(aur): point the package at vX.Y.Z"
 - If the `release` job fails after the tag is pushed, rerun the failed jobs. If
   that cannot succeed and nothing was published, delete the tag
   (`git push origin :refs/tags/vX.Y.Z`) and any draft release, then fix as
-  above. While the tag exists, `tests/packaging.bash` fails on every pull
-  request.
+  above. Unrelated pull requests remain unblocked during the one-release
+  window while the tag exists, but you must still delete the unpublished tag
+  before preparing a higher release version.
 - If package metadata is stale, rebuild the Windows asset checksum with
   `scripts/build-windows-package.bash` and regenerate metadata with
   `scripts/update-packaging.bash`.
