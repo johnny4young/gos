@@ -150,6 +150,8 @@ jobs:
       # Every tracked tests/*.bash suite; each suite's own "# gos-suite:" header
       # says where it can run, so a new suite needs no workflow change.
       - name: Run test suites
+        env:
+          GOS_STRICT_AUR_VERSION: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'chore/aur-') && '1' || '0' }}
         run: |
           bash scripts/run-tests.bash --jobs 2 --summary "${RUNNER_TEMP}/test-summary-current.json"
 
@@ -365,3 +367,18 @@ jobs:
       - name: Whitespace and conflict markers
         run: |
           git diff --check "$(git hash-object -t tree /dev/null)" HEAD
+
+  # Intentionally non-required on protected main so unrelated PRs stay unblocked
+  # during the post-release window while AUR metadata drift stays visible.
+  aur-sync:
+    name: AUR Sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Check AUR metadata against published GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash scripts/check-aur-sync.bash

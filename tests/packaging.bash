@@ -186,17 +186,49 @@ while IFS= read -r packaged; do
   [ -f "$packaged" ] || fail "AUR PKGBUILD installs a missing file: ${packaged}"
 done <<<"$aur_sources"
 
-# The AUR package tracks GOS_VERSION. It may stay on the newest stable tag only
-# while a promoted version is unpublished or is a pre-release.
-gos_version="$(sed -n 's/^GOS_VERSION="\([^"]*\)"$/\1/p' gos.sh)"
-[ -n "$gos_version" ] || fail "could not read GOS_VERSION from gos.sh"
-if [ "$pkgbuild_ver" != "$gos_version" ]; then
-  released="$(git tag -l 'v[0-9]*' --sort=-v:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !seen++')"
-  if ! grep -Fq "## [${gos_version}] - " CHANGELOG.md \
-    || [ "v${pkgbuild_ver}" != "$released" ]; then
+# The AUR package tracks GOS_VERSION. It may stay on the newest stable tag while
+# a promoted version is unpublished or is a pre-release, or on the previous
+# stable tag during the one-release post-tag window (unless strict mode is set).
+check_aur_version_alignment() {
+  local pkgbuild_ver="$1" gos_version="$2"
+  local tag_list tag_pair released prev_released
+
+  if [ "$pkgbuild_ver" = "$gos_version" ]; then
+    return 0
+  fi
+
+  tag_list="$(git tag -l 'v[0-9]*' --sort=-v:refname 2>/dev/null || true)"
+  tag_pair="$(awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ { n++; if (n == 1) a = $0; else if (n == 2) b = $0 } END { printf "%s\t%s\n", a, b }' <<<"$tag_list")"
+  IFS=$'\t' read -r released prev_released <<<"$tag_pair"
+
+  if ! grep -Fq "## [${gos_version}] - " CHANGELOG.md; then
     fail "AUR PKGBUILD pkgver (${pkgbuild_ver}) must match GOS_VERSION (${gos_version}); run scripts/update-aur.bash ${gos_version}"
   fi
-fi
+
+  if [ -n "$released" ] && [ "v${pkgbuild_ver}" = "$released" ] && [ "v${gos_version}" != "$released" ]; then
+    return 0
+  fi
+
+  if [ -n "$prev_released" ] && [ "$released" = "v${gos_version}" ] && [ "v${pkgbuild_ver}" = "$prev_released" ]; then
+    if [ "${GOS_STRICT_AUR_VERSION:-0}" = "1" ]; then
+      fail "AUR PKGBUILD pkgver (${pkgbuild_ver}) must match GOS_VERSION (${gos_version}); run scripts/update-aur.bash ${gos_version}"
+    fi
+    if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+      printf '::warning title=AUR metadata pending::AUR PKGBUILD pkgver (%s) is still at previous stable tag %s while v%s is tagged; merge chore/aur-v%s or run scripts/update-aur.bash %s\n' \
+        "$pkgbuild_ver" "$prev_released" "$gos_version" "$gos_version" "$gos_version"
+    else
+      printf 'warning: AUR PKGBUILD pkgver (%s) is still at previous stable tag %s while v%s is tagged; merge chore/aur-v%s or run scripts/update-aur.bash %s\n' \
+        "$pkgbuild_ver" "$prev_released" "$gos_version" "$gos_version" "$gos_version" >&2
+    fi
+    return 0
+  fi
+
+  fail "AUR PKGBUILD pkgver (${pkgbuild_ver}) must match GOS_VERSION (${gos_version}); run scripts/update-aur.bash ${gos_version}"
+}
+
+gos_version="$(sed -n 's/^GOS_VERSION="\([^"]*\)"$/\1/p' gos.sh)"
+[ -n "$gos_version" ] || fail "could not read GOS_VERSION from gos.sh"
+check_aur_version_alignment "$pkgbuild_ver" "$gos_version"
 
 # The tag run rejects a committed checksum that differs from its own build, so
 # catch that before the tag exists. Without any tags this cannot be told apart.
@@ -293,5 +325,147 @@ aur_status=$?
 set -e
 [ "$aur_status" -ne 0 ] || fail "update-aur must reject pre-release versions"
 assert_contains "$aur_output" "stable X.Y.Z only" "update-aur pre-release"
+
+# Self-contained fixtures covering every AUR version-alignment transition.
+make_aur_fixture() {
+  local dir="$1" gos_ver="$2" pkg_ver="$3" changelog_heading="$4" init_git="$5"
+  shift 5
+  local tag
+
+  rm -rf "$dir"
+  mkdir -p "${dir}/packaging/aur"
+  cat >"${dir}/gos.sh" <<EOF
+#!/usr/bin/env bash
+GOS_VERSION="${gos_ver}"
+EOF
+  cat >"${dir}/CHANGELOG.md" <<EOF
+# Changelog
+
+## [Unreleased]
+
+${changelog_heading}
+EOF
+  cat >"${dir}/packaging/aur/PKGBUILD" <<EOF
+pkgname=gos
+pkgver=${pkg_ver}
+pkgrel=1
+EOF
+  cat >"${dir}/packaging/aur/.SRCINFO" <<EOF
+pkgbase = gos
+	pkgver = ${pkg_ver}
+	pkgrel = 1
+EOF
+
+  if [ "$init_git" = "git" ]; then
+    (
+      cd "$dir"
+      git init -q
+      git config user.name "gos-test"
+      git config user.email "gos-test@example.invalid"
+      git add .
+      git commit -q -m "fixture"
+      for tag in "$@"; do
+        git tag "$tag"
+      done
+    )
+  fi
+}
+
+run_aur_alignment_fixture() {
+  local dir="$1" strict_val="$2" gha_val="$3"
+  set +e
+  fixture_output="$(
+    set -euo pipefail
+    cd "$dir"
+    GOS_STRICT_AUR_VERSION="$strict_val"
+    GITHUB_ACTIONS="$gha_val"
+    export GOS_STRICT_AUR_VERSION GITHUB_ACTIONS
+    fixture_pkgver="$(sed -n 's/^pkgver=//p' packaging/aur/PKGBUILD)"
+    fixture_gosver="$(sed -n 's/^GOS_VERSION="\([^"]*\)"$/\1/p' gos.sh)"
+    check_aur_version_alignment "$fixture_pkgver" "$fixture_gosver" 2>&1
+  )"
+  fixture_status=$?
+  set -e
+}
+
+aur_fixture="${tmp_dir}/aur-alignment-fixture"
+
+# Case A: untagged promoted release passes even in strict mode.
+make_aur_fixture "$aur_fixture" "1.14.0" "1.13.0" "## [1.14.0] - 2026-12-22" git v1.13.0
+run_aur_alignment_fixture "$aur_fixture" "1" ""
+assert_status 0 "$fixture_status" "Case A untagged promoted release" "$fixture_output"
+
+# Case A: tagged pre-release keeps AUR on newest stable tag even in strict mode.
+make_aur_fixture "$aur_fixture" "1.14.0-rc1" "1.13.0" "## [1.14.0-rc1] - 2026-12-22" git v1.13.0 v1.14.0-rc1
+run_aur_alignment_fixture "$aur_fixture" "1" ""
+assert_status 0 "$fixture_status" "Case A tagged pre-release" "$fixture_output"
+
+# Case B: one-release post-tag window warns locally when non-strict.
+make_aur_fixture "$aur_fixture" "1.14.0" "1.13.0" "## [1.14.0] - 2026-12-22" git v1.13.0 v1.14.0
+run_aur_alignment_fixture "$aur_fixture" "0" ""
+assert_status 0 "$fixture_status" "Case B non-strict local warning" "$fixture_output"
+assert_contains "$fixture_output" "warning: AUR PKGBUILD pkgver (1.13.0)" "Case B local warning text"
+assert_not_contains "$fixture_output" "::warning" "Case B local warning format"
+
+# Case B: one-release post-tag window emits GitHub Actions warning annotation.
+run_aur_alignment_fixture "$aur_fixture" "0" "true"
+assert_status 0 "$fixture_status" "Case B non-strict GitHub Actions warning" "$fixture_output"
+assert_contains "$fixture_output" "::warning title=AUR metadata pending::" "Case B GitHub Actions warning format"
+
+# Case B: strict mode fails during the one-release window (chore/aur-* PRs and update-aur).
+run_aur_alignment_fixture "$aur_fixture" "1" "true"
+assert_status 1 "$fixture_status" "Case B strict mode failure" "$fixture_output"
+assert_contains "$fixture_output" "AUR PKGBUILD pkgver (1.13.0) must match GOS_VERSION (1.14.0); run scripts/update-aur.bash 1.14.0" "Case B strict error message"
+
+# Parent GOS_STRICT_AUR_VERSION=1 must not bleed into a fixture pinning 0.
+set +e
+parent_override_output="$(
+  export GOS_STRICT_AUR_VERSION=1
+  run_aur_alignment_fixture "$aur_fixture" "0" ""
+  printf '%s' "$fixture_output"
+  exit "$fixture_status"
+)"
+parent_override_status=$?
+set -e
+assert_status 0 "$parent_override_status" "Case B isolated from parent strict env" "$parent_override_output"
+
+# Case C: stale by >1 stable release always fails even when non-strict.
+make_aur_fixture "$aur_fixture" "1.15.0" "1.13.0" "## [1.15.0] - 2026-12-22" git v1.13.0 v1.14.0 v1.15.0
+run_aur_alignment_fixture "$aur_fixture" "0" ""
+assert_status 1 "$fixture_status" "Case C stale by >1 stable release" "$fixture_output"
+assert_contains "$fixture_output" "AUR PKGBUILD pkgver (1.13.0) must match GOS_VERSION (1.15.0)" "Case C stale error message"
+
+# Case C: missing changelog heading always fails even during one-release window.
+make_aur_fixture "$aur_fixture" "1.14.0" "1.13.0" "" git v1.13.0 v1.14.0
+run_aur_alignment_fixture "$aur_fixture" "0" ""
+assert_status 1 "$fixture_status" "Case C missing changelog heading" "$fixture_output"
+
+# Case C: failed-tag -> next-release sequence fails while unpublished tag exists,
+# then passes as Case A once the failed tag is deleted.
+make_aur_fixture "$aur_fixture" "1.14.1" "1.13.0" "## [1.14.1] - 2026-12-22" git v1.13.0 v1.14.0
+run_aur_alignment_fixture "$aur_fixture" "0" ""
+assert_status 1 "$fixture_status" "Case C failed tag blocks higher release" "$fixture_output"
+
+(
+  cd "$aur_fixture"
+  git tag -d v1.14.0 >/dev/null
+)
+run_aur_alignment_fixture "$aur_fixture" "1" ""
+assert_status 0 "$fixture_status" "Case A passes after failed tag deletion" "$fixture_output"
+
+# Case D: shallow checkout (no tags) and exported non-git checkout never crash.
+make_aur_fixture "$aur_fixture" "1.13.0" "1.13.0" "## [1.13.0] - 2026-12-22" git
+run_aur_alignment_fixture "$aur_fixture" "0" ""
+assert_status 0 "$fixture_status" "Case D no tags matching versions" "$fixture_output"
+
+make_aur_fixture "$aur_fixture" "1.14.0" "1.13.0" "## [1.14.0] - 2026-12-22" git
+run_aur_alignment_fixture "$aur_fixture" "0" ""
+assert_status 1 "$fixture_status" "Case D no tags mismatched versions" "$fixture_output"
+assert_contains "$fixture_output" "AUR PKGBUILD pkgver (1.13.0) must match GOS_VERSION (1.14.0)" "Case D no tags error message"
+
+make_aur_fixture "$aur_fixture" "1.14.0" "1.13.0" "## [1.14.0] - 2026-12-22" nogit
+run_aur_alignment_fixture "$aur_fixture" "0" ""
+assert_status 1 "$fixture_status" "Case D exported checkout mismatched versions" "$fixture_output"
+assert_contains "$fixture_output" "AUR PKGBUILD pkgver (1.13.0) must match GOS_VERSION (1.14.0)" "Case D exported error message"
 
 pass "AUR PKGBUILD and .SRCINFO stay consistent and buildable"
