@@ -28,6 +28,9 @@ jobs:
     name: Validate Release Ref
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       version: ${{ steps.release-ref.outputs.version }}
       tag: ${{ steps.release-ref.outputs.tag }}
@@ -44,6 +47,7 @@ jobs:
         id: release-ref
         env:
           EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_VERSION: ${{ github.event.inputs.version || '' }}
           REF_NAME: ${{ github.ref_name }}
         run: |
@@ -80,15 +84,12 @@ jobs:
               ;;
           esac
 
-          # Tag-push releases must point at a commit that is on main; manual
+          # Tag-push releases must point at the merged release PR's merge commit
+          # on main (or an explicitly annotated recovery commit after it); manual
           # releases are already restricted to the main ref above.
           if [ "$EVENT_NAME" = "push" ]; then
             git fetch origin main
-            TAG_COMMIT=$(git rev-parse "refs/tags/${TAG}^{commit}")
-            if ! git merge-base --is-ancestor "$TAG_COMMIT" origin/main; then
-              printf '::error::Release tag %s does not point at a commit reachable from main\n' "$TAG"
-              exit 1
-            fi
+            bash scripts/validate-release-tag.bash "$TAG" "$VERSION"
           fi
 
           # A semver pre-release (1.2.3-rc1) carries a '-'. Compute the flag once
@@ -420,7 +421,7 @@ jobs:
               exit 1
               ;;
           esac
-          git tag -f "$major" "$TAG"
+          git tag -f "$major" "refs/tags/${TAG}^{commit}"
           git push -f origin "refs/tags/${major}"
 
   update-formula:
