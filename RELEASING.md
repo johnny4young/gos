@@ -104,10 +104,8 @@ fish --no-config --no-execute completions/gos.fish
    `GITHUB_TOKEN` wait for approval), wait for the required checks, and merge
    it. If `main` moves first, or the `CHANGELOG.md` date is no longer today,
    rerun the `Release` workflow instead of updating the branch. The rerun
-   replaces the branch only when it still holds nothing beyond the workflow's
-   own release commit; if manual commits (or a branch-update merge commit) were
-   added to `release/vX.Y.Z`, `release-preflight` and `version-bump` refuse to
-   overwrite it unless `overwrite_release_branch` is checked on the dispatch.
+   replaces the branch, but stops if it has manual commits. Select
+   `overwrite_release_branch` to discard them.
 7. Push the release tag on that PR's merge commit, so nothing merged later
    ships in the release:
 
@@ -212,14 +210,7 @@ git commit -am "chore(aur): point the package at vX.Y.Z"
 ## Recovery Notes
 
 - If the release-prep run fails, or `main` needs a fix before the release PR
-  merges, fix `main` and rerun the manual release. If `release/vX.Y.Z` has
-  manual commits that you intentionally want to discard, check
-  `overwrite_release_branch` on the dispatch or delete the remote branch first
-  (`git push origin --delete release/vX.Y.Z`).
-- If `update-aur` refuses to overwrite `chore/aur-vX.Y.Z` because it contains
-  manual commits, preserve any changes you need, then either update that PR
-  branch manually or delete the remote branch
-  (`git push origin --delete chore/aur-vX.Y.Z`) and rerun `update-aur`.
+  merges, fix `main` and rerun the manual release.
 - If the release PR is merged but untagged and needs a fix, merge it through a
   pull request. If it touches `gos.sh`, `LICENSE`, or `packaging/windows/`,
   restamp the checksum in the same PR. Note the fix in the `[X.Y.Z]` section of

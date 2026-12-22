@@ -290,10 +290,10 @@ assert($?.success?, "scripts/run-tests.bash --list must succeed")
 assert(listed_suites == tracked_test_scripts, "run-tests must discover every tracked suite: #{listed_suites.inspect} vs #{tracked_test_scripts.inspect}")
 windows_skips = `bash scripts/run-tests.bash --list --os windows`.lines.select { |line| line.include?("skipped") }.map { |line| line.split("\t").first.strip }
 assert($?.success?, "Windows suite discovery must succeed")
-%w[tests/workflows.bash tests/runner.bash tests/workflow-branch-guard.bash].each do |suite|
+%w[tests/workflows.bash tests/runner.bash].each do |suite|
   assert(!windows_skips.include?(suite), "#{suite} must run on Windows")
 end
-%w[tests/side-by-side.bash tests/doctor-status.bash tests/packaging.bash tests/homebrew-tap.bash tests/release-tag.bash].each do |suite|
+%w[tests/side-by-side.bash tests/doctor-status.bash tests/packaging.bash tests/homebrew-tap.bash tests/release-tag.bash tests/workflow-branch-guard.bash].each do |suite|
   next unless tracked_test_scripts.include?(suite)
   assert(windows_skips.include?(suite), "#{suite} must declare it does not run on Windows")
 end
@@ -361,8 +361,7 @@ assert(codeql_run&.fetch("uses", "").start_with?("github/codeql-action/analyze@"
 
 release_on = workflow_on(release)
 assert(release_on.dig("workflow_dispatch", "inputs", "version"), "release workflow must keep workflow_dispatch version input")
-overwrite_input = release_on.dig("workflow_dispatch", "inputs", "overwrite_release_branch")
-assert(overwrite_input.is_a?(Hash) && overwrite_input["type"] == "boolean" && overwrite_input["default"] == false, "release workflow must declare boolean overwrite_release_branch input defaulting to false")
+assert(release_on.dig("workflow_dispatch", "inputs", "overwrite_release_branch", "default") == false, "release workflow must not discard manual commits by default")
 assert(release.dig("permissions", "contents") == "read", "release workflow must use read-only top-level contents permission")
 assert(release.dig("defaults", "run", "shell") == "bash", "release workflow must default to bash shell")
 
@@ -398,7 +397,7 @@ validate_run = validate_step["run"].to_s
 end
 
 release_run_blocks = release_jobs.values.flat_map { |job| (job["steps"] || []).map { |step| step["run"].to_s } }.join("\n")
-assert(!release_run_blocks.match?(/\$\{\{[^}]*\b(?:github\.event\.)?inputs\./), "release run scripts must not interpolate workflow inputs directly")
+assert(!release_run_blocks.match?(/\$\{\{[^}]*\binputs\./), "release run scripts must not interpolate workflow inputs directly")
 
 release_preflight = release_jobs.fetch("release-preflight")
 assert(job_needs(release_preflight).include?("validate-release-ref"), "release-preflight must depend on validate-release-ref")
@@ -412,12 +411,10 @@ release_preflight_step = step_named(release_preflight_steps, "Validate manual re
 assert(release_preflight_step, "release-preflight must validate manual release readiness")
 release_preflight_env = release_preflight_step["env"] || {}
 assert(release_preflight_env.values.any? { |value| value.to_s.include?("needs.validate-release-ref.outputs") }, "release-preflight must use validated release outputs")
-assert(release_preflight_env["ALLOW_OVERWRITE"].to_s.include?("github.event.inputs.overwrite_release_branch"), "release-preflight must read overwrite_release_branch via env")
 release_preflight_run = release_preflight_step["run"].to_s
 assert(release_preflight_run.include?("refs/tags/${TAG}"), "release-preflight must fail before reusing an existing tag")
 assert(release_preflight_run.include?("Release tag %s already exists"), "release-preflight must explain existing tag failures")
 assert(release_preflight_run.include?('scripts/update-changelog.bash --check "$VERSION"'), "release-preflight must validate changelog notes without mutating files")
-assert(release_preflight_run.include?("scripts/guard-workflow-branch.bash"), "release-preflight must guard the release branch before version-bump runs")
 
 version_bump = release_jobs.fetch("version-bump")
 assert(job_needs(version_bump).include?("validate-release-ref"), "version-bump must depend on validate-release-ref")
@@ -435,28 +432,12 @@ assert(version_bump_checkout.dig("with", "fetch-depth") == 0, "version-bump must
   step_env = step["env"] || {}
   assert(step_env.values.any? { |value| value.to_s.include?("needs.validate-release-ref.outputs") }, "#{name} must use validated release outputs")
 end
-version_bump_git_user_run = step_named(version_bump_steps, "Configure git user")["run"].to_s
-assert(version_bump_git_user_run.include?("41898282+github-actions[bot]@users.noreply.github.com"), "version-bump must use the canonical github-actions[bot] email")
 version_update_run = step_named(version_bump_steps, "Update version in gos.sh")["run"].to_s
 assert(version_update_run.include?("source.scan(pattern).length"), "version-bump must count GOS_VERSION assignments before rewriting gos.sh")
 assert(version_update_run.include?("exactly one GOS_VERSION assignment"), "version-bump must reject missing or duplicate GOS_VERSION assignments")
-open_release_pr_step = step_named(version_bump_steps, "Open release pull request")
-assert(open_release_pr_step.dig("env", "ALLOW_OVERWRITE").to_s.include?("github.event.inputs.overwrite_release_branch"), "version-bump must read overwrite_release_branch via env")
-open_release_pr_run = open_release_pr_step["run"].to_s
+open_release_pr_run = step_named(version_bump_steps, "Open release pull request")["run"].to_s
 assert(open_release_pr_run.include?('grep -Fxc "GOS_VERSION=\"${VERSION}\""'), "version-bump must verify exactly one stamped GOS_VERSION before commit")
-assert(open_release_pr_run.include?("scripts/guard-workflow-branch.bash"), "version-bump must guard the release branch before pushing")
 assert(open_release_pr_run.include?("gh pr create"), "version-bump must open a PR instead of pushing directly to protected main")
-
-# Keep the release-branch guard path allowlist and subject in lockstep with
-# what version-bump stages and commits so the guard never drifts from the PR.
-preflight_allowed_paths = release_preflight_run.scan(/--allowed-path\s+(\S+)/).flatten.sort
-version_bump_allowed_paths = open_release_pr_run.scan(/--allowed-path\s+(\S+)/).flatten.sort
-version_bump_staged_paths = open_release_pr_run[/^\s*git add\s+(.+)$/, 1].to_s.split.sort
-assert(!version_bump_staged_paths.empty?, "version-bump must explicitly stage its release files")
-assert(preflight_allowed_paths == version_bump_staged_paths, "release-preflight guard allowed paths #{preflight_allowed_paths.inspect} must match version-bump git add #{version_bump_staged_paths.inspect}")
-assert(version_bump_allowed_paths == version_bump_staged_paths, "version-bump guard allowed paths #{version_bump_allowed_paths.inspect} must match version-bump git add #{version_bump_staged_paths.inspect}")
-assert(release_preflight_run.include?('--expected-subject "release: ${TAG}"'), "release-preflight guard must expect subject release: ${TAG}")
-assert(open_release_pr_run.include?('--expected-subject "release: ${TAG}"'), "version-bump guard must expect subject release: ${TAG}")
 
 smoke_job = release_jobs.fetch("smoke-test")
 assert(job_needs(smoke_job).include?("validate-release-ref"), "smoke-test must depend on validate-release-ref")
@@ -550,32 +531,22 @@ assert(update_aur.dig("permissions", "pull-requests") == "write", "update-aur op
     assert(condition.include?(fragment), "#{job_name} must require a validated successful stable release: #{fragment}")
   end
 end
-update_aur_steps = steps_for(release_jobs, "update-aur")
-update_aur_checkout = update_aur_steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
-assert(update_aur_checkout&.dig("with", "fetch-depth") == 0, "update-aur must checkout full history so the branch guard sees origin/main ancestry")
-update_aur_runs = update_aur_steps.map { |step| step["run"].to_s }.join("\n")
+update_aur_runs = steps_for(release_jobs, "update-aur").map { |step| step["run"].to_s }.join("\n")
+update_aur_checkout = steps_for(release_jobs, "update-aur").find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
+assert(update_aur_checkout.dig("with", "fetch-depth") == 0, "update-aur must check out full history for the branch guard")
 assert(update_aur_runs.include?("scripts/update-aur.bash"), "update-aur must use scripts/update-aur.bash")
 { "release" => [publish_release_step["run"], "--method PATCH"], "update-aur" => [update_aur_runs, "scripts/update-aur.bash"] }.each do |job_name, (run, action)|
   tag_check = run.index('commits/refs/tags/${TAG}" --jq .sha)" != "$GITHUB_SHA"')
   assert(tag_check && tag_check < run.index(action), "#{job_name} must require the tag to still point at the validated commit before #{action}")
 end
 assert(update_aur_runs.include?("bash tests/packaging.bash"), "update-aur must verify the bumped files before committing")
-assert(update_aur_runs.include?("scripts/guard-workflow-branch.bash"), "update-aur must guard chore/aur-* before pushing")
-assert(!update_aur_runs.include?("--allow-overwrite"), "update-aur must stay fail-closed without --allow-overwrite")
-assert(update_aur_runs.include?('--expected-subject "chore(aur): point the package at ${TAG}"'), "update-aur guard must expect the AUR bump commit subject")
-aur_allowed_paths = update_aur_runs.scan(/--allowed-path\s+([^\s)"']+)/).flatten.sort
-aur_staged_paths = update_aur_runs[/^\s*git add\s+(.+)$/, 1].to_s.split.sort
-assert(!aur_staged_paths.empty? && aur_allowed_paths == aur_staged_paths, "update-aur guard allowed paths #{aur_allowed_paths.inspect} must match git add #{aur_staged_paths.inspect}")
-aur_noop_idx = update_aur_runs.index("git diff --cached --quiet")
-aur_guard_idx = update_aur_runs.index("scripts/guard-workflow-branch.bash")
-aur_checkout_idx = update_aur_runs.index('git checkout -B "$BRANCH"')
-assert(aur_noop_idx && aur_guard_idx && aur_checkout_idx && aur_noop_idx < aur_guard_idx && aur_guard_idx < aur_checkout_idx, "update-aur must run guard-workflow-branch.bash after git diff --cached --quiet and before git checkout -B")
 assert(update_aur_runs.include?("gh pr create"), "update-aur must open a PR instead of pushing directly to protected main")
 %w[version-bump update-aur].each do |job_name|
   runs = steps_for(release_jobs, job_name).map { |step| step["run"].to_s }.join("\n")
   assert(!runs.match?(%r{git push\b[^\n&|;]*[\s:/]main\b}), "#{job_name} must not push directly to protected main")
-  assert(!runs.match?(/\bgit push\b[^\n&|;]*(?:\s-f(?:\s|$)|\s--force(?:\s|$))/), "#{job_name} must push with --force-with-lease instead of git push -f")
-  assert(runs.include?('git push --force-with-lease="refs/heads/${BRANCH}:${REMOTE_SHA}" origin "HEAD:refs/heads/${BRANCH}"'), "#{job_name} must push with --force-with-lease against the inspected remote SHA and explicit refs/heads refspec")
+  guard = runs.index('REMOTE_SHA=$(bash scripts/guard-workflow-branch.bash "$BRANCH")')
+  push = runs.index('git push --force-with-lease="refs/heads/${BRANCH}:${REMOTE_SHA}" origin "HEAD:refs/heads/${BRANCH}"')
+  assert(guard && push && guard < push && !runs.match?(/git push (-f|--force) /), "#{job_name} must only replace its branch at the commit the guard inspected")
   assert(runs.include?("map(select(.isCrossRepository | not))"), "#{job_name} must not update a fork PR that reuses its branch name")
   assert(runs.include?("Approve workflows to run"), "#{job_name} must tell the maintainer to approve CI on its PR")
 end

@@ -18,7 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
-- Rerunning the `Release` workflow no longer discards manual commits on `release/vX.Y.Z` or `chore/aur-vX.Y.Z`: `release-preflight`, `version-bump`, and `update-aur` inspect the remote branch via `scripts/guard-workflow-branch.bash` and push with `--force-with-lease` against the inspected commit SHA, refusing to overwrite non-workflow commits unless `overwrite_release_branch` is explicitly enabled on a manual dispatch (`update-aur` always fails closed).
+- Rerunning the `Release` workflow no longer discards manual commits on `release/vX.Y.Z` or `chore/aur-vX.Y.Z`: it stops and lists them. For the release branch, the new `overwrite_release_branch` input discards them.
 - The `Release` workflow rejects a pushed `vX.Y.Z` tag that does not point at the merge commit of its `release/vX.Y.Z` pull request, so later changes cannot ship outside that version's notes, and stops before publishing if the tag has moved or been deleted since validation. Tagging a fix merged after that pull request now needs an annotated tag with a `Release-Recovery: <merge-sha>` trailer, and its note in the `[X.Y.Z]` section with none left under `[Unreleased]`.
 - A pushed release tag no longer blocks unrelated pull requests until the `chore/aur-vX.Y.Z` PR merges; the non-required `AUR Sync` CI check reports an AUR package that lags the latest published release.
 - Switching to an installed version or rolling back against a read-only `GOS_VERSIONS_DIR` (where the versions lock is skipped) now re-checks the symlink target after activation and exits `1` with an actionable error if a concurrent privileged removal left the install slot dangling or incomplete.
