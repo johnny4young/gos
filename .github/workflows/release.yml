@@ -34,8 +34,6 @@ jobs:
     outputs:
       version: ${{ steps.release-ref.outputs.version }}
       tag: ${{ steps.release-ref.outputs.tag }}
-      # Tag pushes only; later jobs build this commit even if the tag moves.
-      commit: ${{ steps.release-ref.outputs.commit }}
       is_prerelease: ${{ steps.release-ref.outputs.is_prerelease }}
     steps:
       # Only the tag-push ancestry check below needs the repository; a manual
@@ -88,11 +86,9 @@ jobs:
 
           # Tag-push releases must point at the release PR's merge commit; manual
           # releases are already restricted to the main ref above.
-          COMMIT=""
           if [ "$EVENT_NAME" = "push" ]; then
             git fetch origin main
             bash scripts/validate-release-tag.bash "$TAG"
-            COMMIT=$(git rev-parse --verify "refs/tags/${TAG}^{commit}")
           fi
 
           # A semver pre-release (1.2.3-rc1) carries a '-'. Compute the flag once
@@ -106,7 +102,6 @@ jobs:
           {
             printf 'version=%s\n' "$VERSION"
             printf 'tag=%s\n' "$TAG"
-            printf 'commit=%s\n' "$COMMIT"
             printf 'is_prerelease=%s\n' "$IS_PRERELEASE"
           } >> "$GITHUB_OUTPUT"
 
@@ -242,9 +237,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
+      # Without a ref, checkout takes the pushed tag and fails if it no longer
+      # points at github.sha, the validated commit.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.validate-release-ref.outputs.commit }}
 
       - name: Make script executable
         run: chmod +x gos.sh
@@ -274,8 +269,6 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.validate-release-ref.outputs.commit }}
 
       - name: Make scripts executable
         run: chmod +x gos.sh install.sh
@@ -392,6 +385,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ steps.create-release.outputs.id }}
+          TAG: ${{ needs.validate-release-ref.outputs.tag }}
           IS_PRERELEASE: ${{ needs.validate-release-ref.outputs.is_prerelease }}
         run: |
           : "${RELEASE_ID:?missing draft release id}"
@@ -404,6 +398,11 @@ jobs:
           else
             make_latest="true"
           fi
+          # Publishing would recreate a deleted tag on the default branch.
+          if [ "$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG}" --jq .sha)" != "$GITHUB_SHA" ]; then
+            printf '::error::Release tag %s no longer points at %s\n' "$TAG" "$GITHUB_SHA"
+            exit 1
+          fi
           gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
             -F draft=false \
             -f make_latest="$make_latest" >/dev/null
@@ -415,10 +414,8 @@ jobs:
         if: needs.validate-release-ref.outputs.is_prerelease != 'true'
         env:
           TAG: ${{ needs.validate-release-ref.outputs.tag }}
-          COMMIT: ${{ needs.validate-release-ref.outputs.commit }}
         run: |
           : "${TAG:?missing release tag}"
-          : "${COMMIT:?missing release commit}"
           major="${TAG%%.*}"
           case "$major" in
             v[0-9] | v[0-9][0-9]) ;;
@@ -427,7 +424,7 @@ jobs:
               exit 1
               ;;
           esac
-          git tag -f "$major" "$COMMIT"
+          git tag -f "$major" "$GITHUB_SHA"
           git push -f origin "refs/tags/${major}"
 
   update-formula:
@@ -441,10 +438,8 @@ jobs:
     steps:
       - name: Checkout the released gos source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          # The vendored bump script and the formula template ship with the
-          # released source, so check out the validated commit (not the tap).
-          ref: ${{ needs.validate-release-ref.outputs.commit }}
+        # The vendored bump script and the formula template ship with the
+        # released source, so check out the pushed tag (not the tap).
 
       # On a fork the missing secret is expected and the vendored script warns
       # and exits 0. On the canonical repository it means the key was rotated
@@ -516,6 +511,11 @@ jobs:
         run: |
           : "${TAG:?missing release tag}"
           VERSION="${TAG#v}"
+          # The tarball is downloaded by tag name, and this job checks out main.
+          if [ "$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG}" --jq .sha)" != "$GITHUB_SHA" ]; then
+            printf '::error::Release tag %s no longer points at %s\n' "$TAG" "$GITHUB_SHA"
+            exit 1
+          fi
           scripts/update-aur.bash "${VERSION}"
           bash tests/packaging.bash
           git config user.name "github-actions[bot]"
