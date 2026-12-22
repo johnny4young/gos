@@ -36,9 +36,9 @@ there is no review queue):
    downloads the tag's source tarball, computes its sha256, and rewrites
    `pkgver`, `pkgrel=1`, `source`, and `sha256sums` in both `PKGBUILD` and
    `.SRCINFO` (pass the digest as a second argument to skip the download).
-2. Run `GOS_STRICT_AUR_VERSION=1 bash tests/packaging.bash` to verify that
-   the two files agree, that `pkgver` matches `GOS_VERSION`, and that every
-   packaged path exists before you push.
+2. `tests/packaging.bash` guards that the two files agree and that every
+   packaged path exists; the `AUR Sync` CI check confirms that `pkgver` matches
+   the latest published release.
 3. Push to the AUR remote from a checkout of `ssh://aur@aur.archlinux.org/gos.git`
    (requires an AUR account with an SSH key on file).
 

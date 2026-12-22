@@ -500,7 +500,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: main
-          fetch-depth: 0
           persist-credentials: true
 
       - name: Update PKGBUILD and .SRCINFO from the release tarball
@@ -511,7 +510,7 @@ jobs:
           : "${TAG:?missing release tag}"
           VERSION="${TAG#v}"
           scripts/update-aur.bash "${VERSION}"
-          GOS_STRICT_AUR_VERSION=1 bash tests/packaging.bash
+          bash tests/packaging.bash
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add packaging/aur/PKGBUILD packaging/aur/.SRCINFO
