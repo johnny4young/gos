@@ -34,6 +34,8 @@ jobs:
     outputs:
       version: ${{ steps.release-ref.outputs.version }}
       tag: ${{ steps.release-ref.outputs.tag }}
+      # Tag pushes only; later jobs build this commit even if the tag moves.
+      commit: ${{ steps.release-ref.outputs.commit }}
       is_prerelease: ${{ steps.release-ref.outputs.is_prerelease }}
     steps:
       # Only the tag-push ancestry check below needs the repository; a manual
@@ -84,12 +86,13 @@ jobs:
               ;;
           esac
 
-          # Tag-push releases must point at the merged release PR's merge commit
-          # on main (or an explicitly annotated recovery commit after it); manual
+          # Tag-push releases must point at the release PR's merge commit; manual
           # releases are already restricted to the main ref above.
+          COMMIT=""
           if [ "$EVENT_NAME" = "push" ]; then
             git fetch origin main
-            bash scripts/validate-release-tag.bash "$TAG" "$VERSION"
+            bash scripts/validate-release-tag.bash "$TAG"
+            COMMIT=$(git rev-parse --verify "refs/tags/${TAG}^{commit}")
           fi
 
           # A semver pre-release (1.2.3-rc1) carries a '-'. Compute the flag once
@@ -103,6 +106,7 @@ jobs:
           {
             printf 'version=%s\n' "$VERSION"
             printf 'tag=%s\n' "$TAG"
+            printf 'commit=%s\n' "$COMMIT"
             printf 'is_prerelease=%s\n' "$IS_PRERELEASE"
           } >> "$GITHUB_OUTPUT"
 
@@ -240,7 +244,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.validate-release-ref.outputs.tag }}
+          ref: ${{ needs.validate-release-ref.outputs.commit }}
 
       - name: Make script executable
         run: chmod +x gos.sh
@@ -271,7 +275,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.validate-release-ref.outputs.tag }}
+          ref: ${{ needs.validate-release-ref.outputs.commit }}
 
       - name: Make scripts executable
         run: chmod +x gos.sh install.sh
@@ -411,8 +415,10 @@ jobs:
         if: needs.validate-release-ref.outputs.is_prerelease != 'true'
         env:
           TAG: ${{ needs.validate-release-ref.outputs.tag }}
+          COMMIT: ${{ needs.validate-release-ref.outputs.commit }}
         run: |
           : "${TAG:?missing release tag}"
+          : "${COMMIT:?missing release commit}"
           major="${TAG%%.*}"
           case "$major" in
             v[0-9] | v[0-9][0-9]) ;;
@@ -421,7 +427,7 @@ jobs:
               exit 1
               ;;
           esac
-          git tag -f "$major" "refs/tags/${TAG}^{commit}"
+          git tag -f "$major" "$COMMIT"
           git push -f origin "refs/tags/${major}"
 
   update-formula:
@@ -437,8 +443,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # The vendored bump script and the formula template ship with the
-          # released source, so check out the published tag (not the tap).
-          ref: ${{ needs.validate-release-ref.outputs.tag }}
+          # released source, so check out the validated commit (not the tap).
+          ref: ${{ needs.validate-release-ref.outputs.commit }}
 
       # On a fork the missing secret is expected and the vendored script warns
       # and exits 0. On the canonical repository it means the key was rotated

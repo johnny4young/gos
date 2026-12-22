@@ -374,6 +374,7 @@ assert(validate_job.dig("permissions", "contents") == "read", "validate-release-
 assert(validate_job.dig("permissions", "pull-requests") == "read", "validate-release-ref must request pull-requests: read")
 assert(validate_job.dig("outputs", "version") == "${{ steps.release-ref.outputs.version }}", "validate-release-ref must expose version output")
 assert(validate_job.dig("outputs", "tag") == "${{ steps.release-ref.outputs.tag }}", "validate-release-ref must expose tag output")
+assert(validate_job.dig("outputs", "commit") == "${{ steps.release-ref.outputs.commit }}", "validate-release-ref must expose commit output")
 validate_steps = steps_for(release_jobs, "validate-release-ref")
 validate_step = step_named(validate_steps, "Validate release ref")
 assert(validate_step, "validate-release-ref must validate the release ref")
@@ -390,6 +391,7 @@ validate_run = validate_step["run"].to_s
   "scripts/validate-release-tag.bash",
   "version=%s",
   "tag=%s",
+  "commit=%s",
   "GITHUB_OUTPUT"
 ].each do |fragment|
   assert(validate_run.include?(fragment), "validate-release-ref must include #{fragment}")
@@ -445,7 +447,7 @@ smoke_steps = steps_for(release_jobs, "smoke-test")
 smoke_runs = smoke_steps.map { |step| step["run"].to_s }
 smoke_checkout = smoke_steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
 assert(smoke_checkout, "smoke-test must checkout the release tag")
-assert(smoke_checkout.dig("with", "ref").to_s.include?("needs.validate-release-ref.outputs.tag"), "smoke-test must checkout the validated release tag")
+assert(smoke_checkout.dig("with", "ref").to_s.include?("needs.validate-release-ref.outputs.commit"), "smoke-test must checkout the validated release commit")
 assert(smoke_runs.any? { |run| run.include?("./gos.sh version") }, "release smoke-test must run gos version")
 assert(smoke_runs.any? { |run| run.include?("./gos.sh help") }, "release smoke-test must run gos help")
 
@@ -462,7 +464,7 @@ assert(release_uses.any? { |used| used.start_with?("softprops/action-gh-release@
 assert(release_uses.any? { |used| used.start_with?("actions/attest@") }, "release workflow must use actions/attest")
 release_checkout = release_steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
 assert(release_checkout, "release job must checkout the release tag")
-assert(release_checkout.dig("with", "ref").to_s.include?("needs.validate-release-ref.outputs.tag"), "release job must checkout the validated release tag")
+assert(release_checkout.dig("with", "ref").to_s.include?("needs.validate-release-ref.outputs.commit"), "release job must checkout the validated release commit")
 
 release_files = release_steps
   .map { |step| step.dig("with", "files").to_s }
@@ -508,7 +510,7 @@ assert(update_formula.dig("permissions", "contents") != "write", "update-formula
 update_formula_steps = steps_for(release_jobs, "update-formula")
 update_formula_checkout = update_formula_steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
 assert(update_formula_checkout, "update-formula must checkout the released gos source for the bump script and template")
-assert(update_formula_checkout.dig("with", "ref").to_s.include?("needs.validate-release-ref.outputs.tag"), "update-formula must checkout the validated release tag")
+assert(update_formula_checkout.dig("with", "ref").to_s.include?("needs.validate-release-ref.outputs.commit"), "update-formula must checkout the validated release commit")
 update_formula_runs = update_formula_steps.map { |step| step["run"].to_s }.join("\n")
 assert(update_formula_runs.include?('TAG:?missing release tag'), "update-formula must use the validated release tag")
 assert(update_formula_runs.include?("scripts/update-homebrew-tap.sh"), "update-formula must use the vendored central-tap bump script")
@@ -1153,7 +1155,8 @@ end
 major_tag_step = release_jobs.fetch("release").fetch("steps").find { |step| step["name"] == "Move the major version tag" }
 assert(major_tag_step, "release job must move the major version tag for uses: johnny4young/gos@v1")
 assert(major_tag_step["if"].to_s.include?("is_prerelease != 'true'"), "the major tag must only follow stable releases")
-assert(major_tag_step["run"].include?('git tag -f "$major" "refs/tags/${TAG}^{commit}"'), "the major tag step must dereference annotated release tags to their commit")
+assert(major_tag_step["run"].include?('git tag -f "$major" "$COMMIT"'), "the major tag must point at the validated release commit")
+assert(major_tag_step.dig("env", "COMMIT") == "${{ needs.validate-release-ref.outputs.commit }}", "the major tag step must read the validated release commit")
 assert(major_tag_step["run"].include?('git push -f origin "refs/tags/${major}"'), "the major tag step must push the tag explicitly")
 
 # Shared Windows PowerShell helpers duplicated between install.ps1 and
