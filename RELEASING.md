@@ -216,8 +216,10 @@ git commit -am "chore(aur): point the package at vX.Y.Z"
 - If the `release` job fails after the tag is pushed, rerun the failed jobs. If
   that cannot succeed and nothing was published, delete the tag
   (`git push origin :refs/tags/vX.Y.Z`) and any draft release, then fix as
-  above. Delete it before preparing a higher version: `tests/packaging.bash`
-  would expect the AUR package to match the unpublished tag.
+  above. Delete it before merging any change to `gos.sh`, `LICENSE`, or
+  `packaging/windows/`, since `tests/packaging.bash` skips the checksum check
+  while the tag exists, and before preparing a higher version, which it would
+  compare with the unpublished tag.
 - If package metadata is stale, rebuild the Windows asset checksum with
   `scripts/build-windows-package.bash` and regenerate metadata with
   `scripts/update-packaging.bash`.
