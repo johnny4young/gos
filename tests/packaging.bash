@@ -38,6 +38,9 @@ bash scripts/build-windows-package.bash "$zip_two"
 sha_one="$(sha256_file "$zip_one")"
 sha_two="$(sha256_file "$zip_two")"
 [ "$sha_one" = "$sha_two" ] || fail "Windows package build must be deterministic"
+entries="$(unzip -Z1 "$zip_one")"
+[ "$entries" = "$(LC_ALL=C sort <<<"$entries")" ] \
+  || fail "Windows package entries must be sorted, not in directory read order"
 
 unzip -l "$zip_one" >"${tmp_dir}/zip-list.txt"
 assert_file_contains "${tmp_dir}/zip-list.txt" "gos/gos.sh"
@@ -183,26 +186,25 @@ while IFS= read -r packaged; do
   [ -f "$packaged" ] || fail "AUR PKGBUILD installs a missing file: ${packaged}"
 done <<<"$aur_sources"
 
-# The AUR package must track the released gos version: 1.9.0 shipped with
-# the PKGBUILD still at 1.8.0 because nothing compared them. It may stay on the
-# preceding stable release only while a stable version is untagged (no tarball
-# to hash yet) or for a pre-release, which never moves the AUR package.
+# The AUR package tracks GOS_VERSION. It may stay on the newest stable tag only
+# while a promoted version is unpublished or is a pre-release.
 gos_version="$(sed -n 's/^GOS_VERSION="\([^"]*\)"$/\1/p' gos.sh)"
 [ -n "$gos_version" ] || fail "could not read GOS_VERSION from gos.sh"
 if [ "$pkgbuild_ver" != "$gos_version" ]; then
-  prev_stable_ver="$(awk -v cur="$gos_version" '
-    /^## \[/ {
-      v = $0
-      sub(/^## \[/, "", v)
-      sub(/\].*/, "", v)
-      if (v == cur) { seen = 1; next }
-      if (seen && v ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) { print v; exit }
-    }
-  ' CHANGELOG.md)"
+  released="$(git tag -l 'v[0-9]*' --sort=-v:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !seen++')"
   if ! grep -Fq "## [${gos_version}] - " CHANGELOG.md \
-    || [ "$pkgbuild_ver" != "$prev_stable_ver" ] \
-    || { [[ "$gos_version" != *-* ]] && git rev-parse -q --verify "refs/tags/v${gos_version}" >/dev/null 2>&1; }; then
+    || [ "v${pkgbuild_ver}" != "$released" ]; then
     fail "AUR PKGBUILD pkgver (${pkgbuild_ver}) must match GOS_VERSION (${gos_version}); run scripts/update-aur.bash ${gos_version}"
+  fi
+fi
+
+# The tag run rejects a committed checksum that differs from its own build, so
+# catch that before the tag exists. Without any tags this cannot be told apart.
+if [ -n "$(git tag -l 'v[0-9]*')" ] \
+  && ! git rev-parse -q --verify "refs/tags/v${gos_version}" >/dev/null 2>&1; then
+  if ! grep -qF "\$checksum = '${sha_one}'" packaging/chocolatey/tools/chocolateyInstall.ps1 \
+    || ! grep -qF "InstallerSha256: ${sha_one}" packaging/winget/johnny4young.gos.yaml; then
+    fail "Windows checksum is stale for untagged v${gos_version}; run scripts/update-packaging.bash ${gos_version} ${sha_one}"
   fi
 fi
 
