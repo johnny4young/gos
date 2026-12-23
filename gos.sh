@@ -2142,7 +2142,10 @@ _gos_lock_is_unreadable() {
   local lock_dir="$1" file
   [ -r "$lock_dir" ] && [ -x "$lock_dir" ] || return 0
   for file in "${lock_dir}/pid" "${lock_dir}/host"; do
-    [ -r "$file" ] || [ ! -e "$file" ] || return 0
+    # The second -e covers a file deleted between the first two tests.
+    if [ -e "$file" ] && [ ! -r "$file" ] && [ -e "$file" ]; then
+      return 0
+    fi
   done
   return 1
 }
@@ -2340,7 +2343,7 @@ _gos_acquire_lock_path() {
   existing_parent=$(_gos_existing_parent_for "$lock_dir")
   if [ ! -x "$existing_parent" ]; then
     _gos_error "cannot enter ${existing_parent}, so gos cannot lock or use ${lock_parent}."
-    echo "If other users should be able to read it, run: sudo chmod 0755 \"${existing_parent}\"" >&2
+    echo "Inspect it with: ls -ld \"${existing_parent}\". If it is meant to be private, choose another GOS_INSTALL_DIR or GOS_VERSIONS_DIR." >&2
     return 1
   fi
   if [ ! -d "$lock_parent" ]; then
@@ -2398,16 +2401,12 @@ _gos_acquire_lock_path() {
   else
     _gos_init_os
     if [ "$(_gos_os)" != "windows" ] && command -v sudo &>/dev/null; then
-      if printf '%s\n' "$$" | sudo tee "$pid_file" >/dev/null 2>&1; then
-        # Set before the next sudo call so an interrupt there still releases it.
+      # One call with a fixed umask, so an interrupt never leaves files this
+      # user cannot read and release.
+      # shellcheck disable=SC2016
+      if sudo sh -c 'umask 022; [ -z "$3" ] || printf "%s\n" "$3" >"$2"; printf "%s\n" "$4" >"$1"' \
+        sh "$pid_file" "$host_file" "$local_host" "$$" >/dev/null 2>&1; then
         printf -v "$pid_written_var" true
-      fi
-      if [ -n "$local_host" ]; then
-        printf '%s\n' "$local_host" | sudo tee "$host_file" >/dev/null 2>&1 || true
-      fi
-      # A strict root umask hides them from this user.
-      if _gos_lock_is_unreadable "$lock_dir"; then
-        sudo chmod 0644 "$pid_file" "$host_file" >/dev/null 2>&1 || true
       fi
     fi
   fi
