@@ -72,8 +72,8 @@ else
     env PATH="${case_dir}/bin:${fake_bin}:${original_path}" bash "$script" doctor
   chmod 755 "${case_dir}/go.gos-lock" "${case_dir}/versions/.gos-lock"
   assert_status 0 "$status" "doctor with unreadable locks" "$output"
-  assert_contains "$output" "warn - lock: a lock at ${case_dir}/go.gos-lock is unreadable" "doctor unreadable lock"
-  assert_contains "$output" "warn - versions-lock: a versions lock at ${case_dir}/versions/.gos-lock is unreadable" "doctor unreadable versions lock"
+  assert_contains "$output" "warn - lock: ${case_dir}/go.gos-lock cannot be read" "doctor unreadable lock"
+  assert_contains "$output" "warn - versions-lock: ${case_dir}/versions/.gos-lock cannot be read" "doctor unreadable versions lock"
   assert_not_contains "$output" "rm -rf" "doctor with unreadable locks"
   [ ! -e "${case_dir}/sudo-called" ] || fail "doctor called sudo for an unreadable lock"
   pass "doctor warns about unreadable locks without sudo or rm -rf advice"

@@ -173,7 +173,9 @@ hosts is not supported; locks whose recorded `host` differs from the local host
 are reported as `unknown` (never `stale`) so `status`/`doctor` do not suggest
 removing a live foreign lock. A lock this user cannot read is `unreadable`: it
 blocks and waits like a held one, and `_gos_lock_state` never calls `sudo` to
-look inside. Version discovery only matches
+look inside. A parent directory this user cannot enter is reported the same way,
+and taking a lock there fails with exit 1 before creating it. Version discovery
+only matches
 `go*` entries, so the lock is never listed as a version; `gos self-uninstall
 --all` locks each path only if its parent already exists and drops the
 versions lock right before `rmdir "$GOS_VERSIONS_DIR"`. `gos status --json`

@@ -2142,7 +2142,7 @@ _gos_lock_is_unreadable() {
   local lock_dir="$1" file
   [ -r "$lock_dir" ] && [ -x "$lock_dir" ] || return 0
   for file in "${lock_dir}/pid" "${lock_dir}/host"; do
-    [ ! -e "$file" ] || [ -r "$file" ] || return 0
+    [ -r "$file" ] || [ ! -e "$file" ] || return 0
   done
   return 1
 }
@@ -2152,11 +2152,12 @@ _gos_lock_owned_by_self() {
   local recorded_pid="" recorded_host="" local_host=""
   [ -d "$lock_dir" ] || return 1
   if _gos_lock_is_unreadable "$lock_dir"; then
-    [ "$pid_written" = "true" ] || return 1
+    [ "$pid_written" = "true" ] && [ "$(_gos_os)" != "windows" ] || return 1
     recorded_pid=$(sudo cat "${lock_dir}/pid" 2>/dev/null) || return 1
     recorded_host=$(sudo cat "${lock_dir}/host" 2>/dev/null) || return 1
-    [ "$recorded_pid" = "$$" ] && [ "$recorded_host" = "$(_gos_lock_host)" ]
-    return
+    [ "$recorded_pid" = "$$" ] && [ "$recorded_host" = "$(_gos_lock_host)" ] || return 1
+    # Explicit: in a trap, a bare return yields the status from before the trap.
+    return 0
   fi
   if [ -f "${lock_dir}/pid" ]; then
     recorded_pid=$(sed -n '1p' "${lock_dir}/pid" 2>/dev/null || true)
@@ -2232,11 +2233,21 @@ _gos_lock_state() {
   local lock_dir="${1:-}" pid="" lock_host="" local_host=""
   [ -n "$lock_dir" ] || lock_dir=$(_gos_lock_dir)
   if [ ! -d "$lock_dir" ]; then
-    printf 'none||\n'
+    # A parent this user cannot enter hides whether the lock exists.
+    if [ -x "$(_gos_existing_parent_for "$lock_dir")" ]; then
+      printf 'none||\n'
+    else
+      printf 'unreadable||\n'
+    fi
     return 0
   fi
   if _gos_lock_is_unreadable "$lock_dir"; then
-    printf 'unreadable||\n'
+    # It may have been released since the check above.
+    if [ -d "$lock_dir" ]; then
+      printf 'unreadable||\n'
+    else
+      printf 'none||\n'
+    fi
     return 0
   fi
   [ -f "${lock_dir}/pid" ] && pid=$(sed -n '1p' "${lock_dir}/pid" 2>/dev/null || true)
@@ -2314,8 +2325,8 @@ _gos_report_existing_lock() {
 
 _gos_acquire_lock_path() {
   local lock_dir="$1" slot="$2" create_parent="${3:-true}"
-  local lock_parent pid_file host_file wait_seconds deadline waited="false"
-  local lock_raw lock_state local_host="" pid_written="false"
+  local lock_parent existing_parent pid_file host_file wait_seconds deadline waited="false"
+  local lock_raw lock_state local_host="" pid_written_var
   _gos_validate_lock_wait || return 1
   # Force base 10 so leading zeros are not read as octal.
   wait_seconds=$((10#$GOS_LOCK_WAIT))
@@ -2323,10 +2334,16 @@ _gos_acquire_lock_path() {
   pid_file="${lock_dir}/pid"
   host_file="${lock_dir}/host"
 
+  if [ ! -d "$lock_parent" ] && [ "$create_parent" != "true" ]; then
+    return 0
+  fi
+  existing_parent=$(_gos_existing_parent_for "$lock_dir")
+  if [ ! -x "$existing_parent" ]; then
+    _gos_error "cannot enter ${existing_parent}, so gos cannot lock or use ${lock_parent}."
+    echo "If other users should be able to read it, run: sudo chmod 0755 \"${existing_parent}\"" >&2
+    return 1
+  fi
   if [ ! -d "$lock_parent" ]; then
-    if [ "$create_parent" != "true" ]; then
-      return 0
-    fi
     if ! _gos_ensure_dir "$lock_parent"; then
       _gos_error "failed to create parent directory for gos lock: ${lock_parent}"
       return 1
@@ -2361,11 +2378,12 @@ _gos_acquire_lock_path() {
 
   if [ "$slot" = "versions" ]; then
     GOS_VERSIONS_LOCK_DIR="$lock_dir"
-    _GOS_VERSIONS_LOCK_PID_WRITTEN="false"
+    pid_written_var="_GOS_VERSIONS_LOCK_PID_WRITTEN"
   else
     GOS_LOCK_DIR="$lock_dir"
-    _GOS_LOCK_PID_WRITTEN="false"
+    pid_written_var="_GOS_LOCK_PID_WRITTEN"
   fi
+  printf -v "$pid_written_var" false
   local_host=$(_gos_lock_host)
   # The brace group applies 2>/dev/null before the inner redirection is tried:
   # bash reports a failed redirection on the stderr in effect at that moment, so
@@ -2373,7 +2391,7 @@ _gos_acquire_lock_path() {
   # directory created by root (the sudo escalation under a protected parent
   # like /usr/local).
   if { printf '%s\n' "$$" >"$pid_file"; } 2>/dev/null; then
-    pid_written="true"
+    printf -v "$pid_written_var" true
     if [ -n "$local_host" ]; then
       { printf '%s\n' "$local_host" >"$host_file"; } 2>/dev/null || true
     fi
@@ -2381,19 +2399,17 @@ _gos_acquire_lock_path() {
     _gos_init_os
     if [ "$(_gos_os)" != "windows" ] && command -v sudo &>/dev/null; then
       if printf '%s\n' "$$" | sudo tee "$pid_file" >/dev/null 2>&1; then
-        pid_written="true"
+        # Set before the next sudo call so an interrupt there still releases it.
+        printf -v "$pid_written_var" true
       fi
       if [ -n "$local_host" ]; then
         printf '%s\n' "$local_host" | sudo tee "$host_file" >/dev/null 2>&1 || true
       fi
-      # A strict root umask would otherwise hide them from this user.
-      sudo chmod 0644 "$pid_file" "$host_file" >/dev/null 2>&1 || true
+      # A strict root umask hides them from this user.
+      if _gos_lock_is_unreadable "$lock_dir"; then
+        sudo chmod 0644 "$pid_file" "$host_file" >/dev/null 2>&1 || true
+      fi
     fi
-  fi
-  if [ "$slot" = "versions" ]; then
-    _GOS_VERSIONS_LOCK_PID_WRITTEN="$pid_written"
-  else
-    _GOS_LOCK_PID_WRITTEN="$pid_written"
   fi
 }
 
@@ -8366,7 +8382,7 @@ cmd_doctor() {
     none) _gos_doctor_check "ok" "lock" "no gos operation lock is present" ;;
     held) _gos_doctor_check "ok" "lock" "another gos operation is running (pid ${doctor_lock_pid:-unknown})" ;;
     unknown) _gos_doctor_check "warn" "lock" "a lock at ${doctor_lock_dir} is owned by host ${doctor_lock_host:-unknown} (pid ${doctor_lock_pid:-unknown}) and cannot be verified locally" "Verify no gos operation is running on ${doctor_lock_host:-that host} before removing ${doctor_lock_dir}." ;;
-    unreadable) _gos_doctor_check "warn" "lock" "a lock at ${doctor_lock_dir} is unreadable and blocks mutating commands" "Check permissions or inspect ${doctor_lock_dir} with sudo before removing it." ;;
+    unreadable) _gos_doctor_check "warn" "lock" "${doctor_lock_dir} cannot be read, which blocks mutating commands" "Check permissions or inspect ${doctor_lock_dir} with sudo before removing it." ;;
     *) _gos_doctor_check "warn" "lock" "a stale lock at ${doctor_lock_dir} blocks mutating commands" "Remove it if no gos install/update is active: rm -rf \"${doctor_lock_dir}\"" ;;
   esac
 
@@ -8382,7 +8398,7 @@ cmd_doctor() {
       none) _gos_doctor_check "ok" "versions-lock" "no gos versions lock is present" ;;
       held) _gos_doctor_check "ok" "versions-lock" "another gos operation is using ${GOS_VERSIONS_DIR} (pid ${doctor_versions_lock_pid:-unknown})" ;;
       unknown) _gos_doctor_check "warn" "versions-lock" "a versions lock at ${doctor_versions_lock_dir} is owned by host ${doctor_versions_lock_host:-unknown} (pid ${doctor_versions_lock_pid:-unknown}) and cannot be verified locally" "Verify no gos operation is running on ${doctor_versions_lock_host:-that host} before removing ${doctor_versions_lock_dir}." ;;
-      unreadable) _gos_doctor_check "warn" "versions-lock" "a versions lock at ${doctor_versions_lock_dir} is unreadable and blocks mutating commands" "Check permissions or inspect ${doctor_versions_lock_dir} with sudo before removing it." ;;
+      unreadable) _gos_doctor_check "warn" "versions-lock" "${doctor_versions_lock_dir} cannot be read, which blocks mutating commands" "Check permissions or inspect ${doctor_versions_lock_dir} with sudo before removing it." ;;
       *) _gos_doctor_check "warn" "versions-lock" "a stale versions lock at ${doctor_versions_lock_dir} blocks mutating commands" "Remove it if no gos install/update is active: rm -rf \"${doctor_versions_lock_dir}\"" ;;
     esac
   fi

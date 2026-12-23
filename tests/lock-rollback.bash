@@ -867,7 +867,12 @@ if ! readonly_bit_enforced "$root_tree"; then
 else
   cat >"${case_dir}/bin/sudo" <<'UMASK_SUDO'
 #!/usr/bin/env bash
-umask 077
+printf '%s\n' "$*" >>"$GOS_TEST_SUDO_LOG"
+if [ "$1" = "${GOS_TEST_INTERRUPT_ON:-}" ]; then
+  kill -TERM "$PPID"
+  exit 143
+fi
+umask "${GOS_TEST_ROOT_UMASK:-077}"
 find "$GOS_TEST_ROOT_TREE" ! -type l -exec "$GOS_TEST_REAL_CHMOD" u+rwX {} \;
 "$@"
 status=$?
@@ -883,7 +888,8 @@ NO_SUDO
 
   run_with_root_sudo() {
     run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
-      GOS_TEST_REAL_CHMOD="$real_chmod" GOS_TEST_ROOT_TREE="$root_tree" "$@"
+      GOS_TEST_REAL_CHMOD="$real_chmod" GOS_TEST_ROOT_TREE="$root_tree" \
+      GOS_TEST_SUDO_LOG="${case_dir}/root-sudo.log" "$@"
   }
 
   chmod 555 "$root_tree"
@@ -919,6 +925,40 @@ NO_SUDO
     try_release own "$2" "" "" true
   ' bash "$sourceable_script" "$root_tree"
   release_output="$output"
+
+  GOS_TEST_INTERRUPT_ON="chmod" run_with_root_sudo bash -c '
+    . "$1"
+    trap _gos_release_lock EXIT
+    trap "exit 143" TERM
+    _gos_acquire_lock_path "$2/interrupted.gos-lock" install true
+  ' bash "$sourceable_script" "$root_tree"
+  interrupt_status="$status" interrupt_output="$output"
+
+  : >"${case_dir}/root-sudo.log"
+  GOS_TEST_ROOT_UMASK=022 run_with_root_sudo bash -c '
+    . "$1"
+    _gos_acquire_lock_path "$2/default-umask.gos-lock" install true
+    _gos_release_lock
+  ' bash "$sourceable_script" "$root_tree"
+  default_umask_calls="$(<"${case_dir}/root-sudo.log")"
+
+  # Directories an earlier version left as 0700 root hide any lock below them.
+  hidden_versions="${root_tree}/hidden/versions"
+  run_with_root_sudo sudo mkdir -p "$hidden_versions"
+  : >"${case_dir}/root-sudo.log"
+  hidden_failures=""
+  for args in "install 1.21.6" "install 1.21.6" "status --json" doctor; do
+    # shellcheck disable=SC2086
+    GOS_TEST_INSTALL_DIR="${case_dir}/hidden-go" GOS_TEST_VERSIONS_DIR="$hidden_versions" \
+      run_with_root_sudo bash "$script" $args
+    case "${args}:${status}:${output}" in
+      install*:1:*"cannot enter ${root_tree}/hidden"*) ;;
+      status*:0:*'"versions_lock":{"state":"unreadable","pid":null}'*) ;;
+      doctor:0:*"warn - versions-lock: ${hidden_versions}/.gos-lock cannot be read"*) ;;
+      *) hidden_failures="${hidden_failures}${args} (status ${status}): ${output}"$'\n' ;;
+    esac
+  done
+  hidden_calls="$(<"${case_dir}/root-sudo.log")"
   find "$root_tree" ! -type l -exec "$real_chmod" u+rwX {} \;
 
   assert_status 0 "$install_status" "consecutive installs through sudo with umask 077" "$install_output"
@@ -928,7 +968,28 @@ NO_SUDO
   for expected in other-pid=kept other-host=kept unwritten=kept own=released; do
     assert_contains "$release_output" "$expected" "release of an unreadable lock"
   done
+  assert_status 143 "$interrupt_status" "interrupted lock acquisition" "$interrupt_output"
+  [ ! -e "${root_tree}/interrupted.gos-lock" ] || fail "an interrupt while fixing lock modes left the lock behind"
+  assert_contains "$default_umask_calls" "tee ${root_tree}/default-umask.gos-lock/pid" "default umask lock goes through sudo"
+  assert_not_contains "$default_umask_calls" "chmod" "a readable lock needs no extra sudo call"
+  [ -z "$hidden_failures" ] || fail "versions tree under an unsearchable parent: ${hidden_failures}"
+  [ -z "$hidden_calls" ] || fail "an unsearchable parent invoked sudo: ${hidden_calls}"
+  [ ! -e "${case_dir}/hidden-go.gos-lock" ] || fail "an unsearchable versions tree left the install lock behind"
   pass "locks created through sudo with umask 077 are readable and only their owner releases them"
+
+  run_with_root_sudo bash -c '
+    . "$1"
+    _gos_os() { printf "windows\n"; }
+    lock="$2/windows.gos-lock"
+    mkdir "$lock"
+    chmod 000 "$lock"
+    : >"$GOS_TEST_SUDO_LOG"
+    _gos_release_lock_dir "$lock" true
+    [ -d "$lock" ] && [ ! -s "$GOS_TEST_SUDO_LOG" ] || exit 1
+    _gos_lock_is_unreadable() { rm -rf "$1"; }
+    [ "$(_gos_lock_state "$lock")" = "none||" ]
+  ' bash "$sourceable_script" "$case_dir"
+  assert_status 0 "$status" "unreadable lock on Windows, then released while its state is read" "$output"
 
   unreadable_lock="${case_dir}/go.gos-lock"
   partial="${case_dir}/cache/go1.21.6.linux-amd64.tar.gz.partial"
