@@ -579,11 +579,15 @@ cat >"${case_dir}/bin/stat" <<'FAKE_STAT'
 #!/usr/bin/env bash
 [ "${2:-}" = "%u" ] || exec "$GOS_TEST_REAL_STAT" "$@"
 case ":${GOS_TEST_ROOT_OWNED}:" in
-  *":$3:"*) echo 0 ;;
+  *":${3%/.}:"*) echo 0 ;;
   *) echo 1000 ;;
 esac
 FAKE_STAT
-chmod +x "${case_dir}/bin/stat"
+cat >"${case_dir}/bin/id" <<'FAKE_ID'
+#!/usr/bin/env bash
+echo "${GOS_TEST_UID:-1000}"
+FAKE_ID
+chmod +x "${case_dir}/bin/stat" "${case_dir}/bin/id"
 
 run_ownership_doctor() {
   GOS_TEST_INSTALL_DIR="$1" GOS_TEST_ROOT_OWNED="$2" GOS_TEST_REAL_STAT="$(command -v stat)" \
@@ -596,6 +600,12 @@ if ! ln -s "${case_dir}/home/go1.21.6" "${case_dir}/link/go" 2>/dev/null || [ ! 
 else
   run_ownership_doctor "${case_dir}/root/go" "${case_dir}/root"
   assert_not_contains "$output" "install-ownership" "doctor ownership with a user-writable parent"
+  GOS_TEST_UID=0 run_ownership_doctor "${case_dir}/root/go" "${case_dir}/root"
+  assert_contains "$output" "warn - install-ownership: ${case_dir}/root/go" "doctor ownership as root"
+  chmod +t "${case_dir}/root"
+  GOS_TEST_UID=0 run_ownership_doctor "${case_dir}/root/go" "${case_dir}/root"
+  chmod -t "${case_dir}/root"
+  assert_not_contains "$output" "install-ownership" "doctor ownership as root with a sticky parent"
 
   chmod u-w "${case_dir}/root" "${case_dir}/link"
   run_ownership_doctor "${case_dir}/root/go" "${case_dir}/root"

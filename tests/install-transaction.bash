@@ -13,6 +13,8 @@ real_mv="$(command -v mv)"
 real_ln="$(command -v ln)"
 real_rm="$(command -v rm)"
 real_chmod="$(command -v chmod)"
+GOS_TEST_REAL_STAT="$(command -v stat)"
+export GOS_TEST_REAL_STAT
 
 cleanup() {
   rm -rf "$test_root"
@@ -378,7 +380,9 @@ cat >"${fake_bin}/chown" <<'FAKE_CHOWN'
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ "${GOS_TEST_UNDER_SUDO:-}" != "1" ]; then
+if [ "${GOS_TEST_UID:-}" = "0" ]; then
+  echo "root chown $*"
+elif [ "${GOS_TEST_UNDER_SUDO:-}" != "1" ]; then
   echo "fake chown permission denied: $*" >&2
   exit 1
 fi
@@ -390,6 +394,19 @@ case "${GOS_TEST_CHOWN_MODE:-ok}" in
   term) kill -TERM "$(cat "${GOS_INSTALL_DIR}.gos-lock/pid")" ;;
 esac
 FAKE_CHOWN
+
+cat >"${fake_bin}/id" <<'FAKE_ID'
+#!/usr/bin/env bash
+[ "$*" = "-u" ] || exit 1
+echo "${GOS_TEST_UID:-1000}"
+FAKE_ID
+
+# Only the GOS_TEST_ROOT_OWNED directory belongs to root.
+cat >"${fake_bin}/stat" <<'FAKE_STAT'
+#!/usr/bin/env bash
+[ "${2:-}" = "%u" ] || exec "$GOS_TEST_REAL_STAT" "$@"
+if [ "${3%/.}" = "${GOS_TEST_ROOT_OWNED:-}" ]; then echo 0; else echo 1000; fi
+FAKE_STAT
 
 cat >"${fake_bin}/sudo" <<'FAKE_SUDO'
 #!/usr/bin/env bash
@@ -404,7 +421,8 @@ FAKE_SUDO
 chmod +x "${fake_bin}/uname" "${fake_bin}/curl" "${fake_bin}/jq" \
   "${fake_bin}/sha256sum" "${fake_bin}/tar" "${fake_bin}/unzip" \
   "${fake_bin}/go" "${fake_bin}/mkdir" "${fake_bin}/mv" \
-  "${fake_bin}/rm" "${fake_bin}/ln" "${fake_bin}/chown" "${fake_bin}/sudo"
+  "${fake_bin}/rm" "${fake_bin}/ln" "${fake_bin}/chown" "${fake_bin}/sudo" \
+  "${fake_bin}/id" "${fake_bin}/stat"
 
 create_old_install() {
   local install_dir="$1"
@@ -521,6 +539,15 @@ assert_new_install_active() {
   fi
 }
 
+assert_normalized_modes() {
+  local tree="$1" name="$2" expected_mode actual_mode
+  for expected_mode in "drwxr-xr-x ." "-rwxr-xr-x bin/go" "-rw-r--r-- VERSION_MARKER"; do
+    # shellcheck disable=SC2012 # ls is the portable way to print a mode.
+    actual_mode=$(ls -ld "${tree}/${expected_mode#* }" | cut -c 1-10)
+    [ "$actual_mode" = "${expected_mode%% *}" ] || fail "${name}: ${expected_mode#* } has mode ${actual_mode}"
+  done
+}
+
 assert_no_backup_left() {
   local install_dir="$1" name="$2"
   local backups
@@ -620,11 +647,7 @@ sudo mv go go.gos-backup
 sudo mv go.gos-staging/go go
 sudo mv go.gos-backup go.gos-rollback
 sudo rm -rf go.gos-staging' ] || fail "protected ownership: unexpected sudo steps: ${steps}"
-    for expected_mode in "drwxr-xr-x ." "-rwxr-xr-x bin/go" "-rw-r--r-- VERSION_MARKER"; do
-      # shellcheck disable=SC2012 # ls is the portable way to print a mode.
-      actual_mode=$(ls -ld "${install_dir}/${expected_mode#* }" | cut -c 1-10)
-      [ "$actual_mode" = "${expected_mode%% *}" ] || fail "protected ownership: ${expected_mode#* } has mode ${actual_mode}"
-    done
+    assert_normalized_modes "$install_dir" "protected ownership"
     [ -L "${install_dir}/dangling-link" ] || fail "protected ownership: dangling link was not preserved"
     pass "a protected install is root-owned and world-readable before activation, whatever the umask"
 
@@ -757,6 +780,44 @@ sudo rm -rf go.gos-staging' ] || fail "protected ownership: unexpected sudo step
   fi
 else
   skip_assertion "protected-parent sudo cases skipped: running as root (id -u == 0) bypasses the read-only parent"
+fi
+
+# gos itself as root: every parent is writable, so only its owner decides.
+root_probe="${test_root}/root-symlink-probe"
+if ln -s "$script" "$root_probe" 2>/dev/null && [ -L "$root_probe" ]; then
+  for scenario in flat side-by-side user-flat user-side-by-side; do
+    name="root_${scenario}"
+    install_dir="${test_root}/${name}/usr/local/go"
+    versions_dir="" tree="$install_dir"
+    case "$scenario" in
+      *side-by-side)
+        versions_dir="${test_root}/${name}/versions"
+        tree="${versions_dir}/go1.21.6"
+        ;;
+    esac
+    root_owned="$(dirname "$tree")"
+    case "$scenario" in user-*) root_owned="" ;; esac
+
+    caller_umask=$(umask)
+    umask 077
+    GOS_TEST_UID=0 GOS_TEST_ROOT_OWNED="$root_owned" run_install "$name" "ok" "default" "$versions_dir"
+    umask "$caller_umask"
+    assert_status 0 "$status" "$name" "$output"
+    assert_new_install_active "$install_dir" "$name"
+    assert_not_contains "$output" "sudo " "$name"
+    chowned=$(printf '%s\n' "$output" | sed -n 's|^root chown \(.*gos-staging\)\.[0-9]*|\1|p')
+    if [ -n "$root_owned" ]; then
+      [ "$chowned" = "-Rh 0:0 ${tree}.gos-staging/go" ] || fail "${name}: unexpected chown: '${chowned}'"
+      assert_normalized_modes "$tree" "$name"
+    else
+      [ -z "$chowned" ] || fail "${name}: a user-owned target must keep its owner: ${chowned}"
+    fi
+    residue=$(find "$(dirname "$tree")" -name '*.gos-staging.*')
+    [ -z "$residue" ] || fail "${name}: left behind ${residue}"
+  done
+  pass "an install run as root is root-owned only inside a root-owned parent"
+else
+  skip_assertion "root-run ownership cases skipped: this filesystem has no real symlinks or modes"
 fi
 
 create_old_install "${test_root}/rollback_mv_failure/usr/local/go"
