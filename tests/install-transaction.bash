@@ -401,11 +401,15 @@ cat >"${fake_bin}/id" <<'FAKE_ID'
 echo "${GOS_TEST_UID:-1000}"
 FAKE_ID
 
-# Only the GOS_TEST_ROOT_OWNED directory belongs to root.
+# Only what is inside the GOS_TEST_ROOT_OWNED directory belongs to root.
 cat >"${fake_bin}/stat" <<'FAKE_STAT'
 #!/usr/bin/env bash
 [ "${2:-}" = "%u" ] || exec "$GOS_TEST_REAL_STAT" "$@"
-if [ "${3%/.}" = "${GOS_TEST_ROOT_OWNED:-}" ]; then echo 0; else echo 1000; fi
+[ -z "${GOS_TEST_STAT_FAIL:-}" ] || exit 1
+case "$3/" in
+  "${GOS_TEST_ROOT_OWNED:-none}"/*) echo 0 ;;
+  *) echo 1000 ;;
+esac
 FAKE_STAT
 
 cat >"${fake_bin}/sudo" <<'FAKE_SUDO'
@@ -785,34 +789,46 @@ fi
 # gos itself as root: every parent is writable, so only its owner decides.
 root_probe="${test_root}/root-symlink-probe"
 if ln -s "$script" "$root_probe" 2>/dev/null && [ -L "$root_probe" ]; then
-  for scenario in flat side-by-side user-flat user-side-by-side; do
+  for scenario in flat side-by-side unknown-owner user-flat user-side-by-side; do
     name="root_${scenario}"
-    install_dir="${test_root}/${name}/usr/local/go"
-    versions_dir="" tree="$install_dir"
+    root_owned="${test_root}/${name}"
+    install_kind="missing-parent" versions_dir="" tree="${root_owned}/.local/go"
     case "$scenario" in
       *side-by-side)
-        versions_dir="${test_root}/${name}/versions"
-        tree="${versions_dir}/go1.21.6"
+        root_owned="${root_owned}/opt"
+        install_kind="default" versions_dir="${root_owned}/gos/versions" tree="${versions_dir}/go1.21.6"
         ;;
     esac
-    root_owned="$(dirname "$tree")"
-    case "$scenario" in user-*) root_owned="" ;; esac
+    mkdir -p "$root_owned"
+    created_parent="$(dirname "$tree")" expected_mode="drwxr-xr-x"
+    case "$scenario" in user-*) root_owned="" expected_mode="drwx------" ;; esac
+    stat_fail=""
+    [ "$scenario" != "unknown-owner" ] || root_owned="" stat_fail="1"
 
     caller_umask=$(umask)
     umask 077
-    GOS_TEST_UID=0 GOS_TEST_ROOT_OWNED="$root_owned" run_install "$name" "ok" "default" "$versions_dir"
+    GOS_TEST_UID=0 GOS_TEST_ROOT_OWNED="$root_owned" GOS_TEST_STAT_FAIL="$stat_fail" \
+      run_install "$name" "ok" "$install_kind" "$versions_dir"
     umask "$caller_umask"
     assert_status 0 "$status" "$name" "$output"
     assert_new_install_active "$install_dir" "$name"
     assert_not_contains "$output" "sudo " "$name"
     chowned=$(printf '%s\n' "$output" | sed -n 's|^root chown \(.*gos-staging\)\.[0-9]*|\1|p')
-    if [ -n "$root_owned" ]; then
-      [ "$chowned" = "-Rh 0:0 ${tree}.gos-staging/go" ] || fail "${name}: unexpected chown: '${chowned}'"
-      assert_normalized_modes "$tree" "$name"
-    else
-      [ -z "$chowned" ] || fail "${name}: a user-owned target must keep its owner: ${chowned}"
-    fi
-    residue=$(find "$(dirname "$tree")" -name '*.gos-staging.*')
+    case "$scenario" in
+      user-*) [ -z "$chowned" ] || fail "${name}: a user-owned target must keep its owner: ${chowned}" ;;
+      *)
+        [ "$chowned" = "-Rh 0:0 ${tree}.gos-staging/go" ] || fail "${name}: unexpected chown: '${chowned}'"
+        assert_normalized_modes "$tree" "$name"
+        ;;
+    esac
+    created_dirs="$created_parent"
+    [ -z "$versions_dir" ] || created_dirs="${created_parent} $(dirname "$created_parent")"
+    for dir in $created_dirs; do
+      # shellcheck disable=SC2012 # ls is the portable way to print a mode.
+      actual_mode=$(ls -ld "$dir" | cut -c 1-10)
+      [ "$actual_mode" = "$expected_mode" ] || fail "${name}: created ${dir} with mode ${actual_mode}"
+    done
+    residue=$(find "$created_parent" -name '*.gos-staging.*')
     [ -z "$residue" ] || fail "${name}: left behind ${residue}"
   done
   pass "an install run as root is root-owned only inside a root-owned parent"
