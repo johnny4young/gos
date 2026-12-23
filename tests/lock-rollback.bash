@@ -138,7 +138,7 @@ FAKE_SUDO
   assert_not_contains "$lock_stderr" "Permission denied" "root-owned lock pid stderr"
   assert_not_contains "$lock_stderr" "go.gos-lock/pid" "root-owned lock pid path in stderr"
   assert_not_contains "$output" "go.gos-lock/pid" "root-owned lock pid path in stdout"
-  grep -q "tee ${case_dir}/go.gos-lock/pid" "${case_dir}/sudo.log" \
+  grep -q "^sh -c .* ${case_dir}/go.gos-lock/pid " "${case_dir}/sudo.log" \
     || fail "the pid write did not fall back to sudo: $(<"${case_dir}/sudo.log")"
   [ ! -e "${case_dir}/go.gos-lock" ] || fail "the root-owned lock was not released"
   [ ! -d "${case_dir}/go.gos-rollback" ] || fail "prune --rollback kept the rollback installation"
@@ -868,15 +868,21 @@ else
   cat >"${case_dir}/bin/sudo" <<'UMASK_SUDO'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GOS_TEST_SUDO_LOG"
-if [ "$1" = "${GOS_TEST_INTERRUPT_ON:-}" ]; then
+interrupt=""
+if [ -n "${GOS_TEST_INTERRUPT_AT:-}" ] && [ "$1" != mkdir ]; then
+  printf 'x' >>"$GOS_TEST_CALLS"
+  [ "$(wc -c <"$GOS_TEST_CALLS" | tr -d ' ')" != "${GOS_TEST_INTERRUPT_AT#*-}" ] || interrupt="${GOS_TEST_INTERRUPT_AT%-*}"
+fi
+if [ "$interrupt" = before ]; then
   kill -TERM "$PPID"
   exit 143
 fi
-umask "${GOS_TEST_ROOT_UMASK:-077}"
+umask 077
 find "$GOS_TEST_ROOT_TREE" ! -type l -exec "$GOS_TEST_REAL_CHMOD" u+rwX {} \;
 "$@"
 status=$?
 find "$GOS_TEST_ROOT_TREE" -depth ! -type l -exec "$GOS_TEST_REAL_CHMOD" u=o {} +
+[ "$interrupt" != after ] || kill -TERM "$PPID"
 exit "$status"
 UMASK_SUDO
   cat >"${case_dir}/no-sudo/sudo" <<'NO_SUDO'
@@ -922,25 +928,25 @@ NO_SUDO
     try_release other-pid "$2" pid 99999999 true
     try_release other-host "$2" host other-host.example true
     try_release unwritten "$2" "" "" false
+    # A lock without a host cannot be proven ours once it is unreadable.
+    (_gos_lock_host() { :; }; try_release no-host "$2" "" "" true)
     try_release own "$2" "" "" true
   ' bash "$sourceable_script" "$root_tree"
   release_output="$output"
 
-  GOS_TEST_INTERRUPT_ON="chmod" run_with_root_sudo bash -c '
-    . "$1"
-    trap _gos_release_lock EXIT
-    trap "exit 143" TERM
-    _gos_acquire_lock_path "$2/interrupted.gos-lock" install true
-  ' bash "$sourceable_script" "$root_tree"
-  interrupt_status="$status" interrupt_output="$output"
-
-  : >"${case_dir}/root-sudo.log"
-  GOS_TEST_ROOT_UMASK=022 run_with_root_sudo bash -c '
-    . "$1"
-    _gos_acquire_lock_path "$2/default-umask.gos-lock" install true
-    _gos_release_lock
-  ' bash "$sourceable_script" "$root_tree"
-  default_umask_calls="$(<"${case_dir}/root-sudo.log")"
+  # Interrupt acquisition before and after each sudo call that fills the lock.
+  interrupt_statuses="" interrupt_leaks=""
+  for interrupt_at in before-1 after-1 before-2 after-2 before-3 after-3; do
+    : >"${case_dir}/sudo-calls"
+    GOS_TEST_INTERRUPT_AT="$interrupt_at" GOS_TEST_CALLS="${case_dir}/sudo-calls" run_with_root_sudo bash -c '
+      . "$1"
+      trap "GOS_TEST_INTERRUPT_AT=; _gos_release_lock" EXIT
+      trap "exit 143" TERM
+      _gos_acquire_lock_path "$2.gos-lock" install true
+    ' bash "$sourceable_script" "${root_tree}/${interrupt_at}"
+    interrupt_statuses="${interrupt_statuses} ${interrupt_at}=${status}"
+    [ ! -d "${root_tree}/${interrupt_at}.gos-lock" ] || interrupt_leaks="${interrupt_leaks} ${interrupt_at}"
+  done
 
   # Directories an earlier version left as 0700 root hide any lock below them.
   hidden_versions="${root_tree}/hidden/versions"
@@ -952,7 +958,7 @@ NO_SUDO
     GOS_TEST_INSTALL_DIR="${case_dir}/hidden-go" GOS_TEST_VERSIONS_DIR="$hidden_versions" \
       run_with_root_sudo bash "$script" $args
     case "${args}:${status}:${output}" in
-      install*:1:*"cannot enter ${root_tree}/hidden"*) ;;
+      install*:1:*"cannot enter ${root_tree}/hidden"*"ls -ld"*) ;;
       status*:0:*'"versions_lock":{"state":"unreadable","pid":null}'*) ;;
       doctor:0:*"warn - versions-lock: ${hidden_versions}/.gos-lock cannot be read"*) ;;
       *) hidden_failures="${hidden_failures}${args} (status ${status}): ${output}"$'\n' ;;
@@ -965,13 +971,11 @@ NO_SUDO
   [ ! -e "${root_tree}/go.gos-lock" ] || fail "sudo umask 077 left the install lock behind"
   [ ! -e "${root_tree}/nested/versions/.gos-lock" ] || fail "sudo umask 077 left the versions lock behind"
   assert_contains "$state_output" "held|" "a lock created through sudo with umask 077 stays readable"
-  for expected in other-pid=kept other-host=kept unwritten=kept own=released; do
+  for expected in other-pid=kept other-host=kept no-host=kept unwritten=kept own=released; do
     assert_contains "$release_output" "$expected" "release of an unreadable lock"
   done
-  assert_status 143 "$interrupt_status" "interrupted lock acquisition" "$interrupt_output"
-  [ ! -e "${root_tree}/interrupted.gos-lock" ] || fail "an interrupt while fixing lock modes left the lock behind"
-  assert_contains "$default_umask_calls" "tee ${root_tree}/default-umask.gos-lock/pid" "default umask lock goes through sudo"
-  assert_not_contains "$default_umask_calls" "chmod" "a readable lock needs no extra sudo call"
+  assert_contains "$interrupt_statuses" "before-1=143 after-1=143" "interrupted lock acquisition"
+  [ -z "$interrupt_leaks" ] || fail "interrupted acquisition left the lock behind:${interrupt_leaks}"
   [ -z "$hidden_failures" ] || fail "versions tree under an unsearchable parent: ${hidden_failures}"
   [ -z "$hidden_calls" ] || fail "an unsearchable parent invoked sudo: ${hidden_calls}"
   [ ! -e "${case_dir}/hidden-go.gos-lock" ] || fail "an unsearchable versions tree left the install lock behind"
@@ -990,6 +994,36 @@ NO_SUDO
     [ "$(_gos_lock_state "$lock")" = "none||" ]
   ' bash "$sourceable_script" "$case_dir"
   assert_status 0 "$status" "unreadable lock on Windows, then released while its state is read" "$output"
+
+  # Create or remove the pid file right after each test of it.
+  run_gos "$case_dir" bash -c '
+    . "$1"
+    [() {
+      local result=0
+      builtin [ "$@" || result=1
+      case "$*" in
+        *"$lock/pid ]")
+          tests=$((tests + 1))
+          if ((tests == change_at)); then
+            if builtin [ "$change" = create ]; then echo "$$" >"$lock/pid"; else mv "$lock/pid" "$lock.moved"; fi
+          fi
+          ;;
+      esac
+      return "$result"
+    }
+    for change in create delete; do
+      for change_at in 1 2 3; do
+        lock="$2/$change-$change_at.gos-lock"
+        tests=0
+        mkdir "$lock"
+        if builtin [ "$change" = delete ]; then echo "$$" >"$lock/pid"; fi
+        echo "$change $change_at $(_gos_lock_state "$lock")"
+      done
+    done
+  ' bash "$sourceable_script" "$case_dir"
+  assert_contains "$output" "create 1 held|" "lock state while its pid file is created"
+  assert_contains "$output" "delete 1 held|" "lock state while its pid file is removed"
+  assert_not_contains "$output" "unreadable" "lock state while its pid file changes"
 
   unreadable_lock="${case_dir}/go.gos-lock"
   partial="${case_dir}/cache/go1.21.6.linux-amd64.tar.gz.partial"
