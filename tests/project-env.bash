@@ -255,7 +255,7 @@ PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
 PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
   GOS_INSTALL_DIR="${case_dir}/go" \
   GOS_VERSIONS_DIR="${case_dir}/versions" \
-  bash -c 'set -euo pipefail; PROMPT_COMMAND=(existing_hook); source "$1"; [ "${PROMPT_COMMAND[0]}" = "__gos_auto_switch" ]; [ "${PROMPT_COMMAND[1]}" = "existing_hook" ]; child_pc=$(bash -c "printf \"%s\" \"\${PROMPT_COMMAND:-}\""); [ -z "$child_pc" ]' \
+  bash -c 'set -euo pipefail; PROMPT_COMMAND=(existing_hook); source "$1"; [ "${PROMPT_COMMAND[0]}" = "__gos_auto_switch && :" ]; [ "${PROMPT_COMMAND[1]}" = "existing_hook" ]; child_pc=$(bash -c "printf \"%s\" \"\${PROMPT_COMMAND:-}\""); [ -z "$child_pc" ]' \
   bash "${case_dir}/hook.sh" \
   || fail "env --auto broke array PROMPT_COMMAND or leaked it to child shells"
 if command -v zsh >/dev/null 2>&1; then
@@ -1006,8 +1006,7 @@ for hook_shell in bash zsh; do
 done
 pass "auto-switch hook skips gos spawns on repeated prompts in a manifest-less directory"
 
-# The hook keeps $? for the prompt, except under errexit, where a nonzero return
-# would end the shell.
+# The hook keeps $? for the prompt without tripping errexit or ERR traps.
 case_dir="${test_root}/env-auto-exit-status"
 mkdir -p "${case_dir}/neutral" "${case_dir}/project" "${case_dir}/missing" "${case_dir}/versions/go1.21.6/bin" "${case_dir}/bin"
 ln -s "$script" "${case_dir}/bin/gos"
@@ -1043,14 +1042,17 @@ for hook_shell in bash zsh; do
     skip_assertion "${hook_shell} errexit auto-switch check skipped: ${hook_shell} unavailable"
     continue
   fi
-  hook_flags=(-f -i)
+  # +Z: with a terminal, zsh's line editor would read it instead of the pipe.
+  hook_flags=(-f -i +Z)
   [ "$hook_shell" != bash ] || hook_flags=(--norc --noprofile -i)
   # shellcheck disable=SC2016 # The interactive shell expands these.
-  errexit_out="$(printf '%s\n' 'set -e' 'false && true' 'source "$HOOK"' 'false || cd "$PROJECT"' 'false && true' 'echo survived' \
+  hook_out="$(printf '%s\n' 'set -e' 'false && true' 'source "$HOOK"' 'false && true' 'echo survived' \
+    'set +e' 'trap "echo trapped" ERR' 'false' 'false || cd "$PROJECT"' 'echo done' \
     | HOME="$case_dir" HOOK="${case_dir}/hook.sh" PROJECT="${case_dir}/project" \
       PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
       GOS_INSTALL_DIR="${case_dir}/go" GOS_VERSIONS_DIR="${case_dir}/versions" \
       "$hook_shell" "${hook_flags[@]}" 2>/dev/null)" || true
-  assert_contains "$errexit_out" "survived" "${hook_shell} with errexit survives the auto-switch hook"
+  [ "$hook_out" = $'survived\ntrapped\ndone' ] \
+    || fail "${hook_shell} auto-switch hook tripped errexit or an ERR trap: ${hook_out}"
 done
-pass "auto-switch hook preserves the exit status and survives errexit shells"
+pass "auto-switch hook preserves the exit status without tripping errexit or ERR traps"
