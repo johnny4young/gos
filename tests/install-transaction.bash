@@ -732,6 +732,51 @@ current_backups=$(find "$(dirname "$install_dir")" -maxdepth 1 -name "go.gos-cur
 [ ! -d "${install_dir}.gos-lock" ] || fail "rollback interrupted after backup: lock left behind"
 pass "rollback arms crash recovery before the active-install rename starts"
 
+# A repair in a root-owned versions tree is interrupted with the old version in
+# its backup dir. The EXIT trap restores it through sudo, where a bare return on
+# Bash 5 reports the signal's status instead of the command's.
+case_dir="${test_root}/repair_interrupted_sudo"
+install_dir="${case_dir}/usr/local/go"
+versions_dir="${case_dir}/versions"
+version_dir="${versions_dir}/go1.21.6"
+archive="${case_dir}/go1.21.6.darwin-arm64.tar.gz"
+mkdir -p "$(dirname "$install_dir")" "$versions_dir"
+: >"${case_dir}/tar.log"
+printf 'fake local archive\n' >"$archive"
+create_old_install "$version_dir"
+chmod u-w "$versions_dir"
+if [ "$(id -u)" -ne 0 ] && [ ! -w "$versions_dir" ]; then
+  set +e
+  output="$(
+    PATH="${fake_bin}:${original_path}" \
+      GOS_INSTALL_DIR="$install_dir" \
+      GOS_VERSIONS_DIR="$versions_dir" \
+      GOS_CACHE_DIR="${case_dir}/cache" \
+      GOS_TEST_TAR_LOG="${case_dir}/tar.log" \
+      GOS_TEST_EXTRACT_MODE="ok" \
+      GOS_TEST_REAL_MKDIR="$real_mkdir" \
+      GOS_TEST_REAL_MV="$real_mv" \
+      GOS_TEST_REAL_RM="$real_rm" \
+      GOS_TEST_REAL_CHMOD="$real_chmod" \
+      GOS_TEST_PROTECTED_PARENT="$versions_dir" \
+      GOS_TEST_MV_KILL_ON_TARGET="$version_dir" \
+      GOS_TEST_MV_KILL_ONCE_MARKER="${case_dir}/mv-killed-once" \
+      bash "$script" install 1.21.6 --from-file "$archive" 2>&1
+  )"
+  status=$?
+  set -e
+  chmod u+w "$versions_dir"
+  assert_status 143 "$status" "repair interrupted under sudo" "$output"
+  assert_contains "$output" "sudo rm -rf ${version_dir}" "repair interrupted under sudo trap"
+  assert_not_contains "$output" "could not restore" "repair interrupted under sudo"
+  assert_old_install_intact "$version_dir" "repair interrupted under sudo"
+  assert_no_backup_left "$version_dir" "repair interrupted under sudo"
+  pass "an interrupted repair restores the previous version through sudo"
+else
+  chmod u+w "$versions_dir"
+  skip_assertion "interrupted sudo repair case skipped: the versions dir stays writable"
+fi
+
 run_install "success_empty" "ok" "default"
 assert_status 0 "$status" "success empty" "$output"
 assert_new_install_active "$install_dir" "success empty"

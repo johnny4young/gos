@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Interrupting (`Ctrl-C` or `kill`) a side-by-side version replacement that needs `sudo` now restores the previous version on Bash 5; the restore was reported as failed and left the version only in its `.gos-backup.<pid>` directory.
 - Commands that need `sudo` no longer leave their own lock behind, or create directories the user cannot read, when root's umask is `027` or `077`. A lock that cannot be read is now reported as `"unreadable"` by `gos status` (added to `lock.state` and `versions_lock.state` in `docs/schema/status.schema.json`), `gos doctor`, and lock errors, without calling `sudo` or suggesting `rm -rf`. If an earlier run left a parent directory the user cannot enter, an install stops before locking it and names the directory.
 - Rerunning the `Release` workflow no longer discards manual commits on `release/vX.Y.Z` or `chore/aur-vX.Y.Z`: it stops and lists them. For the release branch, the new `overwrite_release_branch` input discards them.
 - The `Release` workflow rejects a pushed `vX.Y.Z` tag that does not point at the merge commit of its `release/vX.Y.Z` pull request, so later changes cannot ship outside that version's notes, and stops before publishing if the tag has moved or been deleted since validation. Tagging a fix merged after that pull request now needs an annotated tag with a `Release-Recovery: <merge-sha>` trailer, and its note in the `[X.Y.Z]` section with none left under `[Unreleased]`.
