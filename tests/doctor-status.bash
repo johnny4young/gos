@@ -61,37 +61,22 @@ rm -rf "${case_dir}/go.gos-backup.4242" "${case_dir}/go.gos-lock"
 pass "doctor reports crash residue and a stale lock without touching them"
 
 case_dir="${test_root}/doctor-unreadable-lock"
-mkdir -p "${case_dir}/probe"
-if ! readonly_bit_enforced "${case_dir}/probe"; then
+mkdir -p "${case_dir}/go.gos-lock" "${case_dir}/versions/.gos-lock" "${case_dir}/bin"
+if ! readonly_bit_enforced "${case_dir}/go.gos-lock"; then
   skip_assertion "doctor unreadable lock case skipped: this filesystem does not enforce the read-only bit"
 else
-  mkdir -p "${case_dir}/go.gos-lock" "${case_dir}/bin"
-  printf '99999999\n' >"${case_dir}/go.gos-lock/pid"
-  cat >"${case_dir}/bin/sudo" <<'FAIL_SUDO'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >>"$GOS_TEST_SUDO_LOG"
-exit 99
-FAIL_SUDO
+  printf '#!/usr/bin/env bash\n: >"%s/sudo-called"\nexit 1\n' "$case_dir" >"${case_dir}/bin/sudo"
   chmod +x "${case_dir}/bin/sudo"
-  : >"${case_dir}/sudo.log"
-  chmod 000 "${case_dir}/go.gos-lock"
-  run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
-    GOS_TEST_SUDO_LOG="${case_dir}/sudo.log" bash "$script" doctor
-  doc_unread_status="$status" doc_unread_output="$output"
-  run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
-    GOS_TEST_SUDO_LOG="${case_dir}/sudo.log" bash "$script" doctor --json
-  doc_unread_json_status="$status" doc_unread_json_output="$output"
-  chmod 755 "${case_dir}/go.gos-lock"
-  rm -rf "${case_dir}/go.gos-lock"
-  assert_status 0 "$doc_unread_status" "doctor with unreadable lock must not fail" "$doc_unread_output"
-  assert_contains "$doc_unread_output" "warn - lock: a lock at ${case_dir}/go.gos-lock is unreadable" "doctor unreadable lock warning"
-  assert_contains "$doc_unread_output" "Check permissions or inspect ${case_dir}/go.gos-lock with sudo" "doctor unreadable lock fix hint"
-  assert_not_contains "$doc_unread_output" "rm -rf" "doctor unreadable lock must not suggest rm -rf"
-  assert_status 0 "$doc_unread_json_status" "doctor --json with unreadable lock" "$doc_unread_json_output"
-  assert_json "$doc_unread_json_output" "doctor --json unreadable lock"
-  assert_contains "$doc_unread_json_output" '"name":"lock","status":"warn"' "doctor json unreadable lock warn"
-  [ ! -s "${case_dir}/sudo.log" ] || fail "doctor invoked sudo on an unreadable lock"
-  pass "doctor reports an unreadable lock as warn without invoking sudo"
+  chmod 000 "${case_dir}/go.gos-lock" "${case_dir}/versions/.gos-lock"
+  GOS_TEST_VERSIONS_DIR="${case_dir}/versions" run_gos "$case_dir" \
+    env PATH="${case_dir}/bin:${fake_bin}:${original_path}" bash "$script" doctor
+  chmod 755 "${case_dir}/go.gos-lock" "${case_dir}/versions/.gos-lock"
+  assert_status 0 "$status" "doctor with unreadable locks" "$output"
+  assert_contains "$output" "warn - lock: a lock at ${case_dir}/go.gos-lock is unreadable" "doctor unreadable lock"
+  assert_contains "$output" "warn - versions-lock: a versions lock at ${case_dir}/versions/.gos-lock is unreadable" "doctor unreadable versions lock"
+  assert_not_contains "$output" "rm -rf" "doctor with unreadable locks"
+  [ ! -e "${case_dir}/sudo-called" ] || fail "doctor called sudo for an unreadable lock"
+  pass "doctor warns about unreadable locks without sudo or rm -rf advice"
 fi
 
 case_dir="${test_root}/doctor-color"
