@@ -767,7 +767,13 @@ gos delegates downloads to `curl`, or `wget` when curl is absent. Set `https_pro
 10. Confirms with `go version`
 
 The default layout uses a real Go directory; opt-in side-by-side mode uses an
-activation symlink. Neither mode uses shims.
+activation symlink. Neither mode uses shims. When a target requires `sudo`
+(such as the default `/usr/local/go` or a root-owned `GOS_VERSIONS_DIR`), gos
+stages the extracted tree inside a `0700` sibling container and sets root
+ownership (`0:0`) with world-readable, non-group/other-writable permissions
+(`u+rwX,go+rX,go-w`) before activation — matching a manual
+`sudo tar -C /usr/local -xzf`. Targets under `GOS_HOME` or any user-writable
+directory stay owned by your user without `sudo`.
 
 ---
 
@@ -832,7 +838,10 @@ Missing completion files need no cleanup. A non-empty cache directory is left
 for manual inspection rather than recursively deleting unrelated files.
 If the active Go cannot report its version, prune keeps crash-recovery copies
 (`$gos_install_dir.gos-backup.*`, `.gos-current.*`) and names each one; inspect
-them and remove any you no longer need with `rm -ri`.
+them and remove any you no longer need with `rm -ri` (if `SIGKILL` left a
+root-owned `$gos_install_dir.gos-staging.*` or
+`$gos_versions_dir/go*.gos-staging.*` container behind, remove it with
+`sudo rm -rf`).
 
 ### Remove the gos command
 
