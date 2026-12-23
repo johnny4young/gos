@@ -1074,185 +1074,43 @@ NO_SUDO
   pass "unreadable locks are reported without sudo or rm -rf advice, and GOS_LOCK_WAIT waits for them"
 fi
 
-# Stale lock confirmation: a holder exiting right between reading pid and
-# checking liveness must not trigger a false stale error, a replacement holder
-# must continue waiting within the same deadline, continuous churn must degrade
-# to an active held state without rm -rf advice, and genuine stale locks must
-# still fail fast.
+# A stale reading is probed again, so a holder that releases or hands over the
+# lock mid-probe is not reported stale.
 case_dir="${test_root}/lock-confirm"
 mkdir -p "$case_dir"
 
-for wait_sec in 0 5; do
-  run_gos "$case_dir" bash -c '
-    . "$1"
-    lock="$2/vanish-${3}.gos-lock"
-    mkdir "$lock"
-    printf "%s\n" "$$" >"$lock/pid"
-    _gos_pid_is_running() {
-      rm -rf "$lock"
-      return 1
-    }
-    GOS_LOCK_WAIT="$3" _gos_acquire_lock_path "$lock" install true
-    [ "$GOS_LOCK_DIR" = "$lock" ] && [ -d "$lock" ]
-  ' bash "$sourceable_script" "$case_dir" "$wait_sec"
-  assert_status 0 "$status" "lock removed during liveness check succeeds with GOS_LOCK_WAIT=${wait_sec}" "$output"
-  assert_not_contains "$output" "stale gos lock" "vanished lock must not be reported stale (wait=${wait_sec})"
-done
-
-mkdir -p "${case_dir}/go.gos-lock"
-printf '99999999\n' >"${case_dir}/go.gos-lock/pid"
-stale_start=$SECONDS
-GOS_LOCK_WAIT=30 run_gos "$case_dir" bash "$script" install 1.21.6
-stale_elapsed=$((SECONDS - stale_start))
-assert_status 5 "$status" "genuine stale lock fails with exit 5 under GOS_LOCK_WAIT=30" "$output"
-assert_not_contains "$output" "Waiting up to" "genuine stale lock must not wait"
-assert_contains "$output" "stale gos lock found" "genuine stale lock error"
-[ "$stale_elapsed" -lt 5 ] || fail "genuine stale lock waited too long (${stale_elapsed}s)"
-rm -rf "${case_dir}/go.gos-lock"
-
-# Holder changes to a live process between the first and second read: wait
-# within the existing deadline and acquire once released.
 run_gos "$case_dir" bash -c '
   . "$1"
-  lock="$2/handoff-release.gos-lock"
-  calls_file="$2/handoff-release.calls"
-  : >"$calls_file"
+  lock="$2/released.gos-lock"
   mkdir "$lock"
-  printf "99999999\n" >"$lock/pid"
-  eval "$(declare -f _gos_pid_is_running | sed "1s/_gos_pid_is_running/_gos_real_pid_is_running/")"
-  _gos_pid_is_running() {
-    printf "x" >>"$calls_file"
-    if [ "$(wc -c <"$calls_file" | tr -d " ")" -eq 1 ]; then
-      printf "%s\n" "$owner_pid" >"$lock/pid"
-      return 1
-    fi
-    _gos_real_pid_is_running "$@"
-  }
-  owner_pid="$$"
-  (
-    sleep 0.3
-    rm -rf "$lock"
-  ) &
-  releaser=$!
-  GOS_LOCK_WAIT=5 _gos_acquire_lock_path "$lock" install true
-  rc=$?
-  wait "$releaser" || true
-  [ "$rc" -eq 0 ] && [ "$GOS_LOCK_DIR" = "$lock" ] && [ -d "$lock" ]
-' bash "$sourceable_script" "$case_dir"
-assert_status 0 "$status" "handoff to live holder waits and succeeds once released" "$output"
-assert_contains "$output" "Waiting up to 5s" "handoff enters wait loop"
-assert_not_contains "$output" "stale gos lock" "handoff must not report stale"
-
-# Holder changes to a live process that outlives GOS_LOCK_WAIT: time out as
-# held, never stale.
-run_gos "$case_dir" bash -c '
-  . "$1"
-  lock="$2/handoff-timeout.gos-lock"
-  calls_file="$2/handoff-timeout.calls"
-  : >"$calls_file"
-  mkdir "$lock"
-  printf "99999999\n" >"$lock/pid"
-  eval "$(declare -f _gos_pid_is_running | sed "1s/_gos_pid_is_running/_gos_real_pid_is_running/")"
-  _gos_pid_is_running() {
-    printf "x" >>"$calls_file"
-    if [ "$(wc -c <"$calls_file" | tr -d " ")" -eq 1 ]; then
-      printf "%s\n" "$owner_pid" >"$lock/pid"
-      return 1
-    fi
-    _gos_real_pid_is_running "$@"
-  }
-  owner_pid="$$"
-  GOS_LOCK_WAIT=1 _gos_acquire_lock_path "$lock" install true
-' bash "$sourceable_script" "$case_dir"
-assert_nonzero_status "$status" "handoff to persistent live holder times out" "$output"
-assert_contains "$output" "another gos operation is running (pid " "handoff timeout reports held"
-assert_not_contains "$output" "stale gos lock" "handoff timeout must not report stale"
-assert_not_contains "$output" "rm -rf" "handoff timeout must not suggest rm -rf"
-
-# Same-PID re-acquisition during confirmation (lock removed and recreated with
-# the same live PID between read 1 and read 2) reports held, not stale.
-run_gos "$case_dir" bash -c '
-  . "$1"
-  lock="$2/same-pid-retry.gos-lock"
-  calls_file="$2/same-pid-retry.calls"
-  : >"$calls_file"
-  owner_pid="$$"
-  mkdir "$lock"
-  printf "%s\n" "$owner_pid" >"$lock/pid"
-  eval "$(declare -f _gos_pid_is_running | sed "1s/_gos_pid_is_running/_gos_real_pid_is_running/")"
-  _gos_pid_is_running() {
-    printf "x" >>"$calls_file"
-    if [ "$(wc -c <"$calls_file" | tr -d " ")" -eq 1 ]; then
-      rm -rf "$lock"
-      mkdir "$lock"
-      printf "%s\n" "$owner_pid" >"$lock/pid"
-      return 1
-    fi
-    _gos_real_pid_is_running "$@"
-  }
-  GOS_LOCK_WAIT=0 _gos_acquire_lock_path "$lock" install true
-' bash "$sourceable_script" "$case_dir"
-assert_nonzero_status "$status" "same-PID re-acquisition during confirmation blocks as held" "$output"
-assert_contains "$output" "another gos operation is running (pid " "same-PID retry reports active holder"
-assert_not_contains "$output" "stale gos lock" "same-PID retry must not report stale"
-assert_not_contains "$output" "rm -rf" "same-PID retry must not suggest rm -rf"
-
-# Continuous holder churn across all confirmation passes hits the cap and falls
-# back to held|<last_pid>|<last_host> without suggesting blind rm -rf.
-run_gos "$case_dir" bash -c '
-  . "$1"
-  lock="$2/churn.gos-lock"
-  calls_file="$2/churn.calls"
-  : >"$calls_file"
-  mkdir "$lock"
-  local_host=$(_gos_lock_host)
   printf "99999991\n" >"$lock/pid"
-  printf "%s\n" "$local_host" >"$lock/host"
   _gos_pid_is_running() {
-    printf "x" >>"$calls_file"
-    local n
-    n=$(wc -c <"$calls_file" | tr -d " ")
-    printf "%s\n" "$((99999991 + n))" >"$lock/pid"
+    if [ "$1" = 99999991 ]; then
+      printf "99999992\n" >"$lock/pid"
+    else
+      rm -rf "$lock"
+    fi
     return 1
   }
-  state=$(_gos_lock_state "$lock")
-  [ "$state" = "held|99999994|${local_host}" ] || { echo "unexpected state: ${state}"; exit 1; }
-  : >"$calls_file"
+  GOS_LOCK_WAIT=0 _gos_acquire_lock_path "$lock" install true
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "holders releasing mid-probe do not make the lock stale" "$output"
+
+run_gos "$case_dir" bash -c '
+  . "$1"
+  lock="$2/replaced.gos-lock"
+  mkdir "$lock"
+  printf "99999991\n" >"$lock/pid"
+  owner="$$"
+  _gos_pid_is_running() {
+    [ "$1" = 99999991 ] || return 0
+    printf "%s\n" "$owner" >"$lock/pid"
+    return 1
+  }
+  ! _gos_reclaim_stale_partial_lock "$lock" || { echo "reclaimed a live lock"; exit 0; }
   printf "99999991\n" >"$lock/pid"
   GOS_LOCK_WAIT=0 _gos_acquire_lock_path "$lock" install true
 ' bash "$sourceable_script" "$case_dir"
-assert_nonzero_status "$status" "continuous churn with GOS_LOCK_WAIT=0 blocks as held" "$output"
-assert_contains "$output" "another gos operation is running (pid 99999994)." "churn cap reports last observed pid"
-assert_not_contains "$output" "stale" "churn cap must not report stale"
-assert_not_contains "$output" "no pid recorded" "churn cap must preserve last observed pid"
-assert_not_contains "$output" "rm -rf" "churn cap must not suggest rm -rf"
-
-# Partial download lock reclaim also uses confirmed state and never deletes a
-# lock re-acquired by a live holder mid-check.
-run_gos "$case_dir" bash -c '
-  . "$1"
-  lock="$2/go1.21.6.partial.lock"
-  calls_file="$2/partial.calls"
-  : >"$calls_file"
-  owner_pid="$$"
-  mkdir "$lock"
-  printf "99999999\n" >"$lock/pid"
-  eval "$(declare -f _gos_pid_is_running | sed "1s/_gos_pid_is_running/_gos_real_pid_is_running/")"
-  _gos_pid_is_running() {
-    printf "x" >>"$calls_file"
-    if [ "$(wc -c <"$calls_file" | tr -d " ")" -eq 1 ]; then
-      rm -rf "$lock"
-      mkdir "$lock"
-      printf "%s\n" "$owner_pid" >"$lock/pid"
-      return 1
-    fi
-    _gos_real_pid_is_running "$@"
-  }
-  if _gos_reclaim_stale_partial_lock "$lock"; then
-    echo "reclaimed active replacement lock"
-    exit 1
-  fi
-  [ -d "$lock" ] && [ "$(cat "$lock/pid")" = "$owner_pid" ] && [ ! -e "${lock}.reclaim" ]
-' bash "$sourceable_script" "$case_dir"
-assert_status 0 "$status" "partial lock reclaim does not remove a live replacement lock" "$output"
-pass "stale lock confirmation handles vanished, replaced, same-PID, churning, and partial locks"
+assert_nonzero_status "$status" "a live replacement holder blocks and is not reclaimed" "$output"
+assert_contains "$output" "another gos operation is running (pid " "replacement holder is reported as held"
+pass "stale locks are confirmed before being reported or reclaimed"

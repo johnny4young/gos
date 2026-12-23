@@ -18,7 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
-- Lock inspection now confirms a stale lock with a second read before reporting it, eliminating false exit-5 "stale gos lock" failures (and false stale reports in `gos status`/`gos doctor`) when another `gos` process finishes and removes its lock mid-check, while keeping genuine stale locks fail-fast and treating continuous lock churn as active contention.
+- A `gos` command no longer fails with "stale gos lock found", and `gos status`/`gos doctor` no longer report a stale lock, when another `gos` releases its lock while it is being checked.
 - Interrupting (`Ctrl-C` or `kill`) a side-by-side version replacement that needs `sudo` now restores the previous version on Bash 5; the restore was reported as failed and left the version only in its `.gos-backup.<pid>` directory.
 - Commands that need `sudo` no longer leave their own lock behind, or create directories the user cannot read, when root's umask is `027` or `077`. A lock that cannot be read is now reported as `"unreadable"` by `gos status` (added to `lock.state` and `versions_lock.state` in `docs/schema/status.schema.json`), `gos doctor`, and lock errors, without calling `sudo` or suggesting `rm -rf`. If an earlier run left a parent directory the user cannot enter, an install stops before locking it and names the directory.
 - Rerunning the `Release` workflow no longer discards manual commits on `release/vX.Y.Z` or `chore/aur-vX.Y.Z`: it stops and lists them. For the release branch, the new `overwrite_release_branch` input discards them.

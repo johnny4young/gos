@@ -2279,37 +2279,17 @@ _gos_lock_state_once() {
   fi
 }
 
-# Describe the mutation lock for status, doctor, and acquisition.
-# Confirms a stale reading before returning it so a holder exiting mid-probe
-# cannot trigger a false stale error. Never calls sudo.
+# Describe the mutation lock for status, doctor, and acquisition. A holder
+# removes its lock before exiting, so probe a stale result again: only the same
+# dead holder seen twice is stale.
 _gos_lock_state() {
-  local lock_dir="${1:-}" first second pass=0
-  [ -n "$lock_dir" ] || lock_dir=$(_gos_lock_dir)
-  first=$(_gos_lock_state_once "$lock_dir")
-  if [ "${first%%|*}" != "stale" ]; then
-    printf '%s\n' "$first"
-    return 0
-  fi
-  while [ "$pass" -lt 3 ]; do
-    if [ ! -d "$lock_dir" ]; then
-      if [ -x "$(_gos_existing_parent_for "$lock_dir")" ]; then
-        printf 'none||\n'
-      else
-        printf 'unreadable||\n'
-      fi
-      return 0
-    fi
-    sleep 0.05 2>/dev/null || sleep 1
-    second=$(_gos_lock_state_once "$lock_dir")
-    if [ "${second%%|*}" != "stale" ] || [ "$second" = "$first" ]; then
-      printf '%s\n' "$second"
-      return 0
-    fi
-    first="$second"
-    pass=$((pass + 1))
+  local raw previous=""
+  raw=$(_gos_lock_state_once "${1:-}")
+  while [ "${raw%%|*}" = "stale" ] && [ "$raw" != "$previous" ]; do
+    previous="$raw"
+    raw=$(_gos_lock_state_once "${1:-}")
   done
-  # Continuous holder churn means the lock is active, not abandoned.
-  printf 'held|%s\n' "${first#stale|}"
+  printf '%s\n' "$raw"
 }
 
 _gos_report_existing_lock() {
