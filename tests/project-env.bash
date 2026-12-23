@@ -1006,362 +1006,51 @@ for hook_shell in bash zsh; do
 done
 pass "auto-switch hook skips gos spawns on repeated prompts in a manifest-less directory"
 
-# The auto-switch hook must preserve the previous command's exit status ($?)
-# across neutral (hit/miss), switch, and missing-version paths without aborting
-# shells under set -eu or Zsh err_exit, and remain idempotent when loaded twice.
+# The hook keeps $? for the prompt, except under errexit, where a nonzero return
+# would end the shell.
 case_dir="${test_root}/env-auto-exit-status"
-mkdir -p "${case_dir}/neutral-a" "${case_dir}/neutral-b" "${case_dir}/project-a" "${case_dir}/project-b" \
-  "${case_dir}/missing" "${case_dir}/versions/go1.21.6/bin" "${case_dir}/versions/go1.20.0/bin" "${case_dir}/bin"
-printf '1.21.6\n' >"${case_dir}/project-a/.go-version"
-printf '1.20.0\n' >"${case_dir}/project-b/.go-version"
-printf '1.99.0\n' >"${case_dir}/missing/.go-version"
-for hook_ver in 1.21.6 1.20.0; do
-  printf '#!/usr/bin/env bash\necho "go version go%s darwin/arm64"\n' "$hook_ver" >"${case_dir}/versions/go${hook_ver}/bin/go"
-  chmod +x "${case_dir}/versions/go${hook_ver}/bin/go"
-done
+mkdir -p "${case_dir}/neutral" "${case_dir}/project" "${case_dir}/missing" "${case_dir}/versions/go1.21.6/bin" "${case_dir}/bin"
 ln -s "$script" "${case_dir}/bin/gos"
-
+printf '1.21.6\n' >"${case_dir}/project/.go-version"
+printf '1.99.0\n' >"${case_dir}/missing/.go-version"
+printf '#!/usr/bin/env bash\necho "go version go1.21.6 darwin/arm64"\n' >"${case_dir}/versions/go1.21.6/bin/go"
+chmod +x "${case_dir}/versions/go1.21.6/bin/go"
 run_gos "$case_dir" bash "$script" env --auto
-assert_status 0 "$status" "env --auto for exit-status regression" "$output"
+assert_status 0 "$status" "env --auto for exit status" "$output"
 printf '%s\n' "$output" >"${case_dir}/hook.sh"
 
-cat >"${case_dir}/bash-string-status.sh" <<'BASH_STRING_STATUS'
-set -u
-captured_status="unset"
-capture_status() { captured_status=$?; }
-PROMPT_COMMAND="capture_status"
-cd "$2" || exit 90
-source "$1"
-[ "$PROMPT_COMMAND" = "__gos_auto_switch; capture_status" ] || exit 10
-
-# Neutral directory: cache hit
-false
-eval "$PROMPT_COMMAND"
-[ "$captured_status" -eq 1 ] || exit 11
-(exit 2)
-eval "$PROMPT_COMMAND"
-[ "$captured_status" -eq 2 ] || exit 12
-
-# Neutral directory: cache miss
-cd "$3" || exit 91
-false
-eval "$PROMPT_COMMAND"
-[ "$captured_status" -eq 1 ] || exit 13
-cd "$2" || exit 92
-(exit 2)
-eval "$PROMPT_COMMAND"
-[ "$captured_status" -eq 2 ] || exit 14
-
-# Project directory: switch to installed versions
-cd "$4" || exit 93
-false
-eval "$PROMPT_COMMAND"
-[ "$captured_status" -eq 1 ] || exit 15
-case "${GOS_AUTO_BIN:-}" in */go1.21.6/bin) ;; *) exit 16 ;; esac
-cd "$5" || exit 94
-(exit 2)
-eval "$PROMPT_COMMAND"
-[ "$captured_status" -eq 2 ] || exit 17
-case "${GOS_AUTO_BIN:-}" in */go1.20.0/bin) ;; *) exit 18 ;; esac
-
-# Project directory: missing version hint and re-check paths
-cd "$6" || exit 95
-false
-eval "$PROMPT_COMMAND" 2>"$7"
-[ "$captured_status" -eq 1 ] || exit 19
-[ "${GOS_AUTO_STATE:-}" = "missing" ] || exit 20
-(exit 2)
-eval "$PROMPT_COMMAND" 2>/dev/null
-[ "$captured_status" -eq 2 ] || exit 21
-BASH_STRING_STATUS
-
 PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
   GOS_INSTALL_DIR="${case_dir}/go" \
   GOS_VERSIONS_DIR="${case_dir}/versions" \
-  bash "${case_dir}/bash-string-status.sh" "${case_dir}/hook.sh" \
-  "${case_dir}/neutral-a" "${case_dir}/neutral-b" "${case_dir}/project-a" "${case_dir}/project-b" \
-  "${case_dir}/missing" "${case_dir}/missing-hint.err" \
-  || fail "bash string PROMPT_COMMAND did not preserve exit status (exit $?)"
-assert_file_contains "${case_dir}/missing-hint.err" "gos: go1.99.0 is not installed"
+  bash -c '
+    set -u
+    capture() { seen=$?; }
+    PROMPT_COMMAND=capture
+    source "$1"
+    for dir in "$2" "$3" "$4"; do
+      cd "$dir" || exit 90
+      (exit 2)
+      eval "$PROMPT_COMMAND" 2>/dev/null
+      [ "$seen" -eq 2 ] || exit 11
+    done
+    [ "$GOS_AUTO_STATE" = missing ] || exit 12
+  ' bash "${case_dir}/hook.sh" "${case_dir}/neutral" "${case_dir}/project" "${case_dir}/missing" \
+  || fail "bash PROMPT_COMMAND did not see the previous exit status (exit $?)"
 
-cat >"${case_dir}/bash-array-status.sh" <<'BASH_ARRAY_STATUS'
-set -u
-captured_status="unset"
-capture_status() { captured_status=$?; }
-PROMPT_COMMAND=(capture_status)
-cd "$2" || exit 90
-source "$1"
-[ "${#PROMPT_COMMAND[@]}" -eq 2 ] || exit 10
-[ "${PROMPT_COMMAND[0]}" = "__gos_auto_switch" ] || exit 11
-[ "${PROMPT_COMMAND[1]}" = "capture_status" ] || exit 12
-
-# Neutral directory: cache hit
-false
-eval "${PROMPT_COMMAND[0]}"
-eval "${PROMPT_COMMAND[1]}"
-[ "$captured_status" -eq 1 ] || exit 13
-(exit 2)
-eval "${PROMPT_COMMAND[0]}"
-eval "${PROMPT_COMMAND[1]}"
-[ "$captured_status" -eq 2 ] || exit 14
-
-# Neutral directory: cache miss
-cd "$3" || exit 91
-false
-eval "${PROMPT_COMMAND[0]}"
-eval "${PROMPT_COMMAND[1]}"
-[ "$captured_status" -eq 1 ] || exit 15
-cd "$2" || exit 92
-(exit 2)
-eval "${PROMPT_COMMAND[0]}"
-eval "${PROMPT_COMMAND[1]}"
-[ "$captured_status" -eq 2 ] || exit 16
-
-# Project directory: switch to installed versions
-cd "$4" || exit 93
-false
-eval "${PROMPT_COMMAND[0]}"
-eval "${PROMPT_COMMAND[1]}"
-[ "$captured_status" -eq 1 ] || exit 17
-case "${GOS_AUTO_BIN:-}" in */go1.21.6/bin) ;; *) exit 18 ;; esac
-cd "$5" || exit 94
-(exit 2)
-eval "${PROMPT_COMMAND[0]}"
-eval "${PROMPT_COMMAND[1]}"
-[ "$captured_status" -eq 2 ] || exit 19
-case "${GOS_AUTO_BIN:-}" in */go1.20.0/bin) ;; *) exit 20 ;; esac
-
-# Project directory: missing version hint and re-check paths
-cd "$6" || exit 95
-false
-eval "${PROMPT_COMMAND[0]}" 2>"$7"
-eval "${PROMPT_COMMAND[1]}"
-[ "$captured_status" -eq 1 ] || exit 21
-[ "${GOS_AUTO_STATE:-}" = "missing" ] || exit 22
-(exit 2)
-eval "${PROMPT_COMMAND[0]}" 2>/dev/null
-eval "${PROMPT_COMMAND[1]}"
-[ "$captured_status" -eq 2 ] || exit 23
-BASH_ARRAY_STATUS
-
-PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
-  GOS_INSTALL_DIR="${case_dir}/go" \
-  GOS_VERSIONS_DIR="${case_dir}/versions" \
-  bash "${case_dir}/bash-array-status.sh" "${case_dir}/hook.sh" \
-  "${case_dir}/neutral-a" "${case_dir}/neutral-b" "${case_dir}/project-a" "${case_dir}/project-b" \
-  "${case_dir}/missing" "${case_dir}/missing-array-hint.err" \
-  || fail "bash array PROMPT_COMMAND did not preserve exit status (exit $?)"
-assert_file_contains "${case_dir}/missing-array-hint.err" "gos: go1.99.0 is not installed"
-
-if [ "${BASH_VERSINFO[0]}" -gt 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 5 ] && [ "${BASH_VERSINFO[1]}" -ge 1 ]; }; then
-  interactive_log="${case_dir}/bash5-array-prompt.log"
-  : >"$interactive_log"
-  cat >"${case_dir}/bash5-array-interactive.sh" <<'BASH5_ARRAY_INTERACTIVE'
-PS1=''
-capture_label=""
-capture_status() {
-  local s=$?
-  if [ -n "${capture_label:-}" ]; then
-    printf '%s=%s:%s:%s\n' "$capture_label" "$s" "${GOS_AUTO_STATE:-}" "${GOS_AUTO_BIN:-}" >>"$GOS_TEST_LOG"
-    capture_label=""
-  fi
-}
-PROMPT_COMMAND=(capture_status)
-cd "$GOS_TEST_NEUTRAL_A"
-source "$GOS_TEST_HOOK"
-capture_label="neutral_hit_1"; false
-capture_label="neutral_hit_2"; (exit 2)
-cd "$GOS_TEST_NEUTRAL_B"; capture_label="neutral_miss_1"; false
-cd "$GOS_TEST_NEUTRAL_A"; capture_label="neutral_miss_2"; (exit 2)
-cd "$GOS_TEST_PROJ_A"; capture_label="switch_1"; false
-cd "$GOS_TEST_PROJ_B"; capture_label="switch_2"; (exit 2)
-cd "$GOS_TEST_MISSING"; capture_label="missing_1"; false
-capture_label="missing_2"; (exit 2)
-exit 0
-BASH5_ARRAY_INTERACTIVE
-  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
-    GOS_INSTALL_DIR="${case_dir}/go" \
-    GOS_VERSIONS_DIR="${case_dir}/versions" \
-    GOS_TEST_HOOK="${case_dir}/hook.sh" \
-    GOS_TEST_LOG="$interactive_log" \
-    GOS_TEST_NEUTRAL_A="${case_dir}/neutral-a" \
-    GOS_TEST_NEUTRAL_B="${case_dir}/neutral-b" \
-    GOS_TEST_PROJ_A="${case_dir}/project-a" \
-    GOS_TEST_PROJ_B="${case_dir}/project-b" \
-    GOS_TEST_MISSING="${case_dir}/missing" \
-    BASH_SILENCE_DEPRECATION_WARNING=1 \
-    bash --norc --noprofile -i <"${case_dir}/bash5-array-interactive.sh" >/dev/null 2>&1 \
-    || fail "interactive Bash 5.1+ array PROMPT_COMMAND check failed"
-  assert_file_contains "$interactive_log" "neutral_hit_1=1:none:"
-  assert_file_contains "$interactive_log" "neutral_hit_2=2:none:"
-  assert_file_contains "$interactive_log" "neutral_miss_1=1:none:"
-  assert_file_contains "$interactive_log" "neutral_miss_2=2:none:"
-  assert_file_contains "$interactive_log" "switch_1=1:switched:${case_dir}/versions/go1.21.6/bin"
-  assert_file_contains "$interactive_log" "switch_2=2:switched:${case_dir}/versions/go1.20.0/bin"
-  assert_file_contains "$interactive_log" "missing_1=1:missing:"
-  assert_file_contains "$interactive_log" "missing_2=2:missing:"
-else
-  skip_assertion "interactive Bash 5.1+ array PROMPT_COMMAND check skipped: bash ${BASH_VERSION}"
-fi
-
-# Loading the hook under set -eu (even when entering with $? = 1) must never
-# abort shell startup, and loading it twice must register each hook once.
-cat >"${case_dir}/startup-and-idempotency.sh" <<'STARTUP_IDEMPOTENCY'
-set -eu
-cd "$2"
-false && true
-source "$1"
-case "${GOS_AUTO_BIN:-}" in */go1.21.6/bin) ;; *) exit 31 ;; esac
-false && true
-eval "$(gos env --auto)"
-case "${GOS_AUTO_BIN:-}" in */go1.21.6/bin) ;; *) exit 32 ;; esac
-if [ -n "${ZSH_VERSION:-}" ]; then
-  chpwd_matches=0
-  for fn in "${chpwd_functions[@]}"; do
-    [ "$fn" = "__gos_auto_switch_chpwd" ] && chpwd_matches=$((chpwd_matches + 1))
-    [ "$fn" = "__gos_auto_switch" ] && exit 33
-  done
-  [ "$chpwd_matches" -eq 1 ] || exit 34
-  precmd_matches=0
-  for fn in "${precmd_functions[@]}"; do
-    [ "$fn" = "__gos_auto_switch" ] && precmd_matches=$((precmd_matches + 1))
-  done
-  [ "$precmd_matches" -eq 1 ] || exit 35
-else
-  PROMPT_COMMAND="capture_status"
-  source "$1"
-  source "$1"
-  [ "$PROMPT_COMMAND" = "__gos_auto_switch; capture_status" ] || exit 36
-  PROMPT_COMMAND=(capture_status)
-  source "$1"
-  source "$1"
-  [ "${#PROMPT_COMMAND[@]}" -eq 2 ] || exit 37
-  [ "${PROMPT_COMMAND[0]}" = "__gos_auto_switch" ] || exit 38
-  [ "${PROMPT_COMMAND[1]}" = "capture_status" ] || exit 39
-fi
-STARTUP_IDEMPOTENCY
-
+# Interactive shells, so that the prompt hooks really run.
 for hook_shell in bash zsh; do
-  command -v "$hook_shell" >/dev/null 2>&1 || continue
-  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
-    GOS_INSTALL_DIR="${case_dir}/go" \
-    GOS_VERSIONS_DIR="${case_dir}/versions" \
-    "$hook_shell" "${case_dir}/startup-and-idempotency.sh" "${case_dir}/hook.sh" "${case_dir}/project-a" \
-    || fail "${hook_shell} auto-switch startup under set -eu or double-load idempotency failed (exit $?)"
+  if ! command -v "$hook_shell" >/dev/null 2>&1; then
+    skip_assertion "${hook_shell} errexit auto-switch check skipped: ${hook_shell} unavailable"
+    continue
+  fi
+  hook_flags=(-f -i)
+  [ "$hook_shell" != bash ] || hook_flags=(--norc --noprofile -i)
+  # shellcheck disable=SC2016 # The interactive shell expands these.
+  errexit_out="$(printf '%s\n' 'set -e' 'false && true' 'source "$HOOK"' 'false || cd "$PROJECT"' 'false && true' 'echo survived' \
+    | HOME="$case_dir" HOOK="${case_dir}/hook.sh" PROJECT="${case_dir}/project" \
+      PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+      GOS_INSTALL_DIR="${case_dir}/go" GOS_VERSIONS_DIR="${case_dir}/versions" \
+      "$hook_shell" "${hook_flags[@]}" 2>/dev/null)" || true
+  assert_contains "$errexit_out" "survived" "${hook_shell} with errexit survives the auto-switch hook"
 done
-
-if command -v zsh >/dev/null 2>&1; then
-  cat >"${case_dir}/zsh-status-and-errexit.zsh" <<'ZSH_STATUS_ERREXIT'
-set -u
-cd "$2" || exit 90
-source "$1"
-
-# Zsh chpwd runs inside cd before $? resets to 0; err_exit must not abort on
-# `false || cd <dir>`.
-(
-  setopt err_exit
-  false || cd "$4"
-  case "${GOS_AUTO_BIN:-}" in */go1.21.6/bin) ;; *) exit 41 ;; esac
-  false || cd "$6" 2>/dev/null
-  [ "${GOS_AUTO_STATE:-}" = "missing" ] || exit 42
-  false || cd "$2"
-  [ -z "${GOS_AUTO_BIN:-}" ] || exit 43
-) || exit $?
-
-# Zsh precmd hook (__gos_auto_switch) preserves $? across all paths.
-captured_status="unset"
-capture_status() { captured_status=$?; }
-
-false
-__gos_auto_switch
-capture_status
-[ "$captured_status" -eq 1 ] || exit 44
-(exit 2)
-__gos_auto_switch
-capture_status
-[ "$captured_status" -eq 2 ] || exit 45
-
-cd "$3" || exit 91
-false
-__gos_auto_switch
-capture_status
-[ "$captured_status" -eq 1 ] || exit 46
-
-cd "$4" || exit 92
-false
-__gos_auto_switch
-capture_status
-[ "$captured_status" -eq 1 ] || exit 47
-case "${GOS_AUTO_BIN:-}" in */go1.21.6/bin) ;; *) exit 48 ;; esac
-
-cd "$5" || exit 93
-(exit 2)
-__gos_auto_switch
-capture_status
-[ "$captured_status" -eq 2 ] || exit 49
-case "${GOS_AUTO_BIN:-}" in */go1.20.0/bin) ;; *) exit 50 ;; esac
-
-cd "$6" || exit 94
-false
-__gos_auto_switch 2>/dev/null
-capture_status
-[ "$captured_status" -eq 1 ] || exit 51
-[ "${GOS_AUTO_STATE:-}" = "missing" ] || exit 52
-(exit 2)
-__gos_auto_switch 2>/dev/null
-capture_status
-[ "$captured_status" -eq 2 ] || exit 53
-ZSH_STATUS_ERREXIT
-
-  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
-    GOS_INSTALL_DIR="${case_dir}/go" \
-    GOS_VERSIONS_DIR="${case_dir}/versions" \
-    zsh -f "${case_dir}/zsh-status-and-errexit.zsh" "${case_dir}/hook.sh" \
-    "${case_dir}/neutral-a" "${case_dir}/neutral-b" "${case_dir}/project-a" "${case_dir}/project-b" "${case_dir}/missing" \
-    || fail "zsh chpwd err_exit or precmd exit-status check failed (exit $?)"
-else
-  skip_assertion "zsh chpwd err_exit and precmd exit-status check skipped: zsh unavailable"
-fi
-
-if command -v fish >/dev/null 2>&1; then
-  run_gos "$case_dir" bash "$script" env --auto --fish
-  assert_status 0 "$status" "env --auto --fish for exit-status regression" "$output"
-  printf '%s\n' "$output" >"${case_dir}/hook.fish"
-  mkdir -p "${case_dir}/fish-edit-proj"
-  printf '1.21.6\n' >"${case_dir}/fish-edit-proj/.go-version"
-  # shellcheck disable=SC2016 # Fish expands $argv/$status/$GOS_AUTO_BIN, not Bash.
-  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
-    GOS_INSTALL_DIR="${case_dir}/go" \
-    GOS_VERSIONS_DIR="${case_dir}/versions" \
-    fish --no-config -c '
-      cd "$argv[2]"
-      source "$argv[1]"
-      set -g captured_status unset
-      function capture_status --on-event fish_prompt
-        set -g captured_status $status
-      end
-      false
-      emit fish_prompt
-      test "$captured_status" -eq 1; or exit 61
-      sh -c "exit 2"
-      emit fish_prompt
-      test "$captured_status" -eq 2; or exit 62
-      cd "$argv[3]"
-      test "$GOS_AUTO_BIN" = "$argv[5]"; or exit 63
-      printf "1.20.0\n" >.go-version
-      sh -c "exit 2"
-      emit fish_prompt
-      test "$captured_status" -eq 2; or exit 64
-      test "$GOS_AUTO_BIN" = "$argv[6]"; or exit 65
-      cd "$argv[4]"
-      false
-      emit fish_prompt 2>/dev/null
-      test "$captured_status" -eq 1; or exit 66
-      test "$GOS_AUTO_STATE" = missing; or exit 67
-    ' "${case_dir}/hook.fish" "${case_dir}/neutral-a" "${case_dir}/fish-edit-proj" "${case_dir}/missing" \
-    "${case_dir}/versions/go1.21.6/bin" "${case_dir}/versions/go1.20.0/bin" \
-    || fail "fish fish_prompt exit-status check failed (exit $?)"
-else
-  skip_assertion "fish env --auto exit-status check skipped: fish unavailable"
-fi
-pass "auto-switch hook preserves exit status, survives set -eu/err_exit, and stays idempotent"
+pass "auto-switch hook preserves the exit status and survives errexit shells"

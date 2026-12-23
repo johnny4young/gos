@@ -7150,20 +7150,15 @@ __gos_auto_switch_run() {
 __gos_auto_switch() {
   local gos_status=$?
   __gos_auto_switch_run || true
+  # Under errexit a nonzero return would exit the shell.
+  case $- in *e*) return 0 ;; esac
   return "$gos_status"
-}
-
-# Zsh runs chpwd inside cd before $? resets; always return 0 so err_exit does
-# not abort on `false || cd <dir>`.
-__gos_auto_switch_chpwd() {
-  __gos_auto_switch || true
-  return 0
 }
 
 if [ -n "${ZSH_VERSION:-}" ]; then
   autoload -Uz add-zsh-hook 2>/dev/null || true
   if command -v add-zsh-hook >/dev/null 2>&1; then
-    add-zsh-hook chpwd __gos_auto_switch_chpwd 2>/dev/null || true
+    add-zsh-hook chpwd __gos_auto_switch 2>/dev/null || true
     add-zsh-hook precmd __gos_auto_switch 2>/dev/null || true
   fi
 else
@@ -7186,7 +7181,6 @@ else
   esac
 fi
 
-:
 __gos_auto_switch
 GOS_ENV_AUTO_POSIX
 }
