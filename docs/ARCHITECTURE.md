@@ -220,9 +220,11 @@ into a `sudo sh -c`.
 When a Go tree's target needs `sudo`, `_gos_prepare_protected_tree` moves the
 validated tree into a root-only (`0700`) sibling of the target, sets its owner
 to `0:0` and its modes to `u+rwX,go+rX,go-w`, and only then the backup and swap
-start. The result does not depend on the caller's umask, and the user cannot
-change it before activation. `_gos_release_lock` removes the container. Trees
-in user-writable targets stay owned by the user.
+start. The result does not depend on the caller's umask, and the user can no
+longer open it for writing. A file that a process of the same user already had
+open for writing before the move stays writable through that descriptor, and
+the tree is not validated again. `_gos_release_lock` removes the container.
+Trees in user-writable targets stay owned by the user.
 
 ## Trust boundaries
 

@@ -345,6 +345,18 @@ if [ -n "${GOS_TEST_RM_KILL_AFTER_TARGET_GLOB:-}" ] \
   esac
 fi
 
+# Signal gos and this rm together, once, like Ctrl-C signals the whole process
+# group. An rm started with the signal ignored carries on.
+if [ -n "${GOS_TEST_RM_SIGNAL_GLOB:-}" ] && [ ! -e "${GOS_TEST_TAR_LOG}.rm-signal" ]; then
+  # shellcheck disable=SC2254 # The injected target glob is intentional.
+  case "$target" in
+    $GOS_TEST_RM_SIGNAL_GLOB)
+      : >"${GOS_TEST_TAR_LOG}.rm-signal"
+      kill -TERM "$(cat "${GOS_INSTALL_DIR}.gos-lock/pid")" "$$"
+      ;;
+  esac
+fi
+
 if [ -n "${GOS_TEST_PROTECTED_PARENT:-}" ] && [ "$(dirname "$target")" = "$GOS_TEST_PROTECTED_PARENT" ]; then
   if [ "${GOS_TEST_UNDER_SUDO:-}" != "1" ]; then
     echo "fake rm permission denied: $target" >&2
@@ -577,50 +589,6 @@ if [ "$(id -u)" -ne 0 ]; then
   assert_contains "$output" "Rollback available: gos rollback" "protected parent rollback output"
   pass "install uses sudo for sibling renames when parent is not writable"
 
-  # The tree is root-owned and readable by everyone before it reaches the slot.
-  create_old_install "${test_root}/protected_ownership/usr/local/go"
-  chmod u-w "${test_root}/protected_ownership/usr/local"
-  caller_umask=$(umask)
-  umask 077
-  GOS_TEST_STAGE_DANGLING_LINK=1 run_install "protected_ownership" "ok" "protected-parent"
-  umask "$caller_umask"
-  chmod u+w "$protected_parent"
-  assert_status 0 "$status" "protected ownership" "$output"
-  steps=$(printf '%s\n' "$output" | grep -E '^sudo .*gos-(staging|backup)' \
-    | sed -e "s|${protected_parent}/||g" -e 's|/[^ ]*/stage/go|STAGED|' -e 's|\(gos-[a-z]*\)\.[0-9]*|\1|g')
-  [ "$steps" = 'sudo mkdir -m 0700 go.gos-staging
-sudo mv STAGED go.gos-staging/go
-sudo chown -Rh 0:0 go.gos-staging/go
-sudo find go.gos-staging/go ! -type l -exec chmod u+rwX,go+rX,go-w {} +
-sudo mv go go.gos-backup
-sudo mv go.gos-staging/go go
-sudo mv go.gos-backup go.gos-rollback
-sudo rm -rf go.gos-staging' ] || fail "protected ownership: unexpected sudo steps: ${steps}"
-  for expected_mode in "drwxr-xr-x ." "-rwxr-xr-x bin/go" "-rw-r--r-- VERSION_MARKER"; do
-    # shellcheck disable=SC2012 # ls is the portable way to print a mode.
-    actual_mode=$(ls -ld "${install_dir}/${expected_mode#* }" | cut -c 1-10)
-    [ "$actual_mode" = "${expected_mode%% *}" ] || fail "protected ownership: ${expected_mode#* } has mode ${actual_mode}"
-  done
-  [ -L "${install_dir}/dangling-link" ] || fail "protected ownership: dangling link was not preserved"
-  pass "a protected install is root-owned and world-readable before activation, whatever the umask"
-
-  for chown_mode in fail term; do
-    create_old_install "${test_root}/protected_chown_${chown_mode}/usr/local/go"
-    chmod u-w "${test_root}/protected_chown_${chown_mode}/usr/local"
-    GOS_TEST_CHOWN_MODE="$chown_mode" run_install "protected_chown_${chown_mode}" "ok" "protected-parent"
-    chmod u+w "$protected_parent"
-    if [ "$chown_mode" = "term" ]; then
-      assert_status 143 "$status" "chown ${chown_mode}" "$output"
-    else
-      assert_nonzero_status "$status" "chown ${chown_mode}" "$output"
-      assert_contains "$output" "failed to prepare a root-owned Go tree" "chown ${chown_mode} error"
-    fi
-    assert_old_install_intact "$install_dir" "chown ${chown_mode}"
-    residue=$(find "$protected_parent" -mindepth 1 -maxdepth 1 ! -name go)
-    [ -z "$residue" ] || fail "chown ${chown_mode}: left behind ${residue}"
-  done
-  pass "a failed or interrupted chown keeps the previous install and removes the staging container"
-
   # Mixed layout: a root-owned install slot next to a user-owned versions tree.
   # Escalation must follow the path being written, not the install slot: the
   # staged tree moves into the versions dir without sudo (a sudo mv there would
@@ -632,6 +600,64 @@ sudo rm -rf go.gos-staging' ] || fail "protected ownership: unexpected sudo step
   symlink_probe="${test_root}/symlink-probe"
   if ln -s "$script" "$symlink_probe" 2>/dev/null && [ -L "$symlink_probe" ]; then
     rm -f "$symlink_probe"
+
+    # The tree is root-owned and readable by everyone before it reaches the slot.
+    create_old_install "${test_root}/protected_ownership/usr/local/go"
+    chmod u-w "${test_root}/protected_ownership/usr/local"
+    caller_umask=$(umask)
+    umask 077
+    GOS_TEST_STAGE_DANGLING_LINK=1 run_install "protected_ownership" "ok" "protected-parent"
+    umask "$caller_umask"
+    chmod u+w "$protected_parent"
+    assert_status 0 "$status" "protected ownership" "$output"
+    steps=$(printf '%s\n' "$output" | grep -E '^sudo .*gos-(staging|backup)' \
+      | sed -e "s|${protected_parent}/||g" -e 's|/[^ ]*/stage/go|STAGED|' -e 's|\(gos-[a-z]*\)\.[0-9]*|\1|g')
+    [ "$steps" = 'sudo mkdir -m 0700 go.gos-staging
+sudo mv STAGED go.gos-staging/go
+sudo chown -Rh 0:0 go.gos-staging/go
+sudo find go.gos-staging/go ! -type l -exec chmod u+rwX,go+rX,go-w {} +
+sudo mv go go.gos-backup
+sudo mv go.gos-staging/go go
+sudo mv go.gos-backup go.gos-rollback
+sudo rm -rf go.gos-staging' ] || fail "protected ownership: unexpected sudo steps: ${steps}"
+    for expected_mode in "drwxr-xr-x ." "-rwxr-xr-x bin/go" "-rw-r--r-- VERSION_MARKER"; do
+      # shellcheck disable=SC2012 # ls is the portable way to print a mode.
+      actual_mode=$(ls -ld "${install_dir}/${expected_mode#* }" | cut -c 1-10)
+      [ "$actual_mode" = "${expected_mode%% *}" ] || fail "protected ownership: ${expected_mode#* } has mode ${actual_mode}"
+    done
+    [ -L "${install_dir}/dangling-link" ] || fail "protected ownership: dangling link was not preserved"
+    pass "a protected install is root-owned and world-readable before activation, whatever the umask"
+
+    for scenario in chown-fail chown-term chown-term-twice cleanup-term; do
+      create_old_install "${test_root}/protected_${scenario}/usr/local/go"
+      chmod u-w "${test_root}/protected_${scenario}/usr/local"
+      chown_mode="ok" rm_signal_glob=""
+      case "$scenario" in
+        chown-fail) chown_mode="fail" ;;
+        chown-term*) chown_mode="term" ;;
+      esac
+      case "$scenario" in *-twice | cleanup-term) rm_signal_glob="*.gos-staging.*" ;; esac
+      GOS_TEST_CHOWN_MODE="$chown_mode" GOS_TEST_RM_SIGNAL_GLOB="$rm_signal_glob" \
+        run_install "protected_${scenario}" "ok" "protected-parent"
+      chmod u+w "$protected_parent"
+      case "$scenario" in
+        chown-fail)
+          assert_nonzero_status "$status" "$scenario" "$output"
+          assert_contains "$output" "failed to prepare a root-owned Go tree" "$scenario"
+          ;;
+        chown-term*) assert_status 143 "$status" "$scenario" "$output" ;;
+        cleanup-term) assert_status 0 "$status" "$scenario" "$output" ;;
+      esac
+      if [ "$scenario" = "cleanup-term" ]; then
+        assert_new_install_active "$install_dir" "$scenario"
+      else
+        assert_old_install_intact "$install_dir" "$scenario"
+      fi
+      residue=$(find "$protected_parent" -mindepth 1 -maxdepth 1 ! -name go ! -name go.gos-rollback)
+      [ -z "$residue" ] || fail "${scenario}: left behind ${residue}"
+    done
+    pass "a failed or interrupted protected install leaves no lock or staging container"
+
     create_old_install "${test_root}/protected_parent_sbs/usr/local/go"
     mkdir -p "${test_root}/protected_parent_sbs/home/.gos"
     chmod u-w "${test_root}/protected_parent_sbs/usr/local"
@@ -684,40 +710,50 @@ sudo rm -rf go.gos-staging' ] || fail "protected ownership: unexpected sudo step
     [ ! -e "${versions_dir}/.gos-lock" ] || fail "protected versions parent: versions lock left behind"
     pass "the versions lock needs no sudo when only the GOS_VERSIONS_DIR parent is read-only"
 
+    run_protected_each() {
+      case_dir="${test_root}/$1"
+      versions_dir="${case_dir}/opt/versions"
+      tar_log="${case_dir}/tar.log"
+      mkdir -p "${case_dir}/home" "$versions_dir"
+      : >"$tar_log"
+      chmod u-w "$versions_dir"
+      set +e
+      output="$(
+        PATH="${fake_bin}:${original_path}" \
+          GOS_INSTALL_DIR="${case_dir}/home/go" \
+          GOS_VERSIONS_DIR="$versions_dir" \
+          GOS_CACHE_DIR="${case_dir}/cache" \
+          GOS_TEST_TAR_LOG="$tar_log" \
+          GOS_TEST_EXTRACT_MODE="ok" \
+          GOS_TEST_REAL_MKDIR="$real_mkdir" \
+          GOS_TEST_REAL_MV="$real_mv" \
+          GOS_TEST_REAL_RM="$real_rm" \
+          GOS_TEST_REAL_LN="$real_ln" \
+          GOS_TEST_REAL_CHMOD="$real_chmod" \
+          GOS_TEST_PROTECTED_PARENT="$versions_dir" \
+          bash "$script" each 1.21.6 -- find "$versions_dir" -mindepth 1 -maxdepth 1 2>&1
+      )"
+      status=$?
+      set -e
+      chmod u+w "$versions_dir"
+    }
+
     # The child runs while gos is alive, so it sees anything left for the EXIT trap.
-    case_dir="${test_root}/protected_versions_dir"
-    versions_dir="${case_dir}/opt/versions"
-    tar_log="${case_dir}/tar.log"
-    mkdir -p "${case_dir}/home" "$versions_dir"
-    : >"$tar_log"
-    chmod u-w "$versions_dir"
-    set +e
-    output="$(
-      PATH="${fake_bin}:${original_path}" \
-        GOS_INSTALL_DIR="${case_dir}/home/go" \
-        GOS_VERSIONS_DIR="$versions_dir" \
-        GOS_CACHE_DIR="${case_dir}/cache" \
-        GOS_TEST_TAR_LOG="$tar_log" \
-        GOS_TEST_EXTRACT_MODE="ok" \
-        GOS_TEST_REAL_MKDIR="$real_mkdir" \
-        GOS_TEST_REAL_MV="$real_mv" \
-        GOS_TEST_REAL_RM="$real_rm" \
-        GOS_TEST_REAL_LN="$real_ln" \
-        GOS_TEST_REAL_CHMOD="$real_chmod" \
-        GOS_TEST_PROTECTED_PARENT="$versions_dir" \
-        bash "$script" each 1.21.6 -- find "$versions_dir" -mindepth 1 -maxdepth 1 2>&1
-    )"
-    status=$?
-    set -e
-    chmod u+w "$versions_dir"
+    run_protected_each protected_versions_dir
     assert_status 0 "$status" "protected versions dir" "$output"
     assert_new_install_active "${versions_dir}/go1.21.6" "protected versions dir"
     assert_contains "$output" "sudo chown -Rh 0:0 ${versions_dir}/go1.21.6.gos-staging." "protected versions dir chown"
     entries=$(printf '%s\n' "$output" | grep "^${versions_dir}/" || true)
     [ "$entries" = "${versions_dir}/go1.21.6" ] || fail "protected versions dir: child saw ${entries}"
     pass "a protected GOS_VERSIONS_DIR gets a root-owned version and no staging left before the command runs"
+
+    GOS_TEST_CHOWN_MODE="fail" GOS_TEST_RM_SIGNAL_GLOB="*.gos-staging.*" run_protected_each protected_each_term
+    assert_status 143 "$status" "each interrupted during cleanup" "$output"
+    residue=$(find "$versions_dir" "${case_dir}/home" -mindepth 1 -maxdepth 1)
+    [ -z "$residue" ] || fail "each interrupted during cleanup: left behind ${residue}"
+    pass "the EXIT trap finishes a staging removal that a signal interrupted"
   else
-    skip_assertion "mixed-layout sudo case skipped: this filesystem has no real symlinks"
+    skip_assertion "protected ownership and mixed-layout sudo cases skipped: this filesystem has no real symlinks"
   fi
 else
   skip_assertion "protected-parent sudo cases skipped: running as root (id -u == 0) bypasses the read-only parent"
