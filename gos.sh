@@ -181,6 +181,8 @@ GOS_SUDO_TARGET=""
 _GOS_SUDO_ERR_FILE=""
 _GOS_SELF_UPDATE_STAGED=""
 _GOS_SELF_UPDATE_SUDO="false"
+_GOS_STAGING_DIR=""
+_GOS_PREPARED_STAGE=""
 _GOS_ATTESTATION_STATE=""
 _GOS_ATTESTATION_DETAIL=""
 
@@ -242,6 +244,19 @@ _gos_cleanup_sudo_err_file() {
   _GOS_SUDO_ERR_FILE=""
 }
 
+_gos_cleanup_staging_dir() {
+  local dir="$_GOS_STAGING_DIR"
+  [ -n "$dir" ] || return 0
+  if [ -e "$dir" ] || [ -L "$dir" ]; then
+    if ! _gos_sudo_for "$dir" rm -rf "$dir" 2>/dev/null; then
+      _gos_warning "could not remove staging directory at ${dir}."
+      return 1
+    fi
+  fi
+  _GOS_STAGING_DIR=""
+  return 0
+}
+
 _gos_cleanup_tmp() {
   local status=$?
   # Restore the backup only if the install slot is genuinely empty. -L catches a
@@ -265,6 +280,7 @@ _gos_cleanup_tmp() {
   fi
   # A local repair of an existing version directory has its own transaction.
   _gos_restore_replacement_backup || true
+  _gos_cleanup_staging_dir || true
   _gos_discard_completed_partial
   _gos_release_partial_lock
   if [ -n "$_GOS_SELF_UPDATE_STAGED" ] && [ -e "$_GOS_SELF_UPDATE_STAGED" ]; then
@@ -1143,6 +1159,12 @@ _gos_file_mtime() {
   # never falls through and the feed cache is never honored. BSD stat rejects
   # `-c`, which lets it fall through to its own `-f` format.
   stat -c %Y "$file" 2>/dev/null || stat -f %m "$file" 2>/dev/null
+}
+
+_gos_path_uid() {
+  local path="$1"
+  # GNU stat first for the same reason as _gos_file_mtime.
+  stat -c %u "$path" 2>/dev/null || stat -f %u "$path" 2>/dev/null
 }
 
 _gos_feed_cache_fresh() {
@@ -3414,6 +3436,45 @@ _gos_verify_unlocked_switch_target() {
   fi
 }
 
+# Move a validated staged Go tree into a root-only sibling container and
+# normalize ownership and permissions before backup/activation when the target
+# requires sudo. Sets _GOS_PREPARED_STAGE to the path to move into place.
+_gos_prepare_protected_tree() {
+  local staged_go_dir="$1" target_path="$2" sibling_stage
+  _GOS_PREPARED_STAGE="$staged_go_dir"
+  _gos_needs_sudo "$target_path" || return 0
+
+  _gos_cleanup_staging_dir || return 1
+  sibling_stage="${target_path}.gos-staging.$$"
+  _gos_require_free_backup_path "$sibling_stage" || return 1
+  # Arm before mkdir so a deferred TERM cleans up a newly created container.
+  _GOS_STAGING_DIR="$sibling_stage"
+  if ! _gos_sudo_for "$target_path" mkdir -m 0700 "$sibling_stage"; then
+    _gos_cleanup_staging_dir || true
+    _gos_error "failed to create protected staging directory at ${sibling_stage}."
+    return 1
+  fi
+  if ! _gos_sudo_for "$target_path" mv "$staged_go_dir" "${sibling_stage}/go"; then
+    _gos_cleanup_staging_dir || true
+    _gos_error "failed to stage Go tree inside ${sibling_stage}."
+    return 1
+  fi
+  # Numeric 0:0 is portable across Linux (root:root) and macOS/BSD (root:wheel).
+  if ! _gos_sudo_for "$target_path" chown -Rh 0:0 "${sibling_stage}/go"; then
+    _gos_cleanup_staging_dir || true
+    _gos_error "failed to set root ownership on staged Go tree at ${sibling_stage}/go."
+    return 1
+  fi
+  # Skip symlinks because chmod -R handling of dangling links varies across platforms.
+  if ! _gos_sudo_for "$target_path" find "${sibling_stage}/go" ! -type l -exec chmod u+rwX,go+rX,go-w {} +; then
+    _gos_cleanup_staging_dir || true
+    _gos_error "failed to normalize permissions on staged Go tree at ${sibling_stage}/go."
+    return 1
+  fi
+  _GOS_PREPARED_STAGE="${sibling_stage}/go"
+  return 0
+}
+
 # Activate a new Go installation transactionally: back up whatever occupies
 # GOS_INSTALL_DIR, put the new tree in place, validate it runs, and either save
 # the displaced install for rollback or restore it on any failure. The single
@@ -3430,7 +3491,10 @@ _gos_activate_install() {
   # path a plain [ -e ] test assumes.
   if [ -e "$GOS_INSTALL_DIR" ] || [ -L "$GOS_INSTALL_DIR" ]; then
     backup_dir="${GOS_INSTALL_DIR}.gos-backup.$$"
-    _gos_require_free_backup_path "$backup_dir" || return 1
+    if ! _gos_require_free_backup_path "$backup_dir"; then
+      [ "$activate_kind" != "move" ] || _gos_cleanup_staging_dir || true
+      return 1
+    fi
     # Replacing one symlink with another is silent; a real install is not.
     if [ ! -L "$GOS_INSTALL_DIR" ]; then
       _gos_progress "Backing up existing Go installation..."
@@ -3442,6 +3506,7 @@ _gos_activate_install() {
     # Moving a symlink moves the link itself, so the previous target survives.
     if ! _gos_sudo mv "$GOS_INSTALL_DIR" "$backup_dir"; then
       GOS_ACTIVATION_BACKUP=""
+      [ "$activate_kind" != "move" ] || _gos_cleanup_staging_dir || true
       return 1
     fi
   fi
@@ -3464,8 +3529,10 @@ _gos_activate_install() {
       # the slot empty with the backup intact, exactly the state the EXIT trap
       # exists to repair.
       _gos_restore_backup "$backup_dir" && GOS_ACTIVATION_BACKUP=""
+      _gos_cleanup_staging_dir || true
       return 1
     fi
+    _gos_cleanup_staging_dir || true
   fi
   # Keep GOS_ACTIVATION_BACKUP armed through validation: a validation-failure
   # restore below deletes GOS_INSTALL_DIR before moving the backup back, so if it
@@ -3976,25 +4043,32 @@ _gos_install_version() {
       _gos_error "failed to create GOS_VERSIONS_DIR: ${GOS_VERSIONS_DIR}"
       return 1
     fi
+    _gos_prepare_protected_tree "$staged_go_dir" "$version_dir" || return 1
     # Preserve a previous copy until replacement and activation both succeed.
     if [ -e "$version_dir" ] || [ -L "$version_dir" ]; then
       replacement_backup="${version_dir}.gos-backup.$$"
-      _gos_require_free_backup_path "$replacement_backup" || return 1
+      if ! _gos_require_free_backup_path "$replacement_backup"; then
+        _gos_cleanup_staging_dir || true
+        return 1
+      fi
       GOS_REPLACEMENT_TARGET="$version_dir"
       GOS_REPLACEMENT_BACKUP="$replacement_backup"
       if ! _gos_sudo_for "$version_dir" mv "$version_dir" "$replacement_backup"; then
         GOS_REPLACEMENT_BACKUP=""
         GOS_REPLACEMENT_TARGET=""
         replacement_backup=""
+        _gos_cleanup_staging_dir || true
         _gos_error "failed to back up existing ${version_dir}."
         return 1
       fi
     fi
-    if ! _gos_sudo_for "$version_dir" mv "$staged_go_dir" "$version_dir"; then
+    if ! _gos_sudo_for "$version_dir" mv "$_GOS_PREPARED_STAGE" "$version_dir"; then
       _gos_error "failed to move new Go installation into ${GOS_VERSIONS_DIR}."
       _gos_restore_replacement_backup || true
+      _gos_cleanup_staging_dir || true
       return 1
     fi
+    _gos_cleanup_staging_dir || true
     if [ "$activate" = "true" ]; then
       if ! _gos_activate_install link "$version_dir"; then
         _gos_restore_replacement_backup || true
@@ -4007,7 +4081,8 @@ _gos_install_version() {
     fi
   else
     _gos_warn_orphaned_versions_link
-    _gos_activate_install move "$staged_go_dir" || return 1
+    _gos_prepare_protected_tree "$staged_go_dir" "$GOS_INSTALL_DIR" || return 1
+    _gos_activate_install move "$_GOS_PREPARED_STAGE" || return 1
   fi
 
   if [ -n "$replacement_backup" ]; then
@@ -8147,6 +8222,36 @@ cmd_doctor() {
       _gos_doctor_check "ok" "install-dir" "${GOS_INSTALL_DIR} can be created or updated"
     else
       _gos_doctor_check "problem" "install-dir" "${GOS_INSTALL_DIR} is not writable and sudo is unavailable" "Use GOS_INSTALL_DIR under your home directory or install sudo."
+    fi
+
+    if [ "$os" != "windows" ]; then
+      local check_tree="" check_parent="" parent_uid="" tree_uid=""
+      if [ -d "$GOS_INSTALL_DIR" ] && [ ! -L "$GOS_INSTALL_DIR" ]; then
+        check_tree="$GOS_INSTALL_DIR"
+      elif [ -L "$GOS_INSTALL_DIR" ] && [ -d "$GOS_INSTALL_DIR" ]; then
+        check_tree=$(CDPATH='' cd -- "$GOS_INSTALL_DIR" 2>/dev/null && pwd -P) || check_tree=""
+      fi
+      if [ -n "$check_tree" ]; then
+        check_parent=$(_gos_dirname "$check_tree")
+        parent_uid=$(_gos_path_uid "$check_parent") || parent_uid=""
+        tree_uid=$(_gos_path_uid "$check_tree") || tree_uid=""
+        case "${parent_uid}:${tree_uid}" in
+          0:[0-9]*)
+            case "$tree_uid" in
+              '' | *[!0-9]* | 0) ;;
+              *)
+                # Warn only where gos enforces root ownership (excluding sticky dirs like /tmp).
+                if _gos_needs_sudo "$check_tree" \
+                  || { [ "${EUID:-$(id -u)}" = "0" ] && [ ! -k "$check_parent" ]; }; then
+                  _gos_doctor_check "warn" "install-ownership" \
+                    "${check_tree} is owned by uid ${tree_uid} inside root-owned parent ${check_parent}" \
+                    "Run: sudo chown -Rh 0:0 \"${check_tree}\" && sudo find \"${check_tree}\" ! -type l -exec chmod u+rwX,go+rX,go-w {} +"
+                fi
+                ;;
+            esac
+            ;;
+        esac
+      fi
     fi
   else
     _gos_doctor_check "problem" "install-dir" "$install_error" "Set GOS_INSTALL_DIR to a safe path whose basename contains go."

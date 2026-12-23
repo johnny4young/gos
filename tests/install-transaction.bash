@@ -141,6 +141,9 @@ echo "go version go1.21.6 darwin/arm64"
 GOOD_GO
     chmod +x "${stage_dir}/go/bin/go"
     printf 'new\n' >"${stage_dir}/go/VERSION_MARKER"
+    if [ "${GOS_TEST_STAGE_DANGLING_LINK:-0}" = "1" ]; then
+      ln -s "nonexistent-target" "${stage_dir}/go/dangling-link"
+    fi
     ;;
   *)
     echo "unknown GOS_TEST_EXTRACT_MODE=${GOS_TEST_EXTRACT_MODE:-}" >&2
@@ -253,7 +256,21 @@ if [ -n "${GOS_TEST_MV_KILL_AFTER_TARGET_GLOB:-}" ] \
   # shellcheck disable=SC2254 # The injected target glob is intentional.
   case "$target_path" in
     $GOS_TEST_MV_KILL_AFTER_TARGET_GLOB)
-      "$GOS_TEST_REAL_MV" "$@"
+      if is_protected_parent_op "$source_path" || is_protected_parent_op "$target_path"; then
+        if [ "${GOS_TEST_UNDER_SUDO:-}" != "1" ]; then
+          echo "fake mv permission denied: $source_path -> $target_path" >&2
+          exit 1
+        fi
+        "$GOS_TEST_REAL_CHMOD" u+w "$GOS_TEST_PROTECTED_PARENT"
+        set +e
+        "$GOS_TEST_REAL_MV" "$@"
+        status=$?
+        set -e
+        "$GOS_TEST_REAL_CHMOD" u-w "$GOS_TEST_PROTECTED_PARENT"
+        [ "$status" -eq 0 ] || exit "$status"
+      else
+        "$GOS_TEST_REAL_MV" "$@"
+      fi
       : >"$GOS_TEST_MV_KILL_AFTER_ONCE_MARKER"
       kill -TERM "$(cat "${GOS_INSTALL_DIR}.gos-lock/pid")"
       exit 0
@@ -359,6 +376,38 @@ fi
 exec "$GOS_TEST_REAL_RM" "$@"
 FAKE_RM
 
+cat >"${fake_bin}/chown" <<'FAKE_CHOWN'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ -n "${GOS_TEST_CHOWN_LOG:-}" ]; then
+  printf 'chown %s\n' "$*" >>"$GOS_TEST_CHOWN_LOG"
+fi
+
+target=""
+for arg in "$@"; do
+  target="$arg"
+done
+
+if [ "${GOS_TEST_CHOWN_FAIL:-0}" = "1" ]; then
+  echo "fake chown failure: $target" >&2
+  exit 1
+fi
+
+if [ -n "${GOS_TEST_PROTECTED_PARENT:-}" ]; then
+  case "$target" in
+    "${GOS_TEST_PROTECTED_PARENT}"/*)
+      if [ "${GOS_TEST_UNDER_SUDO:-}" != "1" ]; then
+        echo "fake chown permission denied: $target" >&2
+        exit 1
+      fi
+      ;;
+  esac
+fi
+
+exit 0
+FAKE_CHOWN
+
 cat >"${fake_bin}/sudo" <<'FAKE_SUDO'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -372,7 +421,7 @@ FAKE_SUDO
 chmod +x "${fake_bin}/uname" "${fake_bin}/curl" "${fake_bin}/jq" \
   "${fake_bin}/sha256sum" "${fake_bin}/tar" "${fake_bin}/unzip" \
   "${fake_bin}/go" "${fake_bin}/mkdir" "${fake_bin}/mv" \
-  "${fake_bin}/rm" "${fake_bin}/ln" "${fake_bin}/sudo"
+  "${fake_bin}/rm" "${fake_bin}/ln" "${fake_bin}/chown" "${fake_bin}/sudo"
 
 create_old_install() {
   local install_dir="$1"
@@ -578,7 +627,7 @@ if [ "$(id -u)" -ne 0 ]; then
     [ "$(readlink "$install_dir")" = "${sbs_versions_dir}/go1.21.6" ] || fail "protected parent side-by-side: symlink target is $(readlink "$install_dir")"
     assert_new_install_active "$install_dir" "protected parent side-by-side"
     assert_contains "$output" "sudo ln -s ${sbs_versions_dir}/go1.21.6 ${install_dir}" "protected parent side-by-side link sudo"
-    sudo_in_versions_dir=$(printf '%s\n' "$output" | grep -E "^sudo (mkdir|mv|rm) .*${sbs_versions_dir}" || true)
+    sudo_in_versions_dir=$(printf '%s\n' "$output" | grep -E "^sudo (mkdir|mv|rm|chown|chmod|find) .*${sbs_versions_dir}" || true)
     [ -z "$sudo_in_versions_dir" ] || fail "protected parent side-by-side: sudo was used inside the user-owned versions dir: ${sudo_in_versions_dir}"
     [ ! -e "${sbs_versions_dir}/.gos-lock" ] || fail "protected parent side-by-side: versions lock left behind"
     pass "sudo follows the path being written, not the install slot"
@@ -1068,3 +1117,342 @@ assert_not_contains "$output" "Warning:" "rollback without prior install must no
 assert_not_contains "$output" "Rollback available:" "rollback without prior install has no new rollback"
 [ "$(cat "${install_dir}/VERSION_MARKER")" = "rollback-119" ] || fail "rollback without prior install did not restore tree"
 pass "rollback without a prior GOS_INSTALL_DIR succeeds without spurious warnings"
+
+assert_no_staging_left() {
+  local target_path="$1" name="$2"
+  local staging
+  staging=$(find "$(dirname "$target_path")" -maxdepth 1 -name "$(basename "$target_path").gos-staging.*" -print)
+  if [ -n "$staging" ]; then
+    fail "${name}: staging path was left behind: ${staging}"
+  fi
+}
+
+file_mode_octal() {
+  stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null
+}
+
+# Protected-parent ownership and permissions: staging container, chown 0:0,
+# symlink-safe chmod normalization, failure/TERM cleanup, and user-owned skips.
+protected_probe="${test_root}/protected-ownership-probe"
+mkdir -p "$protected_probe"
+chmod u-w "$protected_probe"
+protected_writable="true"
+[ -w "$protected_probe" ] || protected_writable="false"
+chmod u+w "$protected_probe"
+rmdir "$protected_probe"
+
+if [ "$(id -u)" -ne 0 ] && [ "$protected_writable" = "false" ]; then
+  # 1. Flat protected-parent install stages inside a 0700 sibling container,
+  # normalizes ownership and permissions before backup/swap, and cleans up.
+  create_old_install "${test_root}/protected_ownership_flat/usr/local/go"
+  chmod u-w "${test_root}/protected_ownership_flat/usr/local"
+  run_install "protected_ownership_flat" "ok" "protected-parent"
+  chmod u+w "${test_root}/protected_ownership_flat/usr/local"
+  assert_status 0 "$status" "protected ownership flat" "$output"
+  assert_new_install_active "$install_dir" "protected ownership flat"
+  assert_no_backup_left "$install_dir" "protected ownership flat"
+  assert_no_staging_left "$install_dir" "protected ownership flat"
+  assert_contains "$output" "sudo mkdir -m 0700 ${install_dir}.gos-staging." "protected flat staging mkdir"
+  assert_contains "$output" "sudo chown -Rh 0:0 ${install_dir}.gos-staging." "protected flat chown"
+  assert_contains "$output" "sudo find ${install_dir}.gos-staging." "protected flat find chmod"
+  assert_contains "$output" "! -type l -exec chmod u+rwX,go+rX,go-w {} +" "protected flat symlink-safe chmod"
+  mkdir_line=$(printf '%s\n' "$output" | grep -n "sudo mkdir -m 0700 ${install_dir}.gos-staging." | head -n 1 | cut -d: -f1)
+  chown_line=$(printf '%s\n' "$output" | grep -n "sudo chown -Rh 0:0 ${install_dir}.gos-staging." | head -n 1 | cut -d: -f1)
+  find_line=$(printf '%s\n' "$output" | grep -n "sudo find ${install_dir}.gos-staging." | head -n 1 | cut -d: -f1)
+  backup_line=$(printf '%s\n' "$output" | grep -n "sudo mv ${install_dir} ${install_dir}.gos-backup." | head -n 1 | cut -d: -f1)
+  activate_line=$(printf '%s\n' "$output" | grep -n "sudo mv ${install_dir}.gos-staging..*/go ${install_dir}" | head -n 1 | cut -d: -f1)
+  if [ -z "$mkdir_line" ] || [ -z "$chown_line" ] || [ -z "$find_line" ] || [ -z "$backup_line" ] || [ -z "$activate_line" ] \
+    || ! [ "$mkdir_line" -lt "$chown_line" ] || ! [ "$chown_line" -lt "$find_line" ] \
+    || ! [ "$find_line" -lt "$backup_line" ] || ! [ "$backup_line" -lt "$activate_line" ]; then
+    fail "protected ownership flat: unexpected step order (mkdir=${mkdir_line} chown=${chown_line} find=${find_line} backup=${backup_line} activate=${activate_line}). Output: ${output}"
+  fi
+  pass "protected-parent flat install normalizes ownership and permissions in a 0700 sibling container before swap"
+
+  # 2. Under umask 077 with a non-escaping dangling symlink in the staged tree,
+  # binaries become 755, regular files become 644, and dangling symlinks survive.
+  case_dir="${test_root}/protected_umask_077"
+  install_dir="${case_dir}/usr/local/go"
+  protected_parent="$(dirname "$install_dir")"
+  tar_log="${case_dir}/tar.log"
+  mkdir -p "$protected_parent"
+  : >"$tar_log"
+  chmod u-w "$protected_parent"
+  set +e
+  output="$(
+    umask 077
+    PATH="${fake_bin}:${original_path}" \
+      GOS_INSTALL_DIR="$install_dir" \
+      GOS_CACHE_DIR="${case_dir}/cache" \
+      GOS_TEST_TAR_LOG="$tar_log" \
+      GOS_TEST_EXTRACT_MODE="ok" \
+      GOS_TEST_STAGE_DANGLING_LINK="1" \
+      GOS_TEST_REAL_MKDIR="$real_mkdir" \
+      GOS_TEST_REAL_MV="$real_mv" \
+      GOS_TEST_REAL_RM="$real_rm" \
+      GOS_TEST_REAL_LN="$real_ln" \
+      GOS_TEST_REAL_CHMOD="$real_chmod" \
+      GOS_TEST_PROTECTED_PARENT="$protected_parent" \
+      bash "$script" install 1.21.6 2>&1
+  )"
+  status=$?
+  set -e
+  chmod u+w "$protected_parent"
+  assert_status 0 "$status" "protected umask 077 install" "$output"
+  assert_new_install_active "$install_dir" "protected umask 077 install"
+  assert_no_staging_left "$install_dir" "protected umask 077 install"
+  bin_mode=$(file_mode_octal "${install_dir}/bin/go")
+  file_mode=$(file_mode_octal "${install_dir}/VERSION_MARKER")
+  dir_mode=$(file_mode_octal "$install_dir")
+  [ "$bin_mode" = "755" ] || fail "protected umask 077: expected bin/go mode 755, got ${bin_mode}"
+  [ "$file_mode" = "644" ] || fail "protected umask 077: expected VERSION_MARKER mode 644, got ${file_mode}"
+  [ "$dir_mode" = "755" ] || fail "protected umask 077: expected install dir mode 755, got ${dir_mode}"
+  [ -L "${install_dir}/dangling-link" ] || fail "protected umask 077: dangling symlink was not preserved"
+  pass "protected-parent install normalizes umask 077 permissions without failing on dangling symlinks"
+
+  # 3. Failed chown aborts before backup, removes staging, and preserves old install (flat).
+  case_dir="${test_root}/protected_chown_fail_flat"
+  install_dir="${case_dir}/usr/local/go"
+  protected_parent="$(dirname "$install_dir")"
+  tar_log="${case_dir}/tar.log"
+  create_old_install "$install_dir"
+  : >"$tar_log"
+  chmod u-w "$protected_parent"
+  set +e
+  output="$(
+    PATH="${fake_bin}:${original_path}" \
+      GOS_INSTALL_DIR="$install_dir" \
+      GOS_CACHE_DIR="${case_dir}/cache" \
+      GOS_TEST_TAR_LOG="$tar_log" \
+      GOS_TEST_EXTRACT_MODE="ok" \
+      GOS_TEST_CHOWN_FAIL="1" \
+      GOS_TEST_REAL_MKDIR="$real_mkdir" \
+      GOS_TEST_REAL_MV="$real_mv" \
+      GOS_TEST_REAL_RM="$real_rm" \
+      GOS_TEST_REAL_LN="$real_ln" \
+      GOS_TEST_REAL_CHMOD="$real_chmod" \
+      GOS_TEST_PROTECTED_PARENT="$protected_parent" \
+      bash "$script" install 1.21.6 2>&1
+  )"
+  status=$?
+  set -e
+  chmod u+w "$protected_parent"
+  assert_nonzero_status "$status" "protected chown failure flat" "$output"
+  assert_contains "$output" "failed to set root ownership" "protected chown failure flat error"
+  assert_not_contains "$output" "gos-backup." "protected chown failure must happen before backup"
+  assert_old_install_intact "$install_dir" "protected chown failure flat"
+  assert_no_backup_left "$install_dir" "protected chown failure flat"
+  assert_no_staging_left "$install_dir" "protected chown failure flat"
+  [ ! -d "${install_dir}.gos-lock" ] || fail "protected chown failure flat: lock left behind"
+  pass "failed chown cleans up staging and leaves previous flat install untouched"
+
+  # 4. SIGTERM right after moving staged tree into sibling container cleans up staging via EXIT trap.
+  case_dir="${test_root}/protected_term_after_staging"
+  install_dir="${case_dir}/usr/local/go"
+  protected_parent="$(dirname "$install_dir")"
+  tar_log="${case_dir}/tar.log"
+  kill_marker="${case_dir}/mv-killed-after-once"
+  create_old_install "$install_dir"
+  : >"$tar_log"
+  chmod u-w "$protected_parent"
+  set +e
+  output="$(
+    PATH="${fake_bin}:${original_path}" \
+      GOS_INSTALL_DIR="$install_dir" \
+      GOS_CACHE_DIR="${case_dir}/cache" \
+      GOS_TEST_TAR_LOG="$tar_log" \
+      GOS_TEST_EXTRACT_MODE="ok" \
+      GOS_TEST_REAL_MKDIR="$real_mkdir" \
+      GOS_TEST_REAL_MV="$real_mv" \
+      GOS_TEST_REAL_RM="$real_rm" \
+      GOS_TEST_REAL_LN="$real_ln" \
+      GOS_TEST_REAL_CHMOD="$real_chmod" \
+      GOS_TEST_PROTECTED_PARENT="$protected_parent" \
+      GOS_TEST_MV_KILL_AFTER_TARGET_GLOB="*.gos-staging.*/go" \
+      GOS_TEST_MV_KILL_AFTER_ONCE_MARKER="$kill_marker" \
+      bash "$script" install 1.21.6 2>&1
+  )"
+  status=$?
+  set -e
+  chmod u+w "$protected_parent"
+  assert_status 143 "$status" "SIGTERM after sibling staging" "$output"
+  [ -e "$kill_marker" ] || fail "SIGTERM after sibling staging: kill marker was not written"
+  assert_old_install_intact "$install_dir" "SIGTERM after sibling staging"
+  assert_no_backup_left "$install_dir" "SIGTERM after sibling staging"
+  assert_no_staging_left "$install_dir" "SIGTERM after sibling staging"
+  [ ! -d "${install_dir}.gos-lock" ] || fail "SIGTERM after sibling staging: lock left behind"
+  pass "SIGTERM after sibling staging cleans up .gos-staging via EXIT trap and preserves old install"
+
+  # Side-by-side protected GOS_VERSIONS_DIR cases require real symlinks.
+  sbs_ownership_probe="${test_root}/sbs-ownership-symlink-probe"
+  if ln -s "$script" "$sbs_ownership_probe" 2>/dev/null && [ -L "$sbs_ownership_probe" ]; then
+    rm -f "$sbs_ownership_probe"
+
+    # 5. Protected GOS_VERSIONS_DIR side-by-side install runs sibling staging,
+    # chown, and find/chmod before moving into version_dir and linking.
+    case_dir="${test_root}/protected_sbs_versions"
+    install_dir="${case_dir}/home/go"
+    versions_dir="${case_dir}/opt/versions"
+    version_dir="${versions_dir}/go1.21.6"
+    tar_log="${case_dir}/tar.log"
+    mkdir -p "$(dirname "$install_dir")" "$versions_dir"
+    : >"$tar_log"
+    chmod u-w "$versions_dir"
+    set +e
+    output="$(
+      PATH="${fake_bin}:${original_path}" \
+        GOS_INSTALL_DIR="$install_dir" \
+        GOS_VERSIONS_DIR="$versions_dir" \
+        GOS_CACHE_DIR="${case_dir}/cache" \
+        GOS_TEST_TAR_LOG="$tar_log" \
+        GOS_TEST_EXTRACT_MODE="ok" \
+        GOS_TEST_REAL_MKDIR="$real_mkdir" \
+        GOS_TEST_REAL_MV="$real_mv" \
+        GOS_TEST_REAL_RM="$real_rm" \
+        GOS_TEST_REAL_LN="$real_ln" \
+        GOS_TEST_REAL_CHMOD="$real_chmod" \
+        GOS_TEST_PROTECTED_PARENT="$versions_dir" \
+        bash "$script" install 1.21.6 2>&1
+    )"
+    status=$?
+    set -e
+    chmod u+w "$versions_dir"
+    assert_status 0 "$status" "protected side-by-side versions install" "$output"
+    [ -L "$install_dir" ] && [ "$(readlink "$install_dir")" = "$version_dir" ] \
+      || fail "protected side-by-side versions: install_dir did not link to ${version_dir}"
+    assert_new_install_active "$install_dir" "protected side-by-side versions"
+    assert_no_staging_left "$version_dir" "protected side-by-side versions"
+    assert_contains "$output" "sudo mkdir -m 0700 ${version_dir}.gos-staging." "protected sbs staging mkdir"
+    assert_contains "$output" "sudo chown -Rh 0:0 ${version_dir}.gos-staging." "protected sbs chown"
+    assert_contains "$output" "sudo find ${version_dir}.gos-staging." "protected sbs find chmod"
+    pass "protected GOS_VERSIONS_DIR side-by-side install normalizes ownership and permissions before move"
+
+    # 6. Failed chown during protected side-by-side replacement leaves old version intact.
+    case_dir="${test_root}/protected_chown_fail_sbs"
+    install_dir="${case_dir}/home/go"
+    versions_dir="${case_dir}/opt/versions"
+    version_dir="${versions_dir}/go1.21.6"
+    archive="${case_dir}/go1.21.6.darwin-arm64.tar.gz"
+    tar_log="${case_dir}/tar.log"
+    mkdir -p "$(dirname "$install_dir")" "$versions_dir"
+    : >"$tar_log"
+    printf 'fake local archive\n' >"$archive"
+    create_old_install "$version_dir"
+    ln -s "$version_dir" "$install_dir"
+    chmod u-w "$versions_dir"
+    set +e
+    output="$(
+      PATH="${fake_bin}:${original_path}" \
+        GOS_INSTALL_DIR="$install_dir" \
+        GOS_VERSIONS_DIR="$versions_dir" \
+        GOS_CACHE_DIR="${case_dir}/cache" \
+        GOS_TEST_TAR_LOG="$tar_log" \
+        GOS_TEST_EXTRACT_MODE="ok" \
+        GOS_TEST_CHOWN_FAIL="1" \
+        GOS_TEST_REAL_MKDIR="$real_mkdir" \
+        GOS_TEST_REAL_MV="$real_mv" \
+        GOS_TEST_REAL_RM="$real_rm" \
+        GOS_TEST_REAL_LN="$real_ln" \
+        GOS_TEST_REAL_CHMOD="$real_chmod" \
+        GOS_TEST_PROTECTED_PARENT="$versions_dir" \
+        bash "$script" install 1.21.6 --from-file "$archive" 2>&1
+    )"
+    status=$?
+    set -e
+    chmod u+w "$versions_dir"
+    assert_nonzero_status "$status" "protected chown failure sbs" "$output"
+    assert_contains "$output" "failed to set root ownership" "protected chown failure sbs error"
+    assert_old_install_intact "$version_dir" "protected chown failure sbs"
+    assert_no_backup_left "$version_dir" "protected chown failure sbs"
+    assert_no_staging_left "$version_dir" "protected chown failure sbs"
+    pass "failed chown cleans up staging and leaves previous side-by-side version untouched"
+
+    # 7. Same-process retry after post-prepare final mv failure (gos each/bisect):
+    # staging must be removed synchronously before the second call starts.
+    case_dir="${test_root}/protected_same_pid_retry"
+    install_dir="${case_dir}/home/go"
+    versions_dir="${case_dir}/opt/versions"
+    version_dir="${versions_dir}/go1.21.6"
+    tar_log="${case_dir}/tar.log"
+    sourceable_script="${case_dir}/gos-sourceable.bash"
+    mkdir -p "$(dirname "$install_dir")" "$versions_dir"
+    sed '$d' "$script" >"$sourceable_script"
+    : >"$tar_log"
+    chmod u-w "$versions_dir"
+    set +e
+    output="$(
+      PATH="${fake_bin}:${original_path}" \
+        GOS_INSTALL_DIR="$install_dir" \
+        GOS_VERSIONS_DIR="$versions_dir" \
+        GOS_CACHE_DIR="${case_dir}/cache" \
+        GOS_TEST_TAR_LOG="$tar_log" \
+        GOS_TEST_EXTRACT_MODE="ok" \
+        GOS_TEST_REAL_MKDIR="$real_mkdir" \
+        GOS_TEST_REAL_MV="$real_mv" \
+        GOS_TEST_REAL_RM="$real_rm" \
+        GOS_TEST_REAL_LN="$real_ln" \
+        GOS_TEST_REAL_CHMOD="$real_chmod" \
+        GOS_TEST_PROTECTED_PARENT="$versions_dir" \
+        GOS_TEST_MV_FAIL_ONCE_TARGET="$version_dir" \
+        GOS_TEST_MV_FAIL_ONCE_TARGET_MARKER="${case_dir}/mv-fail-once" \
+        bash -c '
+          set -euo pipefail
+          . "$1"
+          if _gos_install_version 1.21.6 false false; then
+            echo "first call unexpectedly succeeded" >&2
+            exit 1
+          fi
+          if [ -e "${GOS_VERSIONS_DIR}/go1.21.6.gos-staging.$$" ]; then
+            echo "staging leaked before retry" >&2
+            exit 1
+          fi
+          if [ -n "${_GOS_STAGING_DIR:-}" ]; then
+            echo "staging global still armed before retry" >&2
+            exit 1
+          fi
+          _gos_install_version 1.21.6 false false
+        ' _ "$sourceable_script" 2>&1
+    )"
+    status=$?
+    set -e
+    chmod u+w "$versions_dir"
+    assert_status 0 "$status" "same-process retry after post-prepare mv failure" "$output"
+    assert_new_install_active "$version_dir" "same-process retry after post-prepare mv failure"
+    assert_no_staging_left "$version_dir" "same-process retry after post-prepare mv failure"
+    pass "post-prepare mv failure cleans staging synchronously so same-process retries succeed"
+
+    # 8. GOS_HOME (user-writable) uses zero sudo and zero chown calls.
+    case_dir="${test_root}/user_gos_home_no_chown"
+    gos_home_dir="${case_dir}/home/.gos"
+    tar_log="${case_dir}/tar.log"
+    chown_log="${case_dir}/chown.log"
+    mkdir -p "$case_dir"
+    : >"$tar_log"
+    : >"$chown_log"
+    set +e
+    output="$(
+      env -u GOS_INSTALL_DIR -u GOS_VERSIONS_DIR -u GOS_CACHE_DIR \
+        PATH="${fake_bin}:${original_path}" \
+        GOS_HOME="$gos_home_dir" \
+        GOS_TEST_TAR_LOG="$tar_log" \
+        GOS_TEST_CHOWN_LOG="$chown_log" \
+        GOS_TEST_EXTRACT_MODE="ok" \
+        GOS_TEST_REAL_MKDIR="$real_mkdir" \
+        GOS_TEST_REAL_MV="$real_mv" \
+        GOS_TEST_REAL_RM="$real_rm" \
+        GOS_TEST_REAL_LN="$real_ln" \
+        GOS_TEST_REAL_CHMOD="$real_chmod" \
+        bash "$script" install 1.21.6 2>&1
+    )"
+    status=$?
+    set -e
+    assert_status 0 "$status" "GOS_HOME install" "$output"
+    assert_new_install_active "${gos_home_dir}/go" "GOS_HOME install"
+    assert_not_contains "$output" "sudo " "GOS_HOME install must not invoke sudo"
+    [ ! -s "$chown_log" ] || fail "GOS_HOME install invoked chown: $(<"$chown_log")"
+    pass "GOS_HOME user-owned install never invokes sudo or chown"
+  else
+    skip_assertion "protected side-by-side ownership cases skipped: this filesystem has no real symlinks"
+  fi
+else
+  skip_assertion "protected-parent ownership cases skipped: read-only parent bit is not enforced"
+fi

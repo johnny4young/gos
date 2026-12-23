@@ -885,12 +885,16 @@ find "$GOS_TEST_ROOT_TREE" -depth ! -type l -exec "$GOS_TEST_REAL_CHMOD" u=o {} 
 [ "$interrupt" != after ] || kill -TERM "$PPID"
 exit "$status"
 UMASK_SUDO
+  cat >"${case_dir}/bin/chown" <<'FAKE_CHOWN'
+#!/usr/bin/env bash
+exit 0
+FAKE_CHOWN
   cat >"${case_dir}/no-sudo/sudo" <<'NO_SUDO'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GOS_TEST_SUDO_LOG"
 exit 1
 NO_SUDO
-  chmod +x "${case_dir}/bin/sudo" "${case_dir}/no-sudo/sudo"
+  chmod +x "${case_dir}/bin/sudo" "${case_dir}/bin/chown" "${case_dir}/no-sudo/sudo"
 
   run_with_root_sudo() {
     run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \

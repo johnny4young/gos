@@ -210,12 +210,20 @@ through unrelated target contents; link and non-file collisions are refused.
 ## Privilege
 
 gos never runs as root by itself. `_gos_sudo` escalates a single `mv`, `rm`,
-`mkdir`, or `ln` only when the nearest existing parent of the path being
-written is not writable, retrying with `sudo` once when a plain attempt fails
-with a permission error. The decision is made per target path
+`mkdir`, `ln`, `chown`, or `find` only when the nearest existing parent of the
+path being written is not writable, retrying with `sudo` once when a plain
+attempt fails with a permission error. The decision is made per target path
 (`_gos_sudo_for`): the install slot may be root-owned while the versions tree
-is the user's, and vice versa. No user-controlled string is ever interpolated
-into a `sudo sh -c`.
+is the user's, and vice versa. When a Go installation target requires `sudo`,
+`_gos_prepare_protected_tree` moves the validated staged tree into a root-only
+(`0700`) sibling container inside the target parent and runs
+`sudo chown -Rh 0:0` plus
+`sudo find <dir> ! -type l -exec chmod u+rwX,go+rX,go-w {} +` before backing up
+or swapping the target, so protected trees stay root-owned and readable
+regardless of the caller's umask while user-writable targets (`GOS_HOME`,
+custom user directories, or a user-owned `GOS_VERSIONS_DIR` in a mixed layout)
+remain user-owned. No user-controlled string is ever interpolated into a
+`sudo sh -c`.
 
 ## Trust boundaries
 
@@ -365,10 +373,12 @@ gos has no database; its state is the filesystem:
 | `$GOS_INSTALL_DIR` | Active Go: a real directory (flat) or a symlink into the versions tree (side-by-side). |
 | `$GOS_INSTALL_DIR.gos-rollback` | The previous installation, target of `gos rollback`. A dangling link here means its version was uninstalled (`gos prune --rollback` clears it). |
 | `$GOS_INSTALL_DIR.gos-backup.<pid>`, `.gos-current.<pid>` | Transient slots of an activation in progress; crash residue if left behind (`gos status`/`doctor` report it; `gos prune --rollback` removes it only after the active binary successfully reports a recognizable local Go version). |
+| `$GOS_INSTALL_DIR.gos-staging.<pid>` | Transient `0700` sibling staging container used while normalizing root ownership and permissions for a protected flat install; removed on exit or error (if left behind by `SIGKILL`, remove manually with `sudo rm -rf`). |
 | `$GOS_INSTALL_DIR.gos-lock/{pid,host}` | The activation-root mutation lock. |
 | `$GOS_VERSIONS_DIR/.gos-lock/{pid,host}` | The shared side-by-side versions-tree mutation lock (acquired after `$GOS_INSTALL_DIR.gos-lock`, released first). |
 | `<resolved gos script>.gos-lock/{pid,host}` | The path-scoped self-update lock. |
 | `$GOS_VERSIONS_DIR/go<version>/` | Installed versions in side-by-side mode. |
+| `$GOS_VERSIONS_DIR/go<version>.gos-staging.<pid>` | Transient `0700` sibling staging container used while normalizing root ownership and permissions for a protected side-by-side install; removed on exit or error (if left behind by `SIGKILL`, remove manually with `sudo rm -rf`). |
 | `$GOS_VERSIONS_DIR/go<version>.gos-backup.<pid>` | Transient backup of a version directory being replaced in place; crash residue if left behind (`gos status`/`doctor` report it, `gos list --installed` ignores it, and `gos prune --rollback` removes it only when its matching `go<version>` has `VERSION`, `src` and `pkg` and its `bin/go` reports a valid local version). |
 | `$GOS_CACHE_DIR/go*.tar.gz`, `go*.zip`, `*.partial`, `*.partial.*`, `*.partial.lock` | Verified archive cache, resumable partial downloads, per-archive partial locks, and temporary cache publication files (also reclaimed by prune). |
 | `$GOS_CACHE_DIR/feed-default.json`, `feed-all.json` | Discovery feed cache. |
