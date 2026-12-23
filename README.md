@@ -768,7 +768,8 @@ gos delegates downloads to `curl`, or `wget` when curl is absent. Set `https_pro
 
 The default layout uses a real Go directory; opt-in side-by-side mode uses an
 activation symlink. Neither mode uses shims. When the target needs `sudo`
-(such as the default `/usr/local/go`), the installed tree is owned by root and
+(such as the default `/usr/local/go`), or gos runs as root and the target's
+parent directory belongs to root, the installed tree is owned by root and
 readable by every account, like a manual `sudo tar -C /usr/local -xzf`. Under
 `GOS_HOME` or any other user-writable directory it stays owned by your user.
 
@@ -836,8 +837,8 @@ for manual inspection rather than recursively deleting unrelated files.
 If the active Go cannot report its version, prune keeps crash-recovery copies
 (`$gos_install_dir.gos-backup.*`, `.gos-current.*`) and names each one; inspect
 them and remove any you no longer need with `rm -ri`. A killed (`SIGKILL`)
-install that needed `sudo` can also leave a root-owned `*.gos-staging.*`
-directory next to its target; remove it with `sudo rm -rf`.
+install that needed `sudo` or ran as root can also leave a root-owned
+`*.gos-staging.*` directory next to its target; remove it with `sudo rm -rf`.
 
 ### Remove the gos command
 

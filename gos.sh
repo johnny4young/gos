@@ -2035,6 +2035,13 @@ _gos_needs_sudo() {
   return 0
 }
 
+# Whether a Go tree at this path must belong to root: writing there needs sudo,
+# or gos already runs as root inside a root-owned parent ("/." follows a link).
+_gos_target_is_root_owned() {
+  _gos_needs_sudo "$1" && return 0
+  [ "$(id -u)" = "0" ] && [ "$(_gos_path_uid "$(_gos_dirname "$1")/.")" = "0" ]
+}
+
 # Run a command with sudo only if needed for GOS_INSTALL_DIR's parent. The
 # command's stdout and stderr are kept separate so tool warnings never leak
 # into data output.
@@ -3436,14 +3443,14 @@ _gos_verify_unlocked_switch_target() {
   fi
 }
 
-# When the target needs sudo, move the validated tree into a root-only sibling
-# and give it root ownership and world-readable modes, so the user can no longer
-# open it for writing. Sets _GOS_PREPARED_STAGE to the tree to move into place;
-# _gos_release_lock removes the container.
+# When the target must be root-owned, move the validated tree into a root-only
+# sibling and give it root ownership and world-readable modes, so no other user
+# can open it for writing. Sets _GOS_PREPARED_STAGE to the tree to move into
+# place; _gos_release_lock removes the container.
 _gos_prepare_protected_tree() {
   local staged_go_dir="$1" target_path="$2" container
   _GOS_PREPARED_STAGE="$staged_go_dir"
-  _gos_needs_sudo "$target_path" || return 0
+  _gos_target_is_root_owned "$target_path" || return 0
 
   container="${target_path}.gos-staging.$$"
   _gos_require_free_backup_path "$container" || return 1
@@ -8204,9 +8211,10 @@ cmd_doctor() {
       && go_tree=$(CDPATH='' cd -- "$GOS_INSTALL_DIR" 2>/dev/null && pwd -P); then
       tree_parent=$(_gos_dirname "$go_tree")
       tree_uid=$(_gos_path_uid "$go_tree") || tree_uid=0
-      # Root can write anywhere, so for root only a sticky parent (/tmp) is exempt.
+      # Root sees other users' own installs in a sticky parent (/tmp); leave those out.
       if [ "$tree_uid" != "0" ] && [ "$(_gos_path_uid "$tree_parent")" = "0" ] \
-        && { _gos_needs_sudo "$go_tree" || { [ "$EUID" = "0" ] && [ ! -k "$tree_parent" ]; }; }; then
+        && _gos_target_is_root_owned "$go_tree" \
+        && { [ ! -k "$tree_parent" ] || _gos_needs_sudo "$go_tree"; }; then
         _gos_doctor_check "warn" "install-ownership" \
           "${go_tree} is owned by uid ${tree_uid} inside root-owned parent ${tree_parent}" \
           "Run: sudo chown -Rh 0:0 $(_gos_shquote_posix "$go_tree") && sudo find $(_gos_shquote_posix "$go_tree") ! -type l -exec chmod u+rwX,go+rX,go-w {} +"
