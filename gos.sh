@@ -7150,8 +7150,8 @@ __gos_auto_switch_run() {
 __gos_auto_switch() {
   local gos_status=$?
   __gos_auto_switch_run || true
-  # Under errexit a nonzero return would exit the shell.
-  case $- in *e*) return 0 ;; esac
+  # Zsh restores $? for each hook, so a nonzero return would only fire traps.
+  [ -z "${ZSH_VERSION:-}" ] || gos_status=0
   return "$gos_status"
 }
 
@@ -7164,18 +7164,19 @@ if [ -n "${ZSH_VERSION:-}" ]; then
 else
   # Keep PROMPT_COMMAND shell-local so subshells do not inherit __gos_auto_switch.
   export -n PROMPT_COMMAND 2>/dev/null || true
+  # `&& :` keeps the hook's status from firing errexit or an ERR trap.
   case "$(declare -p PROMPT_COMMAND 2>/dev/null || true)" in
     *"declare -"*a*" PROMPT_COMMAND"*)
       case "${PROMPT_COMMAND[*]:-}" in
         *__gos_auto_switch*) ;;
-        *) PROMPT_COMMAND=(__gos_auto_switch ${PROMPT_COMMAND[@]:+"${PROMPT_COMMAND[@]}"}) ;;
+        *) PROMPT_COMMAND=("__gos_auto_switch && :" ${PROMPT_COMMAND[@]:+"${PROMPT_COMMAND[@]}"}) ;;
       esac
       ;;
     *)
       case "${PROMPT_COMMAND:-}" in
         *__gos_auto_switch*) ;;
-        "") PROMPT_COMMAND="__gos_auto_switch" ;;
-        *) PROMPT_COMMAND="__gos_auto_switch; ${PROMPT_COMMAND}" ;;
+        "") PROMPT_COMMAND="__gos_auto_switch && :" ;;
+        *) PROMPT_COMMAND="__gos_auto_switch && :; ${PROMPT_COMMAND}" ;;
       esac
       ;;
   esac
