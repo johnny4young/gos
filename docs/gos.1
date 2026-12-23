@@ -128,7 +128,7 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 \&Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata. Default: 600.
 .TP
 .B GOS_LOCK_WAIT
-\&Non-negative integer seconds mutating commands wait for each held mutation lock (per lock, not per command) before failing with exit 5. Set to 0 (default) to fail fast; stale and foreign-host locks always fail fast, and unreadable locks retry briefly (up to 2s) when GOS_LOCK_WAIT is positive before failing with exit 5. Invalid values fail with exit 2 and are reported by gos doctor. Default: 0.
+\&Non-negative integer seconds mutating commands wait for each held mutation lock (per lock, not per command) before failing with exit 5. Set to 0 (default) to fail fast; stale and foreign-host locks always fail fast. Invalid values fail with exit 2 and are reported by gos doctor. Default: 0.
 .TP
 .B GOS_NO_COLOR
 \&Set to 1 to disable interactive color and symbol styling. Default: unset.

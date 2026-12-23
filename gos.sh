@@ -2138,43 +2138,25 @@ _gos_lock_host() {
   printf '%s\n' "$host"
 }
 
-_gos_is_root() {
-  local euid="${EUID:-}"
-  [ -n "$euid" ] || euid=$(id -u 2>/dev/null || echo "")
-  [ "$euid" = "0" ]
+_gos_lock_is_unreadable() {
+  local lock_dir="$1" file
+  [ -r "$lock_dir" ] && [ -x "$lock_dir" ] || return 0
+  for file in "${lock_dir}/pid" "${lock_dir}/host"; do
+    [ ! -e "$file" ] || [ -r "$file" ] || return 0
+  done
+  return 1
 }
 
 _gos_lock_owned_by_self() {
   local lock_dir="$1" pid_written="${2:-true}"
-  local recorded_pid="" recorded_host="" local_host="" lock_unreadable="false"
-  local raw_pid="" raw_host=""
+  local recorded_pid="" recorded_host="" local_host=""
   [ -d "$lock_dir" ] || return 1
-  if [ ! -r "$lock_dir" ] || [ ! -x "$lock_dir" ] \
-    || { [ -f "${lock_dir}/pid" ] && [ ! -r "${lock_dir}/pid" ]; } \
-    || { [ -f "${lock_dir}/host" ] && [ ! -r "${lock_dir}/host" ]; }; then
-    lock_unreadable="true"
-  fi
-  if [ "$lock_unreadable" = "true" ]; then
+  if _gos_lock_is_unreadable "$lock_dir"; then
     [ "$pid_written" = "true" ] || return 1
-    _gos_init_os
-    if [ "$(_gos_os)" = "windows" ] || ! command -v sudo &>/dev/null; then
-      return 1
-    fi
-    raw_pid=$(sudo cat "${lock_dir}/pid" 2>/dev/null) || return 1
-    recorded_pid="${raw_pid%%$'\n'*}"
-    recorded_pid="${recorded_pid%$'\r'}"
-    [ "$recorded_pid" = "$$" ] || return 1
-    if [ -f "${lock_dir}/host" ] || sudo test -f "${lock_dir}/host" 2>/dev/null; then
-      raw_host=$(sudo cat "${lock_dir}/host" 2>/dev/null) || return 1
-      recorded_host="${raw_host%%$'\n'*}"
-      recorded_host="${recorded_host%$'\r'}"
-      recorded_host="${recorded_host//|/}"
-      local_host=$(_gos_lock_host)
-      if [ -n "$recorded_host" ] && [ -n "$local_host" ] && [ "$recorded_host" != "$local_host" ]; then
-        return 1
-      fi
-    fi
-    return 0
+    recorded_pid=$(sudo cat "${lock_dir}/pid" 2>/dev/null) || return 1
+    recorded_host=$(sudo cat "${lock_dir}/host" 2>/dev/null) || return 1
+    [ "$recorded_pid" = "$$" ] && [ "$recorded_host" = "$(_gos_lock_host)" ]
+    return
   fi
   if [ -f "${lock_dir}/pid" ]; then
     recorded_pid=$(sed -n '1p' "${lock_dir}/pid" 2>/dev/null || true)
@@ -2188,7 +2170,6 @@ _gos_lock_owned_by_self() {
   if [ -f "${lock_dir}/host" ]; then
     recorded_host=$(sed -n '1p' "${lock_dir}/host" 2>/dev/null || true)
     recorded_host="${recorded_host%$'\r'}"
-    recorded_host="${recorded_host//|/}"
     local_host=$(_gos_lock_host)
     if [ -n "$recorded_host" ] && [ -n "$local_host" ] && [ "$recorded_host" != "$local_host" ]; then
       return 1
@@ -2244,7 +2225,9 @@ _gos_pid_is_running() {
 
 # Describe the mutation lock once for status, doctor, and acquisition:
 # prints "<state>|<pid>|<host>" with state none, held, stale, unknown, or
-# unreadable. Never invokes sudo; foreign-host and unreadable locks never suggest rm -rf.
+# unreadable. A lock whose recorded host differs from this host is reported as
+# unknown rather than stale so status/doctor never suggest removing a live
+# foreign lock. Never calls sudo: status and doctor must not ask for a password.
 _gos_lock_state() {
   local lock_dir="${1:-}" pid="" lock_host="" local_host=""
   [ -n "$lock_dir" ] || lock_dir=$(_gos_lock_dir)
@@ -2252,9 +2235,7 @@ _gos_lock_state() {
     printf 'none||\n'
     return 0
   fi
-  if [ ! -r "$lock_dir" ] || [ ! -x "$lock_dir" ] \
-    || { [ -f "${lock_dir}/pid" ] && [ ! -r "${lock_dir}/pid" ]; } \
-    || { [ -f "${lock_dir}/host" ] && [ ! -r "${lock_dir}/host" ]; }; then
+  if _gos_lock_is_unreadable "$lock_dir"; then
     printf 'unreadable||\n'
     return 0
   fi
@@ -2333,7 +2314,7 @@ _gos_report_existing_lock() {
 
 _gos_acquire_lock_path() {
   local lock_dir="$1" slot="$2" create_parent="${3:-true}"
-  local lock_parent pid_file host_file wait_seconds deadline unreadable_deadline="" waited="false"
+  local lock_parent pid_file host_file wait_seconds deadline waited="false"
   local lock_raw lock_state local_host="" pid_written="false"
   _gos_validate_lock_wait || return 1
   # Force base 10 so leading zeros are not read as octal.
@@ -2354,11 +2335,7 @@ _gos_acquire_lock_path() {
 
   deadline=$((SECONDS + wait_seconds))
   while :; do
-    if _gos_is_root; then
-      mkdir -m 0755 "$lock_dir" 2>/dev/null && break
-    else
-      mkdir "$lock_dir" 2>/dev/null && break
-    fi
+    mkdir "$lock_dir" 2>/dev/null && break
     if [ ! -d "$lock_dir" ]; then
       _gos_sudo_for "$lock_dir" mkdir -m 0755 "$lock_dir" 2>/dev/null && break
       if [ ! -d "$lock_dir" ]; then
@@ -2370,25 +2347,13 @@ _gos_acquire_lock_path() {
     lock_state="${lock_raw%%|*}"
     # The holder released it after mkdir failed: try again.
     [ "$lock_state" != "none" ] || continue
-    if [ "$lock_state" = "held" ] && [ "$SECONDS" -lt "$deadline" ]; then
+    if { [ "$lock_state" = "held" ] || [ "$lock_state" = "unreadable" ]; } && [ "$SECONDS" -lt "$deadline" ]; then
       if [ "$waited" = "false" ]; then
         echo "Waiting up to ${wait_seconds}s for gos lock at ${lock_dir}..." >&2
         waited="true"
       fi
       sleep 0.2 2>/dev/null || sleep 1
       continue
-    fi
-    if [ "$lock_state" = "unreadable" ] && [ "$wait_seconds" -gt 0 ]; then
-      if [ -z "$unreadable_deadline" ]; then
-        unreadable_deadline=$((SECONDS + 2))
-        if [ "$deadline" -lt "$unreadable_deadline" ]; then
-          unreadable_deadline="$deadline"
-        fi
-      fi
-      if [ "$SECONDS" -lt "$unreadable_deadline" ]; then
-        sleep 0.2 2>/dev/null || sleep 1
-        continue
-      fi
     fi
     _gos_report_existing_lock "$lock_dir" "$lock_raw"
     return 1
@@ -2402,46 +2367,27 @@ _gos_acquire_lock_path() {
     _GOS_LOCK_PID_WRITTEN="false"
   fi
   local_host=$(_gos_lock_host)
-  # Publish host before pid so another host never sees a foreign pid without
-  # host, and chmod temp files 0644 before rename under root/sudo so a strict
-  # umask never exposes unreadable metadata.
-  if _gos_is_root; then
-    if [ -n "$local_host" ]; then
-      if { printf '%s\n' "$local_host" >"${host_file}.tmp"; } 2>/dev/null; then
-        chmod 0644 "${host_file}.tmp" >/dev/null 2>&1 || true
-        mv "${host_file}.tmp" "$host_file" >/dev/null 2>&1 \
-          || rm -f "${host_file}.tmp" >/dev/null 2>&1 || true
-      fi
-    fi
-    if { printf '%s\n' "$$" >"${pid_file}.tmp"; } 2>/dev/null; then
-      chmod 0644 "${pid_file}.tmp" >/dev/null 2>&1 || true
-      if mv "${pid_file}.tmp" "$pid_file" >/dev/null 2>&1; then
-        pid_written="true"
-      else
-        rm -f "${pid_file}.tmp" >/dev/null 2>&1 || true
-      fi
-    fi
-  elif { [ -z "$local_host" ] || printf '%s\n' "$local_host" >"$host_file"; } 2>/dev/null \
-    && { printf '%s\n' "$$" >"$pid_file"; } 2>/dev/null; then
+  # The brace group applies 2>/dev/null before the inner redirection is tried:
+  # bash reports a failed redirection on the stderr in effect at that moment, so
+  # `>"$pid_file" 2>/dev/null` still leaks "Permission denied" for a lock
+  # directory created by root (the sudo escalation under a protected parent
+  # like /usr/local).
+  if { printf '%s\n' "$$" >"$pid_file"; } 2>/dev/null; then
     pid_written="true"
+    if [ -n "$local_host" ]; then
+      { printf '%s\n' "$local_host" >"$host_file"; } 2>/dev/null || true
+    fi
   else
     _gos_init_os
     if [ "$(_gos_os)" != "windows" ] && command -v sudo &>/dev/null; then
+      if printf '%s\n' "$$" | sudo tee "$pid_file" >/dev/null 2>&1; then
+        pid_written="true"
+      fi
       if [ -n "$local_host" ]; then
-        if printf '%s\n' "$local_host" | sudo tee "${host_file}.tmp" >/dev/null 2>&1; then
-          sudo chmod 0644 "${host_file}.tmp" >/dev/null 2>&1 || true
-          sudo mv "${host_file}.tmp" "$host_file" >/dev/null 2>&1 \
-            || sudo rm -f "${host_file}.tmp" >/dev/null 2>&1 || true
-        fi
+        printf '%s\n' "$local_host" | sudo tee "$host_file" >/dev/null 2>&1 || true
       fi
-      if printf '%s\n' "$$" | sudo tee "${pid_file}.tmp" >/dev/null 2>&1; then
-        sudo chmod 0644 "${pid_file}.tmp" >/dev/null 2>&1 || true
-        if sudo mv "${pid_file}.tmp" "$pid_file" >/dev/null 2>&1; then
-          pid_written="true"
-        else
-          sudo rm -f "${pid_file}.tmp" >/dev/null 2>&1 || true
-        fi
-      fi
+      # A strict root umask would otherwise hide them from this user.
+      sudo chmod 0644 "$pid_file" "$host_file" >/dev/null 2>&1 || true
     fi
   fi
   if [ "$slot" = "versions" ]; then
@@ -2484,31 +2430,16 @@ _gos_acquire_versions_lock() {
   fi
 }
 
-# Create a directory, escalating to sudo only when plain mkdir fails. Under
-# root or sudo, create missing ancestors explicitly with 0755 so a restrictive
-# umask cannot leave intermediate parents untraversable.
+# Create a directory, escalating to sudo only when the plain mkdir fails. One
+# place for the mkdir-with-escalation policy so callers cannot drift.
 _gos_ensure_dir() {
-  local dir="$1" norm_dir parent err=""
+  local dir="$1"
   [ -d "$dir" ] && return 0
-  if ! _gos_is_root; then
-    mkdir -p "$dir" 2>/dev/null && return 0
-  fi
-  norm_dir="$dir"
-  while [ "$norm_dir" != "/" ] && [ "$norm_dir" != "${norm_dir%/}" ]; do
-    norm_dir="${norm_dir%/}"
-  done
-  [ -d "$norm_dir" ] && return 0
-  parent=$(_gos_dirname "$norm_dir")
-  if [ "$parent" != "$norm_dir" ] && [ ! -d "$parent" ]; then
-    _gos_ensure_dir "$parent" || return 1
-  fi
-  if _gos_is_root; then
-    err=$(mkdir -m 0755 "$norm_dir" 2>&1) && return 0
-  else
-    err=$(_gos_sudo_for "$norm_dir" mkdir -m 0755 "$norm_dir" 2>&1) && return 0
-  fi
-  [ -d "$norm_dir" ] && return 0
-  [ -z "$err" ] || printf '%s\n' "$err" >&2
+  mkdir -p "$dir" 2>/dev/null && return 0
+  # mkdir -m sets only the last component's mode, so escalate level by level to
+  # keep a strict root umask from hiding a parent.
+  _gos_ensure_dir "$(_gos_dirname "$dir")" || return 1
+  _gos_sudo_for "$dir" mkdir -p -m 0755 "$dir" && return 0
   return 1
 }
 
@@ -7689,7 +7620,7 @@ cmd_self_uninstall() {
         *.partial)
           if [ -d "${file}.lock" ] && [ ! -L "${file}.lock" ]; then
             case "$(_gos_lock_state "${file}.lock")" in
-              held\|* | unknown\|* | unreadable\|*)
+              held\|* | unreadable\|*)
                 echo "Skipping active download: ${file}"
                 continue
                 ;;
@@ -7705,7 +7636,7 @@ cmd_self_uninstall() {
     for lock_dir in "$GOS_CACHE_DIR"/go[0-9]*.*.partial.lock; do
       [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || continue
       case "$(_gos_lock_state "$lock_dir")" in
-        held\|* | unknown\|* | unreadable\|*)
+        held\|* | unreadable\|*)
           echo "Skipping active download lock: ${lock_dir}"
           continue
           ;;
@@ -7896,7 +7827,7 @@ cmd_prune() {
         *.partial)
           if [ -d "${file}.lock" ] && [ ! -L "${file}.lock" ]; then
             case "$(_gos_lock_state "${file}.lock")" in
-              held\|* | unknown\|* | unreadable\|*) continue ;;
+              held\|* | unreadable\|*) continue ;;
             esac
           fi
           ;;
@@ -9296,7 +9227,7 @@ GOS_GOPROXY_URL|gos|https://proxy.golang.org|HTTPS base URL for the Go module pr
 GOS_ALLOW_UNSUPPORTED_OS|gos|unset|Set to 1 to bypass macOS minimum-version checks when resolving latest or installing Go releases that require a newer macOS version. Set to 0 or leave unset to enforce them.
 GOS_REQUIRE_ATTESTATION|gos|unset|Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update and gos self-verify. When unset or 0, unavailable attestation verification warns during self-update and reports unavailable in self-verify; an explicit verification failure always aborts with exit 4.
 GOS_FEED_TTL|gos|600|Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata.
-GOS_LOCK_WAIT|gos|0|Non-negative integer seconds mutating commands wait for each held mutation lock (per lock, not per command) before failing with exit 5. Set to 0 (default) to fail fast; stale and foreign-host locks always fail fast, and unreadable locks retry briefly (up to 2s) when GOS_LOCK_WAIT is positive before failing with exit 5. Invalid values fail with exit 2 and are reported by gos doctor.
+GOS_LOCK_WAIT|gos|0|Non-negative integer seconds mutating commands wait for each held mutation lock (per lock, not per command) before failing with exit 5. Set to 0 (default) to fail fast; stale and foreign-host locks always fail fast. Invalid values fail with exit 2 and are reported by gos doctor.
 GOS_NO_COLOR|gos|unset|Set to 1 to disable interactive color and symbol styling.
 NO_COLOR|gos|unset|The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS_NO_COLOR=1).
 TERM|gos|from the terminal|TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json.
