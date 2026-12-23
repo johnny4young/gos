@@ -2049,7 +2049,8 @@ _gos_sudo_for_target() {
   _gos_init_os
   if _gos_needs_sudo "$GOS_SUDO_TARGET"; then
     sudo "$@"
-    return
+    # Explicit status: in a trap, Bash 5 makes a bare return report the earlier one.
+    return $?
   fi
 
   if [ "${BASH_SUBSHELL:-0}" -eq 0 ] \
@@ -2060,7 +2061,7 @@ _gos_sudo_for_target() {
     err_file=$(mktemp -t gos.XXXXXX) || {
       # No temp file for stderr capture; run the command directly.
       LC_ALL=C "$@"
-      return
+      return $?
     }
     if [ "${BASH_SUBSHELL:-0}" -eq 0 ]; then
       _GOS_SUDO_ERR_FILE="$err_file"
