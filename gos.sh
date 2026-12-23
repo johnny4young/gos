@@ -2228,12 +2228,9 @@ _gos_pid_is_running() {
   return 1
 }
 
-# Describe the mutation lock once for status, doctor, and acquisition:
-# prints "<state>|<pid>|<host>" with state none, held, stale, unknown, or
-# unreadable. A lock whose recorded host differs from this host is reported as
-# unknown rather than stale so status/doctor never suggest removing a live
-# foreign lock. Never calls sudo: status and doctor must not ask for a password.
-_gos_lock_state() {
+# Single-pass probe of a mutation lock: prints "<state>|<pid>|<host>" with
+# state none, held, stale, unknown, or unreadable. Never calls sudo.
+_gos_lock_state_once() {
   local lock_dir="${1:-}" pid="" lock_host="" local_host=""
   [ -n "$lock_dir" ] || lock_dir=$(_gos_lock_dir)
   if [ ! -d "$lock_dir" ]; then
@@ -2280,6 +2277,39 @@ _gos_lock_state() {
   else
     printf 'stale|%s|%s\n' "$pid" "$lock_host"
   fi
+}
+
+# Describe the mutation lock for status, doctor, and acquisition.
+# Confirms a stale reading before returning it so a holder exiting mid-probe
+# cannot trigger a false stale error. Never calls sudo.
+_gos_lock_state() {
+  local lock_dir="${1:-}" first second pass=0
+  [ -n "$lock_dir" ] || lock_dir=$(_gos_lock_dir)
+  first=$(_gos_lock_state_once "$lock_dir")
+  if [ "${first%%|*}" != "stale" ]; then
+    printf '%s\n' "$first"
+    return 0
+  fi
+  while [ "$pass" -lt 3 ]; do
+    if [ ! -d "$lock_dir" ]; then
+      if [ -x "$(_gos_existing_parent_for "$lock_dir")" ]; then
+        printf 'none||\n'
+      else
+        printf 'unreadable||\n'
+      fi
+      return 0
+    fi
+    sleep 0.05 2>/dev/null || sleep 1
+    second=$(_gos_lock_state_once "$lock_dir")
+    if [ "${second%%|*}" != "stale" ] || [ "$second" = "$first" ]; then
+      printf '%s\n' "$second"
+      return 0
+    fi
+    first="$second"
+    pass=$((pass + 1))
+  done
+  # Continuous holder churn means the lock is active, not abandoned.
+  printf 'held|%s\n' "${first#stale|}"
 }
 
 _gos_report_existing_lock() {

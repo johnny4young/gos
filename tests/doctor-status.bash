@@ -79,6 +79,74 @@ else
   pass "doctor warns about unreadable locks without sudo or rm -rf advice"
 fi
 
+# A lock removed between reading pid and checking liveness must not show up as
+# stale in status or doctor (text or JSON).
+case_dir="${test_root}/doctor-status-transient-lock"
+mkdir -p "$case_dir"
+
+run_gos "$case_dir" bash -c '
+  . "$1"
+  lock="${GOS_INSTALL_DIR}.gos-lock"
+  mkdir -p "$lock"
+  printf "99999999\n" >"${lock}/pid"
+  _gos_pid_is_running() {
+    rm -rf "$lock"
+    return 1
+  }
+  cmd_status
+' bash "$sourceable_script"
+assert_status 0 "$status" "status text with lock vanishing mid-check" "$output"
+assert_not_contains "$output" "stale" "status text must not report vanished lock as stale"
+assert_not_contains "$output" "rm -rf" "status text must not suggest rm -rf for vanished lock"
+
+run_gos "$case_dir" bash -c '
+  . "$1"
+  lock="${GOS_INSTALL_DIR}.gos-lock"
+  mkdir -p "$lock"
+  printf "99999999\n" >"${lock}/pid"
+  _gos_pid_is_running() {
+    rm -rf "$lock"
+    return 1
+  }
+  cmd_status --json
+' bash "$sourceable_script"
+assert_status 0 "$status" "status --json with lock vanishing mid-check" "$output"
+assert_json "$output" "status --json transient lock"
+assert_contains "$output" '"lock":null' "status --json reports null lock once vanished"
+assert_not_contains "$output" '"state":"stale"' "status --json must not report vanished lock as stale"
+
+run_gos "$case_dir" bash -c '
+  . "$1"
+  lock="${GOS_INSTALL_DIR}.gos-lock"
+  mkdir -p "$lock"
+  printf "99999999\n" >"${lock}/pid"
+  _gos_pid_is_running() {
+    rm -rf "$lock"
+    return 1
+  }
+  cmd_doctor
+' bash "$sourceable_script"
+assert_status 0 "$status" "doctor text with lock vanishing mid-check" "$output"
+assert_contains "$output" "ok - lock: no gos operation lock is present" "doctor text reports ok for vanished lock"
+assert_not_contains "$output" "stale" "doctor text must not report vanished lock as stale"
+
+run_gos "$case_dir" bash -c '
+  . "$1"
+  lock="${GOS_INSTALL_DIR}.gos-lock"
+  mkdir -p "$lock"
+  printf "99999999\n" >"${lock}/pid"
+  _gos_pid_is_running() {
+    rm -rf "$lock"
+    return 1
+  }
+  cmd_doctor --json
+' bash "$sourceable_script"
+assert_status 0 "$status" "doctor --json with lock vanishing mid-check" "$output"
+assert_json "$output" "doctor --json transient lock"
+assert_contains "$output" '"name":"lock","status":"ok"' "doctor --json reports ok lock once vanished"
+assert_not_contains "$output" "stale" "doctor --json must not report vanished lock as stale"
+pass "status and doctor confirm stale locks before reporting them"
+
 case_dir="${test_root}/doctor-color"
 mkdir -p "$case_dir"
 runner="${case_dir}/doctor-tty.sh"
