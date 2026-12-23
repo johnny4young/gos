@@ -246,14 +246,18 @@ _gos_cleanup_sudo_err_file() {
 
 _gos_cleanup_staging_dir() {
   local dir="$_GOS_STAGING_DIR"
+  if [ -n "$dir" ] && [ -d "$dir" ]; then
+    _gos_sudo_for "$dir" rm -rf "$dir" 2>/dev/null \
+      || _gos_warning "could not remove ${dir}; remove it with sudo rm -rf."
+  fi
+  # Disarm last, so the EXIT trap finishes an interrupted removal.
   _GOS_STAGING_DIR=""
-  [ -n "$dir" ] && [ -d "$dir" ] || return 0
-  _gos_sudo_for "$dir" rm -rf "$dir" 2>/dev/null \
-    || _gos_warning "could not remove ${dir}; remove it with sudo rm -rf."
 }
 
 _gos_cleanup_tmp() {
   local status=$?
+  # A second signal would abort the cleanup and leave a lock behind.
+  trap '' INT TERM HUP
   # Restore the backup only if the install slot is genuinely empty. -L catches a
   # side-by-side symlink backup (for which -d would be false) and guards against
   # clobbering a symlink that the activation step already managed to create.
@@ -3433,8 +3437,8 @@ _gos_verify_unlocked_switch_target() {
 }
 
 # When the target needs sudo, move the validated tree into a root-only sibling
-# and give it root ownership and world-readable modes, so the user cannot change
-# it before the swap. Sets _GOS_PREPARED_STAGE to the tree to move into place;
+# and give it root ownership and world-readable modes, so the user can no longer
+# open it for writing. Sets _GOS_PREPARED_STAGE to the tree to move into place;
 # _gos_release_lock removes the container.
 _gos_prepare_protected_tree() {
   local staged_go_dir="$1" target_path="$2" container
