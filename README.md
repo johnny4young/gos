@@ -771,7 +771,9 @@ activation symlink. Neither mode uses shims. When the target needs `sudo`
 (such as the default `/usr/local/go`), or gos runs as root and the target's
 parent directory belongs to root, the installed tree is owned by root and
 readable by every account, like a manual `sudo tar -C /usr/local -xzf`. Under
-`GOS_HOME` or any other user-writable directory it stays owned by your user.
+`GOS_HOME` or any other user-writable directory it stays owned by your user. If
+gos runs as root and the parent directory belongs to another user, the tree keeps
+the owner stored in the archive.
 
 ---
 

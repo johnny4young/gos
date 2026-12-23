@@ -151,7 +151,8 @@ foreign-host locks always fail fast). On release, `_gos_release_lock` verifies
 the lock still belongs to this process (`pid` and `host`) before removing it.
 Locks and parent directories created through `sudo` get explicit `0755`/`0644`
 modes, so a strict root umask cannot hide them from the user; release reads its
-own lock with `sudo cat` if it still cannot be read.
+own lock with `sudo cat` if it still cannot be read. Parent directories that gos
+creates as root inside a root-owned directory get `0755` too.
 In side-by-side mode, mutating commands also acquire `GOS_VERSIONS_DIR/.gos-lock/` in fixed order
 (`GOS_INSTALL_DIR.gos-lock` -> `GOS_VERSIONS_DIR/.gos-lock`, releasing in
 reverse order and rolling back the first lock on contention) so multiple

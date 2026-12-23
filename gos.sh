@@ -2035,11 +2035,16 @@ _gos_needs_sudo() {
   return 0
 }
 
-# Whether a Go tree at this path must belong to root: writing there needs sudo,
-# or gos already runs as root inside a root-owned parent ("/." follows a link).
+# Whether a new path must belong to root: writing there needs sudo, or gos
+# already runs as root inside a root-owned parent ("/." follows a link). An
+# unreadable owner counts as root's, so a tree never keeps its archived owner.
 _gos_target_is_root_owned() {
+  local uid owner
   _gos_needs_sudo "$1" && return 0
-  [ "$(id -u)" = "0" ] && [ "$(_gos_path_uid "$(_gos_dirname "$1")/.")" = "0" ]
+  uid=$(id -u 2>/dev/null) || uid="$EUID"
+  [ "$uid" = "0" ] || return 1
+  owner=$(_gos_path_uid "$(_gos_existing_parent_for "$1")/.") || owner=0
+  [ "$owner" = "0" ]
 }
 
 # Run a command with sudo only if needed for GOS_INSTALL_DIR's parent. The
@@ -2489,14 +2494,16 @@ _gos_acquire_versions_lock() {
   fi
 }
 
-# Create a directory, escalating to sudo only when the plain mkdir fails. One
-# place for the mkdir-with-escalation policy so callers cannot drift.
+# Create a directory, with sudo only when needed and mode 0755 when it must be
+# root-owned. One place for this policy so callers cannot drift.
 _gos_ensure_dir() {
   local dir="$1"
   [ -d "$dir" ] && return 0
-  mkdir -p "$dir" 2>/dev/null && return 0
-  # mkdir -m sets only the last component's mode, so escalate level by level to
-  # keep a strict root umask from hiding a parent.
+  if ! _gos_target_is_root_owned "$dir" && mkdir -p "$dir" 2>/dev/null; then
+    return 0
+  fi
+  # mkdir -m sets only the last component's mode, so go level by level to keep a
+  # strict root umask from hiding a parent.
   _gos_ensure_dir "$(_gos_dirname "$dir")" || return 1
   _gos_sudo_for "$dir" mkdir -p -m 0755 "$dir" && return 0
   return 1
