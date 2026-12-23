@@ -2279,13 +2279,17 @@ _gos_lock_state_once() {
   fi
 }
 
-# Describe the mutation lock for status, doctor, and acquisition. A holder
-# removes its lock before exiting, so probe a stale result again: only the same
-# dead holder seen twice is stale.
+# Describe the mutation lock for status, doctor, and acquisition. A holder can
+# release it mid-probe, so a result that suggests removing the lock must be seen
+# twice.
 _gos_lock_state() {
   local raw previous=""
   raw=$(_gos_lock_state_once "${1:-}")
-  while [ "${raw%%|*}" = "stale" ] && [ "$raw" != "$previous" ]; do
+  while [ "$raw" != "$previous" ]; do
+    case "$raw" in
+      'stale|'* | 'held||'*) ;;
+      *) break ;;
+    esac
     previous="$raw"
     raw=$(_gos_lock_state_once "${1:-}")
   done

@@ -1074,8 +1074,8 @@ NO_SUDO
   pass "unreadable locks are reported without sudo or rm -rf advice, and GOS_LOCK_WAIT waits for them"
 fi
 
-# A stale reading is probed again, so a holder that releases or hands over the
-# lock mid-probe is not reported stale.
+# A holder that releases or hands over the lock mid-probe must not leave a
+# stale or pid-less reading behind.
 case_dir="${test_root}/lock-confirm"
 mkdir -p "$case_dir"
 
@@ -1113,4 +1113,17 @@ run_gos "$case_dir" bash -c '
 ' bash "$sourceable_script" "$case_dir"
 assert_nonzero_status "$status" "a live replacement holder blocks and is not reclaimed" "$output"
 assert_contains "$output" "another gos operation is running (pid " "replacement holder is reported as held"
-pass "stale locks are confirmed before being reported or reclaimed"
+
+run_gos "$case_dir" bash -c '
+  . "$1"
+  lock="$2/unrecorded.gos-lock"
+  mkdir "$lock"
+  printf "%s\n" "$$" >"$lock/pid"
+  _gos_lock_is_unreadable() {
+    rm -rf "$1"
+    return 1
+  }
+  GOS_LOCK_WAIT=0 _gos_acquire_lock_path "$lock" install true
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "a lock released before its pid is read is not reported without one" "$output"
+pass "stale and pid-less locks are confirmed before being reported or reclaimed"
