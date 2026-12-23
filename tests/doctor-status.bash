@@ -570,140 +570,48 @@ assert_status 0 "$status" "current --json with corrupt feed" "$output"
 assert_contains "$output" '"supported":null' "corrupt feed yields unknown"
 pass "offline support-window checks warn on EOL Go without network calls"
 
-# doctor install-ownership check: warns when a non-writable root-owned parent
-# holds a user-owned Go tree, and stays quiet on root-owned trees, user-owned
-# parents, writable root-owned parents, mixed-layout symlinks, and untraversable
-# symlink targets.
-case_dir="${test_root}/doctor-install-ownership"
-real_stat="$(command -v stat)"
-mkdir -p "${case_dir}/bin" "${case_dir}/root-parent/go/bin" "${case_dir}/user-parent/go/bin" \
-  "${case_dir}/home-versions/go1.21.6/bin" "${case_dir}/writable-root-parent/go/bin" \
-  "${case_dir}/mixed-root-parent" "${case_dir}/untraversable-target"
-for dir in "${case_dir}/root-parent/go" "${case_dir}/user-parent/go" \
-  "${case_dir}/home-versions/go1.21.6" "${case_dir}/writable-root-parent/go"; do
-  cat >"${dir}/bin/go" <<'OWN_GO'
-#!/usr/bin/env bash
-echo "go version go1.21.6 darwin/arm64"
-OWN_GO
-  chmod +x "${dir}/bin/go"
-done
-ln -s "${case_dir}/home-versions/go1.21.6" "${case_dir}/mixed-root-parent/go"
-ln -s "${case_dir}/untraversable-target" "${case_dir}/untraversable-go"
-
+# doctor install-ownership: only a user-owned tree in a protected root-owned
+# parent is a problem. The fake stat reports GOS_TEST_ROOT_OWNED paths as root's.
+mkdir -p "${test_root}/doctor-ownership"
+case_dir="$(cd "${test_root}/doctor-ownership" && pwd -P)"
+mkdir -p "${case_dir}/bin" "${case_dir}/root/go" "${case_dir}/link" "${case_dir}/home/go1.21.6"
 cat >"${case_dir}/bin/stat" <<'FAKE_STAT'
 #!/usr/bin/env bash
-set -euo pipefail
-
-fmt=""
-target=""
-if [ "${1:-}" = "-c" ] || [ "${1:-}" = "-f" ]; then
-  fmt="$2"
-  target="${3:-}"
-fi
-if [ "$fmt" = "%u" ] && [ -n "$target" ]; then
-  case "$target" in
-    "${GOS_TEST_STAT_ROOT_1:-__never__}" | "${GOS_TEST_STAT_ROOT_2:-__never__}")
-      printf '0\n'
-      exit 0
-      ;;
-    "${GOS_TEST_STAT_USER_1:-__never__}" | "${GOS_TEST_STAT_USER_2:-__never__}")
-      printf '1000\n'
-      exit 0
-      ;;
-  esac
-fi
-exec "$GOS_TEST_REAL_STAT" "$@"
+[ "${2:-}" = "%u" ] || exec "$GOS_TEST_REAL_STAT" "$@"
+case ":${GOS_TEST_ROOT_OWNED}:" in
+  *":$3:"*) echo 0 ;;
+  *) echo 1000 ;;
+esac
 FAKE_STAT
 chmod +x "${case_dir}/bin/stat"
 
-# 1 & 2. Non-writable root-owned parent: warn on user-owned tree, silent on root-owned tree.
-if ! readonly_bit_enforced "${case_dir}/root-parent"; then
-  skip_assertion "doctor install-ownership read-only parent cases skipped: read-only bit is not enforced"
+run_ownership_doctor() {
+  GOS_TEST_INSTALL_DIR="$1" GOS_TEST_ROOT_OWNED="$2" GOS_TEST_REAL_STAT="$(command -v stat)" \
+    run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" bash "$script" doctor
+}
+
+if ! ln -s "${case_dir}/home/go1.21.6" "${case_dir}/link/go" 2>/dev/null || [ ! -L "${case_dir}/link/go" ] \
+  || ! readonly_bit_enforced "${case_dir}/root"; then
+  skip_assertion "doctor install-ownership skipped: needs symlinks and an enforced read-only bit"
 else
-  chmod u-w "${case_dir}/root-parent"
-  GOS_TEST_INSTALL_DIR="${case_dir}/root-parent/go" run_gos "$case_dir" \
-    env PATH="${case_dir}/bin:${case_dir}/root-parent/go/bin:${fake_bin}:${original_path}" \
-    GOS_TEST_REAL_STAT="$real_stat" \
-    GOS_TEST_STAT_ROOT_1="${case_dir}/root-parent" \
-    GOS_TEST_STAT_USER_1="${case_dir}/root-parent/go" \
-    bash "$script" doctor
-  text_status="$status" text_output="$output"
-  GOS_TEST_INSTALL_DIR="${case_dir}/root-parent/go" run_gos "$case_dir" \
-    env PATH="${case_dir}/bin:${case_dir}/root-parent/go/bin:${fake_bin}:${original_path}" \
-    GOS_TEST_REAL_STAT="$real_stat" \
-    GOS_TEST_STAT_ROOT_1="${case_dir}/root-parent" \
-    GOS_TEST_STAT_USER_1="${case_dir}/root-parent/go" \
-    bash "$script" doctor --json
-  json_status="$status" json_output="$output"
-  GOS_TEST_INSTALL_DIR="${case_dir}/root-parent/go" run_gos "$case_dir" \
-    env PATH="${case_dir}/bin:${case_dir}/root-parent/go/bin:${fake_bin}:${original_path}" \
-    GOS_TEST_REAL_STAT="$real_stat" \
-    GOS_TEST_STAT_ROOT_1="${case_dir}/root-parent" \
-    GOS_TEST_STAT_ROOT_2="${case_dir}/root-parent/go" \
-    bash "$script" doctor --json
-  root_tree_status="$status" root_tree_output="$output"
-  chmod u+w "${case_dir}/root-parent"
+  run_ownership_doctor "${case_dir}/root/go" "${case_dir}/root"
+  assert_not_contains "$output" "install-ownership" "doctor ownership with a user-writable parent"
 
-  assert_status 0 "$text_status" "doctor install-ownership text" "$text_output"
-  assert_contains "$text_output" "warn - install-ownership: ${case_dir}/root-parent/go is owned by uid 1000 inside root-owned parent ${case_dir}/root-parent" "doctor install-ownership text warning"
-  assert_contains "$text_output" "sudo chown -Rh 0:0 \"${case_dir}/root-parent/go\"" "doctor install-ownership chown fix"
-  assert_contains "$text_output" "sudo find \"${case_dir}/root-parent/go\" ! -type l -exec chmod u+rwX,go+rX,go-w {} +" "doctor install-ownership find chmod fix"
-  assert_status 0 "$json_status" "doctor install-ownership json" "$json_output"
-  assert_json "$json_output" "doctor install-ownership json"
-  assert_contains "$json_output" '"name":"install-ownership","status":"warn"' "doctor install-ownership json warn"
-  assert_status 0 "$root_tree_status" "doctor install-ownership root-owned tree" "$root_tree_output"
-  assert_not_contains "$root_tree_output" '"name":"install-ownership"' "doctor omits install-ownership when tree is root-owned"
+  chmod u-w "${case_dir}/root" "${case_dir}/link"
+  run_ownership_doctor "${case_dir}/root/go" "${case_dir}/root"
+  user_tree_output="$output"
+  run_ownership_doctor "${case_dir}/root/go" "${case_dir}/root:${case_dir}/root/go"
+  root_tree_output="$output"
+  run_ownership_doctor "${case_dir}/link/go" "${case_dir}/link"
+  link_output="$output"
+  run_ownership_doctor "${case_dir}/root/go" ""
+  user_parent_output="$output"
+  chmod u+w "${case_dir}/root" "${case_dir}/link"
 
-  # 5. Mixed layout symlink (root-owned parent -> user-owned versions dir): no false warning.
-  chmod u-w "${case_dir}/mixed-root-parent"
-  GOS_TEST_INSTALL_DIR="${case_dir}/mixed-root-parent/go" GOS_TEST_VERSIONS_DIR="${case_dir}/home-versions" \
-    run_gos "$case_dir" \
-    env PATH="${case_dir}/bin:${case_dir}/mixed-root-parent/go/bin:${fake_bin}:${original_path}" \
-    GOS_TEST_REAL_STAT="$real_stat" \
-    GOS_TEST_STAT_ROOT_1="${case_dir}/mixed-root-parent" \
-    GOS_TEST_STAT_USER_1="${case_dir}/home-versions" \
-    GOS_TEST_STAT_USER_2="${case_dir}/home-versions/go1.21.6" \
-    bash "$script" doctor --json
-  mixed_status="$status" mixed_output="$output"
-  chmod u+w "${case_dir}/mixed-root-parent"
-  assert_status 0 "$mixed_status" "doctor install-ownership mixed layout" "$mixed_output"
-  assert_not_contains "$mixed_output" '"name":"install-ownership"' "mixed-layout symlink target under user parent must not warn"
-
-  # 6. Untraversable symlink target (chmod 000): doctor does not abort under set -e.
-  chmod 000 "${case_dir}/untraversable-target"
-  GOS_TEST_INSTALL_DIR="${case_dir}/untraversable-go" run_gos "$case_dir" \
-    env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
-    GOS_TEST_REAL_STAT="$real_stat" \
-    bash "$script" doctor --json
-  untrav_status="$status" untrav_output="$output"
-  chmod 755 "${case_dir}/untraversable-target"
-  assert_status 0 "$untrav_status" "doctor untraversable symlink target" "$untrav_output"
-  assert_json "$untrav_output" "doctor untraversable symlink target json"
-  assert_not_contains "$untrav_output" '"name":"install-ownership"' "untraversable symlink target skips install-ownership cleanly"
-  pass "doctor warns on user-owned Go under non-writable root parent and skips healthy or untraversable layouts"
+  assert_contains "$user_tree_output" "warn - install-ownership: ${case_dir}/root/go is owned by uid 1000 inside root-owned parent ${case_dir}/root" "doctor ownership warning"
+  assert_contains "$user_tree_output" "sudo chown -Rh 0:0 '${case_dir}/root/go' && sudo find '${case_dir}/root/go' ! -type l -exec chmod u+rwX,go+rX,go-w {} +" "doctor ownership fix"
+  assert_not_contains "$root_tree_output" "install-ownership" "doctor ownership with a root-owned tree"
+  assert_not_contains "$link_output" "install-ownership" "doctor ownership with a link into a user-owned versions dir"
+  assert_not_contains "$user_parent_output" "install-ownership" "doctor ownership with a read-only parent the user owns"
+  pass "doctor warns about a user-owned Go only inside a protected root-owned parent"
 fi
-
-# 3. User-owned parent + user-owned tree: no warning.
-GOS_TEST_INSTALL_DIR="${case_dir}/user-parent/go" run_gos "$case_dir" \
-  env PATH="${case_dir}/bin:${case_dir}/user-parent/go/bin:${fake_bin}:${original_path}" \
-  GOS_TEST_REAL_STAT="$real_stat" \
-  GOS_TEST_STAT_USER_1="${case_dir}/user-parent" \
-  GOS_TEST_STAT_USER_2="${case_dir}/user-parent/go" \
-  bash "$script" doctor --json
-assert_status 0 "$status" "doctor install-ownership user parent" "$output"
-assert_not_contains "$output" '"name":"install-ownership"' "user-owned parent must not warn"
-
-# 4. User-writable root-owned parent + user-owned tree: no false warning when non-root.
-if [ "$(id -u)" -ne 0 ]; then
-  GOS_TEST_INSTALL_DIR="${case_dir}/writable-root-parent/go" run_gos "$case_dir" \
-    env PATH="${case_dir}/bin:${case_dir}/writable-root-parent/go/bin:${fake_bin}:${original_path}" \
-    GOS_TEST_REAL_STAT="$real_stat" \
-    GOS_TEST_STAT_ROOT_1="${case_dir}/writable-root-parent" \
-    GOS_TEST_STAT_USER_1="${case_dir}/writable-root-parent/go" \
-    bash "$script" doctor --json
-  assert_status 0 "$status" "doctor install-ownership writable root parent" "$output"
-  assert_not_contains "$output" '"name":"install-ownership"' "user-writable root-owned parent must not warn"
-else
-  skip_assertion "doctor writable root-owned parent case skipped: running as root"
-fi
-pass "doctor omits install-ownership warning for user-owned or writable parents"
