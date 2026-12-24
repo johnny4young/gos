@@ -192,8 +192,9 @@ For `gos` installer assets:
     aborts. An unavailable one (no `gh`, no `attestation` support, a network error)
     prints a warning, or aborts with `GOS_REQUIRE_ATTESTATION=1`. Any other `gh`
     error counts as failed, including a `gh` that cannot load Sigstore's trust
-    root: it reports genuine and tampered files alike. A replaced installer can
-    leave this check out.
+    root: it reports genuine and tampered files alike. Update that `gh`, or allow
+    access to `tuf-repo-cdn.sigstore.dev` and `tuf-repo.github.com`. A replaced
+    installer can leave this check out.
   - Verifying the installer before running it is the strong check.
   - None of them proves that it is the newest release: compare the tag inside the
     installer with the releases page.

@@ -105,9 +105,15 @@ case "${GOS_TEST_GH_MODE:-verified}" in
   network) printf 'Error: Get "%s": proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused\n' "$api" >&2; exit 1 ;;
   offline) printf 'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n' >&2; exit 1 ;;
   tls) printf 'Error: Get "%s": tls: failed to verify certificate: x509: certificate signed by unknown authority\n' "$api" >&2; exit 1 ;;
-  # gh prints these two for genuine and tampered files alike, so they must stay failures.
+  reset) printf 'Error: Get "%s": read tcp 10.0.0.2:50000->140.82.112.5:443: read: operation timed out\n' "$api" >&2; exit 1 ;;
+  eof) printf 'Error: Get "%s": EOF\n' "$api" >&2; exit 1 ;;
+  unexpected-eof) printf 'Error: Get "%s": unexpected EOF\n' "$api" >&2; exit 1 ;;
+  unreadable) printf '\nError: failed to open local artifact: open /tmp/gos: no such file or directory\n' >&2; exit 1 ;;
+  # gh prints these for genuine and tampered files alike, so they must stay failures.
   no-trusted-root) echo 'error creating Sigstore verifier: no valid Sigstore verifiers could be initialized' >&2; exit 1 ;;
   old-trusted-root) printf '\nError: failed to find recognized issuer from bundle content: failed to create Public Good Sigstore verifier: failed to get trusted root: unsupported tlog public key type: PKIX_ED25519\n' >&2; exit 1 ;;
+  tuf-blocked) echo 'error creating Sigstore verifier: failed to create TUF client: tuf refresh failed: Get "https://tuf-repo-cdn.sigstore.dev/13.root.json": proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused' >&2; exit 1 ;;
+  writes-cache) mkdir -p "${XDG_CACHE_HOME}/gh" "${XDG_STATE_HOME}/gh" ;;
   reads-stdin) cat >/dev/null; exit 0 ;;
 esac
 FAKE_GH

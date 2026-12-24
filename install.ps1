@@ -162,7 +162,9 @@ function Assert-Attestation {
   $state = 'unavailable'
   $gh = Get-Command gh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($null -ne $gh) {
+    Write-Info 'Verifying the release attestation...'
     $savedGhHost = $env:GH_HOST
+    $savedExitCode = Get-Variable LASTEXITCODE -Scope Global -ValueOnly -ErrorAction SilentlyContinue
     # A gh that cannot start leaves $LASTEXITCODE untouched.
     $global:LASTEXITCODE = -1
     try {
@@ -179,6 +181,7 @@ function Assert-Attestation {
       $exitCode = -1
     } finally {
       $env:GH_HOST = $savedGhHost
+      $global:LASTEXITCODE = $savedExitCode
     }
     if ($exitCode -eq 0) {
       Write-Info "Attestation verified ($GosSignerWorkflow)."
@@ -192,12 +195,13 @@ function Assert-Attestation {
     $detail = if ($lines.Count) { $lines[-1] } else { 'gh could not verify' }
     $diagnostic = ($lines -join "`n").ToLowerInvariant()
     # Failure markers win, and any unknown output fails closed.
-    $failedMarkers = @('verifying with issuer', 'http 404', 'no attestations', 'verification failed', 'certificate identity')
+    $failedMarkers = @('verifying with issuer', 'http 404', 'no attestations', 'verification failed', 'certificate identity', 'sigstore verifier')
     $unavailableMarkers = @(
       'unknown command "attestation"', 'unknown command "verify" for "gh attestation"', 'unknown flag: --',
       'gh auth login', 'http 401',
       'error connecting to', 'proxyconnect', 'dial tcp', 'no such host', 'connection reset',
-      'i/o timeout', 'context deadline exceeded', 'client.timeout', 'tls: ', 'x509: ', 'rate limit exceeded'
+      'i/o timeout', 'context deadline exceeded', 'client.timeout', 'tls: ', 'x509: ',
+      'read tcp', '": eof', '": unexpected eof', 'rate limit exceeded'
     )
     $isUnavailable = $diagnostic -match 'http 5[0-9]{2}' -or @($unavailableMarkers | Where-Object { $diagnostic.Contains($_) }).Count
     if (@($failedMarkers | Where-Object { $diagnostic.Contains($_) }).Count -or -not $isUnavailable) {
@@ -206,7 +210,11 @@ function Assert-Attestation {
   }
 
   if ($state -eq 'failed') {
-    throw "Release attestation verification failed ($detail). Aborting."
+    $nextStep = ''
+    if ($detail -match 'sigstore verifier|trusted root|verifier is not available') {
+      $nextStep = " gh could not load Sigstore's trust root, so it checked nothing. Update gh, or allow access to tuf-repo-cdn.sigstore.dev and tuf-repo.github.com, then retry."
+    }
+    throw "Release attestation verification failed ($detail). Aborting.$nextStep"
   }
   if ((Get-AttestationPolicy) -eq '1') {
     throw "GOS_REQUIRE_ATTESTATION=1 but the release attestation could not be verified ($detail). Aborting."

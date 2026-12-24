@@ -52,7 +52,7 @@ _validate_inputs() {
   if [ "${GOS_REQUIRE_ATTESTATION:-}" = "1" ] && [ "$GOS_RELEASE_TAG" = "UPDATE_ON_RELEASE" ]; then
     echo "Error: GOS_REQUIRE_ATTESTATION=1 but this installer is not release-pinned." >&2
     echo "Use the release asset instead:" >&2
-    echo "  curl -fsSL https://github.com/johnny4young/gos/releases/latest/download/install.sh | bash" >&2
+    echo "  curl -fsSL https://github.com/johnny4young/gos/releases/latest/download/install.sh | GOS_REQUIRE_ATTESTATION=1 bash" >&2
     return 1
   fi
 
@@ -150,7 +150,7 @@ _verify_checksum() {
     if _require_checksum; then
       echo "Error: GOS_REQUIRE_CHECKSUM=1 but this installer is not release-pinned." >&2
       echo "Use the release asset instead:" >&2
-      echo "  curl -fsSL https://github.com/johnny4young/gos/releases/latest/download/install.sh | bash" >&2
+      echo "  curl -fsSL https://github.com/johnny4young/gos/releases/latest/download/install.sh | GOS_REQUIRE_CHECKSUM=${GOS_REQUIRE_CHECKSUM} bash" >&2
       return 1
     fi
     echo "Warning: no release checksum configured, skipping integrity check." >&2
@@ -201,15 +201,18 @@ _gos_verify_release_attestation() {
   gh_diag=$(printf '%s\n' "$gh_output" | LC_ALL=C tr '[:upper:]' '[:lower:]') || gh_diag=""
 
   # Failure markers win; only known gh, auth, and network errors count as
-  # unavailable, so any other output fails closed.
+  # unavailable, so any other output fails closed. A gh that cannot set up its
+  # Sigstore verifier prints the same error for a tampered file.
   case "$gh_diag" in
-    *"verifying with issuer"* | *"http 404"* | *"no attestations"* | *"verification failed"* | *"certificate identity"*)
+    *"verifying with issuer"* | *"http 404"* | *"no attestations"* | *"verification failed"* | *"certificate identity"* | \
+      *"sigstore verifier"*)
       _GOS_ATTESTATION_STATE="failed"
       ;;
     *'unknown command "attestation"'* | *'unknown command "verify" for "gh attestation"'* | *"unknown flag: --"* | \
       *"gh auth login"* | *"http 401"* | \
       *"error connecting to"* | *"proxyconnect"* | *"dial tcp"* | *"no such host"* | *"connection reset"* | \
       *"i/o timeout"* | *"context deadline exceeded"* | *"client.timeout"* | *"tls: "* | *"x509: "* | \
+      *"read tcp"* | *'": eof'* | *'": unexpected eof'* | \
       *"http 5"[0-9][0-9]* | *"rate limit exceeded"*)
       _GOS_ATTESTATION_STATE="unavailable"
       ;;
@@ -226,7 +229,10 @@ _verify_attestation() {
 
   [ "$GOS_RELEASE_TAG" != "UPDATE_ON_RELEASE" ] || return 0
 
-  _gos_verify_release_attestation "$file"
+  ! command -v gh &>/dev/null || echo "Verifying the release attestation..."
+  # Under sudo, gh would leave a root-owned cache in the user's HOME.
+  XDG_CACHE_HOME="${GOS_TMP_DIR}/gh" XDG_STATE_HOME="${GOS_TMP_DIR}/gh" \
+    _gos_verify_release_attestation "$file"
   if [ "$_GOS_ATTESTATION_STATE" = "verified" ]; then
     echo "Attestation verified (${GOS_RELEASE_SIGNER_WORKFLOW})."
     return 0
@@ -235,6 +241,14 @@ _verify_attestation() {
   detail="${_GOS_ATTESTATION_DETAIL:-gh could not verify}"
   if [ "$_GOS_ATTESTATION_STATE" = "failed" ]; then
     echo "Error: release attestation verification failed (${detail}). Aborting." >&2
+    case "$detail" in
+      *"igstore verifier"* | *"trusted root"* | *"verifier is not available"*)
+        echo "gh could not load Sigstore's trust root, so it checked nothing. Update gh, or allow access to tuf-repo-cdn.sigstore.dev and tuf-repo.github.com, then retry." >&2
+        ;;
+      *"open local artifact"*)
+        echo "gh cannot see the installer's temporary directory. Set TMPDIR to a directory gh can open, then retry." >&2
+        ;;
+    esac
     return 1
   fi
 

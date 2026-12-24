@@ -244,7 +244,9 @@ try {
       foreach ($policy in @('', '0', '1')) {
         foreach ($callerHost in @($null, 'github.corp.example')) {
           $env:GH_HOST = $callerHost
+          $global:LASTEXITCODE = 7
           $result = Invoke-AttestedInstall -Policy $policy
+          if ($LASTEXITCODE -ne 7) { Fail 'the installer must restore LASTEXITCODE' }
           if ($result.GhCalls.Count -ne 1 -or $result.GhCalls[0] -notmatch $expectedGhCall) { Fail ("unexpected gh call: " + ($result.GhCalls -join "; ") + " error=" + $result.Error + " output=" + $result.Output) }
           Assert-AttestedInstall $result "verified, policy '$policy'" $true 1 -OutputText $verifiedText
           if ($env:GH_HOST -ne $callerHost -or (Test-Path Env:GH_HOST) -ne ($null -ne $callerHost)) { Fail 'the installer must restore GH_HOST' }
@@ -252,7 +254,7 @@ try {
       }
       $env:GH_HOST = $null
       $twoGhPath = $ghDir + $separator + $secondGhDir + $separator + $noGhPath
-      Assert-AttestedInstall (Invoke-AttestedInstall -SearchPath $twoGhPath) 'two gh on PATH' $true 1 -OutputText $verifiedText
+      Assert-AttestedInstall (Invoke-AttestedInstall -SearchPath $twoGhPath) 'two gh on PATH' $true 1 -OutputText "Verifying the release attestation...`n$verifiedText"
       Pass 'PowerShell installer verifies the build attestation with the pinned signer workflow'
 
       $failedModes = @{
@@ -261,12 +263,13 @@ try {
         'crlf'             = "`r`nError: verifying with issuer `"sigstore.dev`"`r`n`r`n"
         'unknown'          = "Error: unexpected stuff from the rate service`n"
         'no trusted root'  = "error creating Sigstore verifier: no valid Sigstore verifiers could be initialized`n"
+        'tuf blocked'      = "error creating Sigstore verifier: failed to create TUF client: proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused`n"
         'failure and network' = "Error: verifying with issuer `"sigstore.dev`"`ndial tcp 127.0.0.1:9`n"
       }
       foreach ($mode in $failedModes.Keys) {
         $lastLine = @($failedModes[$mode] -split "[\r\n]+" | Where-Object { $_ })[-1]
         Assert-AttestedInstall (Invoke-AttestedInstall -GhOutput $failedModes[$mode] -GhExit 1) "failed: $mode" $false 1 `
-          -ErrorText "Release attestation verification failed ($lastLine). Aborting."
+          -ErrorText "Release attestation verification failed ($lastLine). Aborting.$(if ($mode -in @('no trusted root', 'tuf blocked')) { ' gh could not load' })"
       }
 
       $previous = Join-Path $tmpRoot 'attested upgrade'
@@ -304,6 +307,9 @@ try {
         'network'         = "Error: Get `"$api`": proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused`n"
         'offline'         = "error connecting to api.github.com`ncheck your internet connection or https://githubstatus.com`n"
         'tls'             = "Error: Get `"$api`": tls: failed to verify certificate: x509: certificate signed by unknown authority`n"
+        'reset'           = "Error: Get `"$api`": read tcp 10.0.0.2:50000->140.82.112.5:443: wsarecv: An existing connection was forcibly closed by the remote host.`n"
+        'eof'             = "Error: Get `"$api`": EOF`n"
+        'unexpected eof'  = "Error: Get `"$api`": unexpected EOF`n"
         'server error'    = "Error: HTTP 503: Service Unavailable ($api)`n"
         'missing'         = ''
       }
@@ -317,8 +323,11 @@ try {
           $lastLine = 'gh CLI not installed'
         }
         foreach ($policy in @('', '0')) {
+          $global:LASTEXITCODE = 0
           Assert-AttestedInstall (Invoke-AttestedInstall -Policy $policy @arguments) "unavailable: $mode" $true $ghCalls `
             -OutputText "Release attestation not verified ($lastLine)."
+          # A CI step that runs irm | iex ends with exit $LASTEXITCODE.
+          if ($LASTEXITCODE -ne 0) { Fail "unavailable: $mode left exit code $LASTEXITCODE after installing" }
         }
         Assert-AttestedInstall (Invoke-AttestedInstall -Policy '1' @arguments) "required: $mode" $false $ghCalls `
           -ErrorText "GOS_REQUIRE_ATTESTATION=1 but the release attestation could not be verified ($lastLine). Aborting."

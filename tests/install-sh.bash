@@ -380,6 +380,7 @@ pass "unpinned installer warns but proceeds by default"
 run_installer "unpinned_strict" "existing" "strict"
 assert_nonzero_status "$status" "unpinned strict" "$output"
 assert_contains "$output" "GOS_REQUIRE_CHECKSUM=1 but this installer is not release-pinned" "unpinned strict"
+assert_contains "$output" "install.sh | GOS_REQUIRE_CHECKSUM=1 bash" "the suggested command must keep the policy"
 assert_not_installed "$bin_dir" "unpinned strict"
 pass "GOS_REQUIRE_CHECKSUM=1 fails closed for unpinned installers"
 
@@ -428,6 +429,7 @@ for policy in "" 0 1; do
   GH_HOST=github.corp.example GOS_TEST_REQUIRE_ATTESTATION="$policy" \
     run_installer "attestation_verified_${policy:-unset}" "existing"
   assert_status 0 "$status" "verified attestation (policy '${policy}')" "$output"
+  assert_contains "$output" "Verifying the release attestation..." "verified attestation progress"
   assert_contains "$output" "Attestation verified (johnny4young/gos/.github/workflows/release.yml)." "verified attestation"
   assert_installed "$bin_dir" "verified attestation"
   [ "$(wc -l <"$gh_log" | tr -d ' ')" = "1" ] || fail "gh must run exactly once: $(cat "$gh_log")"
@@ -436,13 +438,18 @@ for policy in "" 0 1; do
 done
 pass "release-pinned installer verifies the build attestation with the pinned signer workflow"
 
-for mode in failed wrong-signer crlf-failed unknown no-trusted-root old-trusted-root; do
+for mode in failed wrong-signer crlf-failed unknown unreadable tuf-blocked no-trusted-root old-trusted-root; do
   mkdir -p "${test_root}/attestation_${mode}/bin"
   printf 'old gos\n' >"${test_root}/attestation_${mode}/bin/gos"
   GOS_TEST_GH_MODE="$mode" run_installer "attestation_${mode}" "existing"
   assert_status 1 "$status" "attestation ${mode}" "$output"
   assert_contains "$output" "Error: release attestation verification failed (" "attestation ${mode}"
   assert_contains "$output" "). Aborting." "attestation ${mode} detail"
+  case "$mode" in
+    unreadable) assert_contains "$output" "Set TMPDIR to a directory gh can open" "attestation ${mode} next step" ;;
+    *-trusted-root | tuf-blocked) assert_contains "$output" "Update gh, or allow access to" "attestation ${mode} next step" ;;
+    *) assert_not_contains "$output" "Update gh" "attestation ${mode} is a real failure" ;;
+  esac
   [ "$(cat "${bin_dir}/gos")" = "old gos" ] || fail "attestation ${mode} replaced the existing gos"
   for leftover in "${bin_dir}"/.gos.new.*; do
     [ ! -e "$leftover" ] || fail "attestation ${mode} left a staged file: ${leftover}"
@@ -450,7 +457,7 @@ for mode in failed wrong-signer crlf-failed unknown no-trusted-root old-trusted-
 done
 pass "a failed attestation aborts and keeps the existing gos"
 
-for mode in unauthenticated unsupported unknown-flag network offline tls missing; do
+for mode in unauthenticated unsupported unknown-flag network offline tls reset eof unexpected-eof missing; do
   base_path=""
   detail=""
   if [ "$mode" = "missing" ]; then
@@ -479,6 +486,15 @@ assert_contains "$output" "GOS_REQUIRE_ATTESTATION='yes' must be unset, '0', or 
 [ ! -s "$url_log" ] || fail "an invalid attestation policy should fail before downloading"
 pass "installer rejects unknown attestation policies before download"
 
+# Under sudo with the user's HOME, gh would leave a root-owned cache there.
+caller_cache="${test_root}/caller-cache"
+XDG_CACHE_HOME="$caller_cache" XDG_STATE_HOME="$caller_cache" GOS_TEST_GH_MODE=writes-cache \
+  run_installer "attestation_cache" "existing"
+assert_status 0 "$status" "gh cache" "$output"
+assert_contains "$output" "Attestation verified" "gh cache"
+[ ! -e "$caller_cache" ] || fail "gh must not write to the caller's cache or state directory"
+pass "installer keeps the gh cache in its temporary directory"
+
 # curl | bash: gh must not swallow the rest of the script from stdin.
 stdin_dir="${test_root}/attestation_stdin"
 mkdir -p "${stdin_dir}/bin"
@@ -506,6 +522,7 @@ done
 GOS_TEST_REQUIRE_ATTESTATION=1 run_installer "attestation_main_required" "existing"
 assert_status 1 "$status" "main installer with a required attestation" "$output"
 assert_contains "$output" "GOS_REQUIRE_ATTESTATION=1 but this installer is not release-pinned" "main installer with a required attestation"
+assert_contains "$output" "install.sh | GOS_REQUIRE_ATTESTATION=1 bash" "the suggested command must keep the policy"
 [ ! -s "$url_log" ] || fail "a required attestation should fail before downloading from main"
 pass "the main installer skips the attestation, and refuses to run when it is required"
 
