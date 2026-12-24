@@ -49,7 +49,7 @@ there is no review queue):
 - The Windows release asset must contain `gos.sh`, `gos.cmd`, and
   `uninstall.ps1`.
 - `install.ps1` must verify the Windows package SHA256 when patched by the
-  release workflow.
+  release workflow, and its build attestation when `gh` is available.
 - Chocolatey downloads must use GitHub release assets, not raw branch URLs.
 - Chocolatey and Winget use the dedicated Windows release asset before they are
   submitted for publication.

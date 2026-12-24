@@ -249,9 +249,11 @@ in a user-owned parent as extracted.
   `johnny4young/gos/.github/workflows/release.yml`; unavailable `gh`/session
   warns by default and aborts with exit `4` when `GOS_REQUIRE_ATTESTATION=1`),
   parse with `bash -n`, carry exactly one `GOS_VERSION`, and be newer than the
-  running script. Both `install.sh` and `gos self-update` stage the replacement
-  via `O_EXCL` `mktemp` in the destination directory with explicit `0755`
-  permissions before atomic `mv`.
+  running script. `install.sh` and `install.ps1` run before any `gos.sh` is
+  trusted, so they carry their own copy of that verifier; tests keep the shell
+  copy identical and the PowerShell error markers equal. Both `install.sh` and
+  `gos self-update` stage the replacement via `O_EXCL` `mktemp` in the
+  destination directory with explicit `0755` permissions before atomic `mv`.
 - `gos self-uninstall` never removes files inside a git checkout (walking upward
   for `.git`), symlinks, Homebrew-managed paths, or system/package-managed
   directories, scopes cache cleanup to `go[0-9]*.*` while respecting active

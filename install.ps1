@@ -14,6 +14,7 @@ Set-StrictMode -Version 2.0
 $GosReleaseTag = 'UPDATE_ON_RELEASE'
 $GosExpectedZipSha256 = 'UPDATE_ON_RELEASE'
 $GosRepo = 'johnny4young/gos'
+$GosSignerWorkflow = "$GosRepo/.github/workflows/release.yml"
 
 function Write-Info {
   param([string]$Message)
@@ -142,6 +143,75 @@ function Assert-Sha256 {
   }
 
   Write-Info 'Checksum verified.'
+}
+
+function Get-AttestationPolicy {
+  $policy = [string]$env:GOS_REQUIRE_ATTESTATION
+  if (@('', '0', '1') -cnotcontains $policy) {
+    throw "GOS_REQUIRE_ATTESTATION must be unset, '0', or '1'."
+  }
+  return $policy
+}
+
+# Prove that the release workflow built the package. The outcomes and error
+# markers match _gos_verify_release_attestation in gos.sh.
+function Assert-Attestation {
+  param([string]$Path)
+
+  $detail = 'gh CLI not installed'
+  $state = 'unavailable'
+  $gh = Get-Command gh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($null -ne $gh) {
+    $savedGhHost = $env:GH_HOST
+    # A gh that cannot start leaves $LASTEXITCODE untouched.
+    $global:LASTEXITCODE = -1
+    try {
+      $env:GH_HOST = 'github.com'
+      $records = @(& {
+          # Windows PowerShell turns redirected native stderr into a terminating error under Stop.
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $null | & $gh.Source attestation verify --repo $GosRepo --signer-workflow $GosSignerWorkflow --deny-self-hosted-runners '--' $Path 2>&1
+        })
+      $exitCode = $LASTEXITCODE
+    } catch {
+      $records = @($_)
+      $exitCode = -1
+    } finally {
+      $env:GH_HOST = $savedGhHost
+    }
+    if ($exitCode -eq 0) {
+      Write-Info "Attestation verified ($GosSignerWorkflow)."
+      return
+    }
+
+    # A blank stderr line stringifies to its exception type, so read the message.
+    $lines = @($records | ForEach-Object {
+        if ($_ -is [Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ }
+      } | ForEach-Object { $_ -split '[\r\n]+' } | Where-Object { $_ })
+    $detail = if ($lines.Count) { $lines[-1] } else { 'gh could not verify' }
+    $diagnostic = ($lines -join "`n").ToLowerInvariant()
+    # Failure markers win, and any unknown output fails closed.
+    $failedMarkers = @('verifying with issuer', 'http 404', 'no attestations', 'verification failed', 'certificate identity')
+    $unavailableMarkers = @(
+      'unknown command "attestation"', 'unknown command "verify" for "gh attestation"', 'unknown flag: --',
+      'gh auth login', 'http 401',
+      'error connecting to', 'proxyconnect', 'dial tcp', 'no such host', 'connection reset',
+      'i/o timeout', 'context deadline exceeded', 'client.timeout', 'tls: ', 'x509: ', 'rate limit exceeded'
+    )
+    $isUnavailable = $diagnostic -match 'http 5[0-9]{2}' -or @($unavailableMarkers | Where-Object { $diagnostic.Contains($_) }).Count
+    if (@($failedMarkers | Where-Object { $diagnostic.Contains($_) }).Count -or -not $isUnavailable) {
+      $state = 'failed'
+    }
+  }
+
+  if ($state -eq 'failed') {
+    throw "Release attestation verification failed ($detail). Aborting."
+  }
+  if ((Get-AttestationPolicy) -eq '1') {
+    throw "GOS_REQUIRE_ATTESTATION=1 but the release attestation could not be verified ($detail). Aborting."
+  }
+  Write-Warning "Release attestation not verified ($detail)."
 }
 
 # Tell running processes (Explorer in particular) that the environment
@@ -408,6 +478,7 @@ function Get-PayloadFromRelease {
   Write-Info 'Downloading gos for Windows...'
   Invoke-Download -Uri $zipUrl -OutFile $zipPath
   Assert-Sha256 -Path $zipPath -ExpectedSha256 $GosExpectedZipSha256
+  Assert-Attestation -Path $zipPath
   Expand-Archive -LiteralPath $zipPath -DestinationPath $StageDir -Force
 
   $payloadDir = Join-Path $StageDir 'gos'
@@ -433,6 +504,8 @@ function Get-PayloadFromLocalPackage {
   $snapshotPath = Join-Path $TempDir 'gos-windows.zip'
   Copy-Item -LiteralPath $resolvedPackagePath -Destination $snapshotPath
   Assert-Sha256 -Path $snapshotPath -ExpectedSha256 $ExpectedPackageSha256
+  # A local package can be an unattested development build.
+  if ((Get-AttestationPolicy) -eq '1') { Assert-Attestation -Path $snapshotPath }
   Expand-Archive -LiteralPath $snapshotPath -DestinationPath $StageDir -Force
 
   $payloadDir = Join-Path $StageDir 'gos'
@@ -450,6 +523,10 @@ function Get-PayloadFromMain {
     throw 'GOS_REQUIRE_CHECKSUM is set but main has no release-pinned checksum. Use the GitHub release install.ps1 asset, or pass -ExpectedSha256 with -PackagePath.'
   }
 
+  if ((Get-AttestationPolicy) -eq '1') {
+    throw 'GOS_REQUIRE_ATTESTATION=1 but main has no release attestation. Use the GitHub release install.ps1 asset.'
+  }
+
   Write-Warning 'Installing from main without a release-pinned checksum. Use this only for development testing.'
   New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 
@@ -463,6 +540,7 @@ function Get-PayloadFromMain {
 
 # Validate before creating temporary directories or accessing any payload.
 [void](Get-ChecksumPolicy)
+[void](Get-AttestationPolicy)
 $installProvider = $null
 $installDrive = $null
 $resolvedInstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Resolve-InstallDir -RequestedInstallDir $InstallDir), [ref]$installProvider, [ref]$installDrive)

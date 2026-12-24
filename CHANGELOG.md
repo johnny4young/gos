@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Added
 
 - `GOS_LOCK_WAIT` environment variable (non-negative integer seconds, default `0` = fail-fast) to let mutating commands wait for each locally held mutation lock (per lock, not per command) before failing with exit `5` (useful for parallel CI matrices sharing `GOS_VERSIONS_DIR`; stale and foreign-host locks still fail fast, and `gos doctor` reports `lock-wait`).
+- **Security:** The release `install.sh` and `install.ps1` now verify the build attestation of the `gos` they download when `gh` is available: a failed verification aborts and keeps any existing `gos`, and an unavailable one prints a warning. `GOS_REQUIRE_ATTESTATION=1` makes it mandatory, also for a local `install.ps1 -PackagePath` package, and refuses unpinned installers from `main`. The README and `SECURITY.md` show how to verify an installer before running it.
 
 ### Changed
 

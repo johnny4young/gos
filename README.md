@@ -219,6 +219,24 @@ possible:
 curl -fsSL https://github.com/johnny4young/gos/releases/latest/download/install.sh | GOS_BIN_DIR="$HOME/.local/bin" bash
 ```
 
+#### Verify before running
+
+With the [GitHub CLI](https://cli.github.com), check that the release workflow
+built the installer before you run it:
+
+```bash
+curl -fsSLO https://github.com/johnny4young/gos/releases/latest/download/install.sh \
+  && gh attestation verify install.sh --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml --deny-self-hosted-runners \
+  && bash install.sh
+```
+
+Without a `gh auth login` session, set `GH_HOST=github.com` first
+(`$env:GH_HOST = 'github.com'` in PowerShell). When `gh` is available, the
+installer also verifies the `gos` it downloads; see [SECURITY.md](SECURITY.md)
+for what each check proves.
+
+#### Development version
+
 If you intentionally want the unreleased development version from `main`, use
 the raw GitHub installer instead. This skips the release-pinned checksum path and
 should only be used for testing unreleased changes.
@@ -247,6 +265,14 @@ PowerShell is the primary Windows install path:
 
 ```powershell
 irm https://github.com/johnny4young/gos/releases/latest/download/install.ps1 | iex
+```
+
+To verify the installer before running it, with the GitHub CLI:
+
+```powershell
+irm https://github.com/johnny4young/gos/releases/latest/download/install.ps1 -OutFile install.ps1 -ErrorAction Stop
+gh attestation verify install.ps1 --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml --deny-self-hosted-runners
+if ($? -and $LASTEXITCODE -eq 0) { Get-Content -Raw .\install.ps1 | iex }
 ```
 
 The installer places `gos` in `%LOCALAPPDATA%\Programs\gos`, adds that directory
@@ -634,7 +660,7 @@ With `--json`, a failed command prints one `{"error":{"code":"usage|network|veri
 | `GOS_SUMDB_URL` | `gos` | `https://sum.golang.org` | HTTPS base URL for the Go checksum database queried when GOS\_VERIFY=sumdb. Must not contain credentials; put them in ~/.netrc. |
 | `GOS_GOPROXY_URL` | `gos` | `https://proxy.golang.org` | HTTPS base URL for the Go module proxy used to download golang.org/toolchain module zips when GOS\_VERIFY=sumdb (unaffected by GOS\_DOWNLOAD\_MIRROR). Must not contain credentials; put them in ~/.netrc. |
 | `GOS_ALLOW_UNSUPPORTED_OS` | `gos` | unset | Set to 1 to bypass macOS minimum-version checks when resolving latest or installing Go releases that require a newer macOS version. Set to 0 or leave unset to enforce them. |
-| `GOS_REQUIRE_ATTESTATION` | `gos` | unset | Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update and gos self-verify. When unset or 0, unavailable attestation verification warns during self-update and reports unavailable in self-verify; an explicit verification failure always aborts with exit 4. |
+| `GOS_REQUIRE_ATTESTATION` | `gos`, `install.sh`, `install.ps1` | unset | Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update, gos self-verify, and installs with install.sh or install.ps1. When unset or 0, unavailable attestation verification warns during self-update and installs and reports unavailable in self-verify. An explicit verification failure always aborts: gos exits 4, install.sh exits 1, and install.ps1 stops with an error. Setting 1 also makes unpinned installers from main fail, and checks a local install.ps1 package, which is otherwise not checked. |
 | `GOS_FEED_TTL` | `gos` | `600` | Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata. |
 | `GOS_LOCK_WAIT` | `gos` | `0` | Non-negative integer seconds mutating commands wait for each held mutation lock (per lock, not per command) before failing with exit 5. Set to 0 (default) to fail fast; stale and foreign-host locks always fail fast. Invalid values fail with exit 2 and are reported by gos doctor. |
 | `GOS_NO_COLOR` | `gos` | unset | Set to 1 to disable interactive color and symbol styling. |

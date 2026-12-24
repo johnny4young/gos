@@ -30,7 +30,7 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ('gos-lifecycle-' + [Guid]::NewGuid(
 $installer = Join-Path $RepoRoot 'install.ps1'
 $uninstaller = Join-Path $RepoRoot 'packaging/windows/uninstall.ps1'
 $saved = @{}
-foreach ($name in @('GOS_HOME', 'GOS_REQUIRE_CHECKSUM', 'GOS_WINDOWS_PACKAGE_PATH', 'GOS_WINDOWS_PACKAGE_SHA256', 'GOS_PATH_TEST_ROOT', 'Path')) {
+foreach ($name in @('GOS_HOME', 'GOS_REQUIRE_CHECKSUM', 'GOS_REQUIRE_ATTESTATION', 'GOS_WINDOWS_PACKAGE_PATH', 'GOS_WINDOWS_PACKAGE_SHA256', 'GOS_PATH_TEST_ROOT', 'Path')) {
   $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
   if ($name -ne 'Path') { [Environment]::SetEnvironmentVariable($name, $null, 'Process') }
 }

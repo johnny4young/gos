@@ -1107,6 +1107,38 @@ signer_steps = workflows.fetch(signer_wf, {}).fetch("jobs", {}).values.flat_map 
 assert(signer_steps.any? { |step| step["uses"].to_s.start_with?("actions/attest@") },
   "GOS_RELEASE_SIGNER_WORKFLOW (#{signer_wf}) must be a workflow that attests the release with actions/attest")
 
+# The installers run before gos.sh is trusted, so each pins the same signer itself.
+installer_sh = file_text("install.sh")
+installer_ps1 = file_text("install.ps1")
+%w[GOS_RELEASE_REPO GOS_RELEASE_SIGNER_WORKFLOW].each do |name|
+  line = gos_sh[/^#{name}=.*$/]
+  assert(line && installer_sh.lines.map(&:chomp).include?(line), "install.sh must assign #{name} like gos.sh")
+end
+release_repo = gos_sh[/^GOS_RELEASE_REPO="([^"]+)"$/, 1]
+assert(installer_ps1.include?("$GosRepo = '#{release_repo}'\n"), "install.ps1 must pin the gos.sh release repository")
+assert(installer_ps1.include?("$GosSignerWorkflow = \"$GosRepo/#{signer_wf}\"\n"), "install.ps1 must pin the gos.sh signer workflow")
+
+# install.ps1 must classify gh errors exactly as gos.sh does.
+verifier = gos_sh[/^_gos_verify_release_attestation\(\) \{.*?^\}/m]
+failed_branch, unavailable_branch = verifier[/case "\$gh_diag" in\n(.*?)\n    \*\)/m, 1].split(";;", 3)
+markers = ->(branch) { branch.scan(/\*(?:"([^"]*)"|'([^']*)')(?=\*)/).map(&:compact).flatten }
+server_error = 'http 5"[0-9][0-9]'
+assert(unavailable_branch.include?(server_error), "the gos.sh classifier must treat HTTP 5xx as unavailable")
+{ "failedMarkers" => markers.call(failed_branch),
+  "unavailableMarkers" => markers.call(unavailable_branch.sub("*\"#{server_error}*", "")) }.each do |list, expected|
+  actual = installer_ps1[/\$#{list} = @\((.*?)\)$/m, 1].to_s.scan(/'([^']*)'/).flatten
+  assert(!expected.empty? && actual.sort == expected.sort, "install.ps1 $#{list} differs from gos.sh: #{(actual - expected) + (expected - actual)}")
+end
+assert(installer_ps1.include?("-match 'http 5[0-9]{2}'"), "install.ps1 must treat HTTP 5xx as unavailable")
+
+verify_flags = "--repo #{release_repo} --signer-workflow #{release_repo}/#{signer_wf} --deny-self-hosted-runners"
+%w[install.sh install.ps1].each do |asset|
+  assert(readme.include?("gh attestation verify #{asset} #{verify_flags}"), "README must show how to verify #{asset} before running it")
+  assert(security.include?("gh attestation verify #{asset} #{verify_flags}"), "SECURITY.md must show how to verify #{asset}")
+end
+assert(readme.include?("if ($? -and $LASTEXITCODE -eq 0) { Get-Content -Raw .\\install.ps1 | iex }"),
+  "README must run install.ps1 only after gh ran and verified it")
+
 assert(!gos_sh.include?("may not exist"),
   "download errors must give a next step (retry / gos list), not guess 'may not exist'")
 

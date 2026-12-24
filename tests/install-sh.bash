@@ -7,6 +7,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 script="${repo_root}/install.sh"
 test_root="$(mktemp -d)"
 fake_bin="${test_root}/bin"
+gh_bin="${test_root}/gh-bin"
 original_path="$PATH"
 real_mkdir="$(command -v mkdir)"
 real_chmod="$(command -v chmod)"
@@ -17,6 +18,23 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$fake_bin"
+write_fake_gh "$gh_bin"
+
+# A PATH without gh. Runners ship gh next to the system tools, so link only the
+# tools the installer needs; MSYS copies instead of linking, so use its own bin.
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) no_gh_path="${fake_bin}:/usr/bin:/bin" ;;
+  *)
+    mkdir -p "${test_root}/tools-bin"
+    for tool in bash sh env grep sed tr tail cut mktemp rm cp mv basename cat; do
+      ln -s "$(command -v "$tool")" "${test_root}/tools-bin/${tool}"
+    done
+    no_gh_path="${fake_bin}:${test_root}/tools-bin"
+    ;;
+esac
+if (PATH="$no_gh_path" && command -v gh) >/dev/null 2>&1; then
+  fail "the PATH for missing-gh cases must not contain gh"
+fi
 
 cat >"${fake_bin}/curl" <<'FAKE_CURL'
 #!/usr/bin/env bash
@@ -184,6 +202,7 @@ run_installer() {
   url_log="${case_dir}/urls.log"
   curl_args_log="${case_dir}/curl-args.log"
   sudo_log="${case_dir}/sudo.log"
+  gh_log="${case_dir}/gh.log"
   mkdir_fail_path=""
   mkdir_mode="fail"
   output=""
@@ -193,6 +212,7 @@ run_installer() {
   : >"$url_log"
   : >"$curl_args_log"
   : >"$sudo_log"
+  : >"$gh_log"
 
   case "$install_kind" in
     existing)
@@ -230,7 +250,10 @@ run_installer() {
   set +e
   output="$(
     cd "$case_dir"
-    PATH="${GOS_TEST_EXTRA_PATH:+${GOS_TEST_EXTRA_PATH}:}${fake_bin}:${original_path}" \
+    PATH="${GOS_TEST_EXTRA_PATH:+${GOS_TEST_EXTRA_PATH}:}${GOS_TEST_BASE_PATH:-${gh_bin}:${fake_bin}:${original_path}}" \
+      GOS_TEST_GH_LOG="$gh_log" \
+      GOS_TEST_GH_MODE="${GOS_TEST_GH_MODE:-verified}" \
+      GOS_REQUIRE_ATTESTATION="${GOS_TEST_REQUIRE_ATTESTATION:-}" \
       GOS_BIN_DIR="$bin_dir" \
       GOS_TEST_URL_LOG="$url_log" \
       GOS_TEST_CURL_ARGS_LOG="$curl_args_log" \
@@ -397,8 +420,101 @@ run_installer "pinned_mismatch" "existing"
 assert_nonzero_status "$status" "pinned mismatch" "$output"
 assert_contains "$output" "checksum mismatch" "pinned mismatch"
 assert_not_installed "$bin_dir" "pinned mismatch"
+[ ! -s "$gh_log" ] || fail "a checksum mismatch must stop before gh runs"
 pass "release-pinned installer aborts on checksum mismatch"
+
+script_under_test="$pinned_script"
+for policy in "" 0 1; do
+  GH_HOST=github.corp.example GOS_TEST_REQUIRE_ATTESTATION="$policy" \
+    run_installer "attestation_verified_${policy:-unset}" "existing"
+  assert_status 0 "$status" "verified attestation (policy '${policy}')" "$output"
+  assert_contains "$output" "Attestation verified (johnny4young/gos/.github/workflows/release.yml)." "verified attestation"
+  assert_installed "$bin_dir" "verified attestation"
+  [ "$(wc -l <"$gh_log" | tr -d ' ')" = "1" ] || fail "gh must run exactly once: $(cat "$gh_log")"
+  grep -qE '^GH_HOST=github\.com attestation verify --repo johnny4young/gos --signer-workflow johnny4young/gos/\.github/workflows/release\.yml --deny-self-hosted-runners -- [^ ].*/gos$' "$gh_log" \
+    || fail "install.sh must pin GH_HOST, the repository and the signer workflow: $(cat "$gh_log")"
+done
+pass "release-pinned installer verifies the build attestation with the pinned signer workflow"
+
+for mode in failed wrong-signer crlf-failed unknown no-trusted-root old-trusted-root; do
+  mkdir -p "${test_root}/attestation_${mode}/bin"
+  printf 'old gos\n' >"${test_root}/attestation_${mode}/bin/gos"
+  GOS_TEST_GH_MODE="$mode" run_installer "attestation_${mode}" "existing"
+  assert_status 1 "$status" "attestation ${mode}" "$output"
+  assert_contains "$output" "Error: release attestation verification failed (" "attestation ${mode}"
+  assert_contains "$output" "). Aborting." "attestation ${mode} detail"
+  [ "$(cat "${bin_dir}/gos")" = "old gos" ] || fail "attestation ${mode} replaced the existing gos"
+  for leftover in "${bin_dir}"/.gos.new.*; do
+    [ ! -e "$leftover" ] || fail "attestation ${mode} left a staged file: ${leftover}"
+  done
+done
+pass "a failed attestation aborts and keeps the existing gos"
+
+for mode in unauthenticated unsupported unknown-flag network offline tls missing; do
+  base_path=""
+  detail=""
+  if [ "$mode" = "missing" ]; then
+    base_path="$no_gh_path"
+    detail="gh CLI not installed"
+  fi
+  for policy in "" 0; do
+    GOS_TEST_GH_MODE="$mode" GOS_TEST_BASE_PATH="$base_path" GOS_TEST_REQUIRE_ATTESTATION="$policy" \
+      run_installer "attestation_${mode}_${policy:-unset}" "existing"
+    assert_status 0 "$status" "attestation ${mode}" "$output"
+    assert_contains "$output" "Warning: release attestation not verified (${detail}" "attestation ${mode} warning"
+    assert_not_contains "$output" "Attestation verified" "attestation ${mode}"
+    assert_installed "$bin_dir" "attestation ${mode}"
+  done
+  GOS_TEST_GH_MODE="$mode" GOS_TEST_BASE_PATH="$base_path" GOS_TEST_REQUIRE_ATTESTATION=1 \
+    run_installer "attestation_${mode}_required" "existing"
+  assert_status 1 "$status" "attestation ${mode} required" "$output"
+  assert_contains "$output" "Error: GOS_REQUIRE_ATTESTATION=1 but the release attestation could not be verified (${detail}" "attestation ${mode} required"
+  assert_not_installed "$bin_dir" "attestation ${mode} required"
+done
+pass "an unavailable attestation check warns, and aborts under GOS_REQUIRE_ATTESTATION=1"
+
+GOS_TEST_REQUIRE_ATTESTATION=yes run_installer "attestation_invalid_policy" "existing"
+assert_status 1 "$status" "invalid attestation policy" "$output"
+assert_contains "$output" "GOS_REQUIRE_ATTESTATION='yes' must be unset, '0', or '1'" "invalid attestation policy"
+[ ! -s "$url_log" ] || fail "an invalid attestation policy should fail before downloading"
+pass "installer rejects unknown attestation policies before download"
+
+# curl | bash: gh must not swallow the rest of the script from stdin.
+stdin_dir="${test_root}/attestation_stdin"
+mkdir -p "${stdin_dir}/bin"
+output="$({
+  cat "$pinned_script"
+  echo 'echo STDIN_INTACT'
+} | PATH="${gh_bin}:${fake_bin}:${original_path}" \
+  GOS_BIN_DIR="${stdin_dir}/bin" GOS_REQUIRE_CHECKSUM="" GOS_REQUIRE_ATTESTATION="" \
+  GOS_TEST_URL_LOG="${stdin_dir}/urls.log" GOS_TEST_CURL_ARGS_LOG="${stdin_dir}/curl.log" \
+  GOS_TEST_SUDO_LOG="${stdin_dir}/sudo.log" GOS_TEST_GH_LOG="${stdin_dir}/gh.log" GOS_TEST_GH_MODE=reads-stdin \
+  GOS_TEST_REAL_MKDIR="$real_mkdir" GOS_TEST_REAL_CHMOD="$real_chmod" bash 2>&1)" \
+  || fail "piped installer failed: ${output}"
+assert_contains "$output" "Attestation verified" "piped installer"
+assert_contains "$output" "STDIN_INTACT" "gh must not read the piped installer"
+pass "gh does not consume an installer piped to bash"
+
 script_under_test=""
+for policy in "" 0; do
+  GOS_TEST_GH_MODE=failed GOS_TEST_REQUIRE_ATTESTATION="$policy" run_installer "from_main_${policy:-unset}" "existing"
+  assert_status 0 "$status" "main installer" "$output"
+  assert_not_contains "$output" "ttestation" "main installer output"
+  assert_installed "$bin_dir" "main installer"
+  [ ! -s "$gh_log" ] || fail "the main installer has no attestation to check"
+done
+GOS_TEST_REQUIRE_ATTESTATION=1 run_installer "attestation_main_required" "existing"
+assert_status 1 "$status" "main installer with a required attestation" "$output"
+assert_contains "$output" "GOS_REQUIRE_ATTESTATION=1 but this installer is not release-pinned" "main installer with a required attestation"
+[ ! -s "$url_log" ] || fail "a required attestation should fail before downloading from main"
+pass "the main installer skips the attestation, and refuses to run when it is required"
+
+# install.sh runs before gos.sh is trusted, so it carries its own copy.
+verifier_copy() { sed -n '/^_gos_verify_release_attestation() {/,/^}/p' "$1"; }
+[ -n "$(verifier_copy "$script")" ] || fail "install.sh must define _gos_verify_release_attestation"
+[ "$(verifier_copy "$script")" = "$(verifier_copy "${repo_root}/gos.sh")" ] \
+  || fail "_gos_verify_release_attestation differs between install.sh and gos.sh"
+pass "install.sh and gos.sh share an identical attestation verifier"
 
 # Under a restrictive umask (0077), install.sh must still install 0755 on POSIX
 # filesystems and leave no sibling staging residue inside GOS_BIN_DIR.

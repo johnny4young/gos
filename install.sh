@@ -14,6 +14,9 @@ GOS_BIN_DIR="${GOS_BIN_DIR-/usr/local/bin}"
 GOS_RELEASE_TAG="UPDATE_ON_RELEASE"
 GOS_EXPECTED_SHA256="UPDATE_ON_RELEASE"
 
+GOS_RELEASE_REPO="johnny4young/gos"
+GOS_RELEASE_SIGNER_WORKFLOW="${GOS_RELEASE_REPO}/.github/workflows/release.yml"
+
 if [ "$GOS_RELEASE_TAG" != "UPDATE_ON_RELEASE" ]; then
   GOS_SCRIPT_URL="https://github.com/johnny4young/gos/releases/download/${GOS_RELEASE_TAG}/gos.sh"
 else
@@ -38,6 +41,20 @@ _validate_inputs() {
       return 1
       ;;
   esac
+
+  case "${GOS_REQUIRE_ATTESTATION:-}" in
+    '' | 0 | 1) ;;
+    *)
+      echo "Error: GOS_REQUIRE_ATTESTATION='${GOS_REQUIRE_ATTESTATION}' must be unset, '0', or '1'." >&2
+      return 1
+      ;;
+  esac
+  if [ "${GOS_REQUIRE_ATTESTATION:-}" = "1" ] && [ "$GOS_RELEASE_TAG" = "UPDATE_ON_RELEASE" ]; then
+    echo "Error: GOS_REQUIRE_ATTESTATION=1 but this installer is not release-pinned." >&2
+    echo "Use the release asset instead:" >&2
+    echo "  curl -fsSL https://github.com/johnny4young/gos/releases/latest/download/install.sh | bash" >&2
+    return 1
+  fi
 
   if [ -z "$GOS_BIN_DIR" ]; then
     echo "Error: GOS_BIN_DIR is empty." >&2
@@ -162,6 +179,73 @@ _verify_checksum() {
   echo "Checksum verified."
 }
 
+# Copied verbatim from gos.sh, which is not trusted yet at this point.
+# Populates _GOS_ATTESTATION_STATE (verified|unavailable|failed) and _GOS_ATTESTATION_DETAIL.
+_gos_verify_release_attestation() {
+  local target_file="$1" gh_output="" gh_diag=""
+
+  _GOS_ATTESTATION_STATE="unavailable"
+  _GOS_ATTESTATION_DETAIL=""
+
+  if ! command -v gh &>/dev/null; then
+    return 0
+  fi
+
+  if gh_output=$(GH_HOST=github.com gh attestation verify --repo "$GOS_RELEASE_REPO" --signer-workflow "$GOS_RELEASE_SIGNER_WORKFLOW" --deny-self-hosted-runners -- "$target_file" </dev/null 2>&1); then
+    _GOS_ATTESTATION_STATE="verified"
+    return 0
+  fi
+
+  gh_output=$(printf '%s\n' "$gh_output" | tr -d '\r') || gh_output=""
+  _GOS_ATTESTATION_DETAIL=$(printf '%s\n' "$gh_output" | sed '/^$/d' | tail -1) || _GOS_ATTESTATION_DETAIL=""
+  gh_diag=$(printf '%s\n' "$gh_output" | LC_ALL=C tr '[:upper:]' '[:lower:]') || gh_diag=""
+
+  # Failure markers win; only known gh, auth, and network errors count as
+  # unavailable, so any other output fails closed.
+  case "$gh_diag" in
+    *"verifying with issuer"* | *"http 404"* | *"no attestations"* | *"verification failed"* | *"certificate identity"*)
+      _GOS_ATTESTATION_STATE="failed"
+      ;;
+    *'unknown command "attestation"'* | *'unknown command "verify" for "gh attestation"'* | *"unknown flag: --"* | \
+      *"gh auth login"* | *"http 401"* | \
+      *"error connecting to"* | *"proxyconnect"* | *"dial tcp"* | *"no such host"* | *"connection reset"* | \
+      *"i/o timeout"* | *"context deadline exceeded"* | *"client.timeout"* | *"tls: "* | *"x509: "* | \
+      *"http 5"[0-9][0-9]* | *"rate limit exceeded"*)
+      _GOS_ATTESTATION_STATE="unavailable"
+      ;;
+    *)
+      _GOS_ATTESTATION_STATE="failed"
+      ;;
+  esac
+  return 0
+}
+
+# Prove that the release workflow built the download. Scripts from main have no attestation.
+_verify_attestation() {
+  local file="$1" detail
+
+  [ "$GOS_RELEASE_TAG" != "UPDATE_ON_RELEASE" ] || return 0
+
+  _gos_verify_release_attestation "$file"
+  if [ "$_GOS_ATTESTATION_STATE" = "verified" ]; then
+    echo "Attestation verified (${GOS_RELEASE_SIGNER_WORKFLOW})."
+    return 0
+  fi
+
+  detail="${_GOS_ATTESTATION_DETAIL:-gh could not verify}"
+  if [ "$_GOS_ATTESTATION_STATE" = "failed" ]; then
+    echo "Error: release attestation verification failed (${detail}). Aborting." >&2
+    return 1
+  fi
+
+  command -v gh &>/dev/null || detail="gh CLI not installed"
+  if [ "${GOS_REQUIRE_ATTESTATION:-}" = "1" ]; then
+    echo "Error: GOS_REQUIRE_ATTESTATION=1 but the release attestation could not be verified (${detail}). Aborting." >&2
+    return 1
+  fi
+  echo "Warning: release attestation not verified (${detail})." >&2
+}
+
 # Only use sudo if the target directory is not writable
 _maybe_sudo() {
   if [ -w "$GOS_BIN_DIR" ]; then
@@ -250,6 +334,7 @@ main() {
   fi
 
   _verify_checksum "$tmp_file"
+  _verify_attestation "$tmp_file"
   _verify_script "$tmp_file"
   if ! chmod 0755 "$tmp_file"; then
     echo "Error: failed to make the downloaded gos executable before installation." >&2
