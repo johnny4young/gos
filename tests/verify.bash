@@ -221,14 +221,14 @@ assert_json "$output" "self-verify crlf json"
 assert_contains "$output" '"attestation":"failed","attestation_detail":"Error: verifying with issuer \"sigstore.dev\"","ok":false}' "self-verify strips CR from detail"
 
 # Output that is neither a known gh, auth, nor network error fails closed.
-for failed_mode in wrong-signer unknown; do
+for failed_mode in wrong-signer unknown tuf-blocked no-trusted-root old-trusted-root; do
   run_self_verify_with_gh "$failed_mode" --json
   assert_status 4 "$status" "self-verify ${failed_mode}" "$output"
   assert_contains "$output" '"attestation":"failed"' "${failed_mode} is failed, not unavailable"
 done
 pass "self-verify distinguishes verified, unavailable, and failed attestations"
 
-for unavail_mode in unsupported unknown-flag network offline tls; do
+for unavail_mode in unsupported unknown-flag network offline tls reset eof unexpected-eof; do
   run_self_verify_with_gh "$unavail_mode" --json
   assert_status 0 "$status" "self-verify ${unavail_mode}" "$output"
   assert_contains "$output" '"attestation":"unavailable"' "${unavail_mode} is unavailable, not failed"

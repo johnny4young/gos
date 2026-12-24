@@ -6227,15 +6227,18 @@ _gos_verify_release_attestation() {
   gh_diag=$(printf '%s\n' "$gh_output" | LC_ALL=C tr '[:upper:]' '[:lower:]') || gh_diag=""
 
   # Failure markers win; only known gh, auth, and network errors count as
-  # unavailable, so any other output fails closed.
+  # unavailable, so any other output fails closed. A gh that cannot set up its
+  # Sigstore verifier prints the same error for a tampered file.
   case "$gh_diag" in
-    *"verifying with issuer"* | *"http 404"* | *"no attestations"* | *"verification failed"* | *"certificate identity"*)
+    *"verifying with issuer"* | *"http 404"* | *"no attestations"* | *"verification failed"* | *"certificate identity"* | \
+      *"sigstore verifier"*)
       _GOS_ATTESTATION_STATE="failed"
       ;;
     *'unknown command "attestation"'* | *'unknown command "verify" for "gh attestation"'* | *"unknown flag: --"* | \
       *"gh auth login"* | *"http 401"* | \
       *"error connecting to"* | *"proxyconnect"* | *"dial tcp"* | *"no such host"* | *"connection reset"* | \
       *"i/o timeout"* | *"context deadline exceeded"* | *"client.timeout"* | *"tls: "* | *"x509: "* | \
+      *"read tcp"* | *'": eof'* | *'": unexpected eof'* | \
       *"http 5"[0-9][0-9]* | *"rate limit exceeded"*)
       _GOS_ATTESTATION_STATE="unavailable"
       ;;

@@ -146,10 +146,15 @@ metadata aligned.
 3. Confirm GitHub artifact attestations exist for the release assets and
    `checksums.txt`, the matching `.sigstore.json` bundles are attached, and the
    published release is marked immutable.
-   Run the README "Verify before running" commands, then the offline form:
+   Verify each asset against GitHub, then against the attached bundle:
 
 ```bash
-gh attestation verify install.sh --bundle gos-assets.sigstore.json --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml --deny-self-hosted-runners
+assets="$(mktemp -d)"
+gh release download vX.Y.Z -R johnny4young/gos --dir "$assets"
+for asset in install.sh install.ps1 gos.sh gos-windows.zip; do
+  gh attestation verify "$assets/$asset" --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml --deny-self-hosted-runners
+  gh attestation verify "$assets/$asset" --bundle "$assets/gos-assets.sigstore.json" --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml --deny-self-hosted-runners
+done
 ```
 
 4. Smoke test the stable macOS/Linux installer in a temporary bin directory:
