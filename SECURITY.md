@@ -172,11 +172,32 @@ For `gos` installer assets:
   Verify one before trusting it, with the GitHub CLI:
 
   ```bash
-  gh attestation verify gos.sh --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml
-  gh attestation verify checksums.txt --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml
+  gh attestation verify install.sh --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml --deny-self-hosted-runners
+  gh attestation verify install.ps1 --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml --deny-self-hosted-runners
+  gh attestation verify gos.sh --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml --deny-self-hosted-runners
+  gh attestation verify gos-windows.zip --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml --deny-self-hosted-runners
+  gh attestation verify checksums.txt --repo johnny4young/gos --signer-workflow johnny4young/gos/.github/workflows/release.yml --deny-self-hosted-runners
   ```
 
-  `gos self-verify` automates that check for the running script: it compares
+  Without a `gh auth login` session, set `GH_HOST=github.com`, or add
+  `--bundle gos-assets.sigstore.json` (`checksums.txt.sigstore.json` for
+  `checksums.txt`) with the bundle attached to releases after v1.13.0. Fully
+  offline, also pass `--custom-trusted-root` with a file saved from
+  `gh attestation trusted-root`.
+- Each installer check proves something different:
+  - The SHA256 pinned in a release installer detects a damaged download. It does
+    not detect a replaced release, because the installer comes from that release.
+  - When `gh` is available, `install.sh` and `install.ps1` verify that the release
+    workflow built the downloaded `gos.sh` or `gos-windows.zip`. A failed check
+    aborts. An unavailable one (no `gh`, no `attestation` support, a network error)
+    prints a warning, or aborts with `GOS_REQUIRE_ATTESTATION=1`. Any other `gh`
+    error counts as failed, including a `gh` that cannot load Sigstore's trust
+    root: it reports genuine and tampered files alike. A replaced installer can
+    leave this check out.
+  - Verifying the installer before running it is the strong check.
+  - None of them proves that it is the newest release: compare the tag inside the
+    installer with the releases page.
+- `gos self-verify` automates the attestation check for the running script: it compares
   its SHA256 with the `checksums.txt` of its own release and runs
   `gh attestation verify` pinned to
   `johnny4young/gos/.github/workflows/release.yml` on a GitHub-hosted runner

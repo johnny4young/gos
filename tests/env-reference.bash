@@ -39,6 +39,7 @@ text_rows = run!("bash", "gos.sh", "__env").lines.map { |line| line.chomp.split(
 assert(text_rows == variables.map { |r| [r["name"], r["readers"].join(","), r["default"], r["description"]] }, "text/JSON environment parity")
 assert(by_name.fetch("GOS_HOME").fetch("default") == '%LOCALAPPDATA%\Programs\gos', "Windows default must preserve literal backslashes")
 assert(by_name.fetch("GOS_REQUIRE_CHECKSUM").fetch("readers") == %w[gos install.sh install.ps1], "checksum readers")
+assert(by_name.fetch("GOS_REQUIRE_ATTESTATION").fetch("readers") == %w[gos install.sh install.ps1], "attestation readers")
 assert(by_name.fetch("GOS_ALLOW_UNSUPPORTED_OS").fetch("readers") == %w[gos], "GOS_ALLOW_UNSUPPORTED_OS readers")
 assert(by_name.fetch("GOS_ALLOW_UNSUPPORTED_OS").fetch("default") == "unset", "GOS_ALLOW_UNSUPPORTED_OS default")
 assert(by_name.fetch("GOS_HOME").fetch("readers") == %w[gos install.ps1 packaging/windows/uninstall.ps1], "GOS_HOME readers")

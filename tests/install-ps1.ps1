@@ -27,7 +27,7 @@ $installDir = Join-Path $tmpRoot 'install with spaces\gos'
 $zipPath = Join-Path $tmpRoot 'gos-windows.zip'
 $isWindowsHost = [Environment]::OSVersion.Platform -eq 'Win32NT'
 $savedEnv = @{}
-foreach ($name in @('GOS_HOME', 'GOS_REQUIRE_CHECKSUM', 'GOS_WINDOWS_PACKAGE_PATH', 'GOS_WINDOWS_PACKAGE_SHA256')) {
+foreach ($name in @('GOS_HOME', 'GOS_REQUIRE_CHECKSUM', 'GOS_REQUIRE_ATTESTATION', 'GH_HOST', 'GOS_WINDOWS_PACKAGE_PATH', 'GOS_WINDOWS_PACKAGE_SHA256')) {
   $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
   [Environment]::SetEnvironmentVariable($name, $null, 'Process')
 }
@@ -136,6 +136,225 @@ try {
     Assert-File (Join-Path $unverifiedDir 'gos.sh')
     Remove-Item -LiteralPath $unverifiedDir -Recurse -Force
     Pass 'invalid checksum policies fail closed, while an unset policy permits a local unverified package'
+  }
+
+  # Run the release path end to end with a mocked download and a fake gh, off
+  # any real gh this machine ships.
+  & {
+    $pinned = Join-Path $tmpRoot 'install-pinned.ps1'
+    $pinnedSource = [IO.File]::ReadAllText($installer)
+    $pinnedSource = [regex]::Replace($pinnedSource, "(?m)^\`$GosReleaseTag = '[^']*'", "`$GosReleaseTag = 'v9.9.9'")
+    $badPinnedSource = [regex]::Replace($pinnedSource, "(?m)^\`$GosExpectedZipSha256 = '[^']*'", "`$GosExpectedZipSha256 = '$('0' * 64)'")
+    $pinnedSource = [regex]::Replace($pinnedSource, "(?m)^\`$GosExpectedZipSha256 = '[^']*'", "`$GosExpectedZipSha256 = '$zipSha256'")
+    Set-Content -LiteralPath $pinned -Value $pinnedSource -Encoding ASCII
+    $badPinned = Join-Path $tmpRoot 'install-pinned-bad.ps1'
+    Set-Content -LiteralPath $badPinned -Value $badPinnedSource -Encoding ASCII
+
+    # Names the installer does not use: its variables shadow ours inside the mock.
+    $network = @{ Calls = 0; Package = $zipPath; Payload = $payloadDir }
+    function Invoke-WebRequest {
+      param([switch]$UseBasicParsing, [string]$Uri, [string]$OutFile, [int]$TimeoutSec, [int]$MaximumRedirection)
+      $network.Calls++
+      $leaf = $Uri.Split('/')[-1]
+      $source = if ($leaf -eq 'gos-windows.zip') { $network.Package } else { Join-Path $network.Payload $leaf }
+      Copy-Item -LiteralPath $source -Destination $OutFile
+    }
+
+    $ghLog = Join-Path $tmpRoot 'gh.log'
+    $ghOutputFile = Join-Path $tmpRoot 'gh-output.txt'
+    $savedPath = [Environment]::GetEnvironmentVariable('PATH', 'Process')
+    $separator = [string][IO.Path]::PathSeparator
+    $noGhPath = @($savedPath.Split([IO.Path]::PathSeparator) | Where-Object {
+        $directory = $_
+        $directory -and -not (@('gh', 'gh.exe', 'gh.cmd', 'gh.bat', 'gh.com') | Where-Object { Test-Path -LiteralPath (Join-Path $directory $_) })
+      }) -join $separator
+
+    function New-FakeGh {
+      param([string]$Directory)
+      New-Item -ItemType Directory -Path $Directory -Force | Out-Null
+      if ($isWindowsHost) {
+        Set-Content -LiteralPath (Join-Path $Directory 'gh.cmd') -Encoding ASCII -Value @(
+          '@echo off'
+          '>>"%GOS_TEST_GH_LOG%" echo GH_HOST=%GH_HOST% %*'
+          'type "%GOS_TEST_GH_OUTPUT%" 1>&2'
+          'exit /b %GOS_TEST_GH_EXIT%'
+        )
+      } else {
+        $path = Join-Path $Directory 'gh'
+        $lines = @(
+          '#!/bin/sh'
+          'printf ''GH_HOST=%s %s\n'' "${GH_HOST-}" "$*" >>"$GOS_TEST_GH_LOG"'
+          'PATH=/usr/bin:/bin'
+          'cat "$GOS_TEST_GH_OUTPUT" >&2'
+          'exit "$GOS_TEST_GH_EXIT"'
+        )
+        [IO.File]::WriteAllText($path, ($lines -join "`n") + "`n")
+        & /bin/chmod +x $path
+      }
+    }
+    $ghDir = Join-Path $tmpRoot 'fake gh'
+    $secondGhDir = Join-Path $tmpRoot 'second gh'
+    New-FakeGh $ghDir
+    New-FakeGh $secondGhDir
+    $ghPath = $ghDir + $separator + $noGhPath
+    $expectedGhCall = '^GH_HOST=github\.com attestation verify --repo johnny4young/gos --signer-workflow johnny4young/gos/\.github/workflows/release\.yml --deny-self-hosted-runners "?--"? .*gos-windows\.zip"?\s*$'
+
+    # Runs one installer and reports what it printed, threw and installed.
+    function Invoke-AttestedInstall {
+      param(
+        [string]$Script = $pinned, [string]$Policy, [string]$SearchPath = $ghPath,
+        [string]$GhOutput = '', [int]$GhExit = 0, [string]$Target = (Join-Path $tmpRoot 'attested install'),
+        [hashtable]$Arguments = @{}
+      )
+      Set-Content -LiteralPath $ghLog -Value $null
+      [IO.File]::WriteAllText($ghOutputFile, $GhOutput)
+      $network.Calls = 0
+      $env:GOS_TEST_GH_LOG = $ghLog
+      $env:GOS_TEST_GH_OUTPUT = $ghOutputFile
+      $env:GOS_TEST_GH_EXIT = [string]$GhExit
+      [Environment]::SetEnvironmentVariable('GOS_REQUIRE_ATTESTATION', $(if ($Policy) { $Policy } else { $null }), 'Process')
+      [Environment]::SetEnvironmentVariable('PATH', $SearchPath, 'Process')
+      $caught = ''
+      $lines = @()
+      try {
+        & $Script -InstallDir $Target -NoPath @Arguments *>&1 | ForEach-Object { $lines += "$_" }
+      } catch {
+        $caught = $_.Exception.Message
+      } finally {
+        [Environment]::SetEnvironmentVariable('PATH', $savedPath, 'Process')
+      }
+      $calls = @(Get-Content -LiteralPath $ghLog | Where-Object { $_ })
+      $installed = Test-Path -LiteralPath (Join-Path $Target 'gos.sh')
+      return [pscustomobject]@{ Output = ($lines -join "`n"); Error = $caught; GhCalls = $calls; Installed = $installed; Target = $Target }
+    }
+    function Assert-AttestedInstall {
+      param($Result, [string]$Name, [bool]$Installed, [int]$GhCalls, [string]$ErrorText = '', [string]$OutputText = '')
+      if ($ErrorText) {
+        if (-not $Result.Error.Contains($ErrorText)) { Fail "${Name}: expected error '$ErrorText', got '$($Result.Error)'" }
+      } elseif ($Result.Error) { Fail "${Name}: unexpected error '$($Result.Error)'" }
+      if ($Result.Installed -ne $Installed) { Fail "${Name}: installed=$($Result.Installed), expected $Installed" }
+      if ($Result.GhCalls.Count -ne $GhCalls) { Fail "${Name}: gh ran $($Result.GhCalls.Count) times, expected ${GhCalls}" }
+      if ($OutputText -and -not $Result.Output.Contains($OutputText)) { Fail "${Name}: missing '$OutputText' in: $($Result.Output)" }
+      if (Test-Path -LiteralPath $Result.Target) { Remove-Item -LiteralPath $Result.Target -Recurse -Force }
+    }
+
+    $verifiedText = 'Attestation verified (johnny4young/gos/.github/workflows/release.yml).'
+    $api = 'https://api.github.com/repos/johnny4young/gos/attestations/sha256:aaaa'
+    try {
+      foreach ($policy in @('', '0', '1')) {
+        foreach ($callerHost in @($null, 'github.corp.example')) {
+          $env:GH_HOST = $callerHost
+          $result = Invoke-AttestedInstall -Policy $policy
+          if ($result.GhCalls.Count -ne 1 -or $result.GhCalls[0] -notmatch $expectedGhCall) { Fail ("unexpected gh call: " + ($result.GhCalls -join "; ") + " error=" + $result.Error + " output=" + $result.Output) }
+          Assert-AttestedInstall $result "verified, policy '$policy'" $true 1 -OutputText $verifiedText
+          if ($env:GH_HOST -ne $callerHost -or (Test-Path Env:GH_HOST) -ne ($null -ne $callerHost)) { Fail 'the installer must restore GH_HOST' }
+        }
+      }
+      $env:GH_HOST = $null
+      $twoGhPath = $ghDir + $separator + $secondGhDir + $separator + $noGhPath
+      Assert-AttestedInstall (Invoke-AttestedInstall -SearchPath $twoGhPath) 'two gh on PATH' $true 1 -OutputText $verifiedText
+      Pass 'PowerShell installer verifies the build attestation with the pinned signer workflow'
+
+      $failedModes = @{
+        'not found'        = "`nError: HTTP 404: Not Found ($api)`n"
+        'wrong signer'     = "`nError: verifying with issuer `"sigstore.dev`"`n"
+        'crlf'             = "`r`nError: verifying with issuer `"sigstore.dev`"`r`n`r`n"
+        'unknown'          = "Error: unexpected stuff from the rate service`n"
+        'no trusted root'  = "error creating Sigstore verifier: no valid Sigstore verifiers could be initialized`n"
+        'failure and network' = "Error: verifying with issuer `"sigstore.dev`"`ndial tcp 127.0.0.1:9`n"
+      }
+      foreach ($mode in $failedModes.Keys) {
+        $lastLine = @($failedModes[$mode] -split "[\r\n]+" | Where-Object { $_ })[-1]
+        Assert-AttestedInstall (Invoke-AttestedInstall -GhOutput $failedModes[$mode] -GhExit 1) "failed: $mode" $false 1 `
+          -ErrorText "Release attestation verification failed ($lastLine). Aborting."
+      }
+
+      $previous = Join-Path $tmpRoot 'attested upgrade'
+      Assert-File (Join-Path $payloadDir 'gos.sh')
+      & $installer -InstallDir $previous -NoPath -PackagePath $zipPath -ExpectedSha256 $zipSha256
+      Add-Content -LiteralPath (Join-Path $previous 'gos.sh') -Value '# previous install'
+      $before = (Get-FileHash -LiteralPath (Join-Path $previous 'gos.sh') -Algorithm SHA256).Hash
+      $result = Invoke-AttestedInstall -GhOutput $failedModes['wrong signer'] -GhExit 1 -Target $previous
+      if ((Get-FileHash -LiteralPath (Join-Path $previous 'gos.sh') -Algorithm SHA256).Hash -ne $before) { Fail 'a failed attestation changed the previous install' }
+      Assert-AttestedInstall $result 'failed upgrade' $true 1 -ErrorText 'Release attestation verification failed'
+
+      # A gh that cannot start leaves no exit code; an earlier success must not count.
+      $brokenGhDir = Join-Path $tmpRoot 'broken gh'
+      New-Item -ItemType Directory -Path $brokenGhDir -Force | Out-Null
+      if ($isWindowsHost) {
+        [IO.File]::WriteAllText((Join-Path $brokenGhDir 'gh.exe'), 'not an executable')
+      } else {
+        $brokenGh = Join-Path $brokenGhDir 'gh'
+        [IO.File]::WriteAllText($brokenGh, "#!/nonexistent/gos-interp`n")
+        & /bin/chmod +x $brokenGh
+      }
+      $brokenPath = $brokenGhDir + $separator + $noGhPath
+      [Environment]::SetEnvironmentVariable('PATH', $brokenPath, 'Process')
+      $resolvedGh = @(Get-Command gh -CommandType Application -ErrorAction SilentlyContinue)
+      [Environment]::SetEnvironmentVariable('PATH', $savedPath, 'Process')
+      if ($resolvedGh.Count -ne 1) { Fail 'the unlaunchable gh fixture must resolve as an application' }
+      $global:LASTEXITCODE = 0
+      Assert-AttestedInstall (Invoke-AttestedInstall -SearchPath $brokenPath) 'unlaunchable gh' $false 0 -ErrorText 'Release attestation verification failed'
+      Pass 'PowerShell installer aborts on a failed attestation and keeps the previous install'
+
+      $unavailableModes = @{
+        'unauthenticated' = "To get started with GitHub CLI, please run:  gh auth login`n"
+        'unsupported'     = "unknown command `"attestation`" for `"gh`"`n"
+        'unknown flag'    = "unknown flag: --deny-self-hosted-runners`n"
+        'network'         = "Error: Get `"$api`": proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused`n"
+        'offline'         = "error connecting to api.github.com`ncheck your internet connection or https://githubstatus.com`n"
+        'tls'             = "Error: Get `"$api`": tls: failed to verify certificate: x509: certificate signed by unknown authority`n"
+        'server error'    = "Error: HTTP 503: Service Unavailable ($api)`n"
+        'missing'         = ''
+      }
+      foreach ($mode in $unavailableModes.Keys) {
+        $arguments = @{ GhOutput = $unavailableModes[$mode]; GhExit = 1 }
+        $ghCalls = 1
+        $lastLine = @($unavailableModes[$mode] -split "[\r\n]+" | Where-Object { $_ }) | Select-Object -Last 1
+        if ($mode -eq 'missing') {
+          $arguments['SearchPath'] = $noGhPath
+          $ghCalls = 0
+          $lastLine = 'gh CLI not installed'
+        }
+        foreach ($policy in @('', '0')) {
+          Assert-AttestedInstall (Invoke-AttestedInstall -Policy $policy @arguments) "unavailable: $mode" $true $ghCalls `
+            -OutputText "Release attestation not verified ($lastLine)."
+        }
+        Assert-AttestedInstall (Invoke-AttestedInstall -Policy '1' @arguments) "required: $mode" $false $ghCalls `
+          -ErrorText "GOS_REQUIRE_ATTESTATION=1 but the release attestation could not be verified ($lastLine). Aborting."
+      }
+      Pass 'PowerShell installer warns when the attestation is unavailable, and aborts when it is required'
+
+      foreach ($policy in @('true', 'yes', ' 1', '1 ', ' ')) {
+        $result = Invoke-AttestedInstall -Policy $policy
+        if ($network.Calls -ne 0) { Fail 'an invalid attestation policy must fail before downloading' }
+        Assert-AttestedInstall $result "invalid policy '$policy'" $false 0 -ErrorText "GOS_REQUIRE_ATTESTATION must be unset, '0', or '1'."
+      }
+      Assert-AttestedInstall (Invoke-AttestedInstall -Script $badPinned) 'checksum mismatch' $false 0 -ErrorText 'Checksum mismatch'
+
+      foreach ($policy in @('', '0')) {
+        $result = Invoke-AttestedInstall -Script $installer -Policy $policy
+        if ($result.Output -match 'attestation') { Fail "main must not mention the attestation: $($result.Output)" }
+        Assert-AttestedInstall $result "main, policy '$policy'" $true 0
+      }
+      $result = Invoke-AttestedInstall -Script $installer -Policy '1'
+      if ($network.Calls -ne 0) { Fail 'main must refuse a required attestation before downloading' }
+      Assert-AttestedInstall $result 'main, required' $false 0 -ErrorText 'main has no release attestation'
+
+      $localPackage = @{ PackagePath = $zipPath; ExpectedSha256 = $zipSha256 }
+      foreach ($policy in @('', '0')) {
+        Assert-AttestedInstall (Invoke-AttestedInstall -Policy $policy -Arguments $localPackage -GhExit 1) "local package, policy '$policy'" $true 0
+      }
+      Assert-AttestedInstall (Invoke-AttestedInstall -Policy '1' -Arguments $localPackage) 'local package, required' $true 1 -OutputText $verifiedText
+      Assert-AttestedInstall (Invoke-AttestedInstall -Policy '1' -Arguments $localPackage -GhOutput $failedModes['not found'] -GhExit 1) `
+        'local package, required and failed' $false 1 -ErrorText 'Release attestation verification failed'
+      Pass 'PowerShell installer applies the attestation policy to main and local packages'
+    } finally {
+      [Environment]::SetEnvironmentVariable('PATH', $savedPath, 'Process')
+      foreach ($name in @('GOS_REQUIRE_ATTESTATION', 'GH_HOST', 'GOS_TEST_GH_LOG', 'GOS_TEST_GH_OUTPUT', 'GOS_TEST_GH_EXIT')) {
+        [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+      }
+    }
   }
 
   # Replace the caller's archive immediately after a real hash calculation.

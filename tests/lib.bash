@@ -84,6 +84,36 @@ sha256_file() {
   fi
 }
 
+# Fake gh for release attestation outcomes, selected with GOS_TEST_GH_MODE.
+write_fake_gh() {
+  local dir="$1"
+  mkdir -p "$dir"
+  cat >"${dir}/gh" <<'FAKE_GH'
+#!/usr/bin/env bash
+# Messages copy what gh 2.107 prints when its output is captured.
+printf 'GH_HOST=%s %s\n' "${GH_HOST:-}" "$*" >>"$GOS_TEST_GH_LOG"
+api='https://api.github.com/repos/johnny4young/gos/attestations/sha256:aaaa'
+case "${GOS_TEST_GH_MODE:-verified}" in
+  verified) exit 0 ;;
+  failed) printf '\nError: HTTP 404: Not Found (%s)\n' "$api" >&2; exit 1 ;;
+  wrong-signer) printf '\nError: verifying with issuer "sigstore.dev"\n' >&2; exit 1 ;;
+  crlf-failed) printf '\r\nError: verifying with issuer "sigstore.dev"\r\n\r\n' >&2; exit 1 ;;
+  unknown) echo "Error: unexpected stuff from the rate service" >&2; exit 1 ;;
+  unsupported) echo 'unknown command "attestation" for "gh"' >&2; exit 1 ;;
+  unknown-flag) echo "unknown flag: --deny-self-hosted-runners" >&2; exit 1 ;;
+  unauthenticated) echo "To get started with GitHub CLI, please run:  gh auth login" >&2; exit 4 ;;
+  network) printf 'Error: Get "%s": proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused\n' "$api" >&2; exit 1 ;;
+  offline) printf 'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n' >&2; exit 1 ;;
+  tls) printf 'Error: Get "%s": tls: failed to verify certificate: x509: certificate signed by unknown authority\n' "$api" >&2; exit 1 ;;
+  # gh prints these two for genuine and tampered files alike, so they must stay failures.
+  no-trusted-root) echo 'error creating Sigstore verifier: no valid Sigstore verifiers could be initialized' >&2; exit 1 ;;
+  old-trusted-root) printf '\nError: failed to find recognized issuer from bundle content: failed to create Public Good Sigstore verifier: failed to get trusted root: unsupported tlog public key type: PKIX_ED25519\n' >&2; exit 1 ;;
+  reads-stdin) cat >/dev/null; exit 0 ;;
+esac
+FAKE_GH
+  chmod +x "${dir}/gh"
+}
+
 # True when this filesystem actually denies a write into a mode 555 directory,
 # leaving the directory writable again either way. Cases that turn a denied
 # write into an assertion have to probe first: root ignores the bit, and the
