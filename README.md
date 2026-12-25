@@ -719,8 +719,9 @@ If your profile also has the plain `gos env` line, put it before the `--auto` li
 The hook is offline and only changes the current shell's `PATH` when the
 project version is already installed under `GOS_VERSIONS_DIR` (or
 `$GOS_HOME/versions`). A bare minor
-such as `go 1.24` in `go.mod` or `go.work` is satisfied by the installed `go1.24.x` (when
-exactly one is installed). If the version is missing, it prints a one-line
+such as `go 1.24` in `go.mod` or `go.work` selects the newest installed `go1.24.x`, or
+an rc or beta when no stable patch is installed. An installed release with exactly
+that name, such as `go1.20`, comes first. If the version is missing, it prints a one-line
 hint to run `gos use`; it never edits shell startup files or repoints the
 global `GOS_INSTALL_DIR` symlink.
 
@@ -973,7 +974,7 @@ scripts. It does not test network reachability or the Windows launcher. Use the 
 | `could not fetch ...` (exit 3) | go.dev, the mirror, or a proxy is unreachable | Check `HTTPS_PROXY`; `GOS_DOWNLOAD_MIRROR` moves only archive downloads, metadata always comes from go.dev |
 | No network at all | Air-gapped host | Copy the archive over and run `gos install <version> --from-file <archive> --sha256 <digest>` (see [Air-gapped installs](#air-gapped-installs)) |
 | `gos requires Git Bash` on Windows | Only the WSL launcher `bash.exe` is installed | Install Git for Windows, or run gos inside WSL |
-| `go 1.24` in `go.mod` or `go.work` but the hook says it is not installed | No `go1.24.x` is installed, or several are | `gos use` installs one; with several installed, pin an exact version with `gos pin` |
+| `go 1.24` in `go.mod` or `go.work` but the hook says it is not installed | No `go1.24.x` is installed | `gos use` installs one |
 | `GOTOOLCHAIN` warning in `gos doctor` | The Go toolchain may run a per-module version instead of the one on `PATH` | Expected; set `GOTOOLCHAIN=local` to always use the managed Go |
 | `go-arch` warning in `gos doctor` (Apple Silicon) | An `amd64` Go was installed earlier under Rosetta 2 | Reinstall native `arm64` Go with `GOS_ARCH=arm64 gos install <version>` |
 | `go1.21.6 under ... is amd64, but GOS_ARCH=arm64` (exit 2) | `gos run`, `gos each`, or `gos bisect` found that version installed for another architecture, and they never replace it | Unset `GOS_ARCH` to use the installed one, or run the printed `GOS_ARCH=arm64 gos install 1.21.6` to replace and activate it |

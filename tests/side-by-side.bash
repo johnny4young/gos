@@ -364,6 +364,142 @@ if ln -s "$script" "$coverage_probe" 2>/dev/null && [ -L "$coverage_probe" ]; th
   assert_contains "$output" "gos each needs a comma-separated version list before --." "each requires the version list"
   pass "ambiguous uninstalls remove nothing and run/each keep their own argument errors"
 
+  # A bare X.Y selects the newest installed patch, offline.
+  minor_case() {
+    case_dir="${test_root}/minor-$1"
+    versions_dir="${case_dir}/versions"
+    shift
+    mkdir -p "${case_dir}/project"
+    for fixture_version in "$@"; do
+      mkdir -p "${versions_dir}/go${fixture_version}/bin"
+      printf '#!/usr/bin/env bash\necho "go version go%s darwin/arm64"\n' "$fixture_version" >"${versions_dir}/go${fixture_version}/bin/go"
+      chmod +x "${versions_dir}/go${fixture_version}/bin/go"
+    done
+    ln -s "${versions_dir}/go${fixture_version}" "${case_dir}/go"
+  }
+  minor_gos() {
+    # shellcheck disable=SC2016 # Expanded by the inner Bash.
+    GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" \
+      bash -c 'PATH="${GOS_INSTALL_DIR}/bin:$PATH"; cd "$1" && shift && exec bash "$@"' _ "${case_dir}/project" "$script" "$@"
+  }
+
+  minor_case two-patches 1.26.9 1.26.10 1.27.0
+  printf 'module example.com/minor\n\ngo 1.26\n' >"${case_dir}/project/go.mod"
+  for minor_check in \
+    "__project-version|1.26.10" \
+    "run 1.26 go version|go version go1.26.10 " \
+    "run -- go version|go version go1.26.10 " \
+    "each 1.26 -- go version|go version go1.26.10 " \
+    "which 1.26|${versions_dir}/go1.26.10/bin/go" \
+    "which --json 1.26|\"version\":\"go1.26.10\"" \
+    "status --json|\"resolved\":\"go1.26.10\",\"matches_active\":false" \
+    "doctor|project requests go1.26 (from ${case_dir}/project/go.mod), resolves to installed go1.26.10" \
+    "use 1.26|go1.26.10"; do
+    read -r -a minor_args <<<"${minor_check%%|*}"
+    minor_gos "${minor_args[@]}"
+    assert_status 0 "$status" "${minor_check%%|*} with two patches" "$output"
+    assert_contains "$output" "${minor_check#*|}" "${minor_check%%|*} picks the newest patch"
+    [ ! -s "${case_dir}/urls.log" ] || fail "${minor_check%%|*} used the network: $(cat "${case_dir}/urls.log")"
+  done
+  [ "$(readlink "${case_dir}/go")" = "${versions_dir}/go1.26.10" ] || fail "use 1.26 must activate go1.26.10"
+  minor_gos status --json
+  assert_contains "$output" '"resolved":"go1.26.10","matches_active":true' "status matches the newest patch"
+  minor_gos use 1.26.9
+  minor_gos status --json
+  assert_contains "$output" '"resolved":"go1.26.10","matches_active":false' "status flags an older active patch"
+  for minor_check in "run 1.26 go version" "each 1.26 -- go version"; do
+    read -r -a minor_args <<<"$minor_check"
+    GOS_TEST_STDERR_FILE="${case_dir}/stderr" minor_gos "${minor_args[@]}"
+    assert_contains "$(cat "${case_dir}/stderr")" "Using installed go1.26.10 for Go 1.26." "${minor_check} names its choice"
+    assert_not_contains "$output" "Using installed" "${minor_check} keeps stdout clean"
+  done
+  minor_gos uninstall 1.26
+  assert_nonzero_status "$status" "uninstall of a minor with two patches" "$output"
+  assert_contains "$output" "  go1.26.9" "uninstall lists the older patch"
+  assert_contains "$output" "  go1.26.10" "uninstall lists the newer patch"
+  [ -d "${versions_dir}/go1.26.9" ] && [ -d "${versions_dir}/go1.26.10" ] || fail "uninstall 1.26 must remove nothing"
+  pass "a bare minor selects its newest installed patch everywhere but uninstall"
+
+  # Offline lookups prefer a stable patch over any pre-release.
+  minor_case offline-pre 1.26rc1 1.26rc2 1.27.0
+  minor_gos __project-version
+  [ -z "$output" ] || fail "a project without a pin must print nothing, got: ${output}"
+  printf '1.26\n' >"${case_dir}/project/.go-version"
+  minor_gos __project-version
+  [ "$output" = "1.26rc2" ] || fail "only pre-releases installed should give the newest one, got: ${output}"
+  minor_case offline-stable 1.26.0 1.26rc2 1.9.1 1.9.2rc2 1.27.0
+  for minor_check in "1.26 1.26.0" "1.9 1.9.1" "1.25 1.25"; do
+    printf '%s\n' "${minor_check% *}" >"${case_dir}/project/.go-version"
+    minor_gos __project-version
+    [ "$output" = "${minor_check#* }" ] || fail "${minor_check% *} should give ${minor_check#* }, got: ${output}"
+  done
+  # An unvalidated pin must never act as a pattern.
+  for bad_pin in '1.2[0-9]' '1.26('; do
+    printf '%s\n' "$bad_pin" >"${case_dir}/project/.go-version"
+    GOS_TEST_STDERR_FILE="${case_dir}/stderr" minor_gos status --json
+    assert_contains "$output" '"project":null' "status with the pin ${bad_pin}"
+    assert_not_contains "$(cat "${case_dir}/stderr")" "grep" "status with the pin ${bad_pin} reports no grep error"
+  done
+  pass "offline lookups prefer stable patches and ignore malformed pins"
+
+  # The fake feed offers stable 1.21.6 but only a pre-release of 1.22.
+  minor_case run-feed-stable 1.21rc1
+  minor_gos run 1.21 go version
+  assert_status 0 "$status" "run with a leftover rc" "$output"
+  assert_contains "$output" "go version go1.21.6 " "run prefers the published stable over an installed rc"
+  minor_case use-feed-stable 1.21rc1
+  minor_gos use 1.21
+  assert_status 0 "$status" "use with a leftover rc" "$output"
+  [ "$(readlink "${case_dir}/go")" = "${versions_dir}/go1.21.6" ] || fail "use 1.21 must not stay on the rc"
+  for minor_feed in ok fail-all; do
+    minor_case "rc-feed-${minor_feed}" 1.22rc1
+    GOS_TEST_DOWNLOAD_MODE="$minor_feed" minor_gos run 1.22 go version
+    assert_status 0 "$status" "run 1.22 with feed ${minor_feed}" "$output"
+    assert_contains "$output" "go version go1.22rc1 " "run falls back to the installed rc with feed ${minor_feed}"
+    [ -s "${case_dir}/urls.log" ] || fail "run 1.22 must ask the feed for a stable release first"
+  done
+  pass "run and use prefer a published stable release over an installed pre-release"
+
+  minor_case each-go-mod 1.22rc1 1.27.0
+  printf 'module example.com/minor\n\ngo 1.27\n' >"${case_dir}/project/go.mod"
+  minor_gos each 1.22 -- true
+  assert_contains "$output" "skipped: go.mod requires go1.27" "each skips a minor below go.mod"
+  [ ! -s "${case_dir}/urls.log" ] || fail "a minor go.mod skips must not read the feed"
+
+  minor_case each-arch 1.22rc1 1.27.0
+  for fixture_version in 1.22rc1:arm64 1.27.0:amd64; do
+    printf '#!/usr/bin/env bash\necho "go version go%s darwin/%s"\n' "${fixture_version%:*}" "${fixture_version#*:}" >"${versions_dir}/go${fixture_version%:*}/bin/go"
+  done
+  GOS_TEST_ARCH=amd64 GOS_TEST_DOWNLOAD_MODE=fail-all minor_gos each 1.27.0,1.22 -- touch "${case_dir}/ran"
+  assert_status 2 "$status" "each with an rc of another arch" "$output"
+  [ ! -e "${case_dir}/ran" ] || fail "each ran a command before checking every install"
+  pass "each resolves minors before its go.mod and architecture checks"
+
+  # Go 1.20 and older published a bare X.Y release.
+  minor_case bare-release 1.20.5 1.20
+  printf '1.20\n' >"${case_dir}/project/.go-version"
+  for minor_check in \
+    "__project-version|1.20" \
+    "which 1.20|${versions_dir}/go1.20/bin/go" \
+    "run 1.20 go version|go version go1.20 " \
+    "run -- go version|go version go1.20 " \
+    "each 1.20 -- go version|go version go1.20 " \
+    "status|, matches active)" \
+    "status --json|\"resolved\":null,\"matches_active\":true"; do
+    read -r -a minor_args <<<"${minor_check%%|*}"
+    minor_gos "${minor_args[@]}"
+    assert_status 0 "$status" "${minor_check%%|*} with an exact bare release" "$output"
+    assert_contains "$output" "${minor_check#*|}" "${minor_check%%|*} selects the exact bare release"
+    assert_not_contains "$output" "1.20.5" "${minor_check%%|*} ignores the newer patch"
+    [ ! -s "${case_dir}/urls.log" ] || fail "${minor_check%%|*} must stay offline"
+  done
+  minor_case bare-release-use 1.20 1.20.5
+  minor_gos use 1.20
+  assert_status 0 "$status" "use with an exact bare release" "$output"
+  [ ! -s "${case_dir}/urls.log" ] || fail "use 1.20 must not look for a newer patch"
+  [ "$(readlink "${case_dir}/go")" = "${versions_dir}/go1.20" ] || fail "use 1.20 must activate the exact bare release"
+  pass "every selecting command keeps an exact bare release over a newer patch"
+
   # GOS_HOME derives install, versions, and cache directories in one knob.
   case_dir="${test_root}/gos-home"
   home_root="${case_dir}/gos-home"

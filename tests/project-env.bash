@@ -155,8 +155,8 @@ GOS_TEST_VERSIONS_DIR="${case_dir}/none" run_gos "$case_dir" bash "$script" __pr
 mkdir -p "${case_dir}/versions/go1.21.7/bin"
 cp "${case_dir}/versions/go1.21.6/bin/go" "${case_dir}/versions/go1.21.7/bin/go"
 GOS_TEST_VERSIONS_DIR="${case_dir}/versions" run_gos "$case_dir" bash "$script" __project-version "${case_dir}/minor"
-[ "$status" -eq 0 ] || fail "__project-version ambiguous bare minor failed: ${output}"
-[ "$output" = "1.21" ] || fail "__project-version should keep an ambiguous bare minor, got: ${output}"
+[ "$status" -eq 0 ] || fail "__project-version with two installed patches failed: ${output}"
+[ "$output" = "1.21.7" ] || fail "__project-version should pick the newest installed patch, got: ${output}"
 pass "__project-version resolves a bare go.mod minor against installed versions"
 
 # Multi-language repositories commonly pin Ruby/Node/Python with asdf while
@@ -314,12 +314,13 @@ fi
 rm .tool-versions
 printf 'module example.com/edit\n\ngo 1.21\n' >go.mod
 __gos_auto_switch
-# Installing a second matching patch makes this bare minor ambiguous.
+# Installing a newer matching patch must refresh the choice.
 mkdir -p "$GOS_VERSIONS_DIR/go1.21.7/bin"
 cat "$GOS_VERSIONS_DIR/go1.21.6/bin/go" >"$GOS_VERSIONS_DIR/go1.21.7/bin/go"
 chmod +x "$GOS_VERSIONS_DIR/go1.21.7/bin/go"
 __gos_auto_switch
-[ "${GOS_AUTO_STATE:-}" = "missing" ]
+[ "${GOS_AUTO_STATE:-}" = "switched" ] || exit 22
+case "$GOS_AUTO_BIN" in */go1.21.7/bin) ;; *) exit 22 ;; esac
 rm -rf "$GOS_VERSIONS_DIR/go1.21.7"
 __gos_auto_switch
 case "$GOS_AUTO_BIN" in */go1.21.6/bin) ;; *) exit 15 ;; esac
@@ -432,6 +433,20 @@ if command -v fish >/dev/null 2>&1; then
     ' "$fish_check" "${case_dir}/fish-proj" "$case_dir" \
     "${case_dir}/versions/go1.21.6/bin" "${case_dir}/versions/go1.20.0/bin" \
     || fail "fish env --auto failed in-dir invalidation or PATH preservation"
+  mkdir -p "${case_dir}/versions/go1.21.10/bin"
+  cp "${case_dir}/versions/go1.21.6/bin/go" "${case_dir}/versions/go1.21.10/bin/go"
+  # shellcheck disable=SC2016 # Fish expands $argv/$GOS_AUTO_BIN, not Bash.
+  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="${case_dir}/go" \
+    GOS_VERSIONS_DIR="${case_dir}/versions" \
+    fish --no-config -c '
+      source "$argv[1]"
+      cd "$argv[2]"
+      __gos_auto_switch
+      test "$GOS_AUTO_BIN" = "$argv[3]"; or exit 37
+    ' "$fish_check" "${case_dir}/project-minor" "${case_dir}/versions/go1.21.10/bin" \
+    || fail "fish env --auto did not select the newest installed patch"
+  rm -rf "${case_dir}/versions/go1.21.10"
 else
   skip_assertion "env --auto --fish syntax check skipped: fish unavailable"
 fi
