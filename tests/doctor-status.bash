@@ -369,6 +369,34 @@ assert_contains "$output" "fix - no safe automatic fixes needed" "doctor fix ide
 assert_contains "$output" "fix - shell setup: export PATH='${case_dir}/nested/go/bin':\"\$PATH\"" "doctor fix shell setup"
 pass "doctor --fix applies only safe idempotent setup fixes"
 
+case_dir="${test_root}/doctor-path-order"
+create_old_install "${case_dir}/go" 1.21.6
+run_gos "$case_dir" bash "$script" doctor
+assert_contains "$output" "problem - path-order: PATH resolves go from ${fake_bin}/go, not ${case_dir}/go/bin" "doctor path-order shadowed"
+create_old_install "${case_dir}/pinned" 1.20.0
+GOS_TEST_AUTO_BIN="${case_dir}/pinned/bin" run_gos "$case_dir" \
+  env PATH="${case_dir}/pinned/bin:${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor
+assert_contains "$output" "ok - path-order: PATH resolves go from ${case_dir}/pinned/bin (set by gos env --auto)" "doctor path-order auto-switch"
+GOS_TEST_AUTO_BIN="${case_dir}/pinned/bin" run_gos "$case_dir" \
+  env PATH="${case_dir}/pinned/bin:${fake_bin}:${case_dir}/go/bin:${original_path}" bash "$script" doctor
+assert_contains "$output" "problem - path-order: outside the pinned project, PATH resolves go from ${fake_bin}/go, not ${case_dir}/go/bin" "doctor path-order auto-switch hides another go"
+mkdir -p "${case_dir}/bin"
+if ln -s "${case_dir}/go/bin/go" "${case_dir}/bin/go" 2>/dev/null && [ -L "${case_dir}/bin/go" ]; then
+  run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" bash "$script" doctor
+  assert_contains "$output" "ok - path-order: PATH resolves go from ${case_dir}/bin" "doctor path-order link"
+else
+  skip_assertion "doctor path-order link skipped: no symlink support"
+fi
+mv "${fake_bin}/go" "${test_root}/go.aside"
+GOS_TEST_PARSERS=none run_gos "$case_dir" bash "$script" doctor
+assert_contains "$output" "problem - path-order: ${case_dir}/go/bin exists but go is not on PATH" "doctor path-order without go"
+assert_contains "$output" "- gotoolchain: " "doctor continues without go in PATH"
+GOS_TEST_PARSERS=none GOS_TEST_AUTO_BIN="${case_dir}/pinned/bin" run_gos "$case_dir" \
+  env PATH="${case_dir}/pinned/bin:${fake_bin}:${tools_bin}" bash "$script" doctor
+mv "${test_root}/go.aside" "${fake_bin}/go"
+assert_contains "$output" "problem - path-order: ${case_dir}/go/bin exists but go is not on PATH outside the pinned project" "doctor path-order auto-switch hides a missing go"
+pass "doctor path-order accepts a link to the managed Go and the auto-switch hook"
+
 for mode in text json; do
   args=()
   [ "$mode" != json ] || args=(--json)

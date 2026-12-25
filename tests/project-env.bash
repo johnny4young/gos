@@ -43,7 +43,7 @@ env_line="$output"
   || fail "env POSIX quoting did not preserve the hostile path exactly"
 GOS_TEST_INSTALL_DIR="$hostile_dir" run_gos "$case_dir" bash "$script" env --fish
 [ "$status" -eq 0 ] || fail "env --fish with hostile quoting matrix failed: ${output}"
-assert_contains "$output" "fish_add_path --path '" "env fish quotes hostile path"
+assert_contains "$output" "fish_add_path --move --path '" "env fish quotes hostile path"
 assert_contains "$output" "\$weird;go/bin'" "env fish preserves dollar/semicolon"
 if command -v fish >/dev/null 2>&1; then
   fish_check="${test_root}/env-fish-check.fish"
@@ -107,7 +107,9 @@ run_gos "$case_dir" bash "$script" env
 assert_contains "$output" "export PATH='${case_dir}/go/bin':\"\$PATH\"" "env posix"
 run_gos "$case_dir" bash "$script" env --fish
 [ "$status" -eq 0 ] || fail "env --fish failed: ${output}"
-assert_contains "$output" "fish_add_path --path '${case_dir}/go/bin'" "env fish"
+assert_contains "$output" "fish_add_path --move --path '${case_dir}/go/bin'" "env fish"
+run_gos "$case_dir" bash "$script" env --auto --fish
+assert_contains "$output" "fish_add_path --path '${case_dir}/go/bin'" "env fish keeps the pin first when sourced again"
 run_gos "$case_dir" bash "$script" env --json
 [ "$status" -eq 0 ] || fail "env --json failed: ${output}"
 assert_json "$output" "env --json"
