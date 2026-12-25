@@ -254,6 +254,14 @@ in a user-owned parent as extracted.
   copy identical and the PowerShell error markers equal. Both `install.sh` and
   `gos self-update` stage the replacement via `O_EXCL` `mktemp` in the
   destination directory with explicit `0755` permissions before atomic `mv`.
+- `_gos_script_manager` decides who owns the running script (Homebrew, a system
+  package manager, a git checkout, or nobody) for both `self-update` and
+  `self-uninstall`; add new package-manager paths there. The two commands differ
+  only for a script below a checkout's root: `self-uninstall` keeps it, because
+  it deletes, while `self-update` and the `gos check` hint
+  (`_gos_script_updater`) refuse only when git tracks it, so dotfiles in `$HOME`
+  do not block updates. If git is missing or fails, including its
+  `safe.directory` refusal, `self-update` proceeds.
 - `gos self-uninstall` never removes files inside a git checkout (walking upward
   for `.git`), symlinks, Homebrew-managed paths, or system/package-managed
   directories, scopes cache cleanup to `go[0-9]*.*` while respecting active
