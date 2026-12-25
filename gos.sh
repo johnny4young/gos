@@ -2088,7 +2088,7 @@ _gos_target_is_root_owned() {
 # accounts. When it is not, returns 1 and sets _gos_ownership_problem and
 # _gos_ownership_fix.
 _gos_check_tree_ownership() {
-  local tree parent path uid mode quoted problem=""
+  local tree parent path uid mode quoted sudo="sudo " problem=""
   _gos_ownership_problem="" _gos_ownership_fix=""
   [ "$(_gos_os)" != "windows" ] || return 0
   [ -d "$1" ] || return 0
@@ -2123,16 +2123,22 @@ _gos_check_tree_ownership() {
 
   quoted=$(_gos_shquote_posix "$tree")
   _gos_ownership_problem="${path} ${problem} inside root-owned parent ${parent}"
-  _gos_ownership_fix="Run: sudo chown -Rh 0:0 ${quoted} && sudo find ${quoted} ! -type l -exec chmod u+rwX,go+rX,go-w {} +"
+  uid=$(id -u 2>/dev/null) || uid="$EUID"
+  [ "$uid" != "0" ] || sudo=""
+  # The command keeps the contents, which another account may have changed.
+  _gos_ownership_fix="If another account may have changed this Go, remove ${quoted} and install it again. Otherwise run: ${sudo}chown -Rh 0:0 ${quoted} && ${sudo}find ${quoted} ! -type l -exec chmod u+rwX,go+rX,go-w {} +"
   return 1
 }
 
 # Only warns: activating an existing tree must neither fail nor repair a tree
-# the user did not reinstall.
+# the user did not reinstall. The subshell keeps a closed or broken stderr, or
+# its SIGPIPE, from ending gos once the tree is active.
 _gos_warn_tree_ownership() {
-  _gos_check_tree_ownership "$GOS_INSTALL_DIR" && return 0
-  _gos_warning "${_gos_ownership_problem}."
-  printf '%s\n' "$_gos_ownership_fix" >&2
+  _gos_check_tree_ownership "$1" && return 0
+  (
+    _gos_warning "${_gos_ownership_problem}."
+    printf '%s\n' "$_gos_ownership_fix" >&2
+  ) || true
 }
 
 # Run a command with sudo only if needed for GOS_INSTALL_DIR's parent. The
@@ -3734,7 +3740,7 @@ _gos_activate_rollback() {
 
   _gos_verify_unlocked_switch_target || return 1
 
-  _gos_warn_tree_ownership
+  _gos_warn_tree_ownership "$GOS_INSTALL_DIR"
   echo "Rolled back! ${_gos_checked_version}"
 }
 
@@ -4050,7 +4056,7 @@ _gos_install_version() {
         _gos_progress "Using installed go${version} from ${version_dir}."
         _gos_prepare_install_parent || return 1
         _gos_activate_install link "$version_dir" || return 1
-        _gos_warn_tree_ownership
+        _gos_warn_tree_ownership "$GOS_INSTALL_DIR"
       fi
       return 0
     fi
@@ -6922,6 +6928,7 @@ cmd_rollback() {
   else
     echo "Would roll back to the installation at ${rollback_dir}."
   fi
+  _gos_warn_tree_ownership "$rollback_dir"
 
   current=""
   if [ -x "${GOS_INSTALL_DIR}/bin/go" ]; then
