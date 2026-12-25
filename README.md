@@ -710,8 +710,8 @@ gos env --auto --fish | source  # fish
 The hook is offline and only changes the current shell's `PATH` when the
 project version is already installed under `GOS_VERSIONS_DIR` (or
 `$GOS_HOME/versions`). A bare minor
-such as `go 1.24` in `go.mod` or `go.work` is satisfied by the installed `go1.24.x` (when
-exactly one is installed). If the version is missing, it prints a one-line
+such as `go 1.24` in `go.mod` or `go.work` selects the newest installed `go1.24.x`, or
+an rc or beta when no stable patch is installed. If the version is missing, it prints a one-line
 hint to run `gos use`; it never edits shell startup files or repoints the
 global `GOS_INSTALL_DIR` symlink.
 

@@ -4961,43 +4961,55 @@ _gos_check_versions_arch() {
   [ "$refused" = "false" ]
 }
 
+# Set _gos_selected_version and _gos_selected_from for run and each: newest
+# installed stable patch, else the feed's, else an installed rc or beta, else
+# X.Y itself. Call it in the parent shell so the feed stays warm.
+_gos_select_minor() {
+  local version="$1" resolved
+  _gos_selected_version="$version"
+  _gos_selected_from="installed"
+  if resolved=$(_gos_newest_installed_patch "$version"); then
+    _gos_selected_version="$resolved"
+    return 0
+  fi
+  _gos_validate_feed_ttl || return 1
+  if _gos_feed_json true true >/dev/null 2>&1; then
+    resolved=$(_gos_resolve_bare_minor "$version")
+    if [ "$resolved" != "$version" ]; then
+      _gos_selected_version="$resolved"
+      _gos_selected_from="feed"
+      return 0
+    fi
+  fi
+  if resolved=$(_gos_newest_installed_patch "$version" true); then
+    _gos_selected_version="$resolved"
+  fi
+}
+
 # Resolve a requested version to an installed side-by-side directory,
 # installing it if missing. On success sets _gos_ensured_dir (the version's
 # root) and _gos_ensured_version (the resolved bare version). Progress and the
-# "Resolved ..." notice go to stdout as before. Callers must have validated
+# notice naming the choice follow GOS_PROGRESS_FD. Callers must have validated
 # side-by-side mode and the versions dir first. The install lock is held only
 # around the install itself and released immediately, so an exec afterwards
 # (which skips the EXIT trap) never leaves it behind.
 _gos_ensure_version_dir() {
-  local version="$1" exact="${2:-false}" resolved version_dir
+  local version="$1" exact="${2:-false}" version_dir
   _gos_ensured_dir=""
   _gos_ensured_version=""
 
   _gos_validate_version "$version" || return 1
 
   if [ "$exact" != "true" ] && _gos_version_is_bare_minor "$version"; then
-    set +e
-    resolved=$(_gos_resolve_installed_bare_minor "$version")
-    case "$?" in
-      0)
-        set -e
-        version="$resolved"
-        ;;
-      1)
-        set -e
-        _gos_validate_feed_ttl || return 1
-        _gos_feed_json true true >/dev/null 2>&1 || true
-        resolved=$(_gos_resolve_bare_minor "$version")
-        if [ "$resolved" != "$version" ]; then
-          _gos_progress "Resolved Go ${version} to go${resolved}."
-          version="$resolved"
-        fi
-        ;;
-      *)
-        set -e
-        return 1
-        ;;
-    esac
+    _gos_select_minor "$version" || return 1
+    if [ "$_gos_selected_version" != "$version" ]; then
+      if [ "$_gos_selected_from" = "feed" ]; then
+        _gos_progress "Resolved Go ${version} to go${_gos_selected_version}."
+      else
+        _gos_progress "Using installed go${_gos_selected_version} for Go ${version}."
+      fi
+      version="$_gos_selected_version"
+    fi
   fi
 
   version_dir=$(_gos_version_dir_for "$version")
@@ -5221,14 +5233,20 @@ cmd_each() {
   _gos_resolve_toolchain_policy each "$toolchain_arg"
 
   # Vet every install before the first command runs. Versions go.mod skips are
-  # never used, and ambiguous minors fail in the loop below.
-  local resolved
+  # never used.
   local -a usable=()
   for raw_version in "${requested[@]}"; do
     version="${raw_version#go}"
+    # Check go.mod first, so a skipped minor never reads the feed, and again
+    # once the minor resolves to a patch.
+    if [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "$version"; then
+      continue
+    fi
+    # Resolve only minors with something installed; the rest have no tree to vet.
     if _gos_version_is_bare_minor "$version" \
-      && resolved=$(_gos_resolve_installed_bare_minor "$version" 2>/dev/null); then
-      version="$resolved"
+      && _gos_newest_installed_patch "$version" true >/dev/null; then
+      _gos_select_minor "$version" || return 1
+      version="$_gos_selected_version"
     fi
     if [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "$version"; then
       continue
@@ -5574,9 +5592,8 @@ cmd___project_version() {
   version="${version#go}"
   _gos_validate_version "$version" >/dev/null 2>&1 || return 0
   # A bare X.Y (the common go.mod form) names a minor, not a directory: the
-  # shell hook builds go<version>/bin from this output, so resolve it against
-  # what is installed, offline, exactly like gos use and gos run do. With no
-  # or several matches the minor is printed unchanged and the hook hints.
+  # shell hook builds go<version>/bin from this output, so print the newest
+  # installed match, offline. With none, the minor is unchanged and the hook hints.
   version=$(_gos_resolve_installed_version "$version")
   printf '%s\n' "$version"
 }
@@ -5632,24 +5649,37 @@ _gos_installed_versions() {
   return 0
 }
 
-# Print the installed version a requested version names: the version itself
-# when it is fully qualified, or the single installed X.Y.Z matching a bare
-# X.Y. Prints the input unchanged when nothing (or more than one thing)
-# matches, so callers that need the ambiguity error keep using
-# _gos_resolve_installed_bare_minor directly.
-_gos_resolve_installed_version() {
-  local version="$1" resolved
-  if ! _gos_version_is_bare_minor "$version"; then
-    printf '%s\n' "$version"
-    return 0
+# Print the newest installed stable release of a bare X.Y. With include_pre, an
+# rc or beta is used when no stable release of that minor is installed.
+_gos_newest_installed_patch() {
+  local LC_ALL=C version="$1" include_pre="${2:-false}" matches newest
+  local minor_re='^[0-9]+\.[0-9]+$'
+  # Project files reach this unvalidated, and the version becomes a pattern.
+  [[ "$version" =~ $minor_re ]] || return 1
+  matches=$(
+    _gos_installed_versions \
+      | grep -E "^${version//./\\.}(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$" \
+      | _gos_sort_versions
+  ) || return 1
+  newest=$(printf '%s\n' "$matches" | grep -Ev 'rc|beta' | tail -n 1) || newest=""
+  if [ -z "$newest" ] && [ "$include_pre" = "true" ]; then
+    newest="${matches##*$'\n'}"
   fi
-  if resolved=$(_gos_resolve_installed_bare_minor "$version" 2>/dev/null) && [ -n "$resolved" ]; then
-    printf '%s\n' "$resolved"
-  else
+  [ -n "$newest" ] || return 1
+  printf '%s\n' "$newest"
+}
+
+# Print the newest installed match of a bare X.Y. Any other version, or one with
+# no match, is printed unchanged.
+_gos_resolve_installed_version() {
+  local version="$1"
+  if ! _gos_version_is_bare_minor "$version" || ! _gos_newest_installed_patch "$version" true; then
     printf '%s\n' "$version"
   fi
 }
 
+# Only for uninstall: several matches are an error, because a guess would
+# delete something. To select a version, use _gos_newest_installed_patch.
 _gos_resolve_installed_bare_minor() {
   local version="$1" installed match_count=0 resolved=""
 
@@ -5898,6 +5928,11 @@ cmd_which() {
     _gos_require_versions_mode "gos which <version>" || return 1
     _gos_validate_versions_dir || return 1
     version_dir=$(_gos_version_dir_for "$version")
+    # Go 1.20 and older published a bare X.Y release: an exact match wins.
+    if [ ! -x "${version_dir}/bin/go" ]; then
+      version=$(_gos_resolve_installed_version "$version")
+      version_dir=$(_gos_version_dir_for "$version")
+    fi
     go_path="${version_dir}/bin/go"
     if [ ! -x "$go_path" ]; then
       _gos_error "go${version} is not installed under ${GOS_VERSIONS_DIR}."
@@ -5967,7 +6002,9 @@ cmd_verify() {
 
   if [ -n "$version" ]; then
     _gos_validate_version "$version" || return 1
-    version=$(_gos_resolve_installed_version "$version")
+    if ! _gos_versions_mode || [ ! -x "$(_gos_version_dir_for "$version")/bin/go" ]; then
+      version=$(_gos_resolve_installed_version "$version")
+    fi
     if _gos_versions_mode; then
       _gos_validate_versions_dir || return 1
       target_dir=$(_gos_version_dir_for "$version")
@@ -6663,19 +6700,9 @@ cmd_use() {
       fi
       local requested_ver="${target#go}" resolved_local=""
       if _gos_versions_mode && _gos_version_is_bare_minor "$requested_ver"; then
-        set +e
-        resolved_local=$(_gos_resolve_installed_bare_minor "$requested_ver")
-        case "$?" in
-          0)
-            set -e
-            requested_ver="$resolved_local"
-            ;;
-          1) set -e ;;
-          *)
-            set -e
-            return 1
-            ;;
-        esac
+        if resolved_local=$(_gos_newest_installed_patch "$requested_ver"); then
+          requested_ver="$resolved_local"
+        fi
       fi
       cmd_install "$requested_ver"
       return
@@ -8380,14 +8407,22 @@ cmd_doctor() {
     fi
   fi
 
-  local doctor_project_resolved="" doctor_project_status=0 doctor_project_version="" doctor_project_source=""
+  local doctor_project_resolved="" doctor_project_status=0 doctor_project_version="" doctor_project_source="" doctor_project_installed=""
   doctor_project_resolved=$(_gos_resolve_project_version "$PWD" 2>/dev/null) || doctor_project_status=$?
   if [ "$doctor_project_status" -eq 0 ] && [ -n "$doctor_project_resolved" ]; then
     doctor_project_version="${doctor_project_resolved%%|*}"
     doctor_project_source="${doctor_project_resolved#*|}"
     doctor_project_version="${doctor_project_version#go}"
     if _gos_version_syntax_is_valid "$doctor_project_version"; then
-      _gos_doctor_check "ok" "project" "project requests go${doctor_project_version} (from ${doctor_project_source})"
+      doctor_project_installed="$doctor_project_version"
+      if _gos_versions_mode; then
+        doctor_project_installed=$(_gos_resolve_installed_version "$doctor_project_version")
+      fi
+      if [ "$doctor_project_installed" != "$doctor_project_version" ]; then
+        _gos_doctor_check "ok" "project" "project requests go${doctor_project_version} (from ${doctor_project_source}), resolves to installed go${doctor_project_installed}"
+      else
+        _gos_doctor_check "ok" "project" "project requests go${doctor_project_version} (from ${doctor_project_source})"
+      fi
     else
       _gos_doctor_check "warn" "project" "project manifest ${doctor_project_source} has an unrecognized Go version '${doctor_project_version}'" "Fix the Go version in ${doctor_project_source}."
     fi
