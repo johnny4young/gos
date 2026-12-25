@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Shared helpers for gos shell tests. Keep these portable for macOS bash 3.2.
 
+# A developer's exported workspace would change the minimum version of each/bisect.
+unset GOWORK
+
 fail() {
   printf 'not ok - %s\n' "$*" >&2
   exit 1

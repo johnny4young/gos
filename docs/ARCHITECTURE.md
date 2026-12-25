@@ -333,15 +333,17 @@ Process ownership stays with the callers:
 - `cmd_each` calls the same helper inside a separate subshell for each
   version. Its parent retains the original environment, collects the child's
   real exit status, continues after failures, and prints the summary. Under
-  effective `local` toolchain policy, Go 1.21+ versions strictly older than the nearest
-  `go.mod` `go` directive (ignoring `toolchain`) are skipped; any failed
-  version or an all-skipped run (zero commands executed) makes the aggregate
-  exit status `1`.
+  effective `local` toolchain policy, Go 1.21+ versions strictly older than the
+  minimum from `_gos_find_go_min_version` are skipped; any failed version or an
+  all-skipped run (zero commands executed) makes the aggregate exit status `1`.
+  The minimum is the higher `go` directive (ignoring `toolchain`) of the
+  applicable `go.work` and the nearest `go.mod`, unless that `go.mod` is in a
+  directory above the workspace file's.
 - `cmd_bisect` calls the same helper inside a separate subshell for each probed
   version across an ordered range, interpreting exit `0` as good, `125` as
   skip, `>= 126` as abort, and other non-zero codes as bad. Under effective
-  `local` toolchain policy, a `--good` version older than the nearest `go.mod`
-  `go` directive fails fast; every later candidate is newer.
+  `local` toolchain policy, an endpoint below that same minimum fails fast, and
+  a midpoint below it is marked skipped without being installed or run.
 
 `$GOS_VERSIONS_DIR/go<version>` carries no architecture, so one directory serves
 every caller. With an explicit `GOS_ARCH`, `_gos_require_version_dir_arch` makes
