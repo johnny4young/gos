@@ -568,6 +568,7 @@ pr_jobs.each do |name, job|
     "permission-pull-requests" => "write"
   }, "#{name} must limit the App token to this repository, contents and pull requests")
   assert(!token_step.key?("continue-on-error"), "#{name} must fail when the configured App key is broken")
+  assert(job["permissions"].is_a?(Hash) && !job["permissions"].key?("id-token"), "#{name} must not grant id-token, or an empty App key falls back to OIDC")
   checkout = steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
   assert(checkout.dig("with", "token") == app_token_or_default && checkout.dig("with", "persist-credentials") != false, "#{name} must push with the App token, or GITHUB_TOKEN without it")
   pr_step = steps.find { |step| step["run"].to_s.include?("gh pr create") }
