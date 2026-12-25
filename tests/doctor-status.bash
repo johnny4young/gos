@@ -160,6 +160,73 @@ assert_status 0 "$status" "staging probe race" "$output"
 [ -z "$output" ] || fail "a finished install was listed as staging residue: ${output}"
 pass "an install finishing during the scan is not residue"
 
+# Another account may have written the lock, and GOWORK or GOTOOLCHAIN may come
+# from a project's environment file.
+case_dir="${test_root}/hostile-text"
+mkdir -p "${case_dir}/go.gos-lock"
+printf '1\n' >"${case_dir}/go.gos-lock/pid"
+# gos removes `|` from the host, so a run of them is the slow case there.
+for payload in "$long_payload" "$(printf '%6000s' '' | tr ' ' '|')"; do
+  printf '%s\n' "$payload" >"${case_dir}/go.gos-lock/host"
+  for args in status doctor 'install 1.21.6'; do
+    SECONDS=0
+    # shellcheck disable=SC2086 # each entry is a list of arguments
+    run_gos "$case_dir" bash "$script" $args
+    assert_fast "$SECONDS" "gos ${args} with a long lock host"
+    assert_terminal_safe "$output" "gos ${args} with a long lock host"
+  done
+done
+printf 'h\033[31m\302\2332J|x\nFORGED\n' >"${case_dir}/go.gos-lock/host"
+for args in status doctor 'install 1.21.6'; do
+  # shellcheck disable=SC2086 # each entry is a list of arguments
+  run_gos "$case_dir" bash "$script" $args
+  assert_terminal_safe "$output" "gos ${args} with a hostile lock host"
+  assert_contains "$output" 'h?[31m?2Jx' "gos ${args} shows the lock host masked"
+done
+assert_status 5 "$status" 'install with a foreign lock' "$output"
+assert_contains "$output" 'Verify no gos operation is running on h?[31m?2Jx before' 'lock advice masks the host'
+run_gos "$case_dir" bash "$script" doctor --json
+assert_json "$output" 'doctor --json with a hostile lock host'
+assert_contains "$output" 'owned by host h\u001b[31m' 'doctor --json keeps the exact lock host'
+rm -rf "${case_dir}/go.gos-lock"
+hostile=$'x\033[31m\302\2332J\nFORGED|x'
+
+# These paths can come from a project's environment file too. A newline is
+# rejected before they are used, so it is not part of this payload.
+hostile_path="${case_dir}/p"$'\033[31m\302\2332J'
+shown_path="${case_dir}/p?[31m?2J"
+mkdir -p "${hostile_path}/go.gos-lock" "${hostile_path}/target"
+ln -s "${hostile_path}/target" "${hostile_path}/go"
+for lock in stale held unknown; do
+  case "$lock" in
+    stale) printf '99999999\n' >"${hostile_path}/go.gos-lock/pid" ;;
+    held) rm "${hostile_path}/go.gos-lock/pid" ;;
+    unknown) printf 'elsewhere\n' >"${hostile_path}/go.gos-lock/host" ;;
+  esac
+  for args in status 'install 1.21.6'; do
+    # shellcheck disable=SC2086 # each entry is a list of arguments
+    GOS_LOCK_WAIT=1 GOS_TEST_INSTALL_DIR="${hostile_path}/go" GOS_TEST_CACHE_DIR="${hostile_path}/cache" \
+      run_gos "$case_dir" bash "$script" $args
+    assert_terminal_safe "$output" "gos ${args} with a ${lock} lock in a hostile path"
+    case "$args" in
+      status)
+        assert_contains "$output" "Install dir:  ${shown_path}/go" 'status masks the install directory'
+        assert_contains "$output" "-> ${shown_path}/target" 'status masks the layout target'
+        assert_contains "$output" " in ${shown_path}/cache" 'status masks the cache directory'
+        ;;
+      *)
+        assert_status 5 "$status" "install with a ${lock} lock" "$output"
+        assert_contains "$output" "${shown_path}/go.gos-lock" "install shows the ${lock} lock masked"
+        ;;
+    esac
+  done
+done
+GOWORK="$hostile" GOTOOLCHAIN="$hostile" run_gos "$case_dir" bash "$script" doctor
+assert_terminal_safe "$output" 'doctor with hostile GOWORK and GOTOOLCHAIN'
+assert_contains "$output" 'GOWORK=x?[31m?2J?FORGED|x' 'doctor masks GOWORK'
+assert_contains "$output" 'GOTOOLCHAIN=x?[31m?2J?FORGED|x' 'doctor masks GOTOOLCHAIN'
+pass "a lock host, GOWORK, and GOTOOLCHAIN cannot drive the terminal"
+
 case_dir="${test_root}/doctor-unreadable-lock"
 mkdir -p "${case_dir}/go.gos-lock" "${case_dir}/versions/.gos-lock" "${case_dir}/bin"
 if ! readonly_bit_enforced "${case_dir}/go.gos-lock"; then
@@ -242,6 +309,30 @@ if run_tty_ok "$runner" "${case_dir}/status-tty.out" "status color"; then
   assert_contains "$status_tty" $'\033[32mgo' "status tty active version is green"
 fi
 pass "status color is limited to interactive output"
+
+# Masking applies to the project's text, never to the color gos adds around it.
+printf '1.24\033[31mINJ\n' >"${case_dir}/.go-version"
+runner="${case_dir}/invalid-pin-tty.sh"
+cat >"$runner" <<TTY_INVALID_PIN
+#!/usr/bin/env bash
+unset NO_COLOR GOS_NO_COLOR
+export PATH="${fake_bin}:${original_path}" TERM="xterm-256color"
+export GOS_INSTALL_DIR="${case_dir}/go" GOS_CACHE_DIR="${case_dir}/cache"
+cd "${case_dir}" || exit 1
+bash "$script" status
+bash "$script" doctor
+bash "$script" use --print
+exit 0
+TTY_INVALID_PIN
+chmod +x "$runner"
+if run_tty_ok "$runner" "${case_dir}/invalid-pin-tty.out" "invalid pin color"; then
+  pin_tty=$(<"${case_dir}/invalid-pin-tty.out")
+  assert_not_contains "$pin_tty" $'\033[31mINJ' "tty invalid pin payload"
+  assert_contains "$pin_tty" $'\033[33minvalid\033[0m (\'1.24?[31mINJ\'' "tty invalid pin status"
+  assert_contains "$pin_tty" $'\033[33mwarn\033[0m - project: ' "tty invalid pin doctor"
+  assert_contains "$pin_tty" $'\033[31mError: invalid version format \'1.24?[31mINJ\'' "tty invalid pin error"
+fi
+pass "color survives masking on a terminal"
 
 case_dir="${test_root}/list-installed-color"
 mkdir -p "$case_dir/versions/go1.20rc1/bin" "$case_dir/versions/go1.19.9/bin"
@@ -379,6 +470,34 @@ GOS_TEST_INSTALL_DIR="${case_dir}/nested/go" run_gos "$case_dir" bash "$script" 
 assert_contains "$output" "fix - no safe automatic fixes needed" "doctor fix idempotent"
 assert_contains "$output" "fix - shell setup: export PATH='${case_dir}/nested/go/bin':\"\$PATH\"" "doctor fix shell setup"
 pass "doctor --fix applies only safe idempotent setup fixes"
+
+case_dir="${test_root}/doctor-path-order"
+create_old_install "${case_dir}/go" 1.21.6
+run_gos "$case_dir" bash "$script" doctor
+assert_contains "$output" "problem - path-order: PATH resolves go from ${fake_bin}/go, not ${case_dir}/go/bin" "doctor path-order shadowed"
+create_old_install "${case_dir}/pinned" 1.20.0
+GOS_TEST_AUTO_BIN="${case_dir}/pinned/bin" run_gos "$case_dir" \
+  env PATH="${case_dir}/pinned/bin:${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor
+assert_contains "$output" "ok - path-order: PATH resolves go from ${case_dir}/pinned/bin (set by gos env --auto)" "doctor path-order auto-switch"
+GOS_TEST_AUTO_BIN="${case_dir}/pinned/bin" run_gos "$case_dir" \
+  env PATH="${case_dir}/pinned/bin:${fake_bin}:${case_dir}/go/bin:${original_path}" bash "$script" doctor
+assert_contains "$output" "problem - path-order: outside the pinned project, PATH resolves go from ${fake_bin}/go, not ${case_dir}/go/bin" "doctor path-order auto-switch hides another go"
+mkdir -p "${case_dir}/bin"
+if ln -s "${case_dir}/go/bin/go" "${case_dir}/bin/go" 2>/dev/null && [ -L "${case_dir}/bin/go" ]; then
+  run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" bash "$script" doctor
+  assert_contains "$output" "ok - path-order: PATH resolves go from ${case_dir}/bin" "doctor path-order link"
+else
+  skip_assertion "doctor path-order link skipped: no symlink support"
+fi
+mv "${fake_bin}/go" "${test_root}/go.aside"
+GOS_TEST_PARSERS=none run_gos "$case_dir" bash "$script" doctor
+assert_contains "$output" "problem - path-order: ${case_dir}/go/bin exists but go is not on PATH" "doctor path-order without go"
+assert_contains "$output" "- gotoolchain: " "doctor continues without go in PATH"
+GOS_TEST_PARSERS=none GOS_TEST_AUTO_BIN="${case_dir}/pinned/bin" run_gos "$case_dir" \
+  env PATH="${case_dir}/pinned/bin:${fake_bin}:${tools_bin}" bash "$script" doctor
+mv "${test_root}/go.aside" "${fake_bin}/go"
+assert_contains "$output" "problem - path-order: ${case_dir}/go/bin exists but go is not on PATH outside the pinned project" "doctor path-order auto-switch hides a missing go"
+pass "doctor path-order accepts a link to the managed Go and the auto-switch hook"
 
 for mode in text json; do
   args=()
@@ -672,14 +791,20 @@ assert_status 0 "$status" "current --json with corrupt feed" "$output"
 assert_contains "$output" '"supported":null' "corrupt feed yields unknown"
 pass "offline support-window checks warn on EOL Go without network calls"
 
-# doctor install-ownership: only a user-owned tree in a protected root-owned
-# parent is a problem. The fake stat reports GOS_TEST_ROOT_OWNED paths as root's.
+# install-ownership: only a tree that other accounts can write inside a
+# protected root-owned parent is a problem. The fake stat reports
+# GOS_TEST_ROOT_OWNED paths as root's.
 mkdir -p "${test_root}/doctor-ownership"
 case_dir="$(cd "${test_root}/doctor-ownership" && pwd -P)"
-mkdir -p "${case_dir}/bin" "${case_dir}/root/go" "${case_dir}/link" "${case_dir}/home/go1.21.6"
+ownership_bin="${case_dir}/bin"
+mkdir -p "$ownership_bin" "${case_dir}/link" "${case_dir}/home/go1.21.6"
+create_old_install "${case_dir}/root/go"
+# Explicit modes: under a 002 umask the healthy tree would be group writable.
+chmod 755 "${case_dir}/root/go" "${case_dir}/root/go/bin" "${case_dir}/root/go/bin/go"
 cat >"${case_dir}/bin/stat" <<'FAKE_STAT'
 #!/usr/bin/env bash
 [ "${2:-}" = "%u" ] || exec "$GOS_TEST_REAL_STAT" "$@"
+[ -e "${3%/.}" ] || [ -L "${3%/.}" ] || exit 1
 case ":${GOS_TEST_ROOT_OWNED}:" in
   *":${3%/.}:"*) echo 0 ;;
   *) echo 1000 ;;
@@ -691,9 +816,31 @@ echo "${GOS_TEST_UID:-1000}"
 FAKE_ID
 chmod +x "${case_dir}/bin/stat" "${case_dir}/bin/id"
 
+# Usage: run_ownership_gos <install-dir> <root-owned paths> <gos arguments...>
+run_ownership_gos() {
+  run_ownership_gos_with : "$@"
+}
+
+# Same, after running <setup> in the shell that becomes gos.
+run_ownership_gos_with() {
+  local setup="$1" install_dir="$2" root_owned="$3"
+  shift 3
+  GOS_TEST_INSTALL_DIR="$install_dir" GOS_TEST_ROOT_OWNED="$root_owned" GOS_TEST_REAL_STAT="$(command -v stat)" \
+    run_gos "$case_dir" env PATH="${ownership_bin}:${fake_bin}:${original_path}" bash -c "${setup}"' && exec bash "$@"' _ "$script" "$@"
+}
+
 run_ownership_doctor() {
-  GOS_TEST_INSTALL_DIR="$1" GOS_TEST_ROOT_OWNED="$2" GOS_TEST_REAL_STAT="$(command -v stat)" \
-    run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" bash "$script" doctor
+  run_ownership_gos "$1" "$2" doctor
+}
+
+# The tree, bin and bin/go, in the GOS_TEST_ROOT_OWNED format.
+tree_paths() {
+  printf '%s:%s:%s' "$1" "$1/bin" "$1/bin/go"
+}
+
+# Usage: ownership_fix <tree> [sudo ]   (root needs no sudo)
+ownership_fix() {
+  printf '%s' "If another account may have changed this Go, remove '$1' and install it again. Otherwise run: ${2:-}chown -Rh 0:0 '$1' && ${2:-}find '$1' ! -type l -exec chmod u+rwX,go+rX,go-w {} +"
 }
 
 if ! ln -s "${case_dir}/home/go1.21.6" "${case_dir}/link/go" 2>/dev/null || [ ! -L "${case_dir}/link/go" ] \
@@ -712,18 +859,219 @@ else
   chmod u-w "${case_dir}/root" "${case_dir}/link"
   run_ownership_doctor "${case_dir}/root/go" "${case_dir}/root"
   user_tree_output="$output"
-  run_ownership_doctor "${case_dir}/root/go" "${case_dir}/root:${case_dir}/root/go"
+  run_ownership_doctor "${case_dir}/root/go" "${case_dir}/root:$(tree_paths "${case_dir}/root/go")"
   root_tree_output="$output"
   run_ownership_doctor "${case_dir}/link/go" "${case_dir}/link"
   link_output="$output"
   run_ownership_doctor "${case_dir}/root/go" ""
   user_parent_output="$output"
+  writable_paths_output=""
+  for path in "${case_dir}/root/go" "${case_dir}/root/go/bin" "${case_dir}/root/go/bin/go"; do
+    for mode in 775 757; do
+      chmod "$mode" "$path"
+      run_ownership_doctor "${case_dir}/root/go" "${case_dir}/root:$(tree_paths "${case_dir}/root/go")"
+      chmod 755 "$path"
+      writable_paths_output="${writable_paths_output}${output}"$'\n'
+    done
+  done
   chmod u+w "${case_dir}/root" "${case_dir}/link"
 
   assert_contains "$user_tree_output" "warn - install-ownership: ${case_dir}/root/go is owned by uid 1000 inside root-owned parent ${case_dir}/root" "doctor ownership warning"
-  assert_contains "$user_tree_output" "sudo chown -Rh 0:0 '${case_dir}/root/go' && sudo find '${case_dir}/root/go' ! -type l -exec chmod u+rwX,go+rX,go-w {} +" "doctor ownership fix"
+  assert_contains "$user_tree_output" "fix - $(ownership_fix "${case_dir}/root/go" "sudo ")" "doctor ownership fix"
   assert_not_contains "$root_tree_output" "install-ownership" "doctor ownership with a root-owned tree"
   assert_not_contains "$link_output" "install-ownership" "doctor ownership with a link into a user-owned versions dir"
   assert_not_contains "$user_parent_output" "install-ownership" "doctor ownership with a read-only parent the user owns"
-  pass "doctor warns about a user-owned Go only inside a protected root-owned parent"
+  for path in "${case_dir}/root/go" "${case_dir}/root/go/bin" "${case_dir}/root/go/bin/go"; do
+    for mode in 775 757; do
+      assert_contains "$writable_paths_output" "warn - install-ownership: ${path} is writable by group or others (mode ${mode}) inside root-owned parent ${case_dir}/root" "doctor ownership with ${path} at ${mode}"
+    done
+  done
+  pass "doctor warns about a Go other accounts can write only inside a protected root-owned parent"
+fi
+
+# As root, no case needs a read-only parent.
+go_tree="${case_dir}/root/go"
+root_tree="${case_dir}/root:$(tree_paths "$go_tree")"
+GOS_TEST_UID=0 run_ownership_doctor "$go_tree" "$root_tree"
+assert_contains "$output" "ok - install-dir" "doctor with a healthy root-owned tree"
+assert_not_contains "$output" "install-ownership" "doctor ownership with a healthy root-owned tree"
+GOS_TEST_UID=0 run_ownership_doctor "$go_tree" "${case_dir}/root:${go_tree}:${go_tree}/bin/go"
+assert_contains "$output" "warn - install-ownership: ${go_tree}/bin is owned by uid 1000 inside root-owned parent ${case_dir}/root" "doctor ownership with another account's bin"
+GOS_TEST_UID=0 run_ownership_doctor "$go_tree" "${case_dir}/root:${go_tree}:${go_tree}/bin"
+assert_contains "$output" "warn - install-ownership: ${go_tree}/bin/go is owned by uid 1000 inside root-owned parent ${case_dir}/root" "doctor ownership with another account's bin/go"
+
+chmod 777 "${go_tree}/bin/go"
+GOS_TEST_UID=0 run_ownership_doctor "$go_tree" "${go_tree}"
+assert_not_contains "$output" "install-ownership" "doctor ownership with a writable bin/go in a user-owned parent"
+chmod +t "${case_dir}/root"
+GOS_TEST_UID=0 run_ownership_doctor "$go_tree" "$root_tree"
+chmod -t "${case_dir}/root"
+assert_not_contains "$output" "install-ownership" "doctor ownership with a writable bin/go in a sticky parent"
+GOS_TEST_UID=0 run_ownership_doctor "$go_tree" "$root_tree"
+assert_contains "$output" "warn - install-ownership: ${go_tree}/bin/go is writable by group or others (mode 777) inside root-owned parent ${case_dir}/root" "doctor ownership with a writable bin/go"
+assert_contains "$output" "fix - $(ownership_fix "$go_tree")" "doctor ownership fix for a writable bin/go"
+# Run the mode half of the printed command; the owner half needs a real root.
+repair="${output#*"&& find"}"
+eval "find${repair%%$'\n'*}"
+GOS_TEST_UID=0 run_ownership_doctor "$go_tree" "$root_tree"
+assert_not_contains "$output" "install-ownership" "doctor ownership after the printed repair"
+
+mkdir -p "${case_dir}/no-bin/go"
+chmod 755 "${case_dir}/no-bin/go"
+GOS_TEST_UID=0 run_ownership_doctor "${case_dir}/no-bin/go" "${case_dir}/no-bin:${case_dir}/no-bin/go"
+assert_not_contains "$output" "install-ownership" "doctor ownership with a missing bin"
+pass "doctor checks who can write the Go directory, bin and bin/go"
+
+if ln -s "${case_dir}/home/go1.21.6" "${case_dir}/link/probe" 2>/dev/null && [ -L "${case_dir}/link/probe" ]; then
+  links_supported=true
+  mkdir -p "${case_dir}/linked/go/bin" "${case_dir}/linked/real"
+  create_old_install "${case_dir}/linked/real"
+  chmod 755 "${case_dir}/linked/go" "${case_dir}/linked/go/bin"
+  chmod 777 "${case_dir}/linked/real/bin/go"
+  ln -s "${case_dir}/linked/real/bin/go" "${case_dir}/linked/go/bin/go"
+  GOS_TEST_UID=0 run_ownership_doctor "${case_dir}/linked/go" "${case_dir}/linked:$(tree_paths "${case_dir}/linked/go")"
+  assert_not_contains "$output" "install-ownership" "doctor ownership with a root-owned bin/go link"
+  pass "doctor does not judge a root-owned bin/go link by its mode or target"
+else
+  links_supported=false
+  skip_assertion "doctor ownership with a bin/go link skipped: needs symlinks"
+fi
+
+# rollback and switches activate an existing tree, so they run the same check.
+# Usage: prepare_activation <name> <flat|slot-link|versions>
+# Sets case_dir, active_tree (the tree active afterwards) and active_parent.
+ownership_root="$case_dir"
+prepare_activation() {
+  case_dir="${ownership_root}/$1"
+  create_old_install "${case_dir}/go" 1.20.0
+  if [ "$2" = "flat" ]; then
+    active_parent="$case_dir"
+    active_tree="${case_dir}/go"
+    create_old_install "${case_dir}/go.gos-rollback" 1.21.6
+    chmod 755 "${case_dir}/go.gos-rollback" "${case_dir}/go.gos-rollback/bin" "${case_dir}/go.gos-rollback/bin/go"
+    return 0
+  fi
+  active_parent="${case_dir}/versions"
+  active_tree="${active_parent}/go1.21.6"
+  create_old_install "$active_tree" 1.21.6
+  chmod 755 "$active_tree" "${active_tree}/bin" "${active_tree}/bin/go"
+  if [ "$2" = "slot-link" ]; then
+    ln -s "$active_tree" "${case_dir}/go.gos-rollback"
+  fi
+}
+
+# Usage: run_activation <root-owned paths> <gos arguments...>
+# Keeps stdout in $output and stderr in $activation_stderr.
+run_activation() {
+  local root_owned="$1" versions_dir=""
+  shift
+  [ "$active_parent" = "$case_dir" ] || versions_dir="$active_parent"
+  GOS_TEST_UID=0 GOS_TEST_VERSIONS_DIR="$versions_dir" GOS_TEST_STDERR_FILE="${case_dir}/stderr" \
+    run_ownership_gos "${case_dir}/go" "$root_owned" "$@"
+  activation_stderr="$(cat "${case_dir}/stderr")"
+}
+
+assert_activated() {
+  assert_status 0 "$status" "$1" "${output} ${activation_stderr}"
+  assert_contains "$("${case_dir}/go/bin/go" version)" "go1.21.6" "$1 activates the existing tree"
+}
+
+# Usage: assert_activation_warns <problem> <name>
+assert_activation_warns() {
+  local problem="$1 inside root-owned parent ${active_parent}" fix
+  fix="$(ownership_fix "$active_tree")"
+  assert_activated "$2"
+  assert_contains "$activation_stderr" "Warning: ${problem}." "$2 warns on stderr"
+  assert_contains "$activation_stderr" "$fix" "$2 prints the repair command on stderr"
+  assert_not_contains "$output" "root-owned parent" "$2 keeps the warning out of stdout"
+  assert_not_contains "$output" "chown" "$2 keeps the repair command out of stdout"
+}
+
+assert_activation_quiet() {
+  assert_activated "$1"
+  assert_not_contains "$activation_stderr" "root-owned parent" "$1 stays quiet"
+}
+
+prepare_activation flat-rollback flat
+run_activation "$active_parent" rollback
+assert_activation_warns "${active_tree} is owned by uid 1000" "rollback to another account's tree"
+user_tree_stdout="$output"
+GOS_TEST_UID=0 run_ownership_doctor "${case_dir}/go" "$active_parent"
+assert_contains "$output" "warn - install-ownership: ${active_tree} is owned by uid 1000 inside root-owned parent ${active_parent}" "doctor after rollback"
+assert_contains "$output" "fix - $(ownership_fix "$active_tree")" "doctor fix after rollback"
+
+prepare_activation $'flat-\033[31mhostile' flat
+run_activation "$active_parent" rollback
+assert_activated "rollback in a path with a terminal escape"
+assert_contains "$activation_stderr" "$(ownership_fix "${active_tree//$'\033'/?}")" "the repair command shows a terminal escape as ?"
+assert_not_contains "$activation_stderr" $'\033' "the ownership warning keeps terminal escapes out"
+
+prepare_activation flat-writable flat
+chmod 777 "${case_dir}/go.gos-rollback/bin/go"
+run_activation "${active_parent}:$(tree_paths "$active_tree")" rollback
+assert_activation_warns "${active_tree}/bin/go is writable by group or others (mode 777)" "rollback to a tree with a writable bin/go"
+
+prepare_activation flat-preview flat
+run_activation "$active_parent" rollback --dry-run
+assert_status 0 "$status" "rollback preview" "${output} ${activation_stderr}"
+assert_contains "$output" "Would roll back to go1.21.6" "rollback preview output"
+assert_contains "$activation_stderr" "Warning: ${active_tree}.gos-rollback is owned by uid 1000 inside root-owned parent ${active_parent}." "rollback preview warns on stderr"
+assert_contains "$activation_stderr" "$(ownership_fix "${active_tree}.gos-rollback")" "rollback preview names the tree where it is now"
+assert_not_contains "$output" "root-owned parent" "rollback preview keeps the warning out of stdout"
+run_activation "${active_parent}:$(tree_paths "${active_tree}.gos-rollback")" rollback --dry-run
+assert_status 0 "$status" "rollback preview of a root-owned tree" "${output} ${activation_stderr}"
+assert_not_contains "$activation_stderr" "root-owned parent" "rollback preview of a root-owned tree stays quiet"
+
+# The new Go is already active, so a warning nobody can read must not fail it.
+# "broken" opens a pipe for writing and then closes its only reader.
+for stderr in 'closed: exec 2>&-' 'broken: mkfifo pipe && exec 3<>pipe 2>pipe 3>&-'; do
+  prepare_activation "flat-stderr-${stderr%%:*}" flat
+  GOS_TEST_UID=0 run_ownership_gos_with "cd '${case_dir}' && ${stderr#*: }" "${case_dir}/go" "$active_parent" rollback
+  activation_stderr=""
+  assert_activated "rollback with ${stderr%%:*} stderr"
+  assert_contains "$output" "Rolled back!" "rollback with ${stderr%%:*} stderr reports success"
+done
+
+prepare_activation flat-healthy flat
+run_activation "${active_parent}:$(tree_paths "$active_tree")" rollback
+assert_activation_quiet "rollback to a root-owned tree"
+[ "$output" = "$user_tree_stdout" ] || fail "the ownership warning must not change rollback's stdout: ${user_tree_stdout}"
+
+prepare_activation flat-user-parent flat
+run_activation "" rollback
+assert_activation_quiet "rollback inside a user-owned parent"
+
+prepare_activation flat-sticky flat
+chmod +t "$case_dir"
+run_activation "$active_parent" rollback
+chmod -t "$case_dir"
+assert_activation_quiet "rollback inside a sticky parent"
+
+prepare_activation flat-broken flat
+printf '#!/usr/bin/env bash\necho garbage\n' >"${case_dir}/go.gos-rollback/bin/go"
+run_activation "$active_parent" rollback
+assert_nonzero_status "$status" "rollback to a Go that fails validation" "$output"
+assert_contains "$activation_stderr" "rollback Go failed validation" "failed rollback reason"
+assert_not_contains "$activation_stderr" "root-owned parent" "failed rollback does not warn about a tree it did not activate"
+pass "rollback warns when it activates a Go other accounts can write"
+
+if [ "$links_supported" = "false" ]; then
+  skip_assertion "side-by-side ownership warnings skipped: needs symlinks"
+else
+  for activation in rollback "install 1.21.6" "use 1.21.6" latest; do
+    layout=versions
+    [ "$activation" != "rollback" ] || layout=slot-link
+    prepare_activation "side-by-side-${activation%% *}" "$layout"
+    # shellcheck disable=SC2086 # the command and its version are two words
+    run_activation "$active_parent" $activation
+    assert_activation_warns "${active_tree} is owned by uid 1000" "side-by-side ${activation}"
+    GOS_TEST_UID=0 GOS_TEST_VERSIONS_DIR="$active_parent" run_ownership_doctor "${case_dir}/go" "$active_parent"
+    assert_contains "$output" "warn - install-ownership: ${active_tree} is owned by uid 1000 inside root-owned parent ${active_parent}" "doctor after side-by-side ${activation}"
+    assert_contains "$output" "fix - $(ownership_fix "$active_tree")" "doctor fix after side-by-side ${activation}"
+  done
+
+  prepare_activation side-by-side-healthy versions
+  run_activation "${active_parent}:$(tree_paths "$active_tree")" install 1.21.6
+  assert_activation_quiet "side-by-side install of a root-owned tree"
+  pass "switching to an installed version warns when other accounts can write it"
 fi

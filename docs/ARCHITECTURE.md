@@ -31,9 +31,9 @@ Sections, in file order, with the functions that matter:
 | Helpers | `_gos_cleanup_tmp` (the EXIT trap), lazy `_gos_os`/`_gos_arch`/`_gos_macos_version` (arch honors `GOS_ARCH` and detects macOS Rosetta 2), minimum macOS guard (`_gos_min_macos_for_go`, `_gos_platform_supports`, `GOS_ALLOW_UNSUPPORTED_OS`), JSON escaping, color gating (`_gos_color_enabled` is TTY-only and off under `--json`/`NO_COLOR`), `_gos_error`/`_gos_warning`/`_gos_progress`, path validation (`_gos_reject_unsafe_path`, `_gos_validate_install_dir`, `_gos_validate_versions_dir`, `_gos_validate_cache_dir`), download helpers (`_gos_download`, `_gos_download_stdout`, BusyBox `wget` detection). |
 | Go downloads feed | `_gos_feed_json` (memoized per run, optional on-disk TTL cache), the jq → python3 → grep parser cascade (`_gos_feed_versions`, `_gos_fetch_checksum`, `_gos_platforms_for_version`), `_gos_resolve_latest` (macOS-compatible latest selection), `_gos_resolve_bare_minor`. |
 | Checksums and cache | `_gos_sha256` (`sha256sum`, `shasum`, BSD `sha256 -q`, NetBSD `cksum -a sha256 -q`), `_gos_try_cache`, `_gos_store_cache`, per-archive `.partial.lock` concurrency guard, fail-closed checksum policy (`GOS_REQUIRE_CHECKSUM` / `GOS_ALLOW_UNVERIFIED`), the `.sha256` companion fallback. |
-| Privilege and locking | `_gos_needs_sudo` / `_gos_sudo` / `_gos_sudo_for` (escalation decided per target path), `_gos_acquire_lock` / `_gos_release_lock` / `_gos_lock_state`. |
-| Activation | `_gos_activate_install` (move or link), `_gos_activate_rollback`, `_gos_restore_backup`, `_gos_rollback_state`, `_gos_obtain_archive` (package name, checksum, cache/download/local file, verification; shared with `gos verify`), `_gos_install_version` (the whole install pipeline). |
-| Project resolution | `.go-version` / `.tool-versions` / `go.work` (`GOWORK`) / `go.mod` readers, `_gos_find_go_work`, `_gos_find_go_mod`, `_gos_resolve_project_version`, `_gos_resolve_installed_version`. An explicit `GOWORK` file with a version loses only to pins at or below the nearest `go.mod` or, without one, in the start directory; the auto-switch hooks keep their cache key wide enough to notice a `go.mod` appearing above an ancestor pin. |
+| Privilege and locking | `_gos_needs_sudo` / `_gos_sudo` / `_gos_sudo_for` (escalation decided per target path), `_gos_check_tree_ownership`, `_gos_acquire_lock` / `_gos_release_lock` / `_gos_lock_state`. |
+| Activation | `_gos_activate_install` (move or link), `_gos_activate_rollback`, `_gos_restore_backup`, `_gos_rollback_state`, `_gos_obtain_archive` (package name, checksum, cache/download/local file, verification; shared with `gos verify`), `_gos_install_version` (the whole install pipeline), `_gos_warn_path_go` (warns when the user's shell will not run the activated Go; `_gos_predict_path_go` is the one place that predicts what the auto-switch hook does next, so change it together with the hooks). |
+| Project resolution | `.go-version` / `.tool-versions` / `go.work` (`GOWORK`) / `go.mod` readers, `_gos_find_go_work`, `_gos_find_go_mod`, `_gos_resolve_project_version` (returns 1 when nothing is declared, 2 when a manifest has no version, 3 when gos does not accept the version, cut with a `...` mark when it is long), `_gos_resolve_installed_version`. An explicit `GOWORK` file with a version loses only to pins at or below the nearest `go.mod` or, without one, in the start directory; the auto-switch hooks keep their cache key wide enough to notice a `go.mod` appearing above an ancestor pin. |
 | Version ordering | `_gos_sort_versions` (awk, semantic: beta < rc < release), `_gos_go_version_is_newer`, `_gos_newest_per_minor`, `_gos_semver_is_newer` for gos's own version. |
 | Commands | one `cmd_<name>` per command in the manifest, plus hidden `cmd___commands`, `cmd___versions`, `cmd___project_version` used by completions and the auto-switch hook. |
 | Completions | the three shell completions embedded as heredocs between `# gos-completions:<shell>:begin/end` markers (generated, never edited by hand). |
@@ -143,6 +143,11 @@ the probe exits successfully. Runtime stderr stays visible in its own channel;
 a diagnostic alone cannot identify the toolchain, and a warning does not reject
 otherwise valid stdout.
 
+When the staged tree is on another filesystem than the slot, the activating `mv`
+is a copy. `_gos_fill_slot` records it, so if it is interrupted the EXIT trap
+first removes the partial slot. A slot whose `mv` finished, or that already holds
+the restored Go, is left alone.
+
 Commands that mutate a Go installation hold `GOS_INSTALL_DIR.gos-lock/` (a
 `mkdir` lock with `pid` and `host` files inside) so concurrent installs,
 switches, and rollbacks fail fast instead of racing (or wait up to
@@ -152,7 +157,8 @@ the lock still belongs to this process (`pid` and `host`) before removing it.
 Locks and parent directories created through `sudo` get explicit `0755`/`0644`
 modes, so a strict root umask cannot hide them from the user; release reads its
 own lock with `sudo cat` if it still cannot be read. Parent directories that gos
-creates as root inside a root-owned directory get `0755` too.
+creates as root get `0755` too, except that below a directory other accounts can
+write to they still follow its default ACL.
 In side-by-side mode, mutating commands also acquire `GOS_VERSIONS_DIR/.gos-lock/` in fixed order
 (`GOS_INSTALL_DIR.gos-lock` -> `GOS_VERSIONS_DIR/.gos-lock`, releasing in
 reverse order and rolling back the first lock on contention) so multiple
@@ -220,17 +226,54 @@ attempt fails with a permission error. The decision is made per target path
 is the user's, and vice versa. No user-controlled string is ever interpolated
 into a `sudo sh -c`.
 
-When a Go tree's target needs `sudo`, or gos already runs as root and the
-target's parent belongs to root (`_gos_target_is_root_owned`, which `gos doctor`
-shares), `_gos_prepare_protected_tree` moves the validated tree into a root-only
-(`0700`) sibling of the target, sets its owner to `0:0` and its modes to
-`u+rwX,go+rX,go-w`, and only then the backup and swap start.
+When a Go tree's target needs `sudo`, or gos already runs as root
+(`_gos_target_is_root_owned`, also used by `_gos_check_tree_ownership`),
+`_gos_prepare_protected_tree` sets the validated tree's owner to `0:0` and its
+modes to `u+rwX,go+rX,go-w`, and only then the backup and swap start. The order
+depends on the uid, never on a path test another user could influence:
+
+- With `sudo`, the tree first moves into a root-only (`0700`) sibling of the
+  target, and gets its owner and modes there.
+- As root, gos sets the tree's owner and modes only in its private extraction
+  directory. It resolves `TMPDIR` once and uses only that physical path. If
+  another account can replace it (a `TMPDIR` in someone's home), gos warns and
+  extracts in `/tmp`. The tree then goes through the sibling only if the parent
+  is root's and closed to other writers, or sticky; the sibling keeps the last
+  rename atomic across filesystems.
+
+On macOS both orders also remove the ACLs that `tar` restores from an archive.
+Only files that have one are touched, because `chmod -N` fails on volumes that
+cannot store ACLs, such as ExFAT.
+
+`_gos_root_mkdir` creates root's directories from inside their parent. On Linux it
+uses `mkdir -m` when only root can replace entries in that parent, because a
+default ACL there overrides the umask. Elsewhere it uses only the umask: `-m` can
+run `chmod` by path, which follows a link planted by anyone who can write there.
+
+Root's file commands also skip the `sudo` retry, which keeps their stderr in a
+`TMPDIR` file that its owner could swap for a link.
+
+As root, the owner is `0:0` even in another user's directory. That user can plant
+a link in the slot, and `mv` follows it: `0:0` does not stop that, but it keeps
+the redirected tree out of their hands.
+
 The result does not depend on the caller's umask, and the user can no longer
 open it for writing. A file that a process of the same user already had open for
 writing before the move stays writable through that descriptor, and the tree is
 not validated again. `_gos_release_lock` removes the container.
-Trees in user-writable targets stay owned by the user, and root leaves a tree
-in a user-owned parent as extracted.
+Without root, trees in user-writable targets stay owned by the user.
+
+Trees installed by older versions may still be writable by other accounts.
+`_gos_check_tree_ownership` reads the owner and mode of the tree, `bin` and
+`bin/go`; `gos doctor`, `gos rollback` and switches to an installed version
+share it. It only looks at trees whose parent belongs to root: the owner of any
+other parent can replace the whole tree, whoever owns it. It only warns and
+prints the repair command. Rollback and switches warn after validation, so the
+command names the tree that is now active; that validation has already run its
+`bin/go`. `gos rollback --dry-run` checks the tree in the rollback slot. The
+check does not walk the tree, follow a symlinked `bin` or `bin/go` (the repair
+would not reach the target), or read the parent's mode, and the auto-switch hook
+does not run it.
 
 ## Trust boundaries
 
@@ -335,15 +378,18 @@ Process ownership stays with the callers:
 - `cmd_each` calls the same helper inside a separate subshell for each
   version. Its parent retains the original environment, collects the child's
   real exit status, continues after failures, and prints the summary. Under
-  effective `local` toolchain policy, Go 1.21+ versions strictly older than the nearest
-  `go.mod` `go` directive (ignoring `toolchain`) are skipped; any failed
-  version or an all-skipped run (zero commands executed) makes the aggregate
-  exit status `1`.
+  effective `local` toolchain policy, Go 1.21+ versions strictly older than the
+  minimum from `_gos_find_go_min_version` are skipped; any failed version or an
+  all-skipped run (zero commands executed) makes the aggregate exit status `1`.
+  The minimum is the `go` directive (ignoring `toolchain`) of the applicable
+  `go.work` or, without a workspace, of the nearest `go.mod`. A module's own line
+  never counts in a workspace: `go` ignores unlisted modules, and Go 1.21+ rejects
+  a listed one above `go.work`'s line on every version.
 - `cmd_bisect` calls the same helper inside a separate subshell for each probed
   version across an ordered range, interpreting exit `0` as good, `125` as
   skip, `>= 126` as abort, and other non-zero codes as bad. Under effective
-  `local` toolchain policy, a `--good` version older than the nearest `go.mod`
-  `go` directive fails fast; every later candidate is newer.
+  `local` toolchain policy, an endpoint below that same minimum fails fast, and
+  a midpoint below it is marked skipped without being installed or run.
 
 `$GOS_VERSIONS_DIR/go<version>` carries no architecture, so one directory serves
 every caller. With an explicit `GOS_ARCH`, `_gos_require_version_dir_arch` makes
@@ -402,6 +448,11 @@ Invariant, enforced by `tests/workflows.bash`: every function that writes under
   invalid arguments/configuration, 3 a download/feed failure, 4 a verification
   failure, and 5 a blocking mutation lock. `gos each` keeps exit 1 when any
   version fails; `gos run` passes through its child command's exit status.
+- Text gos did not write (manifests, paths, arguments, lock files) may hold
+  terminal escapes. The shared printers mask it with `_gos_printable`; a direct
+  `printf` or `echo` of such text must call it too. Data on stdout (`which`,
+  `env`, JSON) keeps the exact value. Do not run `${text//...}` on text of any
+  length: Bash 3.2 takes minutes on a few kilobytes.
 - `--json` (leading or per command) is the stable machine contract for the
   commands listed in `gos help`; fields are only ever added. Every document is
   described by a JSON Schema in `docs/schema/` and `tests/json-schema.bash`
@@ -452,12 +503,13 @@ staging/backup/publication/receipt failures, recovery preservation, and PATH
 idempotency. PATH tests use a registry substitute on every host and a disposable
 HKCU key on Windows, never the user's `Environment` key.
 
-`scripts/validate-local.bash` runs everything CI runs; `--strict` fails when an
-optional tool CI requires is missing locally.
+`scripts/validate-local.bash` runs everything CI runs with the `bash` on `PATH`;
+`--strict` fails when an optional tool CI requires is missing locally.
 
 ## Bash 3.2 rules
 
-macOS ships bash 3.2 and CI runs the suites under `/bin/bash` there, so:
+macOS ships bash 3.2, and the `Bash 3.2 compatibility` CI step runs the suites
+with upstream 3.2 built on Linux, so:
 
 - no `mapfile`/`readarray`, `declare -A`, `${var^^}`/`${var,,}`, `local -n`,
   `|&`, or `globstar`;
@@ -466,6 +518,9 @@ macOS ships bash 3.2 and CI runs the suites under `/bin/bash` there, so:
 - never `local x=$(cmd)`: the `local` masks the exit status;
 - keep regexes in a variable and match with `[[ $s =~ $pattern ]]` under
   `local LC_ALL=C`;
+- upstream 3.2, unlike Apple's build, ignores `set -e` when a `( ... )` or a
+  pipeline ending in a loop or group fails: read from a here-string, or save
+  `$?` right after `)` and check it (`( ... ) || ...` disables `set -e` inside);
 - guard every command substitution whose failure matters
   (`x=$(cmd) || x=""`), since `set -e` aborts on a failing assignment;
 - prefer parameter expansion over `dirname`/`basename`/`grep` in code that runs

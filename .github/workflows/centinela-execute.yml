@@ -20,4 +20,3 @@ jobs:
     uses: centinela-dev/centinela/.github/workflows/reusable-centinela-execute.yml@cfab8984be85cb5d7d9125c71ca54a07c45f8355 # v1.14.0
     with:
       runs-on: ubuntu-latest
-    secrets: inherit

@@ -472,5 +472,7 @@ mkdir -p "${case_dir}/go.gos-backup.1" "${case_dir}/go.gos-backup.2"
   assert_status 0 "$status" "flat prune --rollback with install residue" "$output"
   assert_json "$output" "flat prune --rollback with install residue"
 )
+subshell_status=$?
+[ "$subshell_status" -eq 0 ] || fail "residue listing subshell exited ${subshell_status}"
 assert_file_not_contains "${case_dir}/stderr" "Broken pipe"
 pass "prune --rollback drains its residue listing"

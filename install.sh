@@ -388,8 +388,15 @@ _next_steps() {
       echo "      export PATH=\"${GOS_BIN_DIR}:\$PATH\""
       ;;
   esac
-  echo "  • Install the latest Go:   gos latest"
   shell_name=$(basename "${SHELL:-}")
+  echo "  • Install the latest Go:   gos latest"
+  echo "  • Add Go to your PATH now and in your shell profile:"
+  if [ "$shell_name" = "fish" ]; then
+    echo '      gos env --fish | source'
+  else
+    # shellcheck disable=SC2016 # Printed for the user to run.
+    echo '      eval "$(gos env)"'
+  fi
   case "$shell_name" in
     bash | zsh | fish)
       echo "  • Enable tab-completion:   gos completions ${shell_name} --install"

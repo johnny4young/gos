@@ -523,6 +523,8 @@ fi
     [ "$candidates" = 1.21.6 ] || fail "bash ${cmd} version: ${candidates}"
   done
 )
+subshell_status=$?
+[ "$subshell_status" -eq 0 ] || fail "bash completion subshell exited ${subshell_status}"
 pass "Bash completes run/each slots and pin/platforms versions offline"
 
 if command -v fish >/dev/null 2>&1; then

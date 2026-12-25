@@ -604,6 +604,10 @@ run_gos() {
       GOS_ALLOW_UNSUPPORTED_OS="${GOS_TEST_ALLOW_UNSUPPORTED_OS:-}" \
       GOS_REQUIRE_ATTESTATION="${GOS_TEST_REQUIRE_ATTESTATION:-}" \
       GOS_FEED_TTL="${GOS_TEST_FEED_TTL:-}" \
+      GOS_AUTO_BIN="${GOS_TEST_AUTO_BIN:-}" \
+      GITHUB_ACTIONS="${GOS_TEST_GITHUB_ACTIONS:-}" \
+      SUDO_USER="${GOS_TEST_SUDO_USER:-}" \
+      SHELL="${GOS_TEST_SHELL:-/bin/bash}" \
       "$@" 2>&3
   )"
   status=$?
