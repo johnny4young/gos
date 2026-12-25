@@ -559,7 +559,10 @@ FAKE_CURL
 
 # The fake uname says Darwin, but Linux runners have no xcode-select.
 printf '#!/usr/bin/env bash\nexit 0\n' >"${fake_bin}/xcode-select"
-chmod +x "${fake_bin}/uname" "${fake_bin}/curl" "${fake_bin}/xcode-select"
+# Retries must wait, but not in this suite.
+# shellcheck disable=SC2016
+printf '#!/usr/bin/env bash\necho "$1" >>"${GOS_TEST_URL_LOG%%.log}-sleep.log"\n' >"${fake_bin}/sleep"
+chmod +x "${fake_bin}/uname" "${fake_bin}/curl" "${fake_bin}/xcode-select" "${fake_bin}/sleep"
 
 run_sumdb_gos() {
   local case_dir="$1"
@@ -905,6 +908,7 @@ GOS_TEST_VERIFY="sumdb" GOS_TEST_GOPROXY_MODE="fail" run_sumdb_gos "$case_dir" i
 assert_status 4 "$status" "unreachable goproxy" "$output"
 assert_contains "$output" "failed to download toolchain module zip" "unreachable goproxy message"
 [ ! -e "${case_dir}/go" ] || fail "unreachable goproxy must not activate"
+[ "$(cat "${case_dir}/urls-sleep.log" 2>&1)" = $'1\n2' ] || fail "three failed downloads must wait 1 s, then 2 s, and not after the last one"
 
 case_dir="${test_root}/sumdb-oversized"
 GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_MODE="oversized" run_sumdb_gos "$case_dir" install 1.24.0
@@ -1058,6 +1062,7 @@ case_dir="${test_root}/tile-cut"
 GOS_TEST_VERIFY="sumdb" GOS_TEST_TILE_MODE="cut" run_sumdb_gos "$case_dir" install 1.24.0
 assert_status 0 "$status" "proof tile connection cut twice" "$output"
 [ "$(grep -c '/tile/8/0/001.p/44$' "${case_dir}/urls.log")" -eq 3 ] || fail "a cut proof tile must be fetched again"
+[ "$(cat "${case_dir}/urls-sleep.log" 2>&1)" = $'1\n2' ] || fail "a proof tile must be fetched again after 1 s, then 2 s"
 pass "a proof tile whose connection is cut is fetched again from the start"
 
 # A response recorded from sum.golang.org (without its ML-DSA-44 signature),
@@ -1150,6 +1155,8 @@ if command -v jq >/dev/null 2>&1; then
 #!/usr/bin/env bash
 if [ -e python-pin ]; then here=pinned; else here=broken; fi
 [ "\$here" = "\$GOS_TEST_PYTHON" ] || exit 126
+# The check itself must run the resolved interpreter, not this shim.
+[ "\${2:-}" != "-" ] || exit 126
 exec "$(command -v python3)" "\$@"
 FAKE_PYTHON
   chmod +x "${dirpy_bin}/python3"
@@ -1241,6 +1248,35 @@ silent-check|${python_failed}
 crlf|
 CASES
 pass "a python3 that fails or prints nothing during the check fails with exit 4"
+
+# Python on Windows writes text to a pipe in the ANSI code page, and its path
+# has to be converted for Git Bash.
+winpy_bin="${test_root}/winpy-bin"
+mkdir -p "${winpy_bin}/José"
+cat >"${winpy_bin}/python3" <<'FAKE_PYTHON'
+#!/usr/bin/env bash
+case "${3:-}" in *sys.executable*) ;; *) exit 9 ;; esac
+exec "$GOS_TEST_REAL_PYTHON" -I -c '
+import sys
+sys.executable = sys.argv[2]
+sys.stdout.reconfigure(encoding="cp1252")
+exec(sys.argv[1])' "$3" 'C:\Users\José\python.exe'
+FAKE_PYTHON
+cat >"${winpy_bin}/cygpath" <<'FAKE_CYGPATH'
+#!/usr/bin/env bash
+[ "$1 $2" = '-u C:\Users\José\python.exe' ] || exit 1
+printf '%s\n' "${0%/*}/José/python.exe"
+FAKE_CYGPATH
+# shellcheck disable=SC2016
+printf '#!/usr/bin/env bash\nexec "$GOS_TEST_REAL_PYTHON" "$@"\n' >"${winpy_bin}/José/python.exe"
+chmod +x "${winpy_bin}/python3" "${winpy_bin}/cygpath" "${winpy_bin}/José/python.exe"
+status=0
+# shellcheck disable=SC2016
+output="$(PATH="${winpy_bin}:${fake_bin}:${original_path}" GOS_TEST_REAL_PYTHON="$real_python" \
+  bash -c '. "$1"; _gos_sumdb_python' bash "$sourceable_script" 2>&1)" || status=$?
+assert_status 0 "$status" "python3 in a non-ASCII Windows path" "$output"
+[ "$output" = "${winpy_bin}/José/python.exe" ] || fail "python3 in a non-ASCII Windows path: ${output}"
+pass "a python3 in a non-ASCII Windows path is found and converted for Git Bash"
 
 case_dir="${test_root}/invalid-strict"
 GOS_TEST_VERIFY="sumdb" GOS_TEST_REQUIRE_SIGNATURE="yes" run_sumdb_gos "$case_dir" install 1.24.0

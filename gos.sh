@@ -2988,8 +2988,11 @@ _gos_sumdb_python() (
   if [ "$python" = "/usr/bin/python3" ] && [ "$(_gos_os)" = "darwin" ]; then
     xcode-select -p >/dev/null 2>&1 </dev/null || exit 1
   fi
-  python=$("$python" -I -c 'import sys; print(sys.executable)' 2>/dev/null </dev/null) || exit 1
-  python="${python%$'\r'}"
+  # On Windows, print() would encode the path in the ANSI code page.
+  python=$("$python" -I -c 'import os, sys; sys.stdout.buffer.write(os.fsencode(sys.executable))' 2>/dev/null </dev/null) || exit 1
+  if command -v cygpath >/dev/null 2>&1; then
+    python=$(cygpath -u "$python" 2>/dev/null) || exit 1
+  fi
   "$python" -I -c 'import base64, hashlib; hashlib.sha512()' >/dev/null 2>&1 </dev/null || exit 1
   printf '%s\n' "$python"
 )
@@ -3185,13 +3188,17 @@ GOS_SUMDB_PY
 }
 
 # Download <url> to <file>, at most <max> bytes. Each attempt starts over, as a
-# curl retry on stdout would append to the bytes already written.
+# curl retry on stdout would append to the bytes already written. Waiting between
+# attempts, as curl does, lets a brief server error pass.
 _gos_sumdb_download() {
-  local url="$1" file="$2" max="$3" netrc_mode="$4" rc=0
-  for _ in 1 2 3; do
+  local url="$1" file="$2" max="$3" netrc_mode="$4" rc=0 delay
+  for delay in 1 2 ""; do
     rc=0
     _gos_download_capped "$url" "$file" "$max" - "$netrc_mode" 2>/dev/null </dev/null || rc=$?
-    [ "$rc" -eq 1 ] || break
+    if [ "$rc" -ne 1 ] || [ -z "$delay" ]; then
+      break
+    fi
+    sleep "$delay"
   done
   return "$rc"
 }

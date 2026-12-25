@@ -526,3 +526,18 @@ output=$(PATH="$case_bin" GOS_INSTALL_DIR="$install_dir" GOS_CACHE_DIR="${case_d
   || fail "Windows verify failed: ${output} $(cat "${case_dir}/stderr")"
 assert_contains "$output" '"ok":true' "Windows verify snapshot"
 pass "Windows verification reads private cache snapshots and reports JSON success"
+
+# tests/sumdb.bash does not run on Windows, so check here that Git Bash can run
+# the python3 path that the sumdb signature check resolves.
+if (cd / && python3 -I -c 'import hashlib') >/dev/null 2>&1 </dev/null; then
+  sed '$d' "$script" >"${test_root}/gos-lib.sh"
+  status=0
+  # shellcheck disable=SC2016
+  output=$(bash -c '. "$1"; python=$(_gos_sumdb_python) && "$python" -I -c "print(\"ran\")"' \
+    bash "${test_root}/gos-lib.sh" 2>&1) || status=$?
+  assert_status 0 "$status" "resolved python3" "$output"
+  [ "${output%$'\r'}" = "ran" ] || fail "resolved python3 did not run: ${output}"
+  pass "the python3 resolved for the sumdb signature can run"
+else
+  skip_assertion "the resolved python3 check needs a working python3"
+fi
