@@ -2035,16 +2035,16 @@ _gos_needs_sudo() {
   return 0
 }
 
-# Whether a new path must belong to root: writing there needs sudo, or gos
-# already runs as root inside a root-owned parent ("/." follows a link). An
-# unreadable owner counts as root's, so a tree never keeps its archived owner.
-_gos_target_is_root_owned() {
-  local uid owner
-  _gos_needs_sudo "$1" && return 0
+_gos_is_root() {
+  local uid
   uid=$(id -u 2>/dev/null) || uid="$EUID"
-  [ "$uid" = "0" ] || return 1
-  owner=$(_gos_path_uid "$(_gos_existing_parent_for "$1")/.") || owner=0
-  [ "$owner" = "0" ]
+  [ "$uid" = "0" ]
+}
+
+# Whether a new path must belong to root: writing there needs sudo, or gos
+# already runs as root, whoever owns the parent.
+_gos_target_is_root_owned() {
+  _gos_needs_sudo "$1" || _gos_is_root
 }
 
 # Run a command with sudo only if needed for GOS_INSTALL_DIR's parent. The
@@ -2499,8 +2499,12 @@ _gos_acquire_versions_lock() {
 _gos_ensure_dir() {
   local dir="$1"
   [ -d "$dir" ] && return 0
-  if ! _gos_target_is_root_owned "$dir" && mkdir -p "$dir" 2>/dev/null; then
-    return 0
+  if ! _gos_target_is_root_owned "$dir"; then
+    mkdir -p "$dir" 2>/dev/null && return 0
+  elif _gos_is_root; then
+    # Not -m: macOS then runs chmod by path, which follows a planted link.
+    (umask 022 && mkdir -p "$dir")
+    return
   fi
   # mkdir -m sets only the last component's mode, so go level by level to keep a
   # strict root umask from hiding a parent.
@@ -3450,26 +3454,49 @@ _gos_verify_unlocked_switch_target() {
   fi
 }
 
-# When the target must be root-owned, move the validated tree into a root-only
-# sibling and give it root ownership and world-readable modes, so no other user
-# can open it for writing. Sets _GOS_PREPARED_STAGE to the tree to move into
-# place; _gos_release_lock removes the container.
+# Numeric IDs because root's group is wheel on macOS. chmod follows symlinks,
+# and fails on a dangling one, so find leaves them out.
+_gos_normalize_tree() {
+  _gos_sudo_for "$1" chown -Rh 0:0 "$2" \
+    && _gos_sudo_for "$1" find "$2" ! -type l -exec chmod u+rwX,go+rX,go-w {} +
+}
+
+# Usage: _gos_make_container <target> <container>. Root avoids -m for the same
+# reason as in _gos_ensure_dir.
+_gos_make_container() {
+  if _gos_is_root; then
+    (umask 077 && mkdir "$2")
+  else
+    _gos_sudo_for "$1" mkdir -m 0700 "$2"
+  fi
+}
+
+# Give a tree that must be root's its owner and modes before the swap: in the
+# extraction directory as root, or in a root-only sibling container with sudo.
+# Sets _GOS_PREPARED_STAGE; _gos_release_lock removes the container.
 _gos_prepare_protected_tree() {
-  local staged_go_dir="$1" target_path="$2" container
+  local staged_go_dir="$1" target_path="$2" container owner
   _GOS_PREPARED_STAGE="$staged_go_dir"
   _gos_target_is_root_owned "$target_path" || return 0
+
+  # Decide by uid: another user can change what a path test on the target says.
+  if _gos_is_root; then
+    if ! _gos_normalize_tree "$target_path" "$staged_go_dir"; then
+      _gos_error "failed to prepare a root-owned Go tree in ${staged_go_dir}."
+      return 1
+    fi
+    owner=$(_gos_path_uid "$(_gos_existing_parent_for "$target_path")/.") || owner=0
+    [ "$owner" = "0" ] || return 0
+  fi
 
   container="${target_path}.gos-staging.$$"
   _gos_require_free_backup_path "$container" || return 1
   # Arm before mkdir so a deferred TERM still removes the container.
   _GOS_STAGING_DIR="$container"
   _GOS_PREPARED_STAGE="${container}/go"
-  # Numeric IDs because root's group is wheel on macOS. chmod follows symlinks,
-  # and fails on a dangling one, so find leaves them out.
-  if ! _gos_sudo_for "$target_path" mkdir -m 0700 "$container" \
+  if ! _gos_make_container "$target_path" "$container" \
     || ! _gos_sudo_for "$target_path" mv "$staged_go_dir" "$_GOS_PREPARED_STAGE" \
-    || ! _gos_sudo_for "$target_path" chown -Rh 0:0 "$_GOS_PREPARED_STAGE" \
-    || ! _gos_sudo_for "$target_path" find "$_GOS_PREPARED_STAGE" ! -type l -exec chmod u+rwX,go+rX,go-w {} +; then
+    || { ! _gos_is_root && ! _gos_normalize_tree "$target_path" "$_GOS_PREPARED_STAGE"; }; then
     _gos_error "failed to prepare a root-owned Go tree in ${container}."
     return 1
   fi

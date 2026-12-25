@@ -146,6 +146,10 @@ GOOD_GO
     if [ "${GOS_TEST_STAGE_DANGLING_LINK:-0}" = "1" ]; then
       ln -s "nonexistent-target" "${stage_dir}/go/dangling-link"
     fi
+    if [ "${GOS_TEST_STAGE_LOOSE_MODES:-0}" = "1" ]; then
+      chmod 0777 "${stage_dir}/go" "${stage_dir}/go/bin" "${stage_dir}/go/bin/go"
+      chmod 0666 "${stage_dir}/go/VERSION_MARKER"
+    fi
     ;;
   *)
     echo "unknown GOS_TEST_EXTRACT_MODE=${GOS_TEST_EXTRACT_MODE:-}" >&2
@@ -173,6 +177,17 @@ target=""
 for arg in "$@"; do
   target="$arg"
 done
+
+# macOS mkdir -m runs chmod by path, so root must not use it near the target.
+if [ "${GOS_TEST_UID:-}" = "0" ]; then
+  case " $* " in
+    *.gos-lock" ") ;;
+    *" -m "*)
+      echo "fake mkdir: root used -m: $*" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 if [ -n "${GOS_TEST_MKDIR_FAIL_PATH:-}" ] && [ "$target" = "$GOS_TEST_MKDIR_FAIL_PATH" ]; then
   echo "fake mkdir failure: $target" >&2
@@ -202,6 +217,7 @@ set -euo pipefail
 
 source_path="${1:-}"
 target_path="${2:-}"
+[ "${GOS_TEST_UID:-}" != "0" ] || echo "root mv $*"
 
 is_protected_parent_op() {
   local path="$1"
@@ -786,52 +802,94 @@ else
   skip_assertion "protected-parent sudo cases skipped: running as root (id -u == 0) bypasses the read-only parent"
 fi
 
-# gos itself as root: every parent is writable, so only its owner decides.
+# gos itself as root: the tree is always root's; the parent's owner only decides
+# whether the tree goes through a container next to the target.
 root_probe="${test_root}/root-symlink-probe"
 if ln -s "$script" "$root_probe" 2>/dev/null && [ -L "$root_probe" ]; then
-  for scenario in flat side-by-side unknown-owner user-flat user-side-by-side; do
+  for scenario in flat side-by-side unknown-owner user-flat user-side-by-side user-missing-flat user-missing-side-by-side; do
     name="root_${scenario}"
-    root_owned="${test_root}/${name}"
-    install_kind="missing-parent" versions_dir="" tree="${root_owned}/.local/go"
+    root_owned="${test_root}/${name}" stat_fail="" created_dirs=""
     case "$scenario" in
       *side-by-side)
-        root_owned="${root_owned}/opt"
-        install_kind="default" versions_dir="${root_owned}/gos/versions" tree="${versions_dir}/go1.21.6"
+        install_kind="default" versions_dir="${root_owned}/opt/gos/versions" tree="${root_owned}/opt/gos/versions/go1.21.6"
+        created_dirs="${root_owned}/opt/gos ${versions_dir}"
+        mkdir -p "${root_owned}/opt"
+        ;;
+      user-flat) install_kind="default" versions_dir="" tree="${root_owned}/usr/local/go" ;;
+      *)
+        install_kind="missing-parent" versions_dir="" tree="${root_owned}/.local/go"
+        created_dirs="${root_owned}/.local"
         ;;
     esac
-    mkdir -p "$root_owned"
-    created_parent="$(dirname "$tree")" expected_mode="drwxr-xr-x"
-    case "$scenario" in user-*) root_owned="" expected_mode="drwx------" ;; esac
-    stat_fail=""
-    [ "$scenario" != "unknown-owner" ] || root_owned="" stat_fail="1"
+    case "$scenario" in
+      unknown-owner) root_owned="" stat_fail="1" ;;
+      # Real root owns the directories it just created below the user's own.
+      user-missing-flat) root_owned="${root_owned}/.local" ;;
+      user-missing-side-by-side) root_owned="${root_owned}/opt/gos" ;;
+      user-*)
+        root_owned="" created_dirs=""
+        [ -z "$versions_dir" ] || mkdir -p "$versions_dir"
+        ;;
+    esac
 
     caller_umask=$(umask)
     umask 077
-    GOS_TEST_UID=0 GOS_TEST_ROOT_OWNED="$root_owned" GOS_TEST_STAT_FAIL="$stat_fail" \
+    GOS_TEST_UID=0 GOS_TEST_ROOT_OWNED="$root_owned" GOS_TEST_STAT_FAIL="$stat_fail" GOS_TEST_STAGE_LOOSE_MODES=1 \
       run_install "$name" "ok" "$install_kind" "$versions_dir"
     umask "$caller_umask"
     assert_status 0 "$status" "$name" "$output"
     assert_new_install_active "$install_dir" "$name"
     assert_not_contains "$output" "sudo " "$name"
-    chowned=$(printf '%s\n' "$output" | sed -n 's|^root chown \(.*gos-staging\)\.[0-9]*|\1|p')
-    case "$scenario" in
-      user-*) [ -z "$chowned" ] || fail "${name}: a user-owned target must keep its owner: ${chowned}" ;;
-      *)
-        [ "$chowned" = "-Rh 0:0 ${tree}.gos-staging/go" ] || fail "${name}: unexpected chown: '${chowned}'"
-        assert_normalized_modes "$tree" "$name"
-        ;;
+    # Never by a path below the target's parent, which another user may swap.
+    chowned=$(printf '%s\n' "$output" | sed -n 's|^root chown ||p')
+    case "$chowned" in
+      *"$test_root/$name"* | *$'\n'*) fail "${name}: unexpected chown: '${chowned}'" ;;
+      "-Rh 0:0 "*/stage/go) ;;
+      *) fail "${name}: unexpected chown: '${chowned}'" ;;
     esac
-    created_dirs="$created_parent"
-    [ -z "$versions_dir" ] || created_dirs="${created_parent} $(dirname "$created_parent")"
+    assert_normalized_modes "$tree" "$name"
+    moved=$(printf '%s\n' "$output" | sed -n "s|^root mv \(.*\) ${tree}\$|\1|p")
+    case "${scenario}:${moved}" in
+      user-flat:*gos-staging* | user-side-by-side:*gos-staging*) fail "${name}: used a container in a user-owned parent: ${moved}" ;;
+      user-flat:*/stage/go | user-side-by-side:*/stage/go) ;;
+      *:"${tree}.gos-staging."*/go) ;;
+      *) fail "${name}: unexpected activation source: '${moved}'" ;;
+    esac
     for dir in $created_dirs; do
       # shellcheck disable=SC2012 # ls is the portable way to print a mode.
       actual_mode=$(ls -ld "$dir" | cut -c 1-10)
-      [ "$actual_mode" = "$expected_mode" ] || fail "${name}: created ${dir} with mode ${actual_mode}"
+      [ "$actual_mode" = "drwxr-xr-x" ] || fail "${name}: created ${dir} with mode ${actual_mode}"
     done
-    residue=$(find "$created_parent" -name '*.gos-staging.*')
+    residue=$(find "${test_root}/${name}" -name '*.gos-staging.*')
     [ -z "$residue" ] || fail "${name}: left behind ${residue}"
   done
-  pass "an install run as root is root-owned only inside a root-owned parent"
+  pass "an install run as root is root-owned whoever owns the parent directory"
+
+  name="root_chown_fail"
+  create_old_install "${test_root}/${name}/usr/local/go"
+  GOS_TEST_UID=0 GOS_TEST_CHOWN_MODE="fail" run_install "$name" "ok" "default"
+  assert_status 1 "$status" "$name" "$output"
+  assert_contains "$output" "failed to prepare a root-owned Go tree in" "$name"
+  assert_contains "$output" "/stage/go." "$name staged tree"
+  assert_old_install_intact "$install_dir" "$name"
+  assert_no_backup_left "$install_dir" "$name"
+  residue=$(find "${test_root}/${name}/usr/local" -mindepth 1 -maxdepth 1 ! -name go)
+  [ -z "$residue" ] || fail "${name}: left behind ${residue}"
+  pass "a root run that cannot set the owner leaves the previous install alone"
+
+  # A path test must not send root back to chown inside the container.
+  name="root_unwritable_parent"
+  create_old_install "${test_root}/${name}/usr/local/go"
+  chmod u-w "${test_root}/${name}/usr/local"
+  GOS_TEST_UID=0 run_install "$name" "ok" "protected-parent"
+  chmod u+w "$protected_parent"
+  chowned=$(printf '%s\n' "$output" | sed -n 's|^root chown ||p')
+  case "$chowned" in
+    *"$test_root/$name"* | *$'\n'*) fail "${name}: unexpected chown: '${chowned}'" ;;
+    "-Rh 0:0 "*/stage/go) ;;
+    *) fail "${name}: unexpected chown: '${chowned}'. Output: ${output}" ;;
+  esac
+  pass "a root run sets the owner in its own directory even when the parent looks read-only"
 else
   skip_assertion "root-run ownership cases skipped: this filesystem has no real symlinks or modes"
 fi

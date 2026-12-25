@@ -794,12 +794,14 @@ gos delegates downloads to `curl`, or `wget` when curl is absent. Set `https_pro
 
 The default layout uses a real Go directory; opt-in side-by-side mode uses an
 activation symlink. Neither mode uses shims. When the target needs `sudo`
-(such as the default `/usr/local/go`), or gos runs as root and the target's
-parent directory belongs to root, the installed tree is owned by root and
-readable by every account, like a manual `sudo tar -C /usr/local -xzf`. Under
-`GOS_HOME` or any other user-writable directory it stays owned by your user. If
-gos runs as root and the parent directory belongs to another user, the tree keeps
-the owner stored in the archive.
+(such as the default `/usr/local/go`), or gos runs as root in any directory, the
+installed tree is owned by root and readable by every account, like a manual
+`sudo tar -C /usr/local -xzf`. Without root, it stays owned by your user under
+`GOS_HOME` or any other directory you can write to.
+
+To install in a home directory, run gos as that user. If root installs there,
+other accounts cannot modify root's files, but the owner of the parent directory
+can still replace the whole tree, and may need `sudo` to update it.
 
 ---
 
