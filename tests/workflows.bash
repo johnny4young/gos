@@ -550,6 +550,37 @@ assert(update_aur_runs.include?("gh pr create"), "update-aur must open a PR inst
   assert(runs.include?("map(select(.isCrossRepository | not))"), "#{job_name} must not update a fork PR that reuses its branch name")
   assert(runs.include?("Approve workflows to run"), "#{job_name} must tell the maintainer to approve CI on its PR")
 end
+# A PR or push made with GITHUB_TOKEN waits for approval before CI runs. An
+# unset variable keeps that token, so forks need no App.
+app_token_or_default = "${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}"
+all_jobs = workflows.flat_map { |path, config| config.fetch("jobs").map { |name, job| ["#{path}:#{name}", job] } }
+pr_jobs, other_jobs = all_jobs.partition { |_, job| (job["steps"] || []).any? { |step| step["run"].to_s.include?("gh pr create") } }
+assert(pr_jobs.map(&:first) == %w[version-bump update-aur].map { |name| ".github/workflows/release.yml:#{name}" }, "only version-bump and update-aur may open pull requests")
+pr_jobs.each do |name, job|
+  steps = job.fetch("steps")
+  token_step = steps.first
+  assert(steps.count { |step| step["uses"].to_s.start_with?("actions/create-github-app-token@") } == 1 && token_step["uses"].to_s.start_with?("actions/create-github-app-token@"), "#{name} must create one App token, before its checkout")
+  assert(token_step["id"] == "app-token" && token_step["if"] == "vars.RELEASE_APP_CLIENT_ID != ''", "#{name} must skip the App token while RELEASE_APP_CLIENT_ID is unset")
+  assert(token_step["with"] == {
+    "client-id" => "${{ vars.RELEASE_APP_CLIENT_ID }}",
+    "private-key" => "${{ secrets.RELEASE_APP_PRIVATE_KEY }}",
+    "permission-contents" => "write",
+    "permission-pull-requests" => "write"
+  }, "#{name} must limit the App token to this repository, contents and pull requests")
+  assert(!token_step.key?("continue-on-error"), "#{name} must fail when the configured App key is broken")
+  checkout = steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
+  assert(checkout.dig("with", "token") == app_token_or_default && checkout.dig("with", "persist-credentials") != false, "#{name} must push with the App token, or GITHUB_TOKEN without it")
+  pr_step = steps.find { |step| step["run"].to_s.include?("gh pr create") }
+  assert(pr_step.dig("env", "GH_TOKEN") == app_token_or_default, "#{name} must open its PR with the App token, or GITHUB_TOKEN without it")
+end
+# In the release job, an App token would make the v1 tag push start another Release run.
+other_jobs.each do |name, job|
+  assert(!job.to_s.match?(/RELEASE_APP_|create-github-app-token|steps\.app-token/), "#{name} must not use the release App")
+end
+assert(workflows.values.sum { |config| config.to_s.scan("RELEASE_APP_PRIVATE_KEY").length } == 2, "only the two App token steps may read RELEASE_APP_PRIVATE_KEY")
+all_jobs.each do |name, job|
+  assert(job["secrets"] != "inherit", "#{name} must not offer every repository secret to a reusable workflow")
+end
 assert(update_formula_runs.include?("--kind formula"), "update-formula must publish a formula to the tap")
 assert(update_formula_runs.include?("--template packaging/Formula/gos.rb"), "update-formula must regenerate the formula from the in-repo template")
 update_formula_env = update_formula_steps.flat_map { |step| (step["env"] || {}).to_a }
@@ -1012,6 +1043,8 @@ end
   "install.ps1",
   "gos-windows.zip",
   "checksums.txt",
+  "RELEASE_APP_CLIENT_ID",
+  "RELEASE_APP_PRIVATE_KEY",
   "Homebrew",
   "PowerShell",
   "Chocolatey",
