@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-25
+
 ### Added
 
 - `GOS_LOCK_WAIT` environment variable (non-negative integer seconds, default `0` = fail-fast) to let mutating commands wait for each locally held mutation lock (per lock, not per command) before failing with exit `5` (useful for parallel CI matrices sharing `GOS_VERSIONS_DIR`; stale and foreign-host locks still fail fast, and `gos doctor` reports `lock-wait`).
@@ -527,7 +529,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Homebrew formula
 
 
-[Unreleased]: https://github.com/johnny4young/gos/compare/v1.13.0...HEAD
+[Unreleased]: https://github.com/johnny4young/gos/compare/v1.14.0...HEAD
+[1.14.0]: https://github.com/johnny4young/gos/compare/v1.13.0...v1.14.0
 [1.13.0]: https://github.com/johnny4young/gos/compare/v1.12.0...v1.13.0
 [1.12.0]: https://github.com/johnny4young/gos/compare/v1.11.1...v1.12.0
 [1.11.1]: https://github.com/johnny4young/gos/compare/v1.11.0...v1.11.1
