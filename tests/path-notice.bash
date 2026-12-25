@@ -214,6 +214,49 @@ assert_contains "$output" "Current: none (no Go installation found)" "check with
 assert_contains "$output" "Install it with: gos latest" "check with a broken go"
 pass "bare gos and gos check tell a Go outside PATH from no Go"
 
+# A project's environment file can set these paths.
+case_dir="${test_root}/hostile"
+hostile_dir="${case_dir}/p"$'\033[31m\302\2332J'
+shown_dir="${case_dir}/p?[31m?2J"
+export GOS_TEST_INSTALL_DIR="${hostile_dir}/go"
+make_go "${hostile_dir}/other/go" 1.19.0
+for shell in bash fish mingw; do
+  rm -rf "${hostile_dir}/go"
+  make_go "${hostile_dir}/go/bin/go" 1.20.0
+  make_go "${hostile_dir}/go.gos-rollback/bin/go" 1.21.6
+  uname_s=""
+  [ "$shell" != "mingw" ] || uname_s="MINGW64_NT-10.0"
+  GOS_TEST_SHELL="/bin/${shell}" GOS_TEST_UNAME_S="$uname_s" run_split "hostile paths, ${shell}" "$case_dir" \
+    env PATH="${hostile_dir}/other:${fake_bin}:${original_path}" bash "$script" rollback
+  assert_terminal_safe "$stderr" "hostile paths, ${shell}"
+  assert_contains "$stderr" "go1.19.0 from ${shown_dir}/other/go instead of the Go in ${shown_dir}/go/bin." "hostile paths, ${shell}"
+  case "$shell" in
+    bash) assert_contains "$stderr" "  export PATH='${shown_dir}/go/bin':\"\$PATH\"" "hostile paths, bash" ;;
+    fish) assert_contains "$stderr" "  fish_add_path --move --path '${shown_dir}/go/bin'" "hostile paths, fish" ;;
+    *)
+      assert_contains "$stderr" "before any other Go: ${shown_dir}/go/bin" "hostile paths, Windows"
+      assert_contains "$stderr" "In Git Bash: export PATH='${shown_dir}/go/bin'" "hostile paths, Windows"
+      ;;
+  esac
+done
+if [ -n "$parser" ]; then
+  mkdir -p "${hostile_dir}/project"
+  printf '1.21.6\n' >"${hostile_dir}/project/.go-version"
+  pushd "${hostile_dir}/project" >/dev/null
+  run_without_go "bare gos with hostile paths" "$case_dir" bash "$script"
+  popd >/dev/null
+  assert_terminal_safe "$output" "bare gos with hostile paths"
+  assert_contains "$output" "is installed in ${shown_dir}/go/bin, but" "bare gos with hostile paths"
+  assert_contains "$output" "/p?[31m?2J/project/.go-version — run 'gos env' for the PATH setup)" "bare gos with hostile paths"
+  run_without_go "check with hostile paths" "$case_dir" bash "$script" check
+  assert_terminal_safe "$output" "check with hostile paths"
+  assert_contains "$output" "is installed in ${shown_dir}/go/bin, but" "check with hostile paths"
+fi
+run_split "env with hostile paths" "$case_dir" bash "$script" env
+assert_contains "$output" "export PATH='${hostile_dir}/go/bin':\"\$PATH\"" "gos env keeps the exact path"
+unset GOS_TEST_INSTALL_DIR
+pass "PATH notices mask terminal controls and gos env keeps the exact path"
+
 # Run one line in a real shell with the auto-switch hook loaded. Expected is
 # "<selected pin>|<next go in the project>|<go outside it>", and every version
 # that gos names must match what that shell ran.

@@ -4611,8 +4611,8 @@ _gos_print_path_setup() {
   if [ "$(_gos_os)" = "windows" ]; then
     # gos.cmd also runs this from PowerShell and cmd, which have no export.
     dir=$(cygpath -w "$dir" 2>/dev/null) || dir="${GOS_INSTALL_DIR}/bin"
-    echo "Add this directory to your PATH, before any other Go: ${dir}"
-    printf 'In Git Bash: %s\n' "$(_gos_path_setup_line posix)"
+    echo "Add this directory to your PATH, before any other Go: $(_gos_printable "$dir")"
+    printf 'In Git Bash: %s\n' "$(_gos_printable "$(_gos_path_setup_line posix)")"
     return 0
   fi
 
@@ -4622,7 +4622,7 @@ _gos_print_path_setup() {
   else
     echo "Add this to your shell profile after any other Go setup (and before the 'gos env --auto' line):"
   fi
-  printf '  %s\n' "$(_gos_path_setup_line "$kind" "$@")"
+  printf '  %s\n' "$(_gos_printable "$(_gos_path_setup_line "$kind" "$@")")"
 }
 
 # After an activation, warn when the user's shell will run another go or none.
@@ -4949,7 +4949,7 @@ cmd_check() {
 
   echo "Latest:  go${latest}"
   if [ "$current" = "none" ] && installed=$(_gos_go_version_outside_path); then
-    echo "Current: none (go${installed} is installed in ${GOS_INSTALL_DIR}/bin, but it is not in PATH)"
+    echo "Current: none (go${installed} is installed in $(_gos_printable "$GOS_INSTALL_DIR")/bin, but it is not in PATH)"
     if _gos_go_version_is_newer "$latest" "$installed"; then
       _gos_print_styled_value 33 '' 'Update available. Install it with: gos latest'
     fi
@@ -9950,7 +9950,7 @@ _gos_brief_status() {
     if [ "$brief_matches" != "true" ]; then
       printf "Project: go%s (%s — run 'gos use' to switch)\n" "$version" "$(_gos_printable "$source")"
     elif [ -n "$installed" ]; then
-      printf "Project: go%s (%s — run 'gos env' for the PATH setup)\n" "$version" "$source"
+      printf "Project: go%s (%s — run 'gos env' for the PATH setup)\n" "$version" "$(_gos_printable "$source")"
     else
       printf 'Project: go%s (%s)\n' "$version" "$(_gos_printable "$source")"
     fi
