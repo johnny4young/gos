@@ -9,3 +9,6 @@
 # cmd.exe parses batch files by byte offset and mishandles parenthesized blocks
 # in LF-only files, so the Windows shim always checks out with CRLF.
 *.cmd  text eol=crlf
+# These go into gos-windows.zip, whose checksum must not depend on core.autocrlf.
+LICENSE text eol=lf
+*.ps1   text eol=lf

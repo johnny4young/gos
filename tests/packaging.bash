@@ -50,6 +50,10 @@ assert_file_contains "${tmp_dir}/zip-list.txt" "gos/LICENSE"
 
 unzip -tq "$zip_one" >/dev/null || fail "Windows package must pass the zip integrity test"
 
+# Without a fixed line ending, core.autocrlf changes the packaged bytes.
+loose_eol="$(git check-attr eol -- LICENSE gos.sh packaging/windows/* | grep -Ev ': eol: (lf|crlf)$' || true)"
+[ -z "$loose_eol" ] || fail "packaged files need an eol rule in .gitattributes: ${loose_eol}"
+
 # Fixed inputs must give fixed bytes, whatever the runner's tools, file modes,
 # umask, mtimes or time zone.
 golden="${tmp_dir}/golden"
