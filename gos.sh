@@ -1165,6 +1165,12 @@ _gos_path_uid() {
   stat -c %u "$path" 2>/dev/null || stat -f %u "$path" 2>/dev/null
 }
 
+_gos_path_mode() {
+  local path="$1"
+  # GNU stat first for the same reason as _gos_file_mtime.
+  stat -c %a "$path" 2>/dev/null || stat -f %Lp "$path" 2>/dev/null
+}
+
 _gos_feed_cache_fresh() {
   local cache_file="$1" mtime now age ttl
 
@@ -2045,6 +2051,57 @@ _gos_target_is_root_owned() {
   [ "$uid" = "0" ] || return 1
   owner=$(_gos_path_uid "$(_gos_existing_parent_for "$1")/.") || owner=0
   [ "$owner" = "0" ]
+}
+
+# Whether an installed Go tree that must belong to root is safe from other
+# accounts. When it is not, returns 1 and sets _gos_ownership_problem and
+# _gos_ownership_fix.
+_gos_check_tree_ownership() {
+  local tree parent path uid mode quoted problem=""
+  _gos_ownership_problem="" _gos_ownership_fix=""
+  [ "$(_gos_os)" != "windows" ] || return 0
+  [ -d "$1" ] || return 0
+  # Resolve the link so side-by-side mode checks the version's own parent.
+  tree=$(CDPATH='' cd -- "$1" 2>/dev/null && pwd -P) || return 0
+  parent=$(_gos_dirname "$tree")
+  if [ "$(_gos_path_uid "$parent")" != "0" ] || ! _gos_target_is_root_owned "$tree"; then
+    return 0
+  fi
+  # Root sees other users' own installs in a sticky parent (/tmp); leave those out.
+  if [ -k "$parent" ] && ! _gos_needs_sudo "$tree"; then
+    return 0
+  fi
+
+  for path in "$tree" "${tree}/bin" "${tree}/bin/go"; do
+    uid=$(_gos_path_uid "$path") || continue
+    if [ "$uid" != "0" ]; then
+      problem="is owned by uid ${uid}"
+      break
+    fi
+    # A link's own mode means nothing, and the repair does not follow links.
+    [ ! -L "$path" ] || return 0
+    mode=$(_gos_path_mode "$path") || continue
+    case "$mode" in
+      *[2367]? | *[2367])
+        problem="is writable by group or others (mode ${mode})"
+        break
+        ;;
+    esac
+  done
+  [ -n "$problem" ] || return 0
+
+  quoted=$(_gos_shquote_posix "$tree")
+  _gos_ownership_problem="${path} ${problem} inside root-owned parent ${parent}"
+  _gos_ownership_fix="Run: sudo chown -Rh 0:0 ${quoted} && sudo find ${quoted} ! -type l -exec chmod u+rwX,go+rX,go-w {} +"
+  return 1
+}
+
+# Only warns: activating an existing tree must neither fail nor repair a tree
+# the user did not reinstall.
+_gos_warn_tree_ownership() {
+  _gos_check_tree_ownership "$GOS_INSTALL_DIR" && return 0
+  _gos_warning "${_gos_ownership_problem}."
+  printf '%s\n' "$_gos_ownership_fix" >&2
 }
 
 # Run a command with sudo only if needed for GOS_INSTALL_DIR's parent. The
@@ -3644,6 +3701,7 @@ _gos_activate_rollback() {
 
   _gos_verify_unlocked_switch_target || return 1
 
+  _gos_warn_tree_ownership
   echo "Rolled back! ${_gos_checked_version}"
 }
 
@@ -3959,6 +4017,7 @@ _gos_install_version() {
         _gos_progress "Using installed go${version} from ${version_dir}."
         _gos_prepare_install_parent || return 1
         _gos_activate_install link "$version_dir" || return 1
+        _gos_warn_tree_ownership
       fi
       return 0
     fi
@@ -8224,20 +8283,8 @@ cmd_doctor() {
       _gos_doctor_check "problem" "install-dir" "${GOS_INSTALL_DIR} is not writable and sudo is unavailable" "Use GOS_INSTALL_DIR under your home directory or install sudo."
     fi
 
-    # Resolve the link so side-by-side mode checks the version's own parent.
-    local go_tree tree_parent tree_uid
-    if [ "$os" != "windows" ] && [ -d "$GOS_INSTALL_DIR" ] \
-      && go_tree=$(CDPATH='' cd -- "$GOS_INSTALL_DIR" 2>/dev/null && pwd -P); then
-      tree_parent=$(_gos_dirname "$go_tree")
-      tree_uid=$(_gos_path_uid "$go_tree") || tree_uid=0
-      # Root sees other users' own installs in a sticky parent (/tmp); leave those out.
-      if [ "$tree_uid" != "0" ] && [ "$(_gos_path_uid "$tree_parent")" = "0" ] \
-        && _gos_target_is_root_owned "$go_tree" \
-        && { [ ! -k "$tree_parent" ] || _gos_needs_sudo "$go_tree"; }; then
-        _gos_doctor_check "warn" "install-ownership" \
-          "${go_tree} is owned by uid ${tree_uid} inside root-owned parent ${tree_parent}" \
-          "Run: sudo chown -Rh 0:0 $(_gos_shquote_posix "$go_tree") && sudo find $(_gos_shquote_posix "$go_tree") ! -type l -exec chmod u+rwX,go+rX,go-w {} +"
-      fi
+    if ! _gos_check_tree_ownership "$GOS_INSTALL_DIR"; then
+      _gos_doctor_check "warn" "install-ownership" "$_gos_ownership_problem" "$_gos_ownership_fix"
     fi
   else
     _gos_doctor_check "problem" "install-dir" "$install_error" "Set GOS_INSTALL_DIR to a safe path whose basename contains go."

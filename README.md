@@ -799,7 +799,9 @@ parent directory belongs to root, the installed tree is owned by root and
 readable by every account, like a manual `sudo tar -C /usr/local -xzf`. Under
 `GOS_HOME` or any other user-writable directory it stays owned by your user. If
 gos runs as root and the parent directory belongs to another user, the tree keeps
-the owner stored in the archive.
+the owner stored in the archive. `gos doctor`, `gos rollback` and switching to an
+installed version warn when other accounts can write a Go that should belong to
+root, and print the command to fix it.
 
 ---
 
