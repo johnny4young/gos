@@ -1729,7 +1729,18 @@ _gos_validate_verify_policy() {
       return 1
       ;;
   esac
-  [ "${GOS_VERIFY:-}" = "sumdb" ] || return 0
+  case "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" in
+    '' | 0 | 1) ;;
+    *)
+      _gos_fail usage "GOS_REQUIRE_SUMDB_SIGNATURE='${GOS_REQUIRE_SUMDB_SIGNATURE}' must be unset, '0', or '1'."
+      return 1
+      ;;
+  esac
+  if [ "${GOS_VERIFY:-}" != "sumdb" ]; then
+    [ "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" = "1" ] || return 0
+    _gos_fail usage "GOS_REQUIRE_SUMDB_SIGNATURE=1 has no effect without GOS_VERIFY=sumdb. Set GOS_VERIFY=sumdb or unset GOS_REQUIRE_SUMDB_SIGNATURE."
+    return 1
+  fi
   _gos_validate_sumdb_endpoint GOS_SUMDB_URL "$GOS_SUMDB_URL" || return 1
   _gos_validate_sumdb_endpoint GOS_GOPROXY_URL "$GOS_GOPROXY_URL" || return 1
 }
@@ -2960,6 +2971,253 @@ _gos_parse_sumdb_h1() {
   printf '%s\n' "$matched"
 }
 
+# Verifier key of sum.golang.org, as in Go's cmd/go/internal/modfetch/key.go.
+# Never read it from the environment: it is what the signature is checked against.
+_GOS_SUMDB_KEY='sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8'
+
+# Whether python3 can check the sumdb signature.
+_gos_has_sumdb_signature_tool() {
+  local python3_path
+  python3_path=$(command -v python3) || return 1
+  # This macOS path is a shim that may offer to install the developer tools.
+  if [ "$python3_path" = "/usr/bin/python3" ] && [ "$(_gos_os)" = "darwin" ]; then
+    xcode-select -p >/dev/null 2>&1 </dev/null || return 1
+  fi
+  python3 -I -c 'import base64, hashlib; hashlib.sha512()' >/dev/null 2>&1 </dev/null
+}
+
+# Read ./sumdb-lookup and check its Ed25519 signature. "tiles" then prints the
+# tiles the inclusion proof needs and "ok"; "check" recomputes the tree root from
+# them and prints "verified". A failure prints a fixed reason and exits 1.
+_gos_sumdb_note_helper() {
+  python3 -I - "$1" "$_GOS_SUMDB_KEY" <<'GOS_SUMDB_PY'
+import base64, hashlib, sys
+
+KEY = sys.argv[2]
+P = 2**255 - 19
+L = 2**252 + 27742317777372353535851937790883648493
+D = -121665 * pow(121666, P - 2, P) % P
+SQRT_M1 = pow(2, (P - 1) // 4, P)
+
+
+class Bad(Exception):
+    pass
+
+
+# Ed25519 (RFC 8032) on extended coordinates. All inputs are public, so nothing
+# here needs constant time.
+def add(p, q):
+    a = (p[1] - p[0]) * (q[1] - q[0]) % P
+    b = (p[1] + p[0]) * (q[1] + q[0]) % P
+    c = 2 * p[3] * q[3] * D % P
+    d = 2 * p[2] * q[2] % P
+    e, f, g, h = b - a, d - c, d + c, b + a
+    return (e * f % P, g * h % P, f * g % P, e * h % P)
+
+
+def mul(s, p):
+    q = (0, 1, 1, 0)
+    while s:
+        if s & 1:
+            q = add(q, p)
+        p = add(p, p)
+        s >>= 1
+    return q
+
+
+def point(b):
+    y = int.from_bytes(b, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    if y >= P:
+        raise Bad("point")
+    x2 = (y * y - 1) * pow(D * y * y + 1, P - 2, P) % P
+    x = pow(x2, (P + 3) // 8, P)
+    if (x * x - x2) % P:
+        x = x * SQRT_M1 % P
+    if (x * x - x2) % P or (x == 0 and sign):
+        raise Bad("point")
+    if x & 1 != sign:
+        x = P - x
+    return (x, y, 1, x * y % P)
+
+
+BASE = point(b"\x58" + b"\x66" * 31)
+
+
+def ed25519(pub, msg, sig):
+    if len(pub) != 32 or len(sig) != 64:
+        return False
+    s = int.from_bytes(sig[32:], "little")
+    if s >= L:
+        return False
+    a, r = point(pub), point(sig[:32])
+    k = int.from_bytes(hashlib.sha512(sig[:32] + pub + msg).digest(), "little") % L
+    x, y = mul(s, BASE), add(r, mul(k, a))
+    return (x[0] * y[2] - y[0] * x[2]) % P == 0 and (x[1] * y[2] - y[1] * x[2]) % P == 0
+
+
+# <id>\n<record>\n\n<tree note>\n\n<signatures>, split as Go's note package does.
+# Other signers and extra note lines are allowed, as Go does.
+def parse(raw):
+    for c in raw.decode("utf-8"):
+        if (c < " " and c != "\n") or "\x7f" <= c <= "\x9f":
+            raise Bad("control character")
+    head, _, rest = raw.partition(b"\n\n")
+    num, _, record = (head + b"\n").partition(b"\n")
+    note, _, sigs = rest.rpartition(b"\n\n")
+    note += b"\n"
+    f = note.split(b"\n")
+    if f[0] != b"go.sum database tree" or len(f) < 4:
+        raise Bad("note")
+    for n in (num, f[1]):
+        if not n.isdigit() or len(n) > 18 or str(int(n)).encode() != n:
+            raise Bad("number")
+    root = base64.b64decode(f[2], validate=True)
+    if len(root) != 32:
+        raise Bad("root")
+    # The first key byte is the algorithm; 1 is Ed25519.
+    name, key_id, key = KEY.split("+", 2)
+    key_id, key = bytes.fromhex(key_id), base64.b64decode(key)[1:]
+    if not sigs.endswith(b"\n"):
+        raise Bad("signatures")
+    signed = False
+    for line in sigs.decode("utf-8")[:-1].split("\n"):
+        p = line.split(" ")
+        if len(p) != 3 or p[0] != "\u2014":
+            raise Bad("signature line")
+        sig = base64.b64decode(p[2], validate=True)
+        if p[1] == name and sig[:4] == key_id and not signed:
+            if not ed25519(key, note, sig[4:]):
+                raise Bad("signature")
+            signed = True
+    if not signed:
+        raise Bad("no known signature")
+    n, size = int(num), int(f[1])
+    if n >= size:
+        raise Bad("record outside tree")
+    return n, size, record, root
+
+
+def node(a, b):
+    return hashlib.sha256(b"\x01" + a + b).digest()
+
+
+# A tile holds up to 256 hashes of one level: tile/8/<level>/<index>[.p/<width>].
+def tile_path(level, n, width):
+    s = "%03d" % (n % 1000)
+    while n >= 1000:
+        n //= 1000
+        s = "x%03d/%s" % (n % 1000, s)
+    return "tile/8/%d/%s%s" % (level, s, "" if width == 256 else ".p/%d" % width)
+
+
+# Tree root computed from this record's own hash and the tiles around it.
+def tree_root(n, size, leaf, get):
+    def subtree(height, i):
+        level, k = height // 8, height % 8
+        first = i << k
+        tile = first >> 8
+        width = min(256, (size >> (8 * level)) - (tile << 8))
+        data = get(tile_path(level, tile, width), width * 32)
+        first &= 255
+        hs = [data[32 * j:32 * j + 32] for j in range(first, first + (1 << k))]
+        while len(hs) > 1:
+            hs = [node(hs[j], hs[j + 1]) for j in range(0, len(hs), 2)]
+        return hs[0]
+
+    def span(lo, hi):
+        m = hi - lo
+        if lo <= n < hi:
+            if m == 1:
+                return leaf
+        elif m & (m - 1) == 0:
+            height = m.bit_length() - 1
+            return subtree(height, lo >> height)
+        k = 1 << ((m - 1).bit_length() - 1)
+        return node(span(lo, lo + k), span(lo + k, hi))
+
+    return span(0, size)
+
+
+def main():
+    with open("sumdb-lookup", "rb") as lookup:
+        n, size, record, root = parse(lookup.read())
+    leaf = hashlib.sha256(b"\x00" + record).digest()
+    if sys.argv[1] == "tiles":
+        need = []
+
+        def get(path, length):
+            if path not in need:
+                need.append(path)
+            return bytes(length)
+
+        tree_root(n, size, leaf, get)
+        return "\n".join(need + ["ok"])
+
+    def get(path, length):
+        with open(path.replace("/", "_"), "rb") as tile:
+            data = tile.read()
+        if len(data) != length:
+            raise Bad("tile size")
+        return data
+
+    if tree_root(n, size, leaf, get) != root:
+        raise Bad("inclusion")
+    return "verified"
+
+
+try:
+    print(main())
+except Exception as e:
+    print(e if isinstance(e, Bad) else type(e).__name__)
+    sys.exit(1)
+GOS_SUMDB_PY
+}
+
+# Check that the downloaded lookup is signed by sum.golang.org and that its
+# record is in the signed tree. Any failure here is exit 4: once python3 works,
+# nothing the server sends or omits may downgrade the check to "unchecked".
+_gos_sumdb_authenticate() {
+  local work_dir="$1" sumdb_base="$2" netrc_mode="$3" mod_prefix="$4" quiet="$5"
+  local out path file rc=0 width
+  out=$(CDPATH='' cd -- "$work_dir" && _gos_sumdb_note_helper tiles 2>/dev/null) || rc=$?
+  # Python on Windows ends its lines with CRLF.
+  out="${out//$'\r'/}"
+  if [ "$rc" -ne 0 ] || [ "${out##*$'\n'}" != "ok" ]; then
+    out="${out##*$'\n'}"
+    _gos_sumdb_fail "$quiet" "sumdb response for ${mod_prefix} is not a valid record signed by sum.golang.org (${out:-no result})."
+    return 1
+  fi
+
+  for path in ${out%ok}; do
+    file="${work_dir}/${path//\//_}"
+    rc=0
+    _gos_download_capped "${sumdb_base}/${path}" "$file" 8192 "" "$netrc_mode" 2>/dev/null </dev/null || rc=$?
+    # Servers may drop a partial tile once the full one exists.
+    if [ "$rc" -eq 1 ] && [ "$path" != "${path%.p/*}" ]; then
+      width="${path##*/}"
+      rc=0
+      { _gos_download_capped "${sumdb_base}/${path%.p/*}" "${file}.full" 8192 "" "$netrc_mode" 2>/dev/null </dev/null \
+        && [ "$(wc -c <"${file}.full" | tr -d ' ')" = "8192" ] \
+        && head -c "$((width * 32))" "${file}.full" >"$file"; } || rc=1
+    fi
+    if [ "$rc" -ne 0 ]; then
+      _gos_sumdb_fail "$quiet" "could not download the inclusion proof for ${mod_prefix} from ${sumdb_base}."
+      return 1
+    fi
+  done
+
+  rc=0
+  out=$(CDPATH='' cd -- "$work_dir" && _gos_sumdb_note_helper check 2>/dev/null) || rc=$?
+  out="${out//$'\r'/}"
+  if [ "$rc" -ne 0 ] || [ "$out" != "verified" ]; then
+    out="${out##*$'\n'}"
+    _gos_sumdb_fail "$quiet" "sumdb record for ${mod_prefix} is not included in the signed tree (${out:-no result})."
+    return 1
+  fi
+}
+
 # Compute Go's golang.org/x/mod/sumdb/dirhash.Hash1 ("h1:...") over <dir>,
 # prefixing each relative file path with <prefix>/. Leaves sorted names and
 # aligned SHA-256 hashes under <work_dir> so callers can reuse them.
@@ -3030,6 +3288,8 @@ _gos_dirhash_h1() {
 }
 
 _GOS_SUMDB_ERROR=""
+# "verified", or "unchecked" when no python3 can check the signature.
+_GOS_SUMDB_SIGNATURE=""
 # A lookup record and its signed tree note take about 1 KiB.
 _GOS_SUMDB_LOOKUP_MAX_BYTES=1048576
 
@@ -3057,6 +3317,7 @@ _gos_verify_sumdb() {
   local expected_h1 actual_h1 zip_stage zip_root
   local ver_major ver_minor ver_rest LC_ALL=C digits_re='^[0-9]+$'
   _GOS_SUMDB_ERROR=""
+  _GOS_SUMDB_SIGNATURE=""
   # Later steps cd into trees and read work files, so a relative TMPDIR breaks.
   # Let cd resolve it: Git Bash also accepts drive paths such as D:\a.
   if ! mkdir -p "$work_dir" || ! work_dir=$(CDPATH='' cd -- "$work_dir" && pwd); then
@@ -3100,6 +3361,18 @@ _gos_verify_sumdb() {
   # A netrc "default" entry matches any host, so keep it from the public ones.
   [ "$sumdb_base" != "https://sum.golang.org" ] || sumdb_netrc="no-netrc"
   [ "$goproxy_base" != "https://proxy.golang.org" ] || goproxy_netrc="no-netrc"
+  if ! _gos_has_sumdb_signature_tool; then
+    if [ "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" = "1" ]; then
+      _gos_sumdb_fail "$quiet" "GOS_REQUIRE_SUMDB_SIGNATURE=1 requires a working python3 to check the sumdb signature."
+      return 1
+    fi
+    _GOS_SUMDB_SIGNATURE="unchecked"
+    if [ "$sumdb_base" = "https://sum.golang.org" ]; then
+      _gos_progress "The sumdb signature will not be checked (no usable python3)."
+    else
+      _gos_warning "the hash from ${sumdb_base} is not authenticated: checking its sumdb signature needs a working python3. Install python3."
+    fi
+  fi
   lookup_url="${sumdb_base}/lookup/${mod_prefix}"
   zip_url="${goproxy_base}/${mod_path}/@v/${mod_ver}.zip"
   zip_stage="${work_dir}/zip-stage"
@@ -3121,6 +3394,10 @@ _gos_verify_sumdb() {
   if [ -z "$expected_h1" ]; then
     _gos_sumdb_fail "$quiet" "sumdb lookup response for ${mod_prefix} did not contain a valid h1: hash."
     return 1
+  fi
+  if [ "$_GOS_SUMDB_SIGNATURE" != "unchecked" ]; then
+    _gos_sumdb_authenticate "$work_dir" "$sumdb_base" "$sumdb_netrc" "$mod_prefix" "$quiet" || return 1
+    _GOS_SUMDB_SIGNATURE="verified"
   fi
 
   for _ in 1 2 3; do
@@ -6155,6 +6432,10 @@ cmd_verify() {
     printf '[%s]' "$missing_json"
     printf '},"sumdb":'
     _gos_json_string "$sumdb_status"
+    if [ "$sumdb_status" = "verified" ]; then
+      printf ',"sumdb_signature":'
+      _gos_json_string "$_GOS_SUMDB_SIGNATURE"
+    fi
     if [ -n "$sumdb_error" ]; then
       printf ',"sumdb_error":'
       _gos_json_string "$sumdb_error"
@@ -6173,6 +6454,11 @@ cmd_verify() {
     "$checked" "$modified_count" "$missing_count" "$_gos_obtained_pkg" "$_gos_obtained_sha_source"
   if [ "$sumdb_status" = "verified" ]; then
     printf 'sumdb: verified.\n'
+    if [ "$_GOS_SUMDB_SIGNATURE" = "verified" ]; then
+      printf 'sumdb signature: verified.\n'
+    else
+      printf 'sumdb signature: not checked (no usable python3).\n'
+    fi
   elif [ "$sumdb_status" = "failed" ]; then
     printf 'sumdb: FAILED.\n'
   fi
@@ -8529,9 +8815,17 @@ cmd_doctor() {
 
   local verify_policy_error
   if verify_policy_error=$(_gos_validate_verify_policy 2>&1); then
-    _gos_doctor_check "ok" "verify-policy" "GOS_VERIFY is valid"
+    if [ "${GOS_VERIFY:-}" != "sumdb" ] || _gos_has_sumdb_signature_tool; then
+      _gos_doctor_check "ok" "verify-policy" "GOS_VERIFY is valid"
+    elif [ "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" = "1" ]; then
+      _gos_doctor_check "problem" "verify-policy" "GOS_REQUIRE_SUMDB_SIGNATURE=1 but python3 is missing or does not work" "Install python3."
+    elif [ "$(_gos_sumdb_base_url)" != "https://sum.golang.org" ]; then
+      _gos_doctor_check "warn" "verify-policy" "GOS_SUMDB_URL is not authenticated: its signature cannot be checked without a working python3" "Install python3."
+    else
+      _gos_doctor_check "ok" "verify-policy" "GOS_VERIFY is valid; the sumdb signature will not be checked without a working python3"
+    fi
   else
-    _gos_doctor_check "problem" "verify-policy" "$verify_policy_error" "Unset GOS_VERIFY or set it to sumdb with https:// GOS_SUMDB_URL and GOS_GOPROXY_URL, keeping credentials in ~/.netrc."
+    _gos_doctor_check "problem" "verify-policy" "$verify_policy_error" "Unset GOS_VERIFY or set it to sumdb with https:// GOS_SUMDB_URL and GOS_GOPROXY_URL, keeping credentials in ~/.netrc. GOS_REQUIRE_SUMDB_SIGNATURE must be unset, 0 or 1, and 1 needs GOS_VERIFY=sumdb."
   fi
 
   local platform_policy_error
@@ -9342,8 +9636,9 @@ GOS_ARCH|gos|auto-detected|Override the target Go architecture (amd64, arm64, 38
 GOS_DOWNLOAD_MIRROR|gos|unset|HTTPS base URL to download Go archives from (e.g. https://golang.google.cn/dl behind restrictive networks). Checksums are still resolved from go.dev, and mirror downloads fail closed when they cannot be verified.
 GOS_REQUIRE_CHECKSUM|gos,install.sh,install.ps1|unset|Checksum verification is fail-closed by default in gos. Set to 1 to enforce strict verification explicitly (disallowing GOS_ALLOW_UNVERIFIED=1) and to make unpinned install.sh/install.ps1 runs fail closed. Set to feed to additionally require the digest to come from the go.dev downloads feed (cross-origin), rejecting the same-origin .sha256 fallback.
 GOS_ALLOW_UNVERIFIED|gos|unset|Set to 1 to allow installing an archive when checksum metadata or a local SHA256 tool is unavailable. Cannot be combined with GOS_REQUIRE_CHECKSUM; never applies to GOS_DOWNLOAD_MIRROR, gos verify, or gos self-update.
-GOS_VERIFY|gos|unset|Optional independent toolchain verification mode for Go 1.21+. Set to sumdb to fetch the h1: dirhash over HTTPS from sum.golang.org and verify the proxy.golang.org toolchain module zip and extracted files byte-for-byte before activation and during gos verify (does not verify Ed25519 tree-head signatures or Merkle inclusion proofs). Fails closed with exit 4 on any mismatch or fetch error.
-GOS_SUMDB_URL|gos|https://sum.golang.org|HTTPS base URL for the Go checksum database queried when GOS_VERIFY=sumdb. Must not contain credentials; put them in ~/.netrc.
+GOS_VERIFY|gos|unset|Optional independent toolchain verification mode for Go 1.21+. Set to sumdb to fetch the h1: dirhash over HTTPS from sum.golang.org and verify the proxy.golang.org toolchain module zip and extracted files byte-for-byte before activation and during gos verify. With python3, also checks the Ed25519 signature of sum.golang.org and that the record is in the signed tree; without it, gos says that the signature was not checked. Fails closed with exit 4 on any mismatch or fetch error.
+GOS_REQUIRE_SUMDB_SIGNATURE|gos|unset|Set to 1 to fail with exit 4 when GOS_VERIFY=sumdb cannot check the sumdb signature because python3 is missing or does not work. Exits 2 when GOS_VERIFY is not sumdb. Unset or 0 continues without that check.
+GOS_SUMDB_URL|gos|https://sum.golang.org|HTTPS base URL for the Go checksum database, or a mirror of sum.golang.org that also serves /tile/, queried when GOS_VERIFY=sumdb. Must not contain credentials; put them in ~/.netrc.
 GOS_GOPROXY_URL|gos|https://proxy.golang.org|HTTPS base URL for the Go module proxy used to download golang.org/toolchain module zips when GOS_VERIFY=sumdb (unaffected by GOS_DOWNLOAD_MIRROR). Must not contain credentials; put them in ~/.netrc.
 GOS_ALLOW_UNSUPPORTED_OS|gos|unset|Set to 1 to bypass macOS minimum-version checks when resolving latest or installing Go releases that require a newer macOS version. Set to 0 or leave unset to enforce them.
 GOS_REQUIRE_ATTESTATION|gos,install.sh,install.ps1|unset|Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update, gos self-verify, and installs with install.sh or install.ps1. When unset or 0, unavailable attestation verification warns during self-update and installs and reports unavailable in self-verify. An explicit verification failure always aborts: gos exits 4, install.sh exits 1, and install.ps1 stops with an error. Setting 1 also makes unpinned installers from main fail, and checks a local install.ps1 package, which is otherwise not checked.

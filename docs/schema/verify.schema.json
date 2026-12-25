@@ -82,6 +82,14 @@
         "skipped"
       ]
     },
+    "sumdb_signature": {
+      "type": "string",
+      "description": "Whether the sum.golang.org signature and inclusion proof were checked; unchecked means no usable python3. Present only when sumdb is verified.",
+      "enum": [
+        "verified",
+        "unchecked"
+      ]
+    },
     "sumdb_error": {
       "type": "string",
       "description": "Why sumdb verification failed (fetch error or mismatch); present only when sumdb is failed."

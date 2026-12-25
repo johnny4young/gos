@@ -126,12 +126,19 @@ For Go toolchain installs:
   `_go.mod` back to `go.mod`). Versions already on disk are activated without
   a new check; run `gos verify` for them. Only file contents in the module zip
   are covered: file modes, and `misc/` helpers such as `go_js_wasm_exec` on
-  Go 1.21-1.23, rely on the archive checksum alone. `gos` does not verify the
-  sumdb Ed25519 tree-head signature or Merkle inclusion proof, so this protects
-  against single-origin `go.dev`/`dl.google.com` or mirror compromise while
-  relying on HTTPS transport trust to `GOS_SUMDB_URL`. Any missing tool,
+  Go 1.21-1.23, rely on the archive checksum alone. Any missing tool,
   pre-1.21 version, fetch error, hash mismatch, or file discrepancy aborts
-  fail-closed with exit `4`.
+  fail-closed with exit `4`; `python3` is the exception described next.
+- With a working `python3`, `GOS_VERIFY=sumdb` also checks the Ed25519 signature
+  of the response against the `sum.golang.org` key built into `gos`, and a
+  Merkle inclusion proof that the record is in the signed tree, with tiles from
+  `GOS_SUMDB_URL`. A missing or invalid signature or proof exits `4`, so a
+  database signed with another key and a mirror without `/tile/` are rejected.
+  Without a working `python3`, `gos` says that the signature was not checked
+  and the hash relies on HTTPS to `GOS_SUMDB_URL`;
+  `GOS_REQUIRE_SUMDB_SIGNATURE=1` exits `4` instead. `gos` does not check the
+  database's second signature (ML-DSA-44), which recent Go releases also
+  require, or that the tree is consistent between runs.
 - `GOS_SUMDB_URL` and `GOS_GOPROXY_URL` reject an embedded user, password, or
   token with exit `2` before any network access, without printing it: it would
   be visible to other local users in the `curl` or `wget` command line. Private
