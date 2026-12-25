@@ -149,6 +149,11 @@ GOOD_GO
     if [ "${GOS_TEST_STAGE_SPECIAL_BITS:-0}" = "1" ]; then
       chmod u+s "${stage_dir}/go/bin/go"
       chmod g+s "${stage_dir}/go" "${stage_dir}/go/VERSION_MARKER"
+      # chmod drops setgid without an error when the caller is not in the group.
+      if [ ! -g "${stage_dir}/go" ] || [ ! -g "${stage_dir}/go/VERSION_MARKER" ]; then
+        echo "fixture could not set setgid under ${stage_dir}" >&2
+        exit 1
+      fi
     fi
     ;;
   *)

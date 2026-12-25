@@ -2598,12 +2598,13 @@ _gos_inspect_tar_verbose_file() {
     mode="${line%%[[:space:]]*}"
     case "$mode" in
       -*[sS]* | d*[sS]*)
-        _gos_fail verification "archive ${archive_label} contains a setuid or setgid entry (${mode})."
+        _gos_fail verification "archive ${archive_label} contains a setuid or setgid entry: ${line//[[:cntrl:]]/?}. If you built this archive, run 'chmod -R a-s go' before packaging it."
         return 1
         ;;
       -* | d*)
+        # BusyBox lists a hard link as "file -> target".
         case "$line" in
-          *' link to '*)
+          *' link to '* | *' -> '*)
             _gos_fail verification "archive ${archive_label} contains a hardlink entry."
             return 1
             ;;
@@ -2617,6 +2618,10 @@ _gos_inspect_tar_verbose_file() {
         # Reject symlinks with absolute targets, drive letters, or '..' traversal
         # before extraction; stage verification checks resolved paths afterwards.
         case "$line" in
+          *' -> '*' -> '*)
+            _gos_fail verification "archive ${archive_label} contains ambiguous symlink entry."
+            return 1
+            ;;
           *' -> '*)
             target="${line##* -> }"
             case "$target" in

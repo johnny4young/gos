@@ -39,8 +39,8 @@ while [ "\$#" -gt 0 ]; do
   esac
 done
 case "\$url" in
-  *.tar.gz) "$real_cp" "${test_root}/approved.tar.gz" "\$output" ;;
-  *) "${test_root}/original-curl" "\$url" | sed 's/expectedsha/$digest/g' ;;
+  *.tar.gz) "$real_cp" "\${GOS_TEST_ARCHIVE:-${test_root}/approved.tar.gz}" "\$output" ;;
+  *) "${test_root}/original-curl" "\$url" | sed "s/expectedsha/\${GOS_TEST_DIGEST:-$digest}/g" ;;
 esac
 CURL
 cat >"${fake_bin}/sha256sum" <<HASH
@@ -244,6 +244,9 @@ for evil_kind in evil-traversal evil-outside evil-symlink evil-hardlink evil-roo
   assert_status 4 "$status" "${evil_kind} rejected with exit 4" "$output"
   [ ! -e "${case_dir}/go" ] || fail "${evil_kind} must not activate an install"
   case "$evil_kind" in
+    evil-special-setuid) assert_contains "$output" "go/bin/gofmt. If you built this archive, run 'chmod -R a-s go'" "${evil_kind} entry and remedy" ;;
+  esac
+  case "$evil_kind" in
     evil-special-*) assert_contains "$output" "setuid or setgid entry" "${evil_kind} reason" ;;
   esac
 done
@@ -255,3 +258,44 @@ GOS_TEST_SHA256_VALUE="$plain_sha" run_gos "$case_dir" bash "$script" install 1.
 assert_status 0 "$status" "names containing s and S" "$output"
 [ -f "${case_dir}/go/src/Strings/README.S" ] || fail "an archive with plain modes was not installed"
 pass "archive pre-inspection reads special bits from the mode, not from entry names"
+
+# gos verify inspects the archive it downloads, even when its digest is official.
+case_dir="${test_root}/verify-special"
+run_gos "$case_dir" bash "$script" install 1.21.6
+assert_status 0 "$status" "install before verify" "$output"
+evil_tar="${test_root}/evil-special-setuid.tar.gz"
+GOS_TEST_ARCHIVE="$evil_tar" GOS_TEST_DIGEST="$(sha256_file "$evil_tar")" run_gos "$case_dir" bash "$script" verify
+assert_status 4 "$status" "verify with a setuid archive" "$output"
+assert_contains "$output" "setuid or setgid entry" "verify with a setuid archive"
+pass "verify rejects an official-digest archive with a setuid entry"
+
+# BusyBox lists a hard link as a regular file (or a directory) with " -> ", and
+# no tar quotes " -> " inside a name or a link target. The lines are real output.
+inspect_listing() {
+  printf '%s\n' "$1" >"${test_root}/listing"
+  set +e
+  output=$(bash -c '. "$1"; _gos_inspect_tar_verbose_file label "$2"' bash "$sourceable_script" "${test_root}/listing" 2>&1)
+  status=$?
+  set -e
+}
+for listing in \
+  'hardlink|-rwxr-xr-x 0/0         0 1970-01-01 00:00:00 go/x -> /victim/su' \
+  'hardlink|-rw-r--r-- 0/0         0 1970-01-01 00:00:00 go/x -> go/bin/go' \
+  'hardlink|drwxr-xr-x 0/0         0 1970-01-01 00:00:00 go/x/ -> /victim/su' \
+  'hardlink|-rwxr-xr-x  0 0      0           0 Dec 31  1969 go/x link to /victim/su' \
+  'disallowed|hrwxr-xr-x 0/0               0 1970-01-01 00:00 go/x link to victim/su' \
+  'ambiguous|lrwxrwxrwx 0/0         0 1970-01-01 00:00:00 go/s -> /victim/d -> x' \
+  'ambiguous|lrwxrwxrwx 0/0         0 1970-01-01 00:00:00 go/s -> y -> bin/go' \
+  'unreadable|lrwxrwxrwx 0/0         0 1970-01-01 00:00:00 go/s'; do
+  inspect_listing "${listing#*|}"
+  [ "$status" -ne 0 ] || fail "listing accepted: ${listing#*|}"
+  assert_contains "$output" "${listing%%|*}" "reason for ${listing#*|}"
+done
+for listing in \
+  '-rwxr-xr-x 0/0        49 1970-01-01 00:00:00 go/bin/go' \
+  'drwxr-xr-x 0/0         0 1970-01-01 00:00:00 go/src/' \
+  'lrwxrwxrwx 0/0         0 1970-01-01 00:00:00 go/s -> bin/go'; do
+  inspect_listing "$listing"
+  assert_status 0 "$status" "listing: ${listing}" "$output"
+done
+pass "archive pre-inspection rejects hard links and ambiguous symlinks in every tar's listing format"
