@@ -220,7 +220,7 @@ else
 fi
 
 if [ "$list_only" -eq 1 ]; then
-  printf '%s' "$selected" | while IFS= read -r path; do
+  while IFS= read -r path; do
     [ -n "$path" ] || continue
     reason="$(suite_skip_reason "$path")"
     if [ -n "$reason" ]; then
@@ -228,7 +228,7 @@ if [ "$list_only" -eq 1 ]; then
     else
       printf '%s\n' "$path"
     fi
-  done
+  done <<<"$selected"
   exit 0
 fi
 
@@ -315,6 +315,12 @@ report_suite() {
       assertion_skips=0
       [ "$status" != 0 ] || reason=invalid-assertion-skip-marker
     fi
+  fi
+  # Upstream Bash 3.2 ignores errexit for a failed ( ... ), so a suite can print
+  # a failed assertion and still exit 0. A missing log stays "missing-log".
+  if [ -z "$reason" ] && [ "$status" = 0 ] && [ -f "${log_dir}/${name}.log" ] \
+    && grep -q '^not ok - ' "${log_dir}/${name}.log"; then
+    reason=reported-failure
   fi
   if [ -n "$reason" ]; then
     label="FAILED, ${reason}"

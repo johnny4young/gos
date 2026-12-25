@@ -57,6 +57,8 @@ test_sha="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   cd "$tmp_repo"
   bash scripts/update-packaging.bash 9.8.7 "$test_sha"
 )
+subshell_status=$?
+[ "$subshell_status" -eq 0 ] || fail "update-packaging subshell exited ${subshell_status}"
 
 windows_url="https://github.com/johnny4young/gos/releases/download/v9.8.7/gos-windows.zip"
 assert_file_contains "$tmp_repo/packaging/chocolatey/gos.nuspec" "<version>9.8.7</version>"
