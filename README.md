@@ -571,8 +571,8 @@ upward using the following precedence:
 | 3 | `go.work` (`GOWORK`) | The newer of `toolchain goX.Y.Z` and `go X.Y`, as in `go`; wins over child `go.mod` when a workspace applies. |
 | 4 | `go.mod` | The newer of `toolchain goX.Y.Z` and `go X.Y`, as in `go`; also used as fallback when `go.work` has no version directive. |
 
-An explicit Go entry with a missing version fails instead of silently selecting
-a different toolchain.
+An explicit Go entry with a missing or invalid version fails instead of silently
+selecting a different toolchain.
 
 **`GOWORK` handling** matches `go` workspace discovery:
 

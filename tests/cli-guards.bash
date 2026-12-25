@@ -149,6 +149,32 @@ run_gos "$case_dir" bash "$script" install ""
 assert_contains "$output" "Usage: gos install <version>" "empty version usage"
 pass "unsafe or malformed versions are rejected before any network access"
 
+# Scripts and CI jobs pass on arguments they did not write.
+case_dir="${test_root}/hostile-arguments"
+hostile=$'1.2\033[31m\302\2332J\nFORGED|x'
+shown='1.2?[31m?2J?FORGED|x'
+for args in install use "" "status --"; do
+  # shellcheck disable=SC2086 # each entry is a command and an argument prefix
+  case "$args" in
+    'status --') run_gos "$case_dir" bash "$script" status "--${hostile}" ;;
+    *) run_gos "$case_dir" bash "$script" $args "$hostile" ;;
+  esac
+  assert_nonzero_status "$status" "gos ${args} with a hostile argument" "$output"
+  assert_terminal_safe "$output" "gos ${args} with a hostile argument"
+  assert_contains "$output" "$shown" "gos ${args} shows the argument masked"
+done
+for printer in _gos_error _gos_warning _gos_progress '_gos_print_styled_value 33 value='; do
+  # shellcheck disable=SC2016 # The child shell expands these.
+  run_gos "$case_dir" bash -c '. "$1"; $2 "$3"' bash "$sourceable_script" "$printer" "$hostile"
+  assert_terminal_safe "$output" "$printer"
+  assert_contains "$output" "$shown" "$printer"
+done
+GOS_TEST_STDERR_FILE="${case_dir}/stderr" run_gos "$case_dir" bash "$script" status --json "--${hostile}"
+assert_status 2 "$status" 'JSON error with a hostile argument' "$output"
+assert_json "$output" 'JSON error with a hostile argument'
+assert_contains "$output" '1.2\u001b[31m' 'JSON errors keep the exact text, escaped'
+pass "command-line text in messages cannot drive the terminal"
+
 case_dir="${test_root}/checksum-policy"
 GOS_TEST_REQUIRE_CHECKSUM=required run_gos "$case_dir" bash "$script" install 1.21.6
 [ "$status" -ne 0 ] || fail "install should reject an unknown checksum policy"
