@@ -369,7 +369,7 @@ for kind in $slot_kinds; do
   run_gos "$case_dir" bash "$script" prune
   assert_contains "$output" "found at ${case_dir}/go.gos-${kind}.999999 (remove it with: gos prune --rollback" "prune names a leftover ${kind} slot"
   if [ "$kind" = staging ]; then
-    assert_contains "$output" "which also removes the rollback copy; to keep that copy: sudo rm -rf \"${case_dir}/go.gos-staging.999999\")." "prune offers a way to keep the rollback copy"
+    assert_contains "$output" "which also removes the rollback copy; to keep that copy: sudo rm -rf '${case_dir}/go.gos-staging.999999')." "prune offers a way to keep the rollback copy"
   fi
   [ -d "${case_dir}/go.gos-${kind}.999999" ] || fail "plain prune removed the ${kind} slot"
   run_gos "$case_dir" bash "$script" prune --rollback
@@ -377,6 +377,35 @@ for kind in $slot_kinds; do
   [ ! -e "${case_dir}/go.gos-${kind}.999999" ] || fail "prune --rollback retained the ${kind} slot"
 done
 pass "status, doctor and prune cover every transient slot gos creates"
+
+# The printed sudo commands must survive a paste whatever the path holds.
+case_dir="${test_root}/staging-quoting"
+quoted_go="${case_dir}/a\"b'c \$HOME \`id\`/go"
+create_old_install "$quoted_go"
+mkdir -p "${quoted_go}.gos-staging.998/go" "${case_dir}/bin"
+cat >"${case_dir}/bin/rm" <<'STUCK_RM'
+#!/usr/bin/env bash
+case "${2:-}" in *.gos-staging.*) exit 1 ;; esac
+exec /bin/rm "$@"
+STUCK_RM
+cat >"${case_dir}/bin/sudo" <<'LOG_SUDO'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$GOS_TEST_SUDO_LOG"
+LOG_SUDO
+chmod +x "${case_dir}/bin/rm" "${case_dir}/bin/sudo"
+for command_args in "prune" "prune --rollback"; do
+  # shellcheck disable=SC2086 # Split the command on purpose.
+  GOS_TEST_INSTALL_DIR="$quoted_go" \
+    run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" bash "$script" $command_args
+  assert_status 0 "$status" "${command_args} with shell characters in the path" "$output"
+  printed=$(printf '%s\n' "$output" | sed -n 's/^.*: \(sudo rm -rf .*\)$/\1/p')
+  printed="${printed%).}"
+  : >"${case_dir}/sudo.log"
+  PATH="${case_dir}/bin:${original_path}" GOS_TEST_SUDO_LOG="${case_dir}/sudo.log" bash -c "$printed" || true
+  [ "$(cat "${case_dir}/sudo.log")" = "$(printf 'rm\n-rf\n%s' "${quoted_go}.gos-staging.998")" ] \
+    || fail "${command_args} printed an unsafe command: ${printed}"
+done
+pass "the printed sudo rm commands quote the staging path"
 
 # A staging directory that cannot be deleted is harmless: warn, keep it, leave
 # it out of what was removed, finish everything else and exit 0.
@@ -401,7 +430,7 @@ STUCK_RM
   XDG_DATA_HOME="${case_dir}/xdg" XDG_CONFIG_HOME="${case_dir}/xdg" GOS_TEST_STDERR_FILE="${case_dir}/stderr" \
     run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" bash "${case_dir}/bin/gos" $command_args
   assert_status 0 "$status" "${command_args} with a stuck staging directory" "$output"
-  assert_file_contains "${case_dir}/stderr" "Warning: could not remove ${case_dir}/go.gos-staging.998; remove it with: sudo rm -rf \"${case_dir}/go.gos-staging.998\""
+  assert_file_contains "${case_dir}/stderr" "Warning: could not remove ${case_dir}/go.gos-staging.998; remove it with: sudo rm -rf '${case_dir}/go.gos-staging.998'"
   assert_not_contains "$output" "go.gos-staging.998" "${command_args} does not report the stuck directory as removed"
   [ -d "${case_dir}/go.gos-staging.998/go" ] || fail "${command_args} lost the stuck staging directory"
   [ ! -e "${case_dir}/go.gos-staging.999" ] || fail "${command_args} stopped at the stuck staging directory"

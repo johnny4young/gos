@@ -499,9 +499,16 @@ case "${2:-}" in
     mkdir "${GOS_TEST_RO_TREE}/go1.21.6.gos-staging.999" "${GOS_TEST_RO_TREE}/go1.21.6.gos-staging.${GOS_TEST_HOLDER_PID}"
     chmod u-w "$GOS_TEST_RO_TREE"
     ;;
+  *.gos-rollback) [ -z "${GOS_TEST_STUCK_ROLLBACK:-}" ] || exit 1 ;;
 esac
 exec /bin/rm "$@"
 RACE_RM
+    # Only waiting for a lock sleeps.
+    cat >"${race_dir}/bin/sleep" <<'LOG_SLEEP'
+#!/usr/bin/env bash
+echo "$*" >>"$GOS_TEST_SLEEP_LOG"
+exec /bin/sleep "$@"
+LOG_SLEEP
     cat >"${case_dir}/bin/lift-sudo" <<'LIFT_SUDO'
 #!/usr/bin/env bash
 chmod u+w "$GOS_TEST_RO_TREE"
@@ -511,7 +518,7 @@ chmod u-w "$GOS_TEST_RO_TREE"
 exit "$status"
 LIFT_SUDO
     cp "${case_dir}/bin/lift-sudo" "${race_dir}/bin/sudo"
-    chmod +x "${race_dir}/bin/rm" "${race_dir}/bin/sudo"
+    chmod +x "${race_dir}/bin/rm" "${race_dir}/bin/sleep" "${race_dir}/bin/sudo"
     chmod 555 "$race_versions"
     GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$race_versions" GOS_TEST_CACHE_DIR="${race_dir}/cache" \
       run_gos "$race_dir" env PATH="${race_dir}/bin:${fake_bin}:${original_path}" \
@@ -527,24 +534,44 @@ LIFT_SUDO
       || fail "prune removed a staging directory without the versions lock"
     rm -rf "${race_versions}/go1.21.6.gos-backup.999"
 
-    # Listed before the decision: prune tries the tree lock, so it keeps them
-    # while another gos holds it and removes them with sudo once it is free.
-    for lock_owner in live none; do
-      [ "$lock_owner" = live ] || rm -rf "${race_versions}/.gos-lock"
+    # Listed before the decision: prune tries the tree lock without waiting, so
+    # it keeps them while a lock is there and removes them with sudo once free.
+    mkdir -p "${root_b}.gos-rollback"
+    for lock_owner in live-stuck-rollback live stale none; do
+      stuck_rollback=""
+      prune_flags=(--rollback)
+      case "$lock_owner" in
+        live-stuck-rollback) stuck_rollback=1 prune_flags+=(--json) ;;
+        stale) printf '999999\n' >"${race_versions}/.gos-lock/pid" ;;
+        none) rm -rf "${race_versions}/.gos-lock" ;;
+      esac
       chmod 555 "$race_versions"
       GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$race_versions" GOS_TEST_CACHE_DIR="${race_dir}/cache" \
-        run_gos "$race_dir" env PATH="${race_dir}/bin:${fake_bin}:${original_path}" \
-        GOS_TEST_RO_TREE="$race_versions" bash "$script" prune --rollback
+        run_gos "$race_dir" env PATH="${race_dir}/bin:${fake_bin}:${original_path}" GOS_LOCK_WAIT=5 \
+        GOS_TEST_SLEEP_LOG="${race_dir}/sleep.log" GOS_TEST_STUCK_ROLLBACK="$stuck_rollback" \
+        GOS_TEST_RO_TREE="$race_versions" bash "$script" prune "${prune_flags[@]}"
       chmod 755 "$race_versions"
-      if [ "$lock_owner" = live ]; then
-        assert_status 0 "$status" "prune --rollback with staging under another gos's versions lock" "$output"
-        assert_contains "$output" "Warning: could not lock ${race_versions}; keeping its leftover staging directories." "prune explains the busy tree"
-        [ -d "${race_versions}/go1.21.6.gos-staging.999" ] && [ -d "${race_versions}/go1.21.6.gos-staging.$$" ] \
-          || fail "prune removed a staging directory under another gos's versions lock"
-      else
+      [ ! -e "${race_dir}/sleep.log" ] || fail "prune --rollback waited for the versions lock (${lock_owner})"
+      if [ "$lock_owner" = none ]; then
         assert_status 0 "$status" "prune --rollback with staging in a read-only tree" "$output"
         [ -z "$(find "$race_versions" -name '*.gos-staging.*')" ] || fail "prune retained staging in a read-only tree"
         [ ! -e "${race_versions}/.gos-lock" ] || fail "prune left the versions lock behind"
+        continue
+      fi
+      [ -d "${race_versions}/go1.21.6.gos-staging.999" ] && [ -d "${race_versions}/go1.21.6.gos-staging.$$" ] \
+        || fail "prune removed a staging directory without the versions lock (${lock_owner})"
+      if [ "$lock_owner" = live-stuck-rollback ]; then
+        # A later failure must not inherit the lock's exit code, class or message.
+        assert_status 1 "$status" "prune --rollback failing after a busy tree" "$output"
+        assert_contains "$output" '{"error":{"code":"failure","message":"command failed with exit status 1."}}' "a later failure reports itself"
+        continue
+      fi
+      assert_status 0 "$status" "prune --rollback with staging under a ${lock_owner} versions lock" "$output"
+      assert_contains "$output" "Retry gos prune --rollback when gos doctor shows no versions lock." "prune says when to retry"
+      if [ "$lock_owner" = live ]; then
+        assert_contains "$output" "Warning: could not lock ${race_versions}; keeping its leftover staging directories." "prune explains the busy tree"
+      else
+        assert_contains "$output" "Warning: stale gos lock found at ${race_versions}/.gos-lock; keeping the leftover staging directories in ${race_versions}. gos doctor prints the command that removes the lock." "prune names the stale lock"
       fi
     done
 
