@@ -4479,46 +4479,68 @@ _gos_active_go_path() {
   command -v go 2>/dev/null || return 1
 }
 
-# Set _gos_path_go to the go that PATH finds and _gos_path_state to missing, ok
-# (the managed one), auto (put first by the gos env --auto hook) or shadowed.
-# Always returns 0: callers run under errexit.
+# Set _gos_path_go to the go that the PATH in $1 finds, and _gos_path_state to
+# missing, ok (the managed one) or shadowed. Always returns 0: callers run
+# under errexit.
 _gos_check_path_go() {
-  local bin="${GOS_INSTALL_DIR}/bin"
+  local bin="${GOS_INSTALL_DIR}/bin" PATH="$1"
   _gos_path_go=$(_gos_active_go_path) || _gos_path_go=""
   if [ -z "$_gos_path_go" ]; then
     _gos_path_state="missing"
   elif [ "$_gos_path_go" = "${bin}/go" ] || [ "$_gos_path_go" = "${bin}/go.exe" ] \
     || [ "$_gos_path_go" -ef "${bin}/go" ]; then
     _gos_path_state="ok"
-  elif [ -n "${GOS_AUTO_BIN:-}" ] && [ "${_gos_path_go%/*}" = "$GOS_AUTO_BIN" ]; then
-    _gos_path_state="auto"
   else
     _gos_path_state="shadowed"
   fi
 }
 
-# Like _gos_check_path_go, but for the shell's next prompt, when the hook reads
-# the project again and either selects its pin or drops its PATH entry.
-_gos_check_path_go_next_prompt() {
-  local pinned pinned_go path
-  _gos_check_path_go
-  if [ "$_gos_path_state" != "auto" ] || ! _gos_versions_mode; then
-    return 0
+# Print PATH without the entry added by the gos env --auto hook: what the shell
+# uses where no installed pin applies.
+_gos_path_without_hook() {
+  local path=":${PATH}:"
+  if [ -n "${GOS_AUTO_BIN:-}" ]; then
+    case "$path" in
+      *":${GOS_AUTO_BIN}:"*) path="${path%%":${GOS_AUTO_BIN}:"*}:${path#*":${GOS_AUTO_BIN}:"}" ;;
+    esac
   fi
-
-  pinned=$(cmd___project_version "$PWD" 2>/dev/null) || pinned=""
-  pinned_go="${GOS_VERSIONS_DIR}/go${pinned}/bin/go"
-  if [ -n "$pinned" ] && [ -x "$pinned_go" ]; then
-    _gos_path_go="$pinned_go"
-    [ ! "$pinned_go" -ef "${GOS_INSTALL_DIR}/bin/go" ] || _gos_path_state="ok"
-    return 0
-  fi
-
-  path=":${PATH}:"
-  path="${path%%":${GOS_AUTO_BIN}:"*}:${path#*":${GOS_AUTO_BIN}:"}"
   path="${path#:}"
-  local PATH="${path%:}" GOS_AUTO_BIN=""
-  _gos_check_path_go
+  printf '%s\n' "${path%:}"
+}
+
+# Predict the go that the shell runs after its next prompt, when a loaded hook
+# reads the project again. _gos_path_go and _gos_path_state describe PATH
+# without the hook's entry; _gos_path_hook says what the hook does on top:
+#   ""      no pin applies, so that go is the one that runs
+#   pin     it puts go<_gos_path_pin> first, and that go runs elsewhere
+#   unsure  it may keep or reorder PATH here, and that go runs elsewhere
+# Returns 1 when the managed Go will run, or when gos cannot tell.
+_gos_predict_path_go() {
+  local pinned_go
+  _gos_path_hook="" _gos_path_pin=""
+  if [ -n "${GOS_AUTO_BIN:-}" ] && ! [ "${GOS_AUTO_BIN%/*/bin}" -ef "$GOS_VERSIONS_DIR" ]; then
+    # The hook reads another versions directory than this run.
+    return 1
+  fi
+
+  if [ -n "${GOS_AUTO_STATE:-}" ] && _gos_versions_mode; then
+    _gos_path_pin=$(cmd___project_version "$PWD" 2>/dev/null) || _gos_path_pin=""
+    pinned_go="${GOS_VERSIONS_DIR}/go${_gos_path_pin}/bin/go"
+    if [ -n "$_gos_path_pin" ] && [ -x "$pinned_go" ]; then
+      _gos_path_hook="pin"
+      # With this pin already selected here, the hook may see no change and
+      # leave alone a PATH that was edited since.
+      if [ "${GOS_AUTO_PWD:-}" = "$PWD" ] && [ "${pinned_go%/*}" -ef "${GOS_AUTO_BIN:-}" ] \
+        && ! [ "$(_gos_active_go_path)" -ef "$pinned_go" ]; then
+        _gos_path_hook="unsure"
+      elif [ "$pinned_go" -ef "${GOS_INSTALL_DIR}/bin/go" ]; then
+        return 1
+      fi
+    fi
+  fi
+
+  _gos_check_path_go "$(_gos_path_without_hook)"
+  [ -n "$_gos_path_hook" ] || [ "$_gos_path_state" != "ok" ]
 }
 
 # Print the version of a working managed Go when PATH has no go at all.
@@ -4529,37 +4551,59 @@ _gos_go_version_outside_path() {
 
 # Print how to put the managed Go on PATH. The literal line works even when gos
 # itself is not on PATH or GOS_INSTALL_DIR was set for one command only.
+# Usage: _gos_print_path_setup now|profile [move]
 _gos_print_path_setup() {
-  local shell="${SHELL:-}" kind="posix"
+  local when="$1" shell="${SHELL:-}" kind="posix" dir="${GOS_INSTALL_DIR}/bin"
+  shift
+  if [ "$(_gos_os)" = "windows" ]; then
+    # gos.cmd also runs this from PowerShell and cmd, which have no export.
+    dir=$(cygpath -w "$dir" 2>/dev/null) || dir="${GOS_INSTALL_DIR}/bin"
+    echo "Add this directory to your PATH, before any other Go: ${dir}"
+    printf 'In Git Bash: %s\n' "$(_gos_path_setup_line posix)"
+    return 0
+  fi
+
   [ "${shell##*/}" != "fish" ] || kind="fish"
-  echo "Run this now, and add it to your shell profile after any other Go setup (and before a 'gos env --auto' line):"
+  if [ "$when" = "now" ]; then
+    echo "Run this now, and add it to your shell profile after any other Go setup (and before a 'gos env --auto' line):"
+  else
+    echo "Add this to your shell profile after any other Go setup (and before the 'gos env --auto' line):"
+  fi
   printf '  %s\n' "$(_gos_path_setup_line "$kind" "$@")"
 }
 
 # After an activation, warn when the user's shell will run another go or none.
 _gos_warn_path_go() {
-  local bin="${GOS_INSTALL_DIR}/bin" new version
+  local bin="${GOS_INSTALL_DIR}/bin" new version when="now" where=""
   # This PATH is not the user's: the action adds bin for later steps only, and
   # sudo usually replaces it.
   if [ "${GITHUB_ACTIONS:-}" = "true" ] || [ -n "${SUDO_USER:-}" ]; then
     return 0
   fi
 
-  _gos_check_path_go_next_prompt
+  _gos_predict_path_go || return 0
+  if [ "$_gos_path_hook" = "pin" ]; then
+    new=$(_gos_extract_go_version "$_gos_checked_version") || new=""
+    new="${new:+go${new}}"
+    version="the auto-switch hook selects go${_gos_path_pin} in this project, not ${new:-the activated Go}"
+    [ "$_gos_path_state" != "ok" ] || version="${version}, which applies outside it or after you change the pin"
+    _gos_warning "${version}."
+  fi
+  if [ -n "$_gos_path_hook" ]; then
+    # Run now, the line would put the managed Go ahead of the pin.
+    when="profile"
+    where="outside this project, "
+  fi
+
   case "$_gos_path_state" in
     missing)
-      _gos_warning "go is not in your PATH, so your shell will not find the Go in ${bin}."
-      _gos_print_path_setup >&2
+      _gos_warning "${where}go is not in your PATH, so your shell will not find the Go in ${bin}."
+      _gos_print_path_setup "$when" >&2
       ;;
     shadowed)
       version=$(_gos_go_version_of "$_gos_path_go") || version=""
-      _gos_warning "your shell will still use ${version:+go${version} from }${_gos_path_go} instead of the Go in ${bin}."
-      _gos_print_path_setup move >&2
-      ;;
-    auto)
-      new=$(_gos_extract_go_version "$_gos_checked_version") || new=""
-      new="${new:+go${new}}"
-      _gos_warning "the auto-switch hook keeps ${_gos_path_go%/*} first in PATH, so ${new:-the activated Go} is not in use in this shell; it applies outside the pinned project or after you change its pin."
+      _gos_warning "${where}your shell will still use ${version:+go${version} from }${_gos_path_go} instead of the Go in ${bin}."
+      _gos_print_path_setup "$when" move >&2
       ;;
   esac
 }
@@ -4853,7 +4897,14 @@ cmd_check() {
   echo "Latest:  go${latest}"
   if [ "$current" = "none" ] && installed=$(_gos_go_version_outside_path); then
     echo "Current: none (go${installed} is installed in ${GOS_INSTALL_DIR}/bin, but it is not in PATH)"
-    _gos_print_path_setup
+    if _gos_go_version_is_newer "$latest" "$installed"; then
+      _gos_print_styled_value 33 '' 'Update available. Install it with: gos latest'
+    fi
+    _gos_print_path_setup now
+    # The support line below then covers this Go too.
+    current="$installed"
+    supported_minors=$(_gos_supported_minors) || supported_minors=""
+    support_status=$(_gos_version_support "$current" "$supported_minors")
   elif [ "$current" = "none" ]; then
     echo "Current: none (no Go installation found)"
     echo "Install it with: gos latest"
@@ -7482,8 +7533,11 @@ cmd_env() {
     return 0
   fi
 
-  _gos_path_setup_line "$shell_kind"
-  if [ "$auto" = "true" ]; then
+  if [ "$auto" != "true" ]; then
+    _gos_path_setup_line "$shell_kind" move
+  else
+    # No move in fish: sourcing this again would put the managed Go before the pin.
+    _gos_path_setup_line "$shell_kind"
     "_gos_env_auto_${shell_kind}"
   fi
 }
@@ -8250,7 +8304,7 @@ _gos_go_version_output_is_valid() {
 
 cmd_doctor() {
   local go_status
-  local os arch macos_version raw_os raw_arch arch_error arch_note rosetta install_error mirror_error versions_error feed_ttl_error cache_dir_error go_path go_version go_valid go_bin arg doctor_fix="false" cache_dir_valid="true"
+  local os arch macos_version raw_os raw_arch arch_error arch_note rosetta install_error mirror_error versions_error feed_ttl_error cache_dir_error go_path go_version go_valid go_bin arg hooked="" doctor_fix="false" cache_dir_valid="true"
   GOS_DOCTOR_PROBLEMS=0
   GOS_DOCTOR_WARNINGS=0
   GOS_DOCTOR_JSON_ITEMS=""
@@ -8387,12 +8441,13 @@ cmd_doctor() {
 
   go_bin="${GOS_INSTALL_DIR}/bin"
   if [ -d "$go_bin" ]; then
-    _gos_check_path_go
+    # Judge what is left where no pin applies: the hook's own entry hides it.
+    _gos_check_path_go "$(_gos_path_without_hook)"
+    [ -z "${GOS_AUTO_BIN:-}" ] || [ "${go_path%/*}" != "$GOS_AUTO_BIN" ] || hooked="true"
     case "$_gos_path_state" in
-      ok) _gos_doctor_check "ok" "path-order" "PATH resolves go from ${_gos_path_go%/*}" ;;
-      auto) _gos_doctor_check "ok" "path-order" "PATH resolves go from ${_gos_path_go%/*} (set by gos env --auto)" ;;
-      missing) _gos_doctor_check "problem" "path-order" "${go_bin} exists but go is not on PATH" "Add ${go_bin} to PATH." ;;
-      *) _gos_doctor_check "problem" "path-order" "PATH resolves go from ${_gos_path_go}, not ${go_bin}" "Put ${go_bin} before other Go installations in PATH." ;;
+      ok) _gos_doctor_check "ok" "path-order" "PATH resolves go from ${go_path%/*}${hooked:+ (set by gos env --auto)}" ;;
+      missing) _gos_doctor_check "problem" "path-order" "${go_bin} exists but go is not on PATH${hooked:+ outside the pinned project}" "Add ${go_bin} to PATH." ;;
+      *) _gos_doctor_check "problem" "path-order" "${hooked:+outside the pinned project, }PATH resolves go from ${_gos_path_go}, not ${go_bin}" "Put ${go_bin} before other Go installations in PATH." ;;
     esac
   else
     _gos_doctor_check "warn" "path-order" "${go_bin} does not exist yet"
@@ -9785,10 +9840,10 @@ _gos_preflight() {
 }
 
 _gos_brief_status() {
-  local active go_path resolved version source project_resolved
+  local active go_path resolved version source project_resolved installed=""
   active=$(_gos_current)
-  if [ "$active" = "none" ] && version=$(_gos_go_version_outside_path); then
-    _gos_print_styled_value 33 'Active:  ' 'none' " (go${version} is installed in ${GOS_INSTALL_DIR}/bin, but it is not in PATH)"
+  if [ "$active" = "none" ] && installed=$(_gos_go_version_outside_path); then
+    _gos_print_styled_value 33 'Active:  ' 'none' " (go${installed} is installed in ${GOS_INSTALL_DIR}/bin, but it is not in PATH)"
   elif [ "$active" = "none" ]; then
     _gos_print_styled_value 33 'Active:  ' 'none' ' (install one with: gos latest)'
   else
@@ -9801,6 +9856,7 @@ _gos_brief_status() {
     source="${resolved#*|}"
     project_resolved=$(_gos_resolve_installed_version "$version")
     local brief_matches="false"
+    active="${installed:-$active}"
     if [ "$active" = "$version" ] || [ "$active" = "$project_resolved" ]; then
       brief_matches="true"
     elif [ "$active" != "none" ] && _gos_version_is_bare_minor "$version"; then
@@ -9810,6 +9866,8 @@ _gos_brief_status() {
     fi
     if [ "$brief_matches" != "true" ]; then
       printf "Project: go%s (%s — run 'gos use' to switch)\n" "$version" "$source"
+    elif [ -n "$installed" ]; then
+      printf "Project: go%s (%s — run 'gos env' for the PATH setup)\n" "$version" "$source"
     else
       printf 'Project: go%s (%s)\n' "$version" "$source"
     fi

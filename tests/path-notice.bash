@@ -163,6 +163,20 @@ if [ -n "$parser" ]; then
 fi
 pass "the PATH line matches the shell and stays quoted"
 
+# gos.cmd also starts gos from PowerShell and cmd, so no command is given as is.
+case_dir="${test_root}/windows"
+make_go "${case_dir}/go/bin/go" 1.20.0
+make_go "${case_dir}/go.gos-rollback/bin/go" 1.21.6
+mkdir -p "${case_dir}/bin"
+# shellcheck disable=SC2016 # Expanded by the fake.
+printf '#!/usr/bin/env bash\n[ "$1" = -w ] && echo "C:\\\\native${2##*/windows}"\n' >"${case_dir}/bin/cygpath"
+chmod +x "${case_dir}/bin/cygpath"
+GOS_TEST_UNAME_S=MINGW64_NT-10.0 run_split "windows" "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" bash "$script" rollback
+assert_contains "$stderr" "Add this directory to your PATH, before any other Go: C:\\native/go/bin" "windows"
+assert_contains "$stderr" "In Git Bash: export PATH='${case_dir}/go/bin':\"\$PATH\"" "windows"
+assert_not_contains "$stderr" "Run this now" "windows"
+pass "on Windows the PATH advice fits PowerShell, cmd and Git Bash"
+
 case_dir="${test_root}/reports"
 make_go "${case_dir}/go/bin/go" 1.21.6
 not_in_path="none (go1.21.6 is installed in ${case_dir}/go/bin, but it is not in PATH)"
@@ -174,7 +188,19 @@ if [ -n "$parser" ]; then
   run_without_go "check outside PATH" "$case_dir" bash "$script" check
   assert_contains "$output" "Current: ${not_in_path}" "check outside PATH"
   assert_contains "$output" "  export PATH='${case_dir}/go/bin':\"\$PATH\"" "check outside PATH"
-  assert_not_contains "$output" "Install it with: gos latest" "check outside PATH"
+  assert_not_contains "$output" "gos latest" "check outside PATH"
+  mkdir -p "${case_dir}/project"
+  printf '1.21.6\n' >"${case_dir}/project/.go-version"
+  pushd "${case_dir}/project" >/dev/null
+  run_without_go "bare gos in a project outside PATH" "$case_dir" bash "$script"
+  popd >/dev/null
+  assert_contains "$output" "Project: go1.21.6 (" "bare gos in a project outside PATH"
+  assert_contains "$output" "run 'gos env' for the PATH setup" "bare gos in a project outside PATH"
+  assert_not_contains "$output" "gos use" "bare gos in a project outside PATH"
+  make_go "${test_root}/reports-old/go/bin/go" 1.18.0
+  run_without_go "check outdated outside PATH" "${test_root}/reports-old" bash "$script" check
+  assert_contains "$output" "Update available. Install it with: gos latest" "check outdated outside PATH"
+  assert_contains "$output" "Go 1.18 no longer receives security patches" "check outdated outside PATH"
   run_without_go "check --json outside PATH" "$case_dir" bash "$script" check --json
   assert_json "$output" "check --json outside PATH"
   assert_contains "$output" '{"current":null,' "check --json outside PATH"
@@ -189,72 +215,148 @@ assert_contains "$output" "Install it with: gos latest" "check with a broken go"
 pass "bare gos and gos check tell a Go outside PATH from no Go"
 
 # The auto-switch hook, sourced as a user's shell does. Each case sets the
-# project up, runs one line, and checks what the next prompt runs.
+# project up, runs one line, and checks what the next prompt runs there and in a
+# directory without a pin: expected is "<selected pin>|<next go>|<outside go>".
+# Every version that gos names must then match what the real shell ran.
 hook_case() {
-  local name="$1" before="$2" command="$3" after="$4"
-  hook_dir="${test_root}/hook-${name}"
-  mkdir -p "${hook_dir}/project" "${hook_dir}/bin"
+  local name="$1" before="$2" command="$3" expected="$4" selected next outside done_go sentence
+  hook_dir="${test_root}/hook-${hook_shell##*/}-${name}"
+  mkdir -p "${hook_dir}/project" "${hook_dir}/outside" "${hook_dir}/bin"
   printf '#!/usr/bin/env bash\nexec bash "%s" "$@"\n' "$script" >"${hook_dir}/bin/gos"
   chmod +x "${hook_dir}/bin/gos"
   make_go "${hook_dir}/versions/go1.20.0/bin/go" 1.20.0
   make_go "${hook_dir}/versions/go1.21.5/bin/go" 1.21.5
   make_go "${hook_dir}/versions/go1.22.0/bin/go" 1.22.0
   ln -s "${hook_dir}/versions/go1.22.0" "${hook_dir}/go"
-  cat >"${hook_dir}/session.bash" <<SESSION
+  cat >"${hook_dir}/session" <<SESSION
 set -euo pipefail
 unset GITHUB_ACTIONS SUDO_USER GOS_AUTO_BIN GOS_AUTO_PWD GOS_AUTO_STATE GOS_AUTO_HINTED GOWORK GOS_HOME
 unset GOS_AUTO_MANIFEST GOS_AUTO_INSTALLED PROMPT_COMMAND
+report() { printf '%s=%s\n' "\$1" "\$(command -v go >/dev/null && go version || echo none)"; }
 export SHELL=/bin/bash GOS_INSTALL_DIR="\$1/go" GOS_VERSIONS_DIR="\$1/versions" GOS_CACHE_DIR="\$1/cache"
 cd "\$1/project"
 ${before}
 eval "\$(gos env --auto)"
 __gos_auto_switch
-printf 'before=%s\n' "\${GOS_AUTO_BIN:-}"
+printf 'before=%s\n' "\${GOS_AUTO_BIN:-none}"
 { ${command}; } 2>"\$1/stderr"
 __gos_auto_switch
-printf 'next=%s\n' "\$(command -v go >/dev/null && go version || echo none)"
+report next
+cd "\$1/outside"
+__gos_auto_switch
+report outside
 SESSION
-  output=$(PATH="${hook_dir}/bin:${tools_bin}" bash "${hook_dir}/session.bash" "$hook_dir" 2>&1) \
-    || fail "hook ${name}: session failed: ${output} $(cat "${hook_dir}/stderr" 2>/dev/null)"
+  name="${hook_shell##*/} hook ${name}"
+  output=$(PATH="${hook_dir}/bin:${tools_bin}" "$hook_shell" "${hook_dir}/session" "$hook_dir" 2>&1) \
+    || fail "${name}: session failed: ${output} $(cat "${hook_dir}/stderr" 2>/dev/null)"
   stderr=$(<"${hook_dir}/stderr")
-  assert_contains "$output" "before=${hook_dir}/versions/go${after%%|*}/bin" "hook ${name}: selected pin"
-  assert_contains "$output" "next=${after#*|}" "hook ${name}: next prompt"
+  selected="${expected%%|*}"
+  [ "$selected" = "none" ] || selected="${hook_dir}/versions/go${selected}/bin"
+  assert_contains "$output" "before=${selected}" "${name}: selected pin"
+  next=$(printf '%s\n' "$output" | sed -n 's/^next=//p' | sed 's/^go version go\([^ ]*\).*/\1/')
+  outside=$(printf '%s\n' "$output" | sed -n 's/^outside=//p' | sed 's/^go version go\([^ ]*\).*/\1/')
+  [ "${next}|${outside}" = "${expected#*|}" ] || fail "${name}: expected ${expected}, the shell ran ${next}|${outside}"
+  done_go=$(printf '%s\n' "$output" | sed -n 's/^Done! go version go\([^ ]*\).*/\1/p')
+
+  while IFS= read -r sentence; do
+    case "$sentence" in
+      *"hook selects go"*)
+        assert_contains "$sentence" "selects go${next} in this project, not go${done_go}" "${name}: real next go"
+        [ "$next" != "$done_go" ] || fail "${name}: false warning: ${sentence}"
+        case "$sentence" in *"applies outside"*) [ "$outside" = "$done_go" ] || fail "${name}: outside runs ${outside}: ${sentence}" ;; esac
+        ;;
+      *"outside this project, go is not in"*) [ "$outside" = "none" ] || fail "${name}: outside runs ${outside}: ${sentence}" ;;
+      *"outside this project, your shell"*) assert_contains "$sentence" "use go${outside} from" "${name}: real outside go" ;;
+      *"go is not in your PATH"*) [ "$next" = "none" ] || fail "${name}: next runs ${next}: ${sentence}" ;;
+      *"your shell will still use"*) assert_contains "$sentence" "use go${next} from" "${name}: real next go" ;;
+    esac
+  done <<<"$stderr"
 }
 
-if [ "$symlinks" -eq 1 ]; then
-  pin='echo 1.20.0 >.go-version'
+hook_cases() {
+  local pin='echo 1.20.0 >.go-version' other="${test_root}/other" drop_managed add_patch
   # Drop the managed bin from PATH, keeping the hook's own entry.
   # shellcheck disable=SC2016 # Expanded by the session.
   drop_managed='PATH="${PATH%%:$GOS_INSTALL_DIR/bin:*}:${PATH#*:$GOS_INSTALL_DIR/bin:}"; [ "$(command -v go)" = "$GOS_AUTO_BIN/go" ]'
+  make_go "${other}/go" 1.19.0
 
-  hook_case "pin-kept" "$pin" "gos use 1.21.5" "1.20.0|go version go1.20.0"
-  assert_contains "$stderr" "Warning: the auto-switch hook keeps ${hook_dir}/versions/go1.20.0/bin first in PATH, so go1.21.5 is not in use in this shell" "hook keeps the pin"
+  hook_case "pin-kept" "$pin" "gos use 1.21.5" "1.20.0|1.20.0|1.21.5"
+  assert_contains "$stderr" "Warning: the auto-switch hook selects go1.20.0 in this project, not go1.21.5, which applies outside it or after you change the pin." "hook keeps the pin"
   assert_not_contains "$stderr" "export PATH" "hook keeps the pin"
 
-  hook_case "new-pin" "$pin" "gos pin 1.21.5 && gos use 1.22.0" "1.20.0|go version go1.21.5"
-  assert_contains "$stderr" "hook keeps ${hook_dir}/versions/go1.21.5/bin first in PATH, so go1.22.0 is not in use" "hook names the new pin"
+  hook_case "new-pin" "$pin" "gos pin 1.21.5 && gos use 1.22.0" "1.20.0|1.21.5|1.22.0"
+  assert_contains "$stderr" "hook selects go1.21.5 in this project, not go1.22.0" "hook names the new pin"
 
-  hook_case "use-pin" "$pin" "gos use" "1.20.0|go version go1.20.0"
+  hook_case "first-pin" ":" "gos pin 1.20.0 && gos use 1.21.5" "none|1.20.0|1.21.5"
+  assert_contains "$stderr" "hook selects go1.20.0 in this project, not go1.21.5" "hook selects a pin added now"
+
+  hook_case "pin-managed" "$pin" "gos pin 1.21.5 && gos use 1.20.0" "1.20.0|1.21.5|1.20.0"
+  assert_contains "$stderr" "hook selects go1.21.5 in this project, not go1.20.0" "activating the pin that the hook leaves"
+
+  # shellcheck disable=SC2016 # Expanded by the session.
+  hook_case "next-project" "$pin" 'mkdir ../second; echo 1.21.5 >../second/.go-version; cd ../second && gos use 1.22.0' "1.20.0|1.21.5|1.22.0"
+  assert_contains "$stderr" "hook selects go1.21.5 in this project, not go1.22.0" "another pinned project"
+
+  hook_case "use-pin" "$pin" "gos use" "1.20.0|1.20.0|1.20.0"
   assert_silent "activating the pin"
 
-  hook_case "pin-and-use" "$pin" "gos pin 1.21.5 && gos use" "1.20.0|go version go1.21.5"
+  hook_case "pin-and-use" "$pin" "gos pin 1.21.5 && gos use" "1.20.0|1.21.5|1.21.5"
   assert_silent "pin and use"
 
   # shellcheck disable=SC2016 # Expanded by the session.
+  hook_case "pin-installed-now" 'mv "$GOS_VERSIONS_DIR/go1.21.5" "$1/aside"; echo 1.21.5 >.go-version' \
+    "PATH=\"${other}:\$PATH\"; mv \"\$1/aside\" \"\$GOS_VERSIONS_DIR/go1.21.5\"; gos use" "none|1.21.5|1.19.0"
+  assert_silent "activating the pin the hook asked for"
+
+  # shellcheck disable=SC2016 # Expanded by the session.
   add_patch='cp -R "$GOS_VERSIONS_DIR/go1.21.5" "$GOS_VERSIONS_DIR/go1.21.6"; sed "s/1\.21\.5/1.21.6/" "$GOS_VERSIONS_DIR/go1.21.5/bin/go" >"$GOS_VERSIONS_DIR/go1.21.6/bin/go"'
-  hook_case "minor-only" "printf 'module m\n\ngo 1.21\n' >go.mod" "${add_patch}; gos use 1.21.6" "1.21.5|go version go1.21.6"
+  hook_case "minor-only" "printf 'module m\n\ngo 1.21\n' >go.mod" "${add_patch}; gos use 1.21.6" "1.21.5|1.21.6|1.21.6"
   assert_silent "a second patch of a minor-only pin"
 
-  hook_case "pin-removed" "$pin" "rm .go-version; gos use 1.21.5" "1.20.0|go version go1.21.5"
+  hook_case "pin-removed" "$pin" "rm .go-version; gos use 1.21.5" "1.20.0|1.21.5|1.21.5"
   assert_silent "pin removed"
 
-  hook_case "removed-missing" "$pin" "${drop_managed}; rm .go-version; gos use 1.21.5" "1.20.0|none"
-  assert_contains "$stderr" "Warning: go is not in your PATH" "pin removed without the managed bin"
+  hook_case "pin-uninstalled" "$pin" "rm -rf \"\$GOS_VERSIONS_DIR/go1.20.0\"; gos use 1.21.5" "1.20.0|1.21.5|1.21.5"
+  assert_silent "pin uninstalled"
 
-  make_go "${test_root}/other/go" 1.19.0
-  hook_case "removed-shadowed" "$pin" "${drop_managed}; PATH=\"\$PATH:${test_root}/other\"; rm .go-version; gos use 1.21.5" "1.20.0|go version go1.19.0"
-  assert_contains "$stderr" "Warning: your shell will still use go1.19.0 from ${test_root}/other/go instead" "pin removed with another go"
-  pass "with the auto-switch hook, the warning matches what the next prompt runs"
+  hook_case "removed-missing" "$pin" "${drop_managed}; rm .go-version; gos use 1.21.5" "1.20.0|none|none"
+  assert_contains "$stderr" "Warning: go is not in your PATH" "pin removed without the managed bin"
+  assert_contains "$stderr" "Run this now, and add it" "pin removed without the managed bin"
+
+  hook_case "removed-shadowed" "$pin" "${drop_managed}; PATH=\"\$PATH:${other}\"; rm .go-version; gos use 1.21.5" "1.20.0|1.19.0|1.19.0"
+  assert_contains "$stderr" "Warning: your shell will still use go1.19.0 from ${other}/go instead" "pin removed with another go"
+
+  hook_case "outside-missing" "$pin" "${drop_managed}; gos use 1.21.5" "1.20.0|1.20.0|none"
+  assert_contains "$stderr" "hook selects go1.20.0 in this project, not go1.21.5." "pin kept without the managed bin"
+  assert_contains "$stderr" "Warning: outside this project, go is not in your PATH" "pin kept without the managed bin"
+
+  hook_case "outside-shadowed" "$pin" "${drop_managed}; PATH=\"\$PATH:${other}:\$GOS_INSTALL_DIR/bin\"; gos use 1.21.5" "1.20.0|1.20.0|1.19.0"
+  assert_contains "$stderr" "Warning: outside this project, your shell will still use go1.19.0 from ${other}/go" "pin kept with another go"
+  assert_contains "$stderr" "Add this to your shell profile" "pin kept with another go"
+  assert_not_contains "$stderr" "Run this now" "the PATH line must not replace the pin"
+
+  # The hook leaves a PATH edited since it selected the same pin, unless
+  # something else changed: gos only states what is true either way.
+  hook_case "edited-shadowed" "$pin" "PATH=\"${other}:\$PATH\"; gos use 1.21.5" "1.20.0|1.19.0|1.19.0"
+  assert_contains "$stderr" "Warning: outside this project, your shell will still use go1.19.0" "PATH edited in the project"
+  assert_not_contains "$stderr" "hook selects" "PATH edited in the project"
+  hook_case "edited-managed" "$pin" "PATH=\"\$GOS_INSTALL_DIR/bin:\$PATH\"; gos use 1.21.5" "1.20.0|1.21.5|1.21.5"
+  assert_silent "managed bin put before the pin"
+
+  # shellcheck disable=SC2016 # Expanded by the session.
+  hook_case "one-off-dirs" "$pin" 'cp -R "$1/versions" "$1/tmp-versions"; GOS_VERSIONS_DIR="$1/tmp-versions" GOS_INSTALL_DIR="$1/tmp-go" gos use 1.21.5' "1.20.0|1.20.0|1.22.0"
+  assert_silent "directories set for one command"
+  pass "with the auto-switch hook in ${hook_shell##*/}, the warning matches what the shell runs next"
+}
+
+if [ "$symlinks" -eq 1 ]; then
+  for hook_shell in bash zsh; do
+    if hook_shell=$(command -v "$hook_shell"); then
+      hook_cases
+    else
+      skip_assertion "auto-switch hook cases in zsh skipped: zsh unavailable"
+    fi
+  done
 else
   skip_assertion "auto-switch hook cases skipped: no symlink support"
 fi
