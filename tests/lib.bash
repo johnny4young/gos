@@ -34,6 +34,33 @@ assert_not_contains() {
   esac
 }
 
+# True when text holds a control character other than a newline, C1 included, or
+# a line starting with $2, which a payload smuggled in after a newline.
+has_terminal_controls() {
+  local LC_ALL=C text="$1" injected="${2:-}"
+  case "${text//$'\n'/}" in
+    *[$'\001'-$'\037'$'\177']* | *$'\302'[$'\200'-$'\237']*) return 0 ;;
+  esac
+  [ -n "$injected" ] || return 1
+  case $'\n'"$text" in *$'\n'"$injected"*) return 0 ;; esac
+  return 1
+}
+
+for sample in $'a\033[31m' $'a\a' $'a\177' $'a\302\2332J' $'a\nFORGED'; do
+  has_terminal_controls "$sample" FORGED || fail 'has_terminal_controls missed a payload'
+done
+for sample in $'caf\303\251' $'\360\237\230\200' $'a\342\200\214b' $'a\nb FORGED'; do
+  ! has_terminal_controls "$sample" FORGED || fail 'has_terminal_controls flagged ordinary text'
+done
+unset sample
+
+assert_terminal_safe() {
+  local text="$1" name="$2"
+  if has_terminal_controls "$text" FORGED; then
+    fail "${name}: output can drive the terminal: $(printf '%s' "$text" | cat -v)"
+  fi
+}
+
 assert_status() {
   local expected="$1" actual="$2" name="$3" output_text="$4"
   if [ "$actual" -ne "$expected" ]; then
