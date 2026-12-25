@@ -223,11 +223,11 @@ git commit -am "chore(aur): point the package at vX.Y.Z"
 - If the release-prep run fails, or `main` needs a fix before the release PR
   merges, fix `main` and rerun the manual release.
 - If the release PR is merged but untagged and needs a fix, merge it through a
-  pull request. If it touches `gos.sh`, `LICENSE`, or `packaging/windows/`,
-  restamp the checksum in the same PR. Note the fix in the `[X.Y.Z]` section of
-  `CHANGELOG.md`: any bullet under `[Unreleased]`, even an unrelated one, blocks
-  the recovery. Then tag that merge commit, confirming the release PR's merge
-  commit in the tag message:
+  pull request. If it touches `gos.sh`, `LICENSE`, `packaging/windows/`, or
+  `scripts/build-windows-package.bash`, restamp the checksum in the same PR.
+  Note the fix in the `[X.Y.Z]` section of `CHANGELOG.md`: any bullet under
+  `[Unreleased]`, even an unrelated one, blocks the recovery. Then tag that
+  merge commit, confirming the release PR's merge commit in the tag message:
 
   ```bash
   git fetch origin main && release_commit="$(gh pr view release/vX.Y.Z --json mergeCommit --jq .mergeCommit.oid)" && git tag -a vX.Y.Z <fix-merge-commit> -m "Release vX.Y.Z" -m "Release-Recovery: $release_commit" && git push origin vX.Y.Z
@@ -238,9 +238,10 @@ git commit -am "chore(aur): point the package at vX.Y.Z"
   that cannot succeed and nothing was published, delete the tag
   (`git push origin :refs/tags/vX.Y.Z && git tag -d vX.Y.Z`) and any draft
   release, then fix as above. Delete it before merging any change to `gos.sh`,
-  `LICENSE`, or `packaging/windows/`, since `tests/packaging.bash` skips the
-  checksum check while the tag exists, and before preparing a higher version,
-  which it would compare with the unpublished tag.
+  `LICENSE`, `packaging/windows/`, or `scripts/build-windows-package.bash`,
+  since `tests/packaging.bash` skips the checksum check while the tag exists,
+  and before preparing a higher version, which it would compare with the
+  unpublished tag.
 - If package metadata is stale, rebuild the Windows asset checksum with
   `scripts/build-windows-package.bash` and regenerate metadata with
   `scripts/update-packaging.bash`.

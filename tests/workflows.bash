@@ -841,6 +841,15 @@ assert(smoke_runs.include?("packaging/windows/uninstall.ps1"), "smoke job must p
 assert(smoke_runs.include?("tests/install-ps1.ps1"), "smoke job must parse the PowerShell installer test")
 assert(smoke_runs.include?("powershell -NoProfile -ExecutionPolicy Bypass -File tests/install-ps1.ps1"), "smoke job must run the functional PowerShell installer test")
 
+windows_package = step_named(smoke_steps, "Windows package install test")
+assert(windows_package && windows_package["if"] == "runner.os == 'Windows'", "smoke job must install the built Windows package")
+assert(windows_package.dig("env", "GOS_REQUIRE_CHECKSUM") == "1", "Windows package install test must fail without a checksum")
+windows_package_run = windows_package["run"].to_s
+["command -v python3", "bash scripts/build-windows-package.bash", "test -s", "-File install.ps1 -PackagePath", "-ExpectedSha256", "-NoPath",
+ "cmp gos.sh", "cmp packaging/windows/gos.cmd", "cmp packaging/windows/uninstall.ps1", "cmp LICENSE"].each do |fragment|
+  assert(windows_package_run.include?(fragment), "Windows package install test must run #{fragment}")
+end
+
 packaging_files = Dir.glob("packaging/**/*").select { |path| File.file?(path) }
 packaging_text = packaging_files.map { |path| File.read(path) }.join("\n")
 [
