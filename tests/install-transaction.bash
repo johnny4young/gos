@@ -182,7 +182,7 @@ for arg in "$@"; do
 done
 
 # mkdir -m can run chmod by path, so root may use it only from inside a parent
-# that is root's, and never on macOS.
+# where nobody can plant a link, and never on macOS.
 if [ "${GOS_TEST_UID:-}" = "0" ]; then
   case "${GOS_TEST_OS:-Darwin} $(stat -c %u .) $* " in
     *.gos-lock" ") ;;
@@ -213,7 +213,10 @@ if [ -n "${GOS_TEST_PROTECTED_PARENT:-}" ] && [ "$(dirname "$target")" = "$GOS_T
   exit "$status"
 fi
 
-exec "$GOS_TEST_REAL_MKDIR" "$@"
+"$GOS_TEST_REAL_MKDIR" "$@"
+if [ "${GOS_TEST_PLANT_IN_CONTAINER:-0}" = "1" ]; then
+  case "$target" in *.gos-staging.*) "$GOS_TEST_REAL_MKDIR" "${target}/go" ;; esac
+fi
 FAKE_MKDIR
 
 cat >"${fake_bin}/mv" <<'FAKE_MV'
@@ -442,12 +445,9 @@ case "$path/" in
 esac
 FAKE_STAT
 
-# macOS mktemp ignores TMPDIR, so tests place the work directory here instead.
 cat >"${fake_bin}/mktemp" <<'FAKE_MKTEMP'
 #!/usr/bin/env bash
-if [ -n "${GOS_TEST_MKTEMP_DIR:-}" ] && [ "$*" = "-d" ]; then
-  set -- -d "${GOS_TEST_MKTEMP_DIR}/tmp.XXXXXX"
-fi
+[ "${GOS_TEST_UID:-}" != "0" ] || echo "root mktemp $*" >&2
 exec "$GOS_TEST_REAL_MKTEMP" "$@"
 FAKE_MKTEMP
 
@@ -686,7 +686,7 @@ if [ "$(id -u)" -ne 0 ]; then
     steps=$(printf '%s\n' "$output" | grep -E '^sudo .*gos-(staging|backup)' \
       | sed -e "s|${protected_parent}/||g" -e 's|/[^ ]*/stage/go|STAGED|' -e 's|\(gos-[a-z]*\)\.[0-9]*|\1|g')
     acl_step=""
-    case "$OSTYPE" in darwin*) acl_step=$'\nsudo find go.gos-staging/go ! -type l -exec /bin/chmod -N {} +' ;; esac
+    case "$OSTYPE" in darwin*) acl_step=$'\nsudo /usr/bin/find go.gos-staging/go ! -type l -acl -exec /bin/chmod -N {} +' ;; esac
     [ "$steps" = "sudo mkdir -m 0700 go.gos-staging
 sudo mv STAGED go.gos-staging/go
 sudo chown -Rh 0:0 go.gos-staging/go
@@ -832,6 +832,8 @@ fi
 
 # gos itself as root: the tree is always root's; the parent's owner only decides
 # whether the tree goes through a container next to the target.
+# A caller's umask of 002 would open the test directories to a group.
+umask 022
 root_probe="${test_root}/root-symlink-probe"
 if ln -s "$script" "$root_probe" 2>/dev/null && [ -L "$root_probe" ]; then
   for scenario in flat side-by-side unknown-owner user-flat user-side-by-side user-missing-flat user-missing-side-by-side; do
@@ -879,8 +881,10 @@ if ln -s "$script" "$root_probe" 2>/dev/null && [ -L "$root_probe" ]; then
     assert_normalized_modes "$tree" "$name"
     moved=$(printf '%s\n' "$output" | sed -n "s|^root mv \(.*\) ${tree}\$|\1|p")
     case "${scenario}:${moved}" in
-      user-flat:*gos-staging* | user-side-by-side:*gos-staging*) fail "${name}: used a container in a user-owned parent: ${moved}" ;;
-      user-flat:*/stage/go | user-side-by-side:*/stage/go) ;;
+      user-flat:*gos-staging* | user-side-by-side:*gos-staging* | unknown-owner:*gos-staging*)
+        fail "${name}: used a container where root may not be the owner: ${moved}"
+        ;;
+      user-flat:*/stage/go | user-side-by-side:*/stage/go | unknown-owner:*/stage/go) ;;
       *:"${tree}.gos-staging."*/go) ;;
       *) fail "${name}: unexpected activation source: '${moved}'" ;;
     esac
@@ -914,23 +918,58 @@ u=rwx,go= ./go.gos-staging' ] || fail "${name}: unexpected explicit modes: '${cr
   GOS_TEST_OS="Linux" GOS_TEST_UID=0 run_install "$name" "ok" "missing-parent"
   assert_status 0 "$status" "$name" "$output"
   assert_not_contains "$output" "root mkdir" "$name"
-  pass "root sets explicit modes on Linux only inside its own directories"
+  # The same goes for root's own directory when a group can write to it.
+  name="root_linux_shared_parent"
+  mkdir -p "${test_root}/${name}"
+  chmod 0775 "${test_root}/${name}"
+  GOS_TEST_OS="Linux" GOS_TEST_UID=0 GOS_TEST_ROOT_OWNED="${test_root}/${name}" \
+    run_install "$name" "ok" "missing-parent"
+  assert_status 0 "$status" "$name" "$output"
+  assert_not_contains "$output" "root mkdir u=rwx,go=rx ./.local" "$name"
+  assert_contains "$output" "root mkdir u=rwx,go= ./go.gos-staging" "$name"
+  name="root_linux_shared_target"
+  mkdir -p "${test_root}/${name}/usr/local"
+  chmod 0775 "${test_root}/${name}/usr/local"
+  GOS_TEST_OS="Linux" GOS_TEST_UID=0 GOS_TEST_ROOT_OWNED="${test_root}/${name}" \
+    run_install "$name" "ok" "default"
+  assert_status 0 "$status" "$name" "$output"
+  assert_not_contains "$output" "gos-staging" "$name"
+  assert_normalized_modes "$install_dir" "$name"
+  pass "root sets explicit modes on Linux only where nobody else can plant a link"
 
-  for scenario in user below-user; do
+  for scenario in user below-user shared missing link; do
     name="root_tmpdir_${scenario}"
-    work_parent="${test_root}/${name}/home/tmp" root_owned=""
+    work_parent="${test_root}/${name}/home/tmp" root_owned="$test_root" expected_parent="/tmp"
     mkdir -p "$work_parent"
-    [ "$scenario" = "user" ] || root_owned="$work_parent"
-    GOS_TEST_UID=0 GOS_TEST_ROOT_OWNED="$root_owned" GOS_TEST_MKTEMP_DIR="$work_parent" \
-      run_install "$name" "ok" "default"
+    tmpdir="$work_parent"
+    case "$scenario" in
+      user) root_owned="" ;;
+      below-user) root_owned="$work_parent" ;;
+      shared) chmod 0775 "$work_parent" ;;
+      missing) tmpdir="${work_parent}/missing" ;;
+      link)
+        # A link can be repointed after the check, so only its target may be used.
+        chmod 1777 "$work_parent"
+        tmpdir="${test_root}/${name}/link" expected_parent="$work_parent"
+        ln -s "$work_parent" "$tmpdir"
+        ;;
+    esac
+    TMPDIR="$tmpdir" GOS_TEST_UID=0 GOS_TEST_ROOT_OWNED="$root_owned" run_install "$name" "ok" "default"
     assert_status 0 "$status" "$name" "$output"
     assert_new_install_active "$install_dir" "$name"
-    assert_contains "$output" "another account can replace ${work_parent}, so root uses /tmp" "$name"
-    assert_contains "$output" "root chown -Rh 0:0 /tmp/tmp." "$name"
+    if [ "$scenario" = "link" ]; then
+      assert_not_contains "$output" "so root uses /tmp" "$name"
+      assert_not_contains "$output" "${tmpdir}/" "$name"
+    else
+      assert_contains "$output" "another account can replace ${tmpdir}, so root uses /tmp" "$name"
+    fi
+    assert_contains "$output" "root chown -Rh 0:0 ${expected_parent}/tmp." "$name"
+    # A stderr file there could be swapped for a link that root then truncates.
+    assert_not_contains "$output" "root mktemp -t" "$name"
     residue=$(find "$work_parent" -mindepth 1)
     [ -z "$residue" ] || fail "${name}: left behind ${residue}"
   done
-  pass "a root run does not prepare the tree where another account can swap it"
+  pass "a root run works only where another account cannot swap its files"
 
   name="root_chown_fail"
   create_old_install "${test_root}/${name}/usr/local/go"
@@ -944,21 +983,36 @@ u=rwx,go= ./go.gos-staging' ] || fail "${name}: unexpected explicit modes: '${cr
   [ -z "$residue" ] || fail "${name}: left behind ${residue}"
   pass "a root run that cannot set the owner leaves the previous install alone"
 
-  # A path test must not send root back to chown inside the container.
-  name="root_unwritable_parent"
+  name="root_planted_container"
   create_old_install "${test_root}/${name}/usr/local/go"
-  chmod u-w "${test_root}/${name}/usr/local"
-  GOS_TEST_UID=0 run_install "$name" "ok" "protected-parent"
-  chmod u+w "$protected_parent"
-  chowned=$(printf '%s\n' "$output" | sed -n 's|^root chown ||p')
-  case "$chowned" in
-    *"$test_root/$name"* | *$'\n'*) fail "${name}: unexpected chown: '${chowned}'" ;;
-    "-Rh 0:0 "*/stage/go) ;;
-    *) fail "${name}: unexpected chown: '${chowned}'. Output: ${output}" ;;
-  esac
-  assert_status 0 "$status" "$name" "$output"
-  assert_new_install_active "$install_dir" "$name"
-  pass "a root run sets the owner in its own directory even when the parent looks read-only"
+  GOS_TEST_UID=0 GOS_TEST_ROOT_OWNED="${test_root}/${name}" GOS_TEST_PLANT_IN_CONTAINER=1 \
+    run_install "$name" "ok" "default"
+  assert_status 1 "$status" "$name" "$output"
+  assert_contains "$output" "failed to prepare a root-owned Go tree in" "$name"
+  assert_old_install_intact "$install_dir" "$name"
+  residue=$(find "${test_root}/${name}/usr/local" -mindepth 1 -maxdepth 1 ! -name go)
+  [ -z "$residue" ] || fail "${name}: left behind ${residue}"
+  pass "a root run refuses a container that another account wrote to"
+
+  if [ "$(id -u)" -ne 0 ]; then
+    # A path test must not send root back to chown inside the container.
+    name="root_unwritable_parent"
+    create_old_install "${test_root}/${name}/usr/local/go"
+    chmod u-w "${test_root}/${name}/usr/local"
+    GOS_TEST_UID=0 run_install "$name" "ok" "protected-parent"
+    chmod u+w "$protected_parent"
+    chowned=$(printf '%s\n' "$output" | sed -n 's|^root chown ||p')
+    case "$chowned" in
+      *"$test_root/$name"* | *$'\n'*) fail "${name}: unexpected chown: '${chowned}'" ;;
+      "-Rh 0:0 "*/stage/go) ;;
+      *) fail "${name}: unexpected chown: '${chowned}'. Output: ${output}" ;;
+    esac
+    assert_status 0 "$status" "$name" "$output"
+    assert_new_install_active "$install_dir" "$name"
+    pass "a root run sets the owner in its own directory even when the parent looks read-only"
+  else
+    skip_assertion "root_unwritable_parent skipped: real root can write to a read-only parent"
+  fi
 else
   skip_assertion "root-run ownership cases skipped: this filesystem has no real symlinks or modes"
 fi

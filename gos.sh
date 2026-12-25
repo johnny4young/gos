@@ -2047,6 +2047,13 @@ _gos_target_is_root_owned() {
   _gos_needs_sudo "$1" || _gos_is_root
 }
 
+# Whether other accounts cannot replace what root puts in a directory: it is
+# root's, and closed to other writers unless sticky.
+_gos_only_root_can_replace_in() {
+  [ "$(_gos_path_uid "$1")" = "0" ] \
+    && [ -n "$(find "$1" -prune \( -perm -1000 -o ! -perm -0020 ! -perm -0002 \))" ]
+}
+
 # Run a command with sudo only if needed for GOS_INSTALL_DIR's parent. The
 # command's stdout and stderr are kept separate so tool warnings never leak
 # into data output.
@@ -2082,6 +2089,12 @@ _gos_sudo_for_target() {
   if _gos_needs_sudo "$GOS_SUDO_TARGET"; then
     sudo "$@"
     # Explicit status: in a trap, Bash 5 makes a bare return report the earlier one.
+    return $?
+  fi
+  # Root has no use for the sudo retry below, and its stderr file would be in a
+  # TMPDIR whose owner can swap it for a link.
+  if _gos_is_root; then
+    LC_ALL=C "$@"
     return $?
   fi
 
@@ -2497,7 +2510,7 @@ _gos_acquire_versions_lock() {
 # Usage: _gos_root_mkdir <symbolic mode> <dir>. Create one directory as root.
 # Linux ignores the umask below a default ACL, so the mode needs -m. But -m can
 # run chmod by path (BusyBox, macOS), which follows a planted link, so use it
-# only inside a parent that is root's; macOS has no default ACLs and skips it.
+# only where nobody can plant one; macOS has no default ACLs and skips it.
 _gos_root_mkdir() {
   local mode="$1" parent name
   parent=$(_gos_dirname "$2")
@@ -2506,7 +2519,7 @@ _gos_root_mkdir() {
     umask "$mode"
     # Stay in the parent: its path can be swapped between the check and mkdir.
     CDPATH='' cd -P -- "$parent" || exit 1
-    if [ "$(_gos_os)" != "darwin" ] && [ "$(_gos_path_uid .)" = "0" ]; then
+    if [ "$(_gos_os)" != "darwin" ] && _gos_only_root_can_replace_in .; then
       mkdir -m "$mode" "$name"
     else
       mkdir "$name"
@@ -3481,29 +3494,34 @@ _gos_normalize_tree() {
     && _gos_sudo_for "$1" find "$2" ! -type l -exec chmod u+rwX,go+rX,go-w {} + \
     || return 1
   # macOS tar restores archived ACLs, which can grant writes whatever the mode.
-  # Only Apple's chmod has -N, so ask Bash for the real system, not PATH.
+  # Only Apple's tools know ACLs, so ask Bash for the real system, not PATH.
+  # chmod -N fails on a volume that cannot store ACLs; -acl finds none there.
   case "$OSTYPE" in
-    darwin*) _gos_sudo_for "$1" find "$2" ! -type l -exec /bin/chmod -N {} + ;;
+    darwin*) _gos_sudo_for "$1" /usr/bin/find "$2" ! -type l -acl -exec /bin/chmod -N {} + ;;
   esac
 }
 
-# Whether only root can rename or replace a path: every directory above it is
-# root's, and closed to other writers unless sticky.
-_gos_only_root_can_move() {
-  local dir
-  dir=$(CDPATH='' cd -P -- "$(_gos_dirname "$1")" && pwd -P) || return 1
-  while :; do
-    [ "$(_gos_path_uid "$dir")" = "0" ] || return 1
-    [ -n "$(find "$dir" -prune \( -perm -1000 -o ! -perm -0020 ! -perm -0002 \))" ] || return 1
-    [ "$dir" != "/" ] || return 0
-    dir=$(_gos_dirname "$dir")
+# Print the physical path of a directory if only root can replace what is in it
+# or any directory above it. Use that path: a link in the given one can change.
+_gos_root_only_dir() {
+  local dir parent
+  dir=$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
+  parent="$dir"
+  while _gos_only_root_can_replace_in "$parent"; do
+    if [ "$parent" = "/" ]; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+    parent=$(_gos_dirname "$parent")
   done
+  return 1
 }
 
 # Usage: _gos_make_container <target> <container>.
 _gos_make_container() {
   if _gos_is_root; then
-    _gos_root_mkdir u=rwx,go= "$2"
+    # BusyBox opens it to a default ACL until its chmod, so check for a planted go.
+    _gos_root_mkdir u=rwx,go= "$2" && [ -z "$(ls -A "$2")" ]
   else
     _gos_sudo_for "$1" mkdir -m 0700 "$2"
   fi
@@ -3513,7 +3531,7 @@ _gos_make_container() {
 # extraction directory as root, or in a root-only sibling container with sudo.
 # Sets _GOS_PREPARED_STAGE; _gos_release_lock removes the container.
 _gos_prepare_protected_tree() {
-  local staged_go_dir="$1" target_path="$2" container owner
+  local staged_go_dir="$1" target_path="$2" container
   _GOS_PREPARED_STAGE="$staged_go_dir"
   _gos_target_is_root_owned "$target_path" || return 0
 
@@ -3523,8 +3541,8 @@ _gos_prepare_protected_tree() {
       _gos_error "failed to prepare a root-owned Go tree in ${staged_go_dir}."
       return 1
     fi
-    owner=$(_gos_path_uid "$(_gos_existing_parent_for "$target_path")/.") || owner=0
-    [ "$owner" = "0" ] || return 0
+    # Elsewhere the container could be swapped, or opened by a default ACL.
+    _gos_only_root_can_replace_in "$(_gos_existing_parent_for "$target_path")/." || return 0
   fi
 
   container="${target_path}.gos-staging.$$"
@@ -4004,7 +4022,7 @@ _gos_install_version() {
   local version=$1
   local include_all_checksums="${2:-false}"
   local activate="${3:-true}"
-  local ext tmp_dir stage_dir staged_go_dir version_dir replacement_backup=""
+  local ext tmp_dir work_parent="/tmp" stage_dir staged_go_dir version_dir replacement_backup=""
 
   _gos_validate_version "$version" || return 1
   # A gos each/bisect iteration whose restore failed still owns the trap's
@@ -4045,18 +4063,19 @@ _gos_install_version() {
 
   # Use a unique temp directory to prevent symlink/TOCTOU attacks.
   # The EXIT/INT/TERM trap removes it on every exit path.
-  tmp_dir=$(mktemp -d) || {
+  if _gos_is_root; then
+    # Root changes owners and modes by path in there, so nobody may swap it.
+    if [ "${TMPDIR:-/tmp}" != "/tmp" ] && ! work_parent=$(_gos_root_only_dir "$TMPDIR"); then
+      _gos_warning "TMPDIR is missing, or another account can replace ${TMPDIR}, so root uses /tmp. To use another place, set TMPDIR to a directory only root can change."
+      work_parent="/tmp"
+    fi
+    tmp_dir=$(mktemp -d "${work_parent}/tmp.XXXXXXXXXX") || tmp_dir=""
+  else
+    tmp_dir=$(mktemp -d) || tmp_dir=""
+  fi
+  if [ -z "$tmp_dir" ]; then
     _gos_error "failed to create temp directory."
     return 1
-  }
-  # Root changes owners and modes by path in there, so nobody may swap it.
-  if _gos_is_root && [ "$(_gos_dirname "$tmp_dir")" != "/tmp" ] && ! _gos_only_root_can_move "$tmp_dir"; then
-    _gos_warning "another account can replace $(_gos_dirname "$tmp_dir"), so root uses /tmp. To use another place, set TMPDIR to a directory only root can change."
-    rmdir "$tmp_dir" 2>/dev/null || true
-    tmp_dir=$(mktemp -d /tmp/tmp.XXXXXXXXXX) || {
-      _gos_error "failed to create temp directory."
-      return 1
-    }
   fi
   GOS_TMP_DIR="$tmp_dir"
   stage_dir="${tmp_dir}/stage"
