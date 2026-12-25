@@ -2494,21 +2494,41 @@ _gos_acquire_versions_lock() {
   fi
 }
 
+# Usage: _gos_root_mkdir <symbolic mode> <dir>. Create one directory as root.
+# Linux ignores the umask below a default ACL, so the mode needs -m. But -m can
+# run chmod by path (BusyBox, macOS), which follows a planted link, so use it
+# only inside a parent that is root's; macOS has no default ACLs and skips it.
+_gos_root_mkdir() {
+  local mode="$1" parent name
+  parent=$(_gos_dirname "$2")
+  name="./${2#"${parent}/"}"
+  (
+    umask "$mode"
+    # Stay in the parent: its path can be swapped between the check and mkdir.
+    CDPATH='' cd -P -- "$parent" || exit 1
+    if [ "$(_gos_os)" != "darwin" ] && [ "$(_gos_path_uid .)" = "0" ]; then
+      mkdir -m "$mode" "$name"
+    else
+      mkdir "$name"
+    fi
+  )
+}
+
 # Create a directory, with sudo only when needed and mode 0755 when it must be
 # root-owned. One place for this policy so callers cannot drift.
 _gos_ensure_dir() {
   local dir="$1"
   [ -d "$dir" ] && return 0
-  if ! _gos_target_is_root_owned "$dir"; then
-    mkdir -p "$dir" 2>/dev/null && return 0
-  elif _gos_is_root; then
-    # Not -m: macOS then runs chmod by path, which follows a planted link.
-    (umask 022 && mkdir -p "$dir")
-    return
+  if ! _gos_target_is_root_owned "$dir" && mkdir -p "$dir" 2>/dev/null; then
+    return 0
   fi
   # mkdir -m sets only the last component's mode, so go level by level to keep a
   # strict root umask from hiding a parent.
   _gos_ensure_dir "$(_gos_dirname "$dir")" || return 1
+  if _gos_is_root; then
+    _gos_root_mkdir u=rwx,go=rx "$dir" || [ -d "$dir" ]
+    return
+  fi
   _gos_sudo_for "$dir" mkdir -p -m 0755 "$dir" && return 0
   return 1
 }
@@ -3458,14 +3478,32 @@ _gos_verify_unlocked_switch_target() {
 # and fails on a dangling one, so find leaves them out.
 _gos_normalize_tree() {
   _gos_sudo_for "$1" chown -Rh 0:0 "$2" \
-    && _gos_sudo_for "$1" find "$2" ! -type l -exec chmod u+rwX,go+rX,go-w {} +
+    && _gos_sudo_for "$1" find "$2" ! -type l -exec chmod u+rwX,go+rX,go-w {} + \
+    || return 1
+  # macOS tar restores archived ACLs, which can grant writes whatever the mode.
+  # Only Apple's chmod has -N, so ask Bash for the real system, not PATH.
+  case "$OSTYPE" in
+    darwin*) _gos_sudo_for "$1" find "$2" ! -type l -exec /bin/chmod -N {} + ;;
+  esac
 }
 
-# Usage: _gos_make_container <target> <container>. Root avoids -m for the same
-# reason as in _gos_ensure_dir.
+# Whether only root can rename or replace a path: every directory above it is
+# root's, and closed to other writers unless sticky.
+_gos_only_root_can_move() {
+  local dir
+  dir=$(CDPATH='' cd -P -- "$(_gos_dirname "$1")" && pwd -P) || return 1
+  while :; do
+    [ "$(_gos_path_uid "$dir")" = "0" ] || return 1
+    [ -n "$(find "$dir" -prune \( -perm -1000 -o ! -perm -0020 ! -perm -0002 \))" ] || return 1
+    [ "$dir" != "/" ] || return 0
+    dir=$(_gos_dirname "$dir")
+  done
+}
+
+# Usage: _gos_make_container <target> <container>.
 _gos_make_container() {
   if _gos_is_root; then
-    (umask 077 && mkdir "$2")
+    _gos_root_mkdir u=rwx,go= "$2"
   else
     _gos_sudo_for "$1" mkdir -m 0700 "$2"
   fi
@@ -4011,6 +4049,15 @@ _gos_install_version() {
     _gos_error "failed to create temp directory."
     return 1
   }
+  # Root changes owners and modes by path in there, so nobody may swap it.
+  if _gos_is_root && [ "$(_gos_dirname "$tmp_dir")" != "/tmp" ] && ! _gos_only_root_can_move "$tmp_dir"; then
+    _gos_warning "another account can replace $(_gos_dirname "$tmp_dir"), so root uses /tmp. To use another place, set TMPDIR to a directory only root can change."
+    rmdir "$tmp_dir" 2>/dev/null || true
+    tmp_dir=$(mktemp -d /tmp/tmp.XXXXXXXXXX) || {
+      _gos_error "failed to create temp directory."
+      return 1
+    }
+  fi
   GOS_TMP_DIR="$tmp_dir"
   stage_dir="${tmp_dir}/stage"
   staged_go_dir="${stage_dir}/go"

@@ -152,7 +152,8 @@ the lock still belongs to this process (`pid` and `host`) before removing it.
 Locks and parent directories created through `sudo` get explicit `0755`/`0644`
 modes, so a strict root umask cannot hide them from the user; release reads its
 own lock with `sudo cat` if it still cannot be read. Parent directories that gos
-creates as root get `0755` too.
+creates as root get `0755` too; the first one below another user's directory
+still follows that directory's default ACL.
 In side-by-side mode, mutating commands also acquire `GOS_VERSIONS_DIR/.gos-lock/` in fixed order
 (`GOS_INSTALL_DIR.gos-lock` -> `GOS_VERSIONS_DIR/.gos-lock`, releasing in
 reverse order and rolling back the first lock on contention) so multiple
@@ -227,9 +228,17 @@ depends on the uid, never on a path test another user could influence:
 - With `sudo`, the tree first moves into a root-only (`0700`) sibling of the
   target, and gets its owner and modes there.
 - As root, gos sets the tree's owner and modes only in its private extraction
-  directory. The tree then goes through the sibling only if the parent belongs
+  directory. If another account can replace a directory above it (a `TMPDIR` in
+  someone's home), gos warns and extracts in `/tmp`. The tree then goes through the sibling only if the parent belongs
   to root or its owner cannot be read; the sibling keeps the last rename atomic
   across filesystems.
+
+On macOS both orders also remove the ACLs that `tar` restores from an archive.
+
+`_gos_root_mkdir` creates root's directories from inside their parent. On Linux it
+uses `mkdir -m` when that parent is root's, because a default ACL there overrides
+the umask. Elsewhere it uses only the umask: `-m` can run `chmod` by path, which
+follows a link planted by the parent's owner.
 
 As root, the owner is `0:0` even in another user's directory. That user can plant
 a link in the slot, and `mv` follows it: `0:0` does not stop that, but it keeps
