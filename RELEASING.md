@@ -283,8 +283,9 @@ git commit -am "chore(aur): point the package at vX.Y.Z"
 - If the Homebrew update fails after the GitHub release is published, rerun only
   the repaired Homebrew update path or patch the tap with the same release
   archive URL and SHA256.
-- If `Create release App token` fails, fix `RELEASE_APP_PRIVATE_KEY` and rerun
-  the failed job. In `update-aur` this happens after the release is published.
-  Do not add `id-token: write`, even if the error suggests it.
+- If `Create release App token` fails, check `RELEASE_APP_PRIVATE_KEY`,
+  `RELEASE_APP_CLIENT_ID`, and the App's installation and permissions, then
+  rerun the failed job. In `update-aur` this happens after the release is
+  published. Do not add `id-token: write`, even if the error suggests it.
 - If a bad release is published, create a follow-up patch release instead of
   mutating assets users may already have downloaded.
