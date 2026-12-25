@@ -1261,7 +1261,7 @@ chmod +x "${install_dir}.gos-rollback/bin/go"
 printf 'rollback-119\n' >"${install_dir}.gos-rollback/VERSION_MARKER"
 set +e
 output="$(
-  PATH="${fake_bin}:${original_path}" \
+  PATH="${install_dir}/bin:${fake_bin}:${original_path}" \
     GOS_INSTALL_DIR="$install_dir" \
     GOS_CACHE_DIR="${case_dir}/cache" \
     GOS_TEST_REAL_MKDIR="$real_mkdir" \
