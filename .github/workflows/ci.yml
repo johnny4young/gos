@@ -147,6 +147,26 @@ jobs:
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File tests/install-ps1.ps1
 
+      # The release ships the builder's zip, and install.ps1 extracts it with
+      # Windows PowerShell 5.1.
+      - name: Windows package install test
+        if: runner.os == 'Windows'
+        env:
+          GOS_REQUIRE_CHECKSUM: "1"
+        run: |
+          command -v python3
+          python3 --version
+          work="$(cygpath -u "$RUNNER_TEMP")/gos-package"
+          zip="$work/gos-windows.zip"
+          bash scripts/build-windows-package.bash "$zip"
+          test -s "$zip"
+          sha="$(sha256sum "$zip" | cut -d' ' -f1)"
+          powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -PackagePath "$(cygpath -w "$zip")" -ExpectedSha256 "$sha" -InstallDir "$(cygpath -w "$work/install")" -NoPath
+          cmp gos.sh "$work/install/gos.sh"
+          cmp packaging/windows/gos.cmd "$work/install/gos.cmd"
+          cmp packaging/windows/uninstall.ps1 "$work/install/uninstall.ps1"
+          cmp LICENSE "$work/install/LICENSE"
+
       # Every tracked tests/*.bash suite; each suite's own "# gos-suite:" header
       # says where it can run, so a new suite needs no workflow change.
       - name: Run test suites
