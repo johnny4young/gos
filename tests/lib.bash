@@ -37,6 +37,45 @@ assert_not_contains() {
   esac
 }
 
+# True when text holds a control character other than a newline (C1 included), a
+# bidi or line separator character, or a line starting with $2, which a payload
+# smuggled in after a newline.
+has_terminal_controls() {
+  local LC_ALL=C text="$1" injected="${2:-}"
+  case "${text//$'\n'/}" in
+    *[$'\001'-$'\037'$'\177']* | *$'\302'[$'\200'-$'\237']*) return 0 ;;
+    *$'\342\200'[$'\250'-$'\256']* | *$'\342\201'[$'\246'-$'\251']*) return 0 ;;
+  esac
+  [ -n "$injected" ] || return 1
+  case $'\n'"$text" in *$'\n'"$injected"*) return 0 ;; esac
+  return 1
+}
+
+for sample in $'a\033[31m' $'a\a' $'a\177' $'a\302\2332J' $'a\nFORGED' \
+  $'a\342\200\250' $'a\342\200\256' $'a\342\201\246'; do
+  has_terminal_controls "$sample" FORGED || fail 'has_terminal_controls missed a payload'
+done
+for sample in $'caf\303\251' $'\360\237\230\200' $'a\342\200\214b' $'\342\200\224\342\200\246' $'a\nb FORGED'; do
+  ! has_terminal_controls "$sample" FORGED || fail 'has_terminal_controls flagged ordinary text'
+done
+unset sample
+
+assert_terminal_safe() {
+  local text="$1" name="$2"
+  if has_terminal_controls "$text" FORGED; then
+    fail "${name}: output can drive the terminal: $(printf '%s' "$text" | cat -v)"
+  fi
+}
+
+# 15 KB of ESC: about a second per command, or over a minute on Bash 3.2 if one
+# substitutes in it, so the limit in assert_fast has room for a slow machine.
+# shellcheck disable=SC2034 # used by the suites that source this file
+long_payload=$(printf '%15000s' '' | tr ' ' '\033')
+assert_fast() {
+  local elapsed="$1" name="$2"
+  [ "$elapsed" -lt 20 ] || fail "${name} took ${elapsed}s with a long payload"
+}
+
 assert_status() {
   local expected="$1" actual="$2" name="$3" output_text="$4"
   if [ "$actual" -ne "$expected" ]; then
