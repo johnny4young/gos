@@ -54,6 +54,8 @@ commands, and changelog links aligned.
    commands below keep release-candidate evidence explicit for CI/release parity.
    Use `scripts/validate-local.bash --required-only` only for non-release local
    triage, and note any optional local-tool skips in the PR.
+   On macOS, run `export PATH="/bin:$PATH"` in that shell first, so the whole
+   block uses Apple's Bash 3.2 even when Homebrew Bash is installed.
 
 ```bash
 scripts/validate-local.bash
