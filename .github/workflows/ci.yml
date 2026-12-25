@@ -164,7 +164,8 @@ jobs:
         run: |
           archive="${RUNNER_TEMP}/bash32.tar.gz"
           for mirror in https://mirrors.kernel.org/gnu/bash https://ftp.gnu.org/gnu/bash; do
-            if curl -fsSL --connect-timeout 10 --max-time 60 --retry 1 -o "$archive" "${mirror}/bash-${BASH32_VERSION}.tar.gz"; then break; fi
+            if curl -fsSL --connect-timeout 10 --max-time 60 --retry 1 -o "$archive" "${mirror}/bash-${BASH32_VERSION}.tar.gz" \
+              && printf '%s  %s\n' "$BASH32_SHA256" "$archive" | sha256sum -c -; then break; fi
           done
           printf '%s  %s\n' "$BASH32_SHA256" "$archive" | sha256sum -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP"

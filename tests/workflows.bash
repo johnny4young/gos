@@ -787,10 +787,19 @@ assert(bash32_build.dig("env", "BASH32_VERSION").to_s.match?(/\A3\.2\.\d+\z/), "
 assert(bash32_build.dig("env", "BASH32_SHA256").to_s.match?(/\A[0-9a-f]{64}\z/), "the Bash 3.2 build must pin a SHA-256 checksum")
 bash32_suites = step_named(smoke_steps, "Bash 3.2 compatibility")
 assert(bash32_suites && bash32_suites["if"] == "runner.os == 'Linux'", "smoke job must run the suites under Bash 3.2 on Linux")
-bash32_run = bash32_suites["run"].to_s
-assert(bash32_run.include?('export PATH="${RUNNER_TEMP}/bash32:${PATH}"'), "the Bash 3.2 step must put the built Bash first on PATH")
-assert(bash32_run.include?('"${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}" = 3.2'), "the Bash 3.2 step must assert the interpreter version")
-assert(bash32_run.match?(%r{^\s*bash scripts/run-tests\.bash --jobs \d+ --summary "\$\{RUNNER_TEMP\}/test-summary-bash32\.json"\s*$}), "the Bash 3.2 step must run every suite and keep its summary")
+bash32_build_run = bash32_build["run"].to_s
+assert(bash32_build_run.include?('&& printf \'%s  %s\n\' "$BASH32_SHA256" "$archive" | sha256sum -c -; then break; fi'), "the Bash 3.2 build must try the next mirror when a download has the wrong checksum")
+assert(bash32_build_run.include?(%q{
+printf '%s  %s\n' "$BASH32_SHA256" "$archive" | sha256sum -c -
+tar -xzf }), "the Bash 3.2 build must stop on a wrong checksum before unpacking")
+assert([bash32_build, bash32_suites].none? { |step| step.key?("continue-on-error") }, "the Bash 3.2 steps must fail the smoke job")
+# Compared whole: an added `|| true` or `exit 0` would keep every line present and prove nothing.
+assert(bash32_suites["run"].to_s.lines.map(&:strip) == [
+  'export PATH="${RUNNER_TEMP}/bash32:${PATH}"',
+  %q{bash -c 'echo "$BASH_VERSION"; [ "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}" = 3.2 ]'},
+  "git ls-files -z '*.sh' '*.bash' | xargs -0 -n 1 bash -n --",
+  'bash scripts/run-tests.bash --jobs 2 --summary "${RUNNER_TEMP}/test-summary-bash32.json"',
+], "the Bash 3.2 step must put the built Bash first on PATH, assert its version, then check the syntax and run every suite, with no failure ignored")
 parser_dependencies = step_named(smoke_steps, "Require feed parser matrix dependencies")
 assert(parser_dependencies, "smoke job must require jq and python3 for the feed parser matrix")
 assert(parser_dependencies["if"] == "runner.os != 'Windows'", "feed parser dependencies must be required wherever feature tests run")
