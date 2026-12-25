@@ -2148,7 +2148,7 @@ _gos_warn_tree_ownership() {
   _gos_check_tree_ownership "$1" && return 0
   (
     _gos_warning "${_gos_ownership_problem}."
-    printf '%s\n' "$_gos_ownership_fix" >&2
+    printf '%s\n' "$(_gos_printable "$_gos_ownership_fix")" >&2
   ) || true
 }
 
