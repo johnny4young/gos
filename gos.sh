@@ -2588,8 +2588,8 @@ _gos_inspect_archive_entries_file() {
 }
 
 # Pre-validate tar entry types and link targets from `tar -tv*` output before
-# extraction so hardlinks, device nodes, FIFOs, and symlink-dir-before-file
-# chains are blocked before tar touches stage_dir.
+# extraction so hardlinks, device nodes, FIFOs, setuid/setgid modes, and
+# symlink-dir-before-file chains are blocked before tar touches stage_dir.
 _gos_inspect_tar_verbose_file() {
   local archive_label="$1" verbose_file="$2" reject_symlinks="${3:-false}" line mode target
   while IFS= read -r line || [ -n "$line" ]; do
@@ -2597,6 +2597,10 @@ _gos_inspect_tar_verbose_file() {
     [ -n "$line" ] || continue
     mode="${line%%[[:space:]]*}"
     case "$mode" in
+      -*[sS]* | d*[sS]*)
+        _gos_fail verification "archive ${archive_label} contains a setuid or setgid entry (${mode})."
+        return 1
+        ;;
       -* | d*)
         case "$line" in
           *' link to '*)
@@ -3450,6 +3454,10 @@ _gos_verify_unlocked_switch_target() {
   fi
 }
 
+# Shared with the repair command in gos doctor. a-s because chown keeps setgid on
+# directories, and a parent directory can pass it on.
+_GOS_ROOT_TREE_MODES="a-s,u+rwX,go+rX,go-w"
+
 # When the target must be root-owned, move the validated tree into a root-only
 # sibling and give it root ownership and world-readable modes, so no other user
 # can open it for writing. Sets _GOS_PREPARED_STAGE to the tree to move into
@@ -3469,7 +3477,7 @@ _gos_prepare_protected_tree() {
   if ! _gos_sudo_for "$target_path" mkdir -m 0700 "$container" \
     || ! _gos_sudo_for "$target_path" mv "$staged_go_dir" "$_GOS_PREPARED_STAGE" \
     || ! _gos_sudo_for "$target_path" chown -Rh 0:0 "$_GOS_PREPARED_STAGE" \
-    || ! _gos_sudo_for "$target_path" find "$_GOS_PREPARED_STAGE" ! -type l -exec chmod u+rwX,go+rX,go-w {} +; then
+    || ! _gos_sudo_for "$target_path" find "$_GOS_PREPARED_STAGE" ! -type l -exec chmod "$_GOS_ROOT_TREE_MODES" {} +; then
     _gos_error "failed to prepare a root-owned Go tree in ${container}."
     return 1
   fi
@@ -8236,7 +8244,7 @@ cmd_doctor() {
         && { [ ! -k "$tree_parent" ] || _gos_needs_sudo "$go_tree"; }; then
         _gos_doctor_check "warn" "install-ownership" \
           "${go_tree} is owned by uid ${tree_uid} inside root-owned parent ${tree_parent}" \
-          "Run: sudo chown -Rh 0:0 $(_gos_shquote_posix "$go_tree") && sudo find $(_gos_shquote_posix "$go_tree") ! -type l -exec chmod u+rwX,go+rX,go-w {} +"
+          "Run: sudo chown -Rh 0:0 $(_gos_shquote_posix "$go_tree") && sudo find $(_gos_shquote_posix "$go_tree") ! -type l -exec chmod ${_GOS_ROOT_TREE_MODES} {} +"
       fi
     fi
   else

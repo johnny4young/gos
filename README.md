@@ -786,7 +786,7 @@ gos delegates downloads to `curl`, or `wget` when curl is absent. Set `https_pro
 3. Downloads the matching archive from `https://go.dev/dl/`, resuming an interrupted transfer instead of restarting it
 4. Verifies the SHA256 checksum fail-closed against the Go downloads feed (uses `jq` or `python3`) — checking the small default feed first and only fetching the full history for older versions — with the archive's published `.sha256` companion file as a fallback when the feed cannot be parsed
 5. Snapshots a cached archive into private staging and verifies it before reuse, without re-downloading
-6. Pre-inspects archive entries against path traversal, absolute paths, and escaping symlinks, then extracts into a temporary staging directory
+6. Pre-inspects archive entries against path traversal, absolute paths, escaping symlinks, and (in `.tar.gz` archives) setuid or setgid modes, then extracts into a temporary staging directory
 7. Validates the staged `go/bin/go` before touching `$GOS_INSTALL_DIR`
 8. Backs up the previous Go installation, activates the staged version, and rolls back automatically if activation fails
 9. Keeps the previous install available for `gos rollback`

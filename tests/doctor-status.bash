@@ -619,7 +619,7 @@ else
   chmod u+w "${case_dir}/root" "${case_dir}/link"
 
   assert_contains "$user_tree_output" "warn - install-ownership: ${case_dir}/root/go is owned by uid 1000 inside root-owned parent ${case_dir}/root" "doctor ownership warning"
-  assert_contains "$user_tree_output" "sudo chown -Rh 0:0 '${case_dir}/root/go' && sudo find '${case_dir}/root/go' ! -type l -exec chmod u+rwX,go+rX,go-w {} +" "doctor ownership fix"
+  assert_contains "$user_tree_output" "sudo chown -Rh 0:0 '${case_dir}/root/go' && sudo find '${case_dir}/root/go' ! -type l -exec chmod a-s,u+rwX,go+rX,go-w {} +" "doctor ownership fix"
   assert_not_contains "$root_tree_output" "install-ownership" "doctor ownership with a root-owned tree"
   assert_not_contains "$link_output" "install-ownership" "doctor ownership with a link into a user-owned versions dir"
   assert_not_contains "$user_parent_output" "install-ownership" "doctor ownership with a read-only parent the user owns"

@@ -146,6 +146,10 @@ GOOD_GO
     if [ "${GOS_TEST_STAGE_DANGLING_LINK:-0}" = "1" ]; then
       ln -s "nonexistent-target" "${stage_dir}/go/dangling-link"
     fi
+    if [ "${GOS_TEST_STAGE_SPECIAL_BITS:-0}" = "1" ]; then
+      chmod u+s "${stage_dir}/go/bin/go"
+      chmod g+s "${stage_dir}/go" "${stage_dir}/go/VERSION_MARKER"
+    fi
     ;;
   *)
     echo "unknown GOS_TEST_EXTRACT_MODE=${GOS_TEST_EXTRACT_MODE:-}" >&2
@@ -637,21 +641,21 @@ if [ "$(id -u)" -ne 0 ]; then
     chmod u-w "${test_root}/protected_ownership/usr/local"
     caller_umask=$(umask)
     umask 077
-    GOS_TEST_STAGE_DANGLING_LINK=1 run_install "protected_ownership" "ok" "protected-parent"
+    GOS_TEST_STAGE_DANGLING_LINK=1 GOS_TEST_STAGE_SPECIAL_BITS=1 run_install "protected_ownership" "ok" "protected-parent"
     umask "$caller_umask"
     chmod u+w "$protected_parent"
     assert_status 0 "$status" "protected ownership" "$output"
+    assert_normalized_modes "$install_dir" "protected ownership"
     steps=$(printf '%s\n' "$output" | grep -E '^sudo .*gos-(staging|backup)' \
       | sed -e "s|${protected_parent}/||g" -e 's|/[^ ]*/stage/go|STAGED|' -e 's|\(gos-[a-z]*\)\.[0-9]*|\1|g')
     [ "$steps" = 'sudo mkdir -m 0700 go.gos-staging
 sudo mv STAGED go.gos-staging/go
 sudo chown -Rh 0:0 go.gos-staging/go
-sudo find go.gos-staging/go ! -type l -exec chmod u+rwX,go+rX,go-w {} +
+sudo find go.gos-staging/go ! -type l -exec chmod a-s,u+rwX,go+rX,go-w {} +
 sudo mv go go.gos-backup
 sudo mv go.gos-staging/go go
 sudo mv go.gos-backup go.gos-rollback
 sudo rm -rf go.gos-staging' ] || fail "protected ownership: unexpected sudo steps: ${steps}"
-    assert_normalized_modes "$install_dir" "protected ownership"
     [ -L "${install_dir}/dangling-link" ] || fail "protected ownership: dangling link was not preserved"
     pass "a protected install is root-owned and world-readable before activation, whatever the umask"
 
@@ -807,7 +811,7 @@ if ln -s "$script" "$root_probe" 2>/dev/null && [ -L "$root_probe" ]; then
 
     caller_umask=$(umask)
     umask 077
-    GOS_TEST_UID=0 GOS_TEST_ROOT_OWNED="$root_owned" GOS_TEST_STAT_FAIL="$stat_fail" \
+    GOS_TEST_UID=0 GOS_TEST_ROOT_OWNED="$root_owned" GOS_TEST_STAT_FAIL="$stat_fail" GOS_TEST_STAGE_SPECIAL_BITS=1 \
       run_install "$name" "ok" "$install_kind" "$versions_dir"
     umask "$caller_umask"
     assert_status 0 "$status" "$name" "$output"
