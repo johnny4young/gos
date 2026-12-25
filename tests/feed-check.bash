@@ -380,7 +380,10 @@ feed_lookup_args="$(grep 'https://go.dev/dl/?mode=json' "${case_dir}/curl-args.l
 assert_contains "$feed_lookup_args" "--proto =https" "Go feed HTTPS protocol"
 assert_contains "$feed_lookup_args" "--proto-redir =https" "Go feed redirect protocol"
 assert_contains "$feed_lookup_args" "--compressed" "Go feed requests gzip compression"
-GOS_TEST_GO_VERSION="1.20.0" run_gos "$case_dir" bash "$script" check
+# A copy outside this checkout: the hint for a git checkout is not self-update.
+mkdir -p "${case_dir}/app"
+cp "$script" "${case_dir}/app/gos"
+GOS_TEST_GO_VERSION="1.20.0" run_gos "$case_dir" bash "${case_dir}/app/gos" check
 [ "$status" -eq 0 ] || fail "check outdated failed: ${output}"
 assert_contains "$output" "Update available. Install it with: gos latest" "check outdated"
 assert_contains "$output" "gos v9.9.9 is available. Update with: gos self-update" "check gos update"

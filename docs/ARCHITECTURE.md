@@ -33,7 +33,7 @@ Sections, in file order, with the functions that matter:
 | Checksums and cache | `_gos_sha256` (`sha256sum`, `shasum`, BSD `sha256 -q`, NetBSD `cksum -a sha256 -q`), `_gos_try_cache`, `_gos_store_cache`, per-archive `.partial.lock` concurrency guard, fail-closed checksum policy (`GOS_REQUIRE_CHECKSUM` / `GOS_ALLOW_UNVERIFIED`), the `.sha256` companion fallback. |
 | Privilege and locking | `_gos_needs_sudo` / `_gos_sudo` / `_gos_sudo_for` (escalation decided per target path), `_gos_check_tree_ownership`, `_gos_acquire_lock` / `_gos_release_lock` / `_gos_lock_state`. |
 | Activation | `_gos_activate_install` (move or link), `_gos_activate_rollback`, `_gos_restore_backup`, `_gos_rollback_state`, `_gos_obtain_archive` (package name, checksum, cache/download/local file, verification; shared with `gos verify`), `_gos_install_version` (the whole install pipeline), `_gos_warn_path_go` (warns when the user's shell will not run the activated Go; `_gos_predict_path_go` is the one place that predicts what the auto-switch hook does next, so change it together with the hooks). |
-| Project resolution | `.go-version` / `.tool-versions` / `go.work` (`GOWORK`) / `go.mod` readers, `_gos_find_go_work`, `_gos_find_go_mod`, `_gos_resolve_project_version` (returns 1 when nothing is declared, 2 when a manifest has no version, 3 when gos does not accept the version, cut with a `...` mark when it is long), `_gos_resolve_installed_version`. An explicit `GOWORK` file with a version loses only to pins at or below the nearest `go.mod` or, without one, in the start directory; the auto-switch hooks keep their cache key wide enough to notice a `go.mod` appearing above an ancestor pin. |
+| Project resolution | `.go-version` / `.tool-versions` / `go.work` (`GOWORK`) / `go.mod` readers, `_gos_find_go_work`, `_gos_find_go_mod`, `_gos_resolve_project_version` (returns 1 when nothing is declared, 2 when a manifest has no version, 3 when gos does not accept the version, cut with a `...` mark when it is long), `_gos_resolve_installed_version`, `_gos_newest_installed_patch` (offline choice for a bare `X.Y`), `_gos_select_minor` (the choice `run` and `each` make, which may read the feed). An explicit `GOWORK` file with a version loses only to pins at or below the nearest `go.mod` or, without one, in the start directory; the auto-switch hooks keep their cache key wide enough to notice a `go.mod` appearing above an ancestor pin. |
 | Version ordering | `_gos_sort_versions` (awk, semantic: beta < rc < release), `_gos_go_version_is_newer`, `_gos_newest_per_minor`, `_gos_semver_is_newer` for gos's own version. |
 | Commands | one `cmd_<name>` per command in the manifest, plus hidden `cmd___commands`, `cmd___versions`, `cmd___project_version` used by completions and the auto-switch hook. |
 | Completions | the three shell completions embedded as heredocs between `# gos-completions:<shell>:begin/end` markers (generated, never edited by hand). |
@@ -100,7 +100,8 @@ one:
    verified snapshot.
 4. Pre-inspect archive entries (`tar -tzf`/`-tvzf`, `unzip -Z1`/`-Z`, or
    PowerShell `ZipFile`) to reject path traversal, absolute paths, entries
-   outside `go/`, device/FIFO/hardlink entries, and symlinks; extract into a
+   outside `go/`, device/FIFO/hardlink entries, and symlinks; archives listed
+   with `tar` are also rejected for any setuid or setgid entry. Extract into a
    temp staging directory (`mktemp -d`, removed by the EXIT trap), verify no
    escaping symlinks were created, and check that `go/bin/go` exists. When
    `GOS_VERIFY=sumdb` is set (Go 1.21+), fetch the `h1:` digest over HTTPS from
@@ -229,8 +230,8 @@ into a `sudo sh -c`.
 When a Go tree's target needs `sudo`, or gos already runs as root
 (`_gos_target_is_root_owned`, also used by `_gos_check_tree_ownership`),
 `_gos_prepare_protected_tree` sets the validated tree's owner to `0:0` and its
-modes to `u+rwX,go+rX,go-w`, and only then the backup and swap start. The order
-depends on the uid, never on a path test another user could influence:
+modes to `a-s,u+rwX,go+rX,go-w`, and only then the backup and swap start. The
+order depends on the uid, never on a path test another user could influence:
 
 - With `sudo`, the tree first moves into a root-only (`0700`) sibling of the
   target, and gets its owner and modes there.
@@ -299,6 +300,14 @@ does not run it.
   copy identical and the PowerShell error markers equal. Both `install.sh` and
   `gos self-update` stage the replacement via `O_EXCL` `mktemp` in the
   destination directory with explicit `0755` permissions before atomic `mv`.
+- `_gos_script_manager` decides who owns the running script (Homebrew, a system
+  package manager, a git checkout, or nobody) for both `self-update` and
+  `self-uninstall`; add new package-manager paths there. The two commands differ
+  only for a script below a checkout's root: `self-uninstall` keeps it, because
+  it deletes, while `self-update` and the `gos check` hint
+  (`_gos_script_updater`) refuse only when git tracks it, so dotfiles in `$HOME`
+  do not block updates. If git is missing or fails, including its
+  `safe.directory` refusal, `self-update` proceeds.
 - `gos self-uninstall` never removes files inside a git checkout (walking upward
   for `.git`), symlinks, Homebrew-managed paths, or system/package-managed
   directories, scopes cache cleanup to `go[0-9]*.*` while respecting active

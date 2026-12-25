@@ -360,6 +360,15 @@ hook_cases() {
   hook_case "minor-only" "printf 'module m\n\ngo 1.21\n' >go.mod" "${add_patch}; gos use 1.21.6" "1.21.5|1.21.6|1.21.6"
   assert_silent "a second patch of a minor-only pin"
 
+  hook_case "minor-older-patch" "${add_patch//1.21.6/1.21.10}; printf 'module m\n\ngo 1.21\n' >go.mod" \
+    "gos use 1.21.5" "1.21.10|1.21.10|1.21.5"
+  assert_contains "$stderr" "hook selects go1.21.10 in this project, not go1.21.5" "an older patch of a minor-only pin"
+
+  # shellcheck disable=SC2016 # Expanded by the session.
+  hook_case "minor-exact-release" 'mkdir -p "$GOS_VERSIONS_DIR/go1.20/bin"; sed "s/1\.20\.0/1.20/" "$GOS_VERSIONS_DIR/go1.20.0/bin/go" >"$GOS_VERSIONS_DIR/go1.20/bin/go"; chmod +x "$GOS_VERSIONS_DIR/go1.20/bin/go"; echo 1.20 >.go-version' \
+    "gos use 1.20.0" "1.20|1.20|1.20.0"
+  assert_contains "$stderr" "hook selects go1.20 in this project, not go1.20.0" "an exact release over its patch"
+
   hook_case "pin-removed" "$pin" "rm .go-version; gos use 1.21.5" "1.20.0|1.21.5|1.21.5"
   assert_silent "pin removed"
 
