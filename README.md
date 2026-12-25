@@ -143,9 +143,12 @@ curl -fsSL https://github.com/johnny4young/gos/releases/latest/download/install.
 
 # Install the latest stable Go
 gos latest
+
+# Add Go to your PATH (fish: gos env --fish | source)
+eval "$(gos env)"
 ```
 
-Done. That's the whole setup.
+Add the last line to your shell profile too, after any other Go setup.
 
 ---
 
@@ -940,6 +943,7 @@ scripts. It does not test network reachability or the Windows launcher. Use the 
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| `command not found: go` after `gos latest` | `$GOS_INSTALL_DIR/bin` is not on `PATH` | Run `eval "$(gos env)"` (fish: `gos env --fish \| source`) and add it to your shell profile |
 | `go version` still shows the old Go after `gos install` | Another Go is earlier on `PATH` (Homebrew, a manual install) | `gos which` shows which binary wins; put `$GOS_INSTALL_DIR/bin` first, or `eval "$(gos env)"` |
 | `Error: another gos operation is running` | A previous gos was interrupted, or one is running | `gos status` and `gos doctor` show the lock path, host, and pid; set `GOS_LOCK_WAIT=<seconds>` to wait for concurrent local operations, or remove `${GOS_INSTALL_DIR:-/usr/local/go}.gos-lock` (`$GOS_VERSIONS_DIR/.gos-lock` in side-by-side mode) only after verifying no gos operation is running (strip any trailing slash from the path first) |
 | `Residue:` or `Orphaned backup found` in `gos status` | An install was interrupted between renames | `gos prune --rollback` removes residue only after the active binary successfully reports its local Go version; repair a broken active install first (`gos prune --rollback` also discards the rollback copy, so use `gos rollback` before pruning if that copy is your working Go) |

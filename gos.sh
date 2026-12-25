@@ -3568,6 +3568,7 @@ _gos_activate_install() {
   _gos_verify_unlocked_switch_target || return 1
 
   _gos_progress "Done! ${_gos_checked_version}"
+  _gos_warn_path_go || true
 }
 
 # Fail with the right message when the rollback slot is empty or a dangling
@@ -3645,6 +3646,7 @@ _gos_activate_rollback() {
   _gos_verify_unlocked_switch_target || return 1
 
   echo "Rolled back! ${_gos_checked_version}"
+  _gos_warn_path_go || true
 }
 
 # A local archive is checked as the host's build unless its name or GOS_ARCH
@@ -4477,6 +4479,91 @@ _gos_active_go_path() {
   command -v go 2>/dev/null || return 1
 }
 
+# Set _gos_path_go to the go that PATH finds and _gos_path_state to missing, ok
+# (the managed one), auto (put first by the gos env --auto hook) or shadowed.
+# Always returns 0: callers run under errexit.
+_gos_check_path_go() {
+  local bin="${GOS_INSTALL_DIR}/bin"
+  _gos_path_go=$(_gos_active_go_path) || _gos_path_go=""
+  if [ -z "$_gos_path_go" ]; then
+    _gos_path_state="missing"
+  elif [ "$_gos_path_go" = "${bin}/go" ] || [ "$_gos_path_go" = "${bin}/go.exe" ] \
+    || [ "$_gos_path_go" -ef "${bin}/go" ]; then
+    _gos_path_state="ok"
+  elif [ -n "${GOS_AUTO_BIN:-}" ] && [ "${_gos_path_go%/*}" = "$GOS_AUTO_BIN" ]; then
+    _gos_path_state="auto"
+  else
+    _gos_path_state="shadowed"
+  fi
+}
+
+# Like _gos_check_path_go, but for the shell's next prompt, when the hook reads
+# the project again and either selects its pin or drops its PATH entry.
+_gos_check_path_go_next_prompt() {
+  local pinned pinned_go path
+  _gos_check_path_go
+  if [ "$_gos_path_state" != "auto" ] || ! _gos_versions_mode; then
+    return 0
+  fi
+
+  pinned=$(cmd___project_version "$PWD" 2>/dev/null) || pinned=""
+  pinned_go="${GOS_VERSIONS_DIR}/go${pinned}/bin/go"
+  if [ -n "$pinned" ] && [ -x "$pinned_go" ]; then
+    _gos_path_go="$pinned_go"
+    [ ! "$pinned_go" -ef "${GOS_INSTALL_DIR}/bin/go" ] || _gos_path_state="ok"
+    return 0
+  fi
+
+  path=":${PATH}:"
+  path="${path%%":${GOS_AUTO_BIN}:"*}:${path#*":${GOS_AUTO_BIN}:"}"
+  path="${path#:}"
+  local PATH="${path%:}" GOS_AUTO_BIN=""
+  _gos_check_path_go
+}
+
+# Print the version of a working managed Go when PATH has no go at all.
+_gos_go_version_outside_path() {
+  ! _gos_active_go_path >/dev/null || return 1
+  _gos_go_version_of "${GOS_INSTALL_DIR}/bin/go"
+}
+
+# Print how to put the managed Go on PATH. The literal line works even when gos
+# itself is not on PATH or GOS_INSTALL_DIR was set for one command only.
+_gos_print_path_setup() {
+  local shell="${SHELL:-}" kind="posix"
+  [ "${shell##*/}" != "fish" ] || kind="fish"
+  echo "Run this now, and add it to your shell profile after any other Go setup (and before a 'gos env --auto' line):"
+  printf '  %s\n' "$(_gos_path_setup_line "$kind" "$@")"
+}
+
+# After an activation, warn when the user's shell will run another go or none.
+_gos_warn_path_go() {
+  local bin="${GOS_INSTALL_DIR}/bin" new version
+  # This PATH is not the user's: the action adds bin for later steps only, and
+  # sudo usually replaces it.
+  if [ "${GITHUB_ACTIONS:-}" = "true" ] || [ -n "${SUDO_USER:-}" ]; then
+    return 0
+  fi
+
+  _gos_check_path_go_next_prompt
+  case "$_gos_path_state" in
+    missing)
+      _gos_warning "go is not in your PATH, so your shell will not find the Go in ${bin}."
+      _gos_print_path_setup >&2
+      ;;
+    shadowed)
+      version=$(_gos_go_version_of "$_gos_path_go") || version=""
+      _gos_warning "your shell will still use ${version:+go${version} from }${_gos_path_go} instead of the Go in ${bin}."
+      _gos_print_path_setup move >&2
+      ;;
+    auto)
+      new=$(_gos_extract_go_version "$_gos_checked_version") || new=""
+      new="${new:+go${new}}"
+      _gos_warning "the auto-switch hook keeps ${_gos_path_go%/*} first in PATH, so ${new:-the activated Go} is not in use in this shell; it applies outside the pinned project or after you change its pin."
+      ;;
+  esac
+}
+
 _gos_cache_archive_stats() {
   local file count=0 bytes=0 wc_out last_line parsed parsed_ok="false"
   local -a files=()
@@ -4706,6 +4793,7 @@ cmd_latest() {
 cmd_check() {
   local latest current up_to_date ahead_of_latest="false" gos_latest="" gos_up_to_date="null"
   local supported_minors="" support_status="unknown" supported_json="null" support_newest="" support_older="" support_minor=""
+  local installed
   _gos_set_json_from_args "$@" || return 1
   _gos_validate_feed_ttl || return 1
 
@@ -4763,7 +4851,10 @@ cmd_check() {
   fi
 
   echo "Latest:  go${latest}"
-  if [ "$current" = "none" ]; then
+  if [ "$current" = "none" ] && installed=$(_gos_go_version_outside_path); then
+    echo "Current: none (go${installed} is installed in ${GOS_INSTALL_DIR}/bin, but it is not in PATH)"
+    _gos_print_path_setup
+  elif [ "$current" = "none" ]; then
     echo "Current: none (no Go installation found)"
     echo "Install it with: gos latest"
   elif [ "$ahead_of_latest" = "true" ]; then
@@ -7347,6 +7438,20 @@ __gos_auto_switch
 GOS_ENV_AUTO_FISH
 }
 
+# Print the line that puts the managed Go on PATH, for posix shells or fish.
+# "move" makes fish reorder a directory that PATH already lists.
+_gos_path_setup_line() {
+  local shell_kind="$1" move="${2:-}" go_bin="${GOS_INSTALL_DIR}/bin"
+  if [ "$shell_kind" = "fish" ]; then
+    printf 'fish_add_path %s--path %s\n' "${move:+--move }" "$(_gos_shquote_fish "$go_bin")"
+  else
+    # The path is single-quoted so any metacharacter is inert; $PATH is left
+    # outside the quotes so the user's shell still expands it.
+    # shellcheck disable=SC2016
+    printf 'export PATH=%s:"$PATH"\n' "$(_gos_shquote_posix "$go_bin")"
+  fi
+}
+
 # Print the shell configuration needed to put the managed Go on PATH.
 # Usage: eval "$(gos env)"    or    gos env --fish | source
 cmd_env() {
@@ -7377,19 +7482,9 @@ cmd_env() {
     return 0
   fi
 
-  if [ "$shell_kind" = "fish" ]; then
-    printf 'fish_add_path --path %s\n' "$(_gos_shquote_fish "$go_bin")"
-    if [ "$auto" = "true" ]; then
-      _gos_env_auto_fish
-    fi
-  else
-    # The path is single-quoted so any metacharacter is inert; $PATH is left
-    # outside the quotes so the user's shell still expands it.
-    # shellcheck disable=SC2016
-    printf 'export PATH=%s:"$PATH"\n' "$(_gos_shquote_posix "$go_bin")"
-    if [ "$auto" = "true" ]; then
-      _gos_env_auto_posix
-    fi
+  _gos_path_setup_line "$shell_kind"
+  if [ "$auto" = "true" ]; then
+    "_gos_env_auto_${shell_kind}"
   fi
 }
 
@@ -8108,11 +8203,6 @@ _gos_doctor_record_fix() {
   GOS_DOCTOR_FIXED_LINES="${GOS_DOCTOR_FIXED_LINES}${item}"$'\n'
 }
 
-_gos_doctor_path_setup_line() {
-  # shellcheck disable=SC2016 # The emitted line must leave $PATH for the user's shell.
-  printf 'export PATH=%s:"$PATH"' "$(_gos_shquote_posix "${GOS_INSTALL_DIR}/bin")"
-}
-
 _gos_doctor_apply_fixes() {
   local cache_dir_valid="$1" install_parent path_setup
   install_parent=$(_gos_dirname "$GOS_INSTALL_DIR")
@@ -8137,7 +8227,7 @@ _gos_doctor_apply_fixes() {
     fi
   fi
 
-  path_setup=$(_gos_doctor_path_setup_line)
+  path_setup=$(_gos_path_setup_line posix)
   GOS_DOCTOR_PATH_SETUP="$path_setup"
 }
 
@@ -8296,17 +8386,14 @@ cmd_doctor() {
   fi
 
   go_bin="${GOS_INSTALL_DIR}/bin"
-  if [ -d "$go_bin" ] && go_path=$(command -v go 2>/dev/null); then
-    case "$go_path" in
-      "${go_bin}/go" | "${go_bin}/go.exe")
-        _gos_doctor_check "ok" "path-order" "PATH resolves go from ${go_bin}"
-        ;;
-      *)
-        _gos_doctor_check "problem" "path-order" "PATH resolves go from ${go_path}, not ${go_bin}" "Put ${go_bin} before other Go installations in PATH."
-        ;;
+  if [ -d "$go_bin" ]; then
+    _gos_check_path_go
+    case "$_gos_path_state" in
+      ok) _gos_doctor_check "ok" "path-order" "PATH resolves go from ${_gos_path_go%/*}" ;;
+      auto) _gos_doctor_check "ok" "path-order" "PATH resolves go from ${_gos_path_go%/*} (set by gos env --auto)" ;;
+      missing) _gos_doctor_check "problem" "path-order" "${go_bin} exists but go is not on PATH" "Add ${go_bin} to PATH." ;;
+      *) _gos_doctor_check "problem" "path-order" "PATH resolves go from ${_gos_path_go}, not ${go_bin}" "Put ${go_bin} before other Go installations in PATH." ;;
     esac
-  elif [ -d "$go_bin" ]; then
-    _gos_doctor_check "problem" "path-order" "${go_bin} exists but go is not on PATH" "Add ${go_bin} to PATH."
   else
     _gos_doctor_check "warn" "path-order" "${go_bin} does not exist yet"
   fi
@@ -9700,7 +9787,9 @@ _gos_preflight() {
 _gos_brief_status() {
   local active go_path resolved version source project_resolved
   active=$(_gos_current)
-  if [ "$active" = "none" ]; then
+  if [ "$active" = "none" ] && version=$(_gos_go_version_outside_path); then
+    _gos_print_styled_value 33 'Active:  ' 'none' " (go${version} is installed in ${GOS_INSTALL_DIR}/bin, but it is not in PATH)"
+  elif [ "$active" = "none" ]; then
     _gos_print_styled_value 33 'Active:  ' 'none' ' (install one with: gos latest)'
   else
     go_path=$(_gos_active_go_path 2>/dev/null) || go_path=""
