@@ -1196,6 +1196,12 @@ _gos_path_uid() {
   stat -c %u "$path" 2>/dev/null || stat -f %u "$path" 2>/dev/null
 }
 
+_gos_path_mode() {
+  local path="$1"
+  # GNU stat first for the same reason as _gos_file_mtime.
+  stat -c %a "$path" 2>/dev/null || stat -f %Lp "$path" 2>/dev/null
+}
+
 _gos_feed_cache_fresh() {
   local cache_file="$1" mtime now age ttl
 
@@ -2076,6 +2082,63 @@ _gos_target_is_root_owned() {
   [ "$uid" = "0" ] || return 1
   owner=$(_gos_path_uid "$(_gos_existing_parent_for "$1")/.") || owner=0
   [ "$owner" = "0" ]
+}
+
+# Whether an installed Go tree that must belong to root is safe from other
+# accounts. When it is not, returns 1 and sets _gos_ownership_problem and
+# _gos_ownership_fix.
+_gos_check_tree_ownership() {
+  local tree parent path uid mode quoted sudo="sudo " problem=""
+  _gos_ownership_problem="" _gos_ownership_fix=""
+  [ "$(_gos_os)" != "windows" ] || return 0
+  [ -d "$1" ] || return 0
+  # Resolve the link so side-by-side mode checks the version's own parent.
+  tree=$(CDPATH='' cd -- "$1" 2>/dev/null && pwd -P) || return 0
+  parent=$(_gos_dirname "$tree")
+  if [ "$(_gos_path_uid "$parent")" != "0" ] || ! _gos_target_is_root_owned "$tree"; then
+    return 0
+  fi
+  # Root sees other users' own installs in a sticky parent (/tmp); leave those out.
+  if [ -k "$parent" ] && ! _gos_needs_sudo "$tree"; then
+    return 0
+  fi
+
+  for path in "$tree" "${tree}/bin" "${tree}/bin/go"; do
+    uid=$(_gos_path_uid "$path") || continue
+    if [ "$uid" != "0" ]; then
+      problem="is owned by uid ${uid}"
+      break
+    fi
+    # A link's own mode means nothing, and the repair does not follow links.
+    [ ! -L "$path" ] || return 0
+    mode=$(_gos_path_mode "$path") || continue
+    case "$mode" in
+      *[2367]? | *[2367])
+        problem="is writable by group or others (mode ${mode})"
+        break
+        ;;
+    esac
+  done
+  [ -n "$problem" ] || return 0
+
+  quoted=$(_gos_shquote_posix "$tree")
+  _gos_ownership_problem="${path} ${problem} inside root-owned parent ${parent}"
+  uid=$(id -u 2>/dev/null) || uid="$EUID"
+  [ "$uid" != "0" ] || sudo=""
+  # The command keeps the contents, which another account may have changed.
+  _gos_ownership_fix="If another account may have changed this Go, remove ${quoted} and install it again. Otherwise run: ${sudo}chown -Rh 0:0 ${quoted} && ${sudo}find ${quoted} ! -type l -exec chmod u+rwX,go+rX,go-w {} +"
+  return 1
+}
+
+# Only warns: activating an existing tree must neither fail nor repair a tree
+# the user did not reinstall. The subshell keeps a closed or broken stderr, or
+# its SIGPIPE, from ending gos once the tree is active.
+_gos_warn_tree_ownership() {
+  _gos_check_tree_ownership "$1" && return 0
+  (
+    _gos_warning "${_gos_ownership_problem}."
+    printf '%s\n' "$_gos_ownership_fix" >&2
+  ) || true
 }
 
 # Run a command with sudo only if needed for GOS_INSTALL_DIR's parent. The
@@ -3678,6 +3741,7 @@ _gos_activate_rollback() {
 
   _gos_verify_unlocked_switch_target || return 1
 
+  _gos_warn_tree_ownership "$GOS_INSTALL_DIR"
   echo "Rolled back! ${_gos_checked_version}"
   _gos_warn_path_go || true
 }
@@ -3994,6 +4058,7 @@ _gos_install_version() {
         _gos_progress "Using installed go${version} from ${version_dir}."
         _gos_prepare_install_parent || return 1
         _gos_activate_install link "$version_dir" || return 1
+        _gos_warn_tree_ownership "$GOS_INSTALL_DIR"
       fi
       return 0
     fi
@@ -4269,18 +4334,26 @@ _gos_find_go_mod() {
   done
 }
 
-# Return the `go` directive from the nearest go.mod (walking upward from $1),
-# ignoring any `toolchain` directive. Returns 1 when absent or unrecognized.
-_gos_find_go_mod_min_version() {
-  local start_dir="${1:-$PWD}" dir candidate version
+# Print "<version>|<file>" for the `go` line `go` enforces from $1: go.work's
+# when a workspace applies, else the nearest go.mod's. In a workspace `go` ignores
+# an unlisted go.mod, and Go 1.21+ rejects a listed one above go.work's line on
+# every version. `toolchain` lines are ignored. Returns 1 when no minimum applies.
+_gos_find_go_min_version() {
+  local start_dir="${1:-$PWD}" dir source version
   local LC_ALL=C
   local pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
 
+  # `go` reads neither file in GOPATH mode.
+  [ "${GO111MODULE:-}" != "off" ] || return 1
   dir=$(CDPATH='' cd -- "$start_dir" 2>/dev/null && pwd) || return 1
-  candidate=$(_gos_find_go_mod "$dir") || return 1
-  version=$(_gos_read_go_mod_version "$candidate" go-only 2>/dev/null) || return 1
+  if source=$(_gos_find_go_work "$dir"); then
+    source="${source#*|}"
+  else
+    source=$(_gos_find_go_mod "$dir") || return 1
+  fi
+  version=$(_gos_read_go_mod_version "$source" go-only 2>/dev/null) || return 1
   [[ "$version" =~ $pattern ]] || return 1
-  printf '%s\n' "$version"
+  printf '%s|%s\n' "$version" "$source"
 }
 
 _gos_go_version_major_minor() {
@@ -4291,9 +4364,9 @@ _gos_go_version_major_minor() {
   printf '%s.%s\n' "$major" "$minor"
 }
 
-# True when <version> would refuse the go.mod minimum <min>. Go 1.20 and older
-# treat the go line as advisory, so they never qualify. A bare X.Y on either
-# side names a whole minor (Go orders 1.21 before 1.21rc1), so only
+# True when <version> would refuse the go.work/go.mod minimum <min>. Go 1.20
+# and older treat the go line as advisory, so they never qualify. A bare X.Y on
+# either side names a whole minor (Go orders 1.21 before 1.21rc1), so only
 # major.minor is compared then.
 _gos_version_below_go_mod() {
   local min="$1" version="$2" version_minor
@@ -5229,17 +5302,20 @@ _gos_validate_toolchain_arg() {
 # Resolve the each/bisect GOTOOLCHAIN policy: an explicit --toolchain wins;
 # otherwise force local unless the caller exported a non-local GOTOOLCHAIN,
 # which is honored with a warning. Under local, _gos_go_mod_min holds the
-# nearest go.mod `go` directive, if any.
+# go.work/go.mod minimum, if any, and _gos_go_min_source names its file.
 _gos_resolve_toolchain_policy() {
-  local cmd_name="$1" policy="${2:-local}"
+  local cmd_name="$1" policy="${2:-local}" found
   if [ -z "${2:-}" ] && [ -n "${GOTOOLCHAIN:-}" ] && [ "$GOTOOLCHAIN" != "local" ]; then
     policy="inherit"
     _gos_warning "GOTOOLCHAIN=${GOTOOLCHAIN} is exported; gos ${cmd_name} may run a different Go version than requested (pass --toolchain=local to force GOTOOLCHAIN=local or --toolchain=inherit to silence this warning)."
   fi
-  _gos_go_mod_min=""
+  _gos_go_mod_min="" _gos_go_min_source=""
   if [ "$policy" = "local" ]; then
     _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN=1
-    _gos_go_mod_min=$(_gos_find_go_mod_min_version "$PWD") || _gos_go_mod_min=""
+    if found=$(_gos_find_go_min_version "$PWD"); then
+      _gos_go_mod_min="${found%%|*}"
+      _gos_go_min_source="${found##*[/\\]}"
+    fi
   fi
 }
 
@@ -5422,8 +5498,8 @@ cmd_each() {
 
   _gos_resolve_toolchain_policy each "$toolchain_arg"
 
-  # Vet every install before the first command runs. Versions go.mod skips are
-  # never used, and ambiguous minors fail in the loop below.
+  # Vet every install before the first command runs. Versions below the minimum
+  # are never used, and ambiguous minors fail in the loop below.
   local resolved
   local -a usable=()
   for raw_version in "${requested[@]}"; do
@@ -5461,12 +5537,12 @@ cmd_each() {
     fi
     if [ -n "$skip_version" ]; then
       if [ "$skip_version" != "$version" ]; then
-        _gos_print_styled_value 33 '' "skipped: module requires go${_gos_go_mod_min} (go${version} resolved to go${skip_version}; request go${_gos_go_mod_min} or newer)"
+        _gos_print_styled_value 33 '' "skipped: ${_gos_go_min_source} requires go${_gos_go_mod_min} (go${version} resolved to go${skip_version}; request go${_gos_go_mod_min} or newer)"
       else
-        _gos_print_styled_value 33 '' "skipped: module requires go${_gos_go_mod_min}"
+        _gos_print_styled_value 33 '' "skipped: ${_gos_go_min_source} requires go${_gos_go_mod_min}"
       fi
       skipped=$((skipped + 1))
-      result_label+=("go${skip_version} (skipped: module requires go${_gos_go_mod_min})")
+      result_label+=("go${skip_version} (skipped: ${_gos_go_min_source} requires go${_gos_go_mod_min})")
       result_ok+=("skip")
       continue
     fi
@@ -5670,15 +5746,29 @@ cmd_bisect() {
   local -a skipped=()
 
   # Verify endpoints before searching so inverted or non-reproducing commands fail clearly.
-  # Candidates ascend from --good, so only --good can fall below go.mod's minimum.
+  # An endpoint below the minimum cannot run.
   if [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "${candidates[$low]}"; then
-    _gos_print_styled_value 33 '' "[bisect] go${candidates[$low]} -> skip (module requires go${_gos_go_mod_min})" >&2
-    _gos_error "expected --good version go${candidates[$low]} to pass, but it was skipped because go.mod requires go${_gos_go_mod_min} (raise --good to at least go${_gos_go_mod_min})."
+    _gos_print_styled_value 33 '' "[bisect] go${candidates[$low]} -> skip (${_gos_go_min_source} requires go${_gos_go_mod_min})" >&2
+    _gos_error "expected --good version go${candidates[$low]} to pass, but it was skipped because ${_gos_go_min_source} requires go${_gos_go_mod_min} (raise --good to at least go${_gos_go_mod_min})."
     return 1
   fi
-  # Check the whole range up front: a refused midpoint would otherwise count as
-  # skipped and blur the result.
-  _gos_check_versions_arch bisect "${candidates[@]}" || return 1
+  # Go 1.20 and older ignore the minimum, so a runnable --good can still leave
+  # later candidates below it.
+  if [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "${candidates[$high]}"; then
+    _gos_print_styled_value 33 '' "[bisect] go${candidates[$high]} -> skip (${_gos_go_min_source} requires go${_gos_go_mod_min})" >&2
+    _gos_error "expected --bad version go${candidates[$high]} to fail, but it was skipped because ${_gos_go_min_source} requires go${_gos_go_mod_min} (raise --bad to at least go${_gos_go_mod_min})."
+    return 1
+  fi
+  # Check every version that can run up front: a refused midpoint would otherwise
+  # count as skipped and blur the result.
+  local -a usable=()
+  for ver in "${candidates[@]}"; do
+    if [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "$ver"; then
+      continue
+    fi
+    usable+=("$ver")
+  done
+  _gos_check_versions_arch bisect "${usable[@]}" || return 1
 
   _gos_ensure_version_dir "${candidates[$low]}" true || return 1
   rc=0
@@ -5725,6 +5815,11 @@ cmd_bisect() {
     fi
 
     ver="${candidates[$probe_idx]}"
+    if [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "$ver"; then
+      _gos_print_styled_value 33 '' "[bisect] go${ver} -> skip (${_gos_go_min_source} requires go${_gos_go_mod_min})" >&2
+      skipped[probe_idx]=1
+      continue
+    fi
     if ! _gos_ensure_version_dir "$ver" true; then
       # Treat an unavailable midpoint (e.g. missing archive for this platform) as skipped.
       GOS_EXIT_CODE=""
@@ -7002,6 +7097,7 @@ cmd_rollback() {
   else
     echo "Would roll back to the installation at ${rollback_dir}."
   fi
+  _gos_warn_tree_ownership "$rollback_dir"
 
   current=""
   if [ -x "${GOS_INSTALL_DIR}/bin/go" ]; then
@@ -8447,20 +8543,8 @@ cmd_doctor() {
       _gos_doctor_check "problem" "install-dir" "${GOS_INSTALL_DIR} is not writable and sudo is unavailable" "Use GOS_INSTALL_DIR under your home directory or install sudo."
     fi
 
-    # Resolve the link so side-by-side mode checks the version's own parent.
-    local go_tree tree_parent tree_uid
-    if [ "$os" != "windows" ] && [ -d "$GOS_INSTALL_DIR" ] \
-      && go_tree=$(CDPATH='' cd -- "$GOS_INSTALL_DIR" 2>/dev/null && pwd -P); then
-      tree_parent=$(_gos_dirname "$go_tree")
-      tree_uid=$(_gos_path_uid "$go_tree") || tree_uid=0
-      # Root sees other users' own installs in a sticky parent (/tmp); leave those out.
-      if [ "$tree_uid" != "0" ] && [ "$(_gos_path_uid "$tree_parent")" = "0" ] \
-        && _gos_target_is_root_owned "$go_tree" \
-        && { [ ! -k "$tree_parent" ] || _gos_needs_sudo "$go_tree"; }; then
-        _gos_doctor_check "warn" "install-ownership" \
-          "${go_tree} is owned by uid ${tree_uid} inside root-owned parent ${tree_parent}" \
-          "Run: sudo chown -Rh 0:0 $(_gos_shquote_posix "$go_tree") && sudo find $(_gos_shquote_posix "$go_tree") ! -type l -exec chmod u+rwX,go+rX,go-w {} +"
-      fi
+    if ! _gos_check_tree_ownership "$GOS_INSTALL_DIR"; then
+      _gos_doctor_check "warn" "install-ownership" "$_gos_ownership_problem" "$_gos_ownership_fix"
     fi
   else
     _gos_doctor_check "problem" "install-dir" "$install_error" "Set GOS_INSTALL_DIR to a safe path whose basename contains go."
@@ -9577,7 +9661,8 @@ GOS_NO_COLOR|gos|unset|Set to 1 to disable interactive color and symbol styling.
 NO_COLOR|gos|unset|The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS_NO_COLOR=1).
 TERM|gos|from the terminal|TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json.
 GOTOOLCHAIN|gos|unset|Read by gos doctor (which also probes go env GOTOOLCHAIN when unset) and by gos each/bisect (which default to GOTOOLCHAIN=local unless GOTOOLCHAIN is explicitly exported non-local or --toolchain=inherit is passed).
-GOWORK|gos|auto|Controls go.work discovery during project version resolution and auto-switching (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them).
+GO111MODULE|gos|unset|When off, gos each and gos bisect apply no minimum version from go.work or go.mod, because go reads neither file.
+GOWORK|gos|auto|Controls go.work discovery during project version resolution, auto-switching, and the minimum version for gos each and gos bisect (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them).
 XDG_CACHE_HOME|gos|$HOME/.cache|Base of the default GOS_CACHE_DIR.
 XDG_DATA_HOME|gos|$HOME/.local/share|Where gos completions bash --install and zsh --install write their files (bash-completion/completions/gos, zsh/site-functions/_gos).
 XDG_CONFIG_HOME|gos|$HOME/.config|Where gos completions fish --install writes fish/completions/gos.fish.

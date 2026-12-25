@@ -85,11 +85,14 @@ version actually runs that Go binary instead of letting Go 1.21+'s `go.env`
 - When `--toolchain` is omitted and the caller explicitly exported a non-local
   `GOTOOLCHAIN`, `each` and `bisect` honor that exported value and print a
   one-time warning on stderr; otherwise they export `GOTOOLCHAIN=local`.
-- Under effective `local` policy, Go 1.21+ versions strictly lower than the nearest
-  `go.mod` `go` directive (ignoring `toolchain`) are skipped cleanly (`each`
-  marks them skipped without failing a run where at least one version ran and
-  passed, and exits `1` if every requested version is skipped; `bisect` stops
-  with an error when `--good` is below it).
+- Under effective `local` policy, Go 1.21+ versions strictly lower than the
+  project's minimum are skipped cleanly (`each` marks them skipped without
+  failing a run where at least one version ran and passed, and exits `1` if
+  every requested version is skipped; `bisect` stops with an error when `--good`
+  or `--bad` is below it, and skips versions in between without running them).
+  The minimum is the `go` directive (ignoring `toolchain`) of the applicable
+  `go.work` (honoring `GOWORK`) or, without a workspace, of the nearest `go.mod`.
+  There is none when `GO111MODULE=off` is exported.
 
 User commands launched by `gos run`, `gos each`, and `gos bisect` also retain
 Bash-imported exported caller values, including names such as `version`
@@ -670,7 +673,8 @@ With `--json`, a failed command prints one `{"error":{"code":"usage|network|veri
 | `NO_COLOR` | `gos` | unset | The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS\_NO\_COLOR=1). |
 | `TERM` | `gos` | from the terminal | TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json. |
 | `GOTOOLCHAIN` | `gos` | unset | Read by gos doctor (which also probes go env GOTOOLCHAIN when unset) and by gos each/bisect (which default to GOTOOLCHAIN=local unless GOTOOLCHAIN is explicitly exported non-local or --toolchain=inherit is passed). |
-| `GOWORK` | `gos` | `auto` | Controls go.work discovery during project version resolution and auto-switching (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them). |
+| `GO111MODULE` | `gos` | unset | When off, gos each and gos bisect apply no minimum version from go.work or go.mod, because go reads neither file. |
+| `GOWORK` | `gos` | `auto` | Controls go.work discovery during project version resolution, auto-switching, and the minimum version for gos each and gos bisect (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them). |
 | `XDG_CACHE_HOME` | `gos` | `$HOME/.cache` | Base of the default GOS\_CACHE\_DIR. |
 | `XDG_DATA_HOME` | `gos` | `$HOME/.local/share` | Where gos completions bash --install and zsh --install write their files (bash-completion/completions/gos, zsh/site-functions/\_gos). |
 | `XDG_CONFIG_HOME` | `gos` | `$HOME/.config` | Where gos completions fish --install writes fish/completions/gos.fish. |
@@ -805,6 +809,15 @@ readable by every account, like a manual `sudo tar -C /usr/local -xzf`. Under
 `GOS_HOME` or any other user-writable directory it stays owned by your user. If
 gos runs as root and the parent directory belongs to another user, the tree keeps
 the owner stored in the archive.
+
+`gos doctor`, `gos rollback`, and `gos install`, `gos use` or `gos latest` with a
+version that is already installed warn when that Go should belong to root but its
+directory, `bin` or `bin/go` belongs to another account or is writable by group
+or others. They do not check other files, the target of a symlinked `bin` or
+`bin/go`, or whether others can write the parent directory, and the
+`gos env --auto` hook does not check at all. The printed command fixes the owner
+and permissions but keeps the contents: if another account may have changed that
+Go, remove its directory and install the version again.
 
 ---
 

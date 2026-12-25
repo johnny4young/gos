@@ -521,6 +521,18 @@ ARCH_PROBE
   assert_status 0 "$status" "each over amd64 without GOS_ARCH" "$output"
   assert_contains "$(cat "$arch_calls")" "go1.21.6 darwin/amd64" "each without GOS_ARCH runs the installed amd64 go"
   pass "run, each and bisect keep working with a matching, missing or unconstrained arch"
+
+  # A version below the project's minimum never runs, so its arch cannot refuse.
+  printf 'module example.com/arch\n\ngo 1.22\n' >"${case_dir}/go.mod"
+  : >"$arch_calls"
+  pushd "$case_dir" >/dev/null
+  run_arch_gos bisect --good 1.20.0 --bad 1.22rc1 --pre -- "${case_dir}/probe.sh" bisect
+  popd >/dev/null
+  assert_status 1 "$status" "bisect over a skipped amd64 version" "$output"
+  assert_contains "$output" "[bisect] go1.21.6 -> skip (go.mod requires go1.22)" "bisect skips the amd64 version"
+  assert_not_contains "$output" "is amd64" "bisect must not refuse a version it never runs"
+  assert_contains "$(cat "$arch_calls")" "go1.22rc1 darwin/arm64" "bisect runs the endpoints"
+  pass "bisect ignores the arch of versions below the project minimum"
 else
   rm -f "$coverage_probe"
   skip_assertion "side-by-side coverage cases skipped (filesystem lacks symlink support)"
