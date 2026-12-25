@@ -299,7 +299,7 @@ CHANGELOG
 }
 
 test_empty_unreleased_generates_notes_from_git() {
-  local tmp_dir repo changelog
+  local tmp_dir repo changelog subshell_status
   tmp_dir="$(mktemp -d)"
   trap 'rm -rf "$tmp_dir"' RETURN
   repo="$tmp_dir/repo"
@@ -351,6 +351,8 @@ CHANGELOG
       GOS_PREVIOUS_TAG="v1.0.0" \
       bash "$script" "1.1.0"
   )
+  subshell_status=$?
+  [ "$subshell_status" -eq 0 ] || fail "update-changelog subshell exited ${subshell_status}"
 
   assert_file_contains "$changelog" "## [1.1.0] - 2026-05-07"
   assert_file_contains "$changelog" "### Added"
@@ -364,7 +366,7 @@ CHANGELOG
 }
 
 test_previous_tag_skips_major_alias() {
-  local tmp_dir repo changelog
+  local tmp_dir repo changelog subshell_status
   tmp_dir="$(mktemp -d)"
   trap 'rm -rf "$tmp_dir"' RETURN
   repo="$tmp_dir/repo"
@@ -389,6 +391,8 @@ test_previous_tag_skips_major_alias() {
     unset GOS_PREVIOUS_TAG
     GOS_CHANGELOG_FILE="$changelog" GOS_RELEASE_DATE="2026-05-07" bash "$script" "1.1.0"
   )
+  subshell_status=$?
+  [ "$subshell_status" -eq 0 ] || fail "previous tag discovery subshell exited ${subshell_status}"
 
   assert_file_contains "$changelog" "compare/v1.0.0...v1.1.0"
 
