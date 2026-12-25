@@ -20,7 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
-- `gos-windows.zip` is now stored uncompressed (a larger download), so its checksum no longer depends on the compression tool of the release runner.
+- `gos-windows.zip` is now stored uncompressed (a larger download), so its checksum no longer depends on the compression tool or the Git line-ending settings of the machine that builds it.
 - The `gos env --auto` hook no longer resets `$?`, so a Bash `PROMPT_COMMAND` sees the exit status of the last command, without triggering `errexit` or `ERR` traps.
 - Go installed under a path that needs `sudo`, such as the default `/usr/local/go` or a protected `GOS_VERSIONS_DIR`, is now owned by root and readable by every account, as with a manual `sudo tar` install; it used to stay owned by the user, with permissions that depended on their umask. `gos doctor` warns about an existing user-owned tree and prints the command to fix it. Tools that write into that `GOROOT`, such as `go install std`, now need `sudo`. Installs under `GOS_HOME` or any other user-writable directory stay owned by the user.
 - Go installed by running `gos` itself as root, such as `sudo gos install` or in a container, is now owned by root and readable by every account when the target's parent directory belongs to root; it used to keep the owner and permissions stored in the archive, so a repackaged `--from-file` archive could leave `/usr/local/go` writable by another account. A restrictive root umask no longer keeps such an install, or the parent directories created for it, private. Targets inside a user-owned directory are left as before.
