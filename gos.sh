@@ -177,6 +177,9 @@ unset _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN
 GOS_ACTIVATION_BACKUP=""
 GOS_REPLACEMENT_BACKUP=""
 GOS_REPLACEMENT_TARGET=""
+_GOS_FILLING_SLOT=""
+_GOS_FILLING_FROM=""
+_GOS_FILLING_BACKUP=""
 GOS_SUDO_TARGET=""
 _GOS_SUDO_ERR_FILE=""
 _GOS_SELF_UPDATE_STAGED=""
@@ -258,6 +261,7 @@ _gos_cleanup_tmp() {
   local status=$?
   # A second signal would abort the cleanup and leave a lock behind.
   trap '' INT TERM HUP
+  _gos_discard_partial_slot
   # Restore the backup only if the install slot is genuinely empty. -L catches a
   # side-by-side symlink backup (for which -d would be false) and guards against
   # clobbering a symlink that the activation step already managed to create.
@@ -3558,6 +3562,30 @@ _gos_prepare_protected_tree() {
   fi
 }
 
+# Usage: _gos_fill_slot <staged tree> <slot> <backup of the slot, or empty>.
+# Across filesystems mv copies, so an interrupted one leaves a partial slot.
+_gos_fill_slot() {
+  _GOS_FILLING_FROM="$1"
+  _GOS_FILLING_BACKUP="$3"
+  # Arm last, and before mv, so the EXIT trap only acts on a slot mv started on.
+  _GOS_FILLING_SLOT="$2"
+  _gos_sudo_for "$2" mv "$1" "$2" || return 1
+  _GOS_FILLING_SLOT=""
+}
+
+# mv removes its source last: while that exists, the slot is not complete. Once
+# a recorded backup is gone, the slot holds the previous Go again.
+_gos_discard_partial_slot() {
+  local slot="$_GOS_FILLING_SLOT" backup="$_GOS_FILLING_BACKUP"
+  if [ -n "$slot" ] && [ -e "$_GOS_FILLING_FROM" ] \
+    && { [ -e "$slot" ] || [ -L "$slot" ]; } \
+    && { [ -z "$backup" ] || [ -e "$backup" ] || [ -L "$backup" ]; }; then
+    _gos_sudo_for "$slot" rm -rf "$slot" \
+      || _gos_warning "could not remove the incomplete ${slot}${backup:+; the previous Go is at ${backup}}."
+  fi
+  _GOS_FILLING_SLOT=""
+}
+
 # Activate a new Go installation transactionally: back up whatever occupies
 # GOS_INSTALL_DIR, put the new tree in place, validate it runs, and either save
 # the displaced install for rollback or restore it on any failure. The single
@@ -3602,12 +3630,13 @@ _gos_activate_install() {
     fi
   else
     _gos_progress "Activating new Go installation..."
-    if ! _gos_sudo mv "$source" "$GOS_INSTALL_DIR"; then
+    if ! _gos_fill_slot "$source" "$GOS_INSTALL_DIR" "$backup_dir"; then
       _gos_error "failed to move new Go installation into place."
       # Disarm the trap only if the restore succeeded: a failed restore leaves
       # the slot empty with the backup intact, exactly the state the EXIT trap
       # exists to repair.
       _gos_restore_backup "$backup_dir" && GOS_ACTIVATION_BACKUP=""
+      _gos_discard_partial_slot
       return 1
     fi
   fi
@@ -4145,9 +4174,10 @@ _gos_install_version() {
         return 1
       fi
     fi
-    if ! _gos_sudo_for "$version_dir" mv "$_GOS_PREPARED_STAGE" "$version_dir"; then
+    if ! _gos_fill_slot "$_GOS_PREPARED_STAGE" "$version_dir" "$replacement_backup"; then
       _gos_error "failed to move new Go installation into ${GOS_VERSIONS_DIR}."
       _gos_restore_replacement_backup || true
+      _gos_discard_partial_slot
       return 1
     fi
     if [ "$activate" = "true" ]; then

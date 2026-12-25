@@ -280,6 +280,17 @@ if [ -n "${GOS_TEST_MV_KILL_ON_TARGET:-}" ] && [ "$target_path" = "$GOS_TEST_MV_
   exit 1
 fi
 
+# Act like a copy across filesystems that stops halfway, by a signal or an error.
+if [ -n "${GOS_TEST_MV_PARTIAL:-}" ] && [ "$target_path" = "$GOS_TEST_MV_PARTIAL_TARGET" ] \
+  && [ -e "${source_path}/VERSION_MARKER" ] && [ ! -e "${GOS_TEST_TAR_LOG}.mv-partial" ]; then
+  : >"${GOS_TEST_TAR_LOG}.mv-partial"
+  "$GOS_TEST_REAL_MKDIR" "$target_path"
+  cp -R "${source_path}/bin" "${target_path}/bin"
+  [ "$GOS_TEST_MV_PARTIAL" != "term" ] || kill -TERM "$(cat "${GOS_INSTALL_DIR}.gos-lock/pid")"
+  echo "fake mv: copy stopped halfway" >&2
+  exit 1
+fi
+
 # Deliver TERM while the parent shell is waiting for the first rename. Bash
 # handles the deferred trap after this child exits but before the parent's next
 # assignment, which proves the recovery variable was armed before mv started.
@@ -529,6 +540,10 @@ run_install() {
     interrupt-after-backup)
       install_dir="${case_dir}/usr/local/go"
       mv_kill_after_glob="*.gos-backup.*"
+      ;;
+    interrupt-after-slot)
+      install_dir="${case_dir}/usr/local/go"
+      mv_kill_after_glob="$install_dir"
       ;;
     *)
       fail "unknown install kind: ${install_kind}"
@@ -1061,6 +1076,50 @@ assert_old_install_intact "$install_dir" "install interrupted after backup"
 assert_no_backup_left "$install_dir" "install interrupted after backup"
 [ ! -d "${install_dir}.gos-lock" ] || fail "install interrupted after backup: lock left behind"
 pass "install arms crash recovery before the backup rename starts"
+
+# Across filesystems mv copies into the slot, so it can stop with the slot half
+# full. The EXIT trap must empty it to restore the old Go, but never empty a slot
+# that is complete or was already restored.
+name="partial_slot"
+create_old_install "${test_root}/${name}/usr/local/go"
+GOS_TEST_MV_PARTIAL=term GOS_TEST_MV_PARTIAL_TARGET="${test_root}/${name}/usr/local/go" run_install "$name" "ok" "default"
+assert_status 143 "$status" "$name" "$output"
+assert_contains "$output" "restoring the previous one" "$name"
+assert_old_install_intact "$install_dir" "$name"
+assert_no_backup_left "$install_dir" "$name"
+pass "interrupting a copy into the slot restores the old install"
+
+name="partial_slot_new"
+mkdir -p "${test_root}/${name}/usr/local"
+GOS_TEST_MV_PARTIAL=term GOS_TEST_MV_PARTIAL_TARGET="${test_root}/${name}/usr/local/go" run_install "$name" "ok" "default"
+assert_status 143 "$status" "$name" "$output"
+[ ! -e "$install_dir" ] || fail "${name}: partial install left behind"
+for mode in term fail; do
+  name="partial_version_${mode}"
+  versions_dir="${test_root}/${name}/versions"
+  mkdir -p "$versions_dir" "${test_root}/${name}/usr/local"
+  GOS_TEST_MV_PARTIAL="$mode" GOS_TEST_MV_PARTIAL_TARGET="${versions_dir}/go1.21.6" run_install "$name" "ok" "default" "$versions_dir"
+  assert_nonzero_status "$status" "$name" "$output"
+  [ ! -e "${versions_dir}/go1.21.6" ] || fail "${name}: partial version left behind"
+done
+pass "a copy that stops halfway leaves no partial first install or version"
+
+name="partial_slot_restored"
+create_old_install "${test_root}/${name}/usr/local/go"
+GOS_TEST_MV_PARTIAL=fail GOS_TEST_MV_PARTIAL_TARGET="${test_root}/${name}/usr/local/go" run_install "$name" "ok" "interrupt-after-slot"
+assert_status 143 "$status" "$name" "$output"
+assert_contains "$output" "copy stopped halfway" "$name"
+assert_old_install_intact "$install_dir" "$name"
+assert_no_backup_left "$install_dir" "$name"
+pass "an interrupt after a failed copy was rolled back keeps the restored install"
+
+name="complete_slot"
+create_old_install "${test_root}/${name}/usr/local/go"
+run_install "$name" "ok" "interrupt-after-slot"
+assert_status 143 "$status" "$name" "$output"
+assert_new_install_active "$install_dir" "$name"
+assert_backup_left "$install_dir" "$name"
+pass "an interrupt after a complete move keeps the new install"
 
 # gos rollback moves the active install aside and then the rollback into
 # place; killed in between, the machine has no Go unless the EXIT trap

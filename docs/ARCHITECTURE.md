@@ -143,6 +143,11 @@ the probe exits successfully. Runtime stderr stays visible in its own channel;
 a diagnostic alone cannot identify the toolchain, and a warning does not reject
 otherwise valid stdout.
 
+When the staged tree is on another filesystem than the slot, the activating `mv`
+is a copy. `_gos_fill_slot` records it, so if it is interrupted the EXIT trap
+first removes the partial slot. A slot whose `mv` finished, or that already holds
+the restored Go, is left alone.
+
 Commands that mutate a Go installation hold `GOS_INSTALL_DIR.gos-lock/` (a
 `mkdir` lock with `pid` and `host` files inside) so concurrent installs,
 switches, and rollbacks fail fast instead of racing (or wait up to
