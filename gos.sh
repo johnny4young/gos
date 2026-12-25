@@ -177,6 +177,9 @@ unset _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN
 GOS_ACTIVATION_BACKUP=""
 GOS_REPLACEMENT_BACKUP=""
 GOS_REPLACEMENT_TARGET=""
+_GOS_FILLING_SLOT=""
+_GOS_FILLING_FROM=""
+_GOS_FILLING_BACKUP=""
 GOS_SUDO_TARGET=""
 _GOS_SUDO_ERR_FILE=""
 _GOS_SELF_UPDATE_STAGED=""
@@ -258,6 +261,7 @@ _gos_cleanup_tmp() {
   local status=$?
   # A second signal would abort the cleanup and leave a lock behind.
   trap '' INT TERM HUP
+  _gos_discard_partial_slot
   # Restore the backup only if the install slot is genuinely empty. -L catches a
   # side-by-side symlink backup (for which -d would be false) and guards against
   # clobbering a symlink that the activation step already managed to create.
@@ -2072,21 +2076,28 @@ _gos_needs_sudo() {
   return 0
 }
 
-# Whether a new path must belong to root: writing there needs sudo, or gos
-# already runs as root inside a root-owned parent ("/." follows a link). An
-# unreadable owner counts as root's, so a tree never keeps its archived owner.
-_gos_target_is_root_owned() {
-  local uid owner
-  _gos_needs_sudo "$1" && return 0
+_gos_is_root() {
+  local uid
   uid=$(id -u 2>/dev/null) || uid="$EUID"
-  [ "$uid" = "0" ] || return 1
-  owner=$(_gos_path_uid "$(_gos_existing_parent_for "$1")/.") || owner=0
-  [ "$owner" = "0" ]
+  [ "$uid" = "0" ]
 }
 
-# Whether an installed Go tree that must belong to root is safe from other
-# accounts. When it is not, returns 1 and sets _gos_ownership_problem and
-# _gos_ownership_fix.
+# Whether a new path must belong to root: writing there needs sudo, or gos
+# already runs as root, whoever owns the parent.
+_gos_target_is_root_owned() {
+  _gos_needs_sudo "$1" || _gos_is_root
+}
+
+# Whether other accounts cannot replace what root puts in a directory: it is
+# root's, and closed to other writers unless sticky.
+_gos_only_root_can_replace_in() {
+  [ "$(_gos_path_uid "$1")" = "0" ] \
+    && [ -n "$(find "$1" -prune \( -perm -1000 -o ! -perm -0020 ! -perm -0002 \))" ]
+}
+
+# Whether an installed Go tree is safe from other accounts, if its parent belongs
+# to root; the owner of any other parent can replace the tree anyway. When it is
+# not, returns 1 and sets _gos_ownership_problem and _gos_ownership_fix.
 _gos_check_tree_ownership() {
   local tree parent path uid mode quoted sudo="sudo " problem=""
   _gos_ownership_problem="" _gos_ownership_fix=""
@@ -2137,7 +2148,7 @@ _gos_warn_tree_ownership() {
   _gos_check_tree_ownership "$1" && return 0
   (
     _gos_warning "${_gos_ownership_problem}."
-    printf '%s\n' "$_gos_ownership_fix" >&2
+    printf '%s\n' "$(_gos_printable "$_gos_ownership_fix")" >&2
   ) || true
 }
 
@@ -2176,6 +2187,12 @@ _gos_sudo_for_target() {
   if _gos_needs_sudo "$GOS_SUDO_TARGET"; then
     sudo "$@"
     # Explicit status: in a trap, Bash 5 makes a bare return report the earlier one.
+    return $?
+  fi
+  # Root has no use for the sudo retry below, and its stderr file would be in a
+  # TMPDIR whose owner can swap it for a link.
+  if _gos_is_root; then
+    LC_ALL=C "$@"
     return $?
   fi
 
@@ -2590,6 +2607,25 @@ _gos_acquire_versions_lock() {
   fi
 }
 
+# Usage: _gos_root_mkdir <symbolic mode> <dir>. On Linux a default ACL overrides
+# the umask, so the mode needs -m. But -m can run chmod by path, which follows a
+# planted link, so use it only where nobody can plant one.
+_gos_root_mkdir() {
+  local mode="$1" parent name
+  parent=$(_gos_dirname "$2")
+  name="./${2#"${parent}/"}"
+  (
+    umask "$mode"
+    # Stay in the parent: its path can be swapped between the check and mkdir.
+    CDPATH='' cd -P -- "$parent" || exit 1
+    if [ "$(_gos_os)" != "darwin" ] && _gos_only_root_can_replace_in .; then
+      mkdir -m "$mode" "$name"
+    else
+      mkdir "$name"
+    fi
+  )
+}
+
 # Create a directory, with sudo only when needed and mode 0755 when it must be
 # root-owned. One place for this policy so callers cannot drift.
 _gos_ensure_dir() {
@@ -2601,6 +2637,10 @@ _gos_ensure_dir() {
   # mkdir -m sets only the last component's mode, so go level by level to keep a
   # strict root umask from hiding a parent.
   _gos_ensure_dir "$(_gos_dirname "$dir")" || return 1
+  if _gos_is_root; then
+    _gos_root_mkdir u=rwx,go=rx "$dir" || [ -d "$dir" ]
+    return
+  fi
   _gos_sudo_for "$dir" mkdir -p -m 0755 "$dir" && return 0
   return 1
 }
@@ -3546,29 +3586,99 @@ _gos_verify_unlocked_switch_target() {
   fi
 }
 
-# When the target must be root-owned, move the validated tree into a root-only
-# sibling and give it root ownership and world-readable modes, so no other user
-# can open it for writing. Sets _GOS_PREPARED_STAGE to the tree to move into
-# place; _gos_release_lock removes the container.
+# Numeric IDs because root's group is wheel on macOS. chmod follows symlinks,
+# and fails on a dangling one, so find leaves them out.
+_gos_normalize_tree() {
+  _gos_sudo_for "$1" chown -Rh 0:0 "$2" \
+    && _gos_sudo_for "$1" find "$2" ! -type l -exec chmod u+rwX,go+rX,go-w {} + \
+    || return 1
+  # macOS tar restores archived ACLs, which can grant writes whatever the mode.
+  # Only Apple's tools know ACLs, so ask Bash for the real system, not PATH.
+  # chmod -N fails on a volume that cannot store ACLs; -acl finds none there.
+  case "$OSTYPE" in
+    darwin*) _gos_sudo_for "$1" /usr/bin/find "$2" ! -type l -acl -exec /bin/chmod -N {} + ;;
+  esac
+}
+
+# Print the physical path of a directory if only root can replace what is in it
+# or any directory above it. Use that path: a link in the given one can change.
+_gos_root_only_dir() {
+  local dir parent
+  dir=$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
+  parent="$dir"
+  while _gos_only_root_can_replace_in "$parent"; do
+    if [ "$parent" = "/" ]; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+    parent=$(_gos_dirname "$parent")
+  done
+  return 1
+}
+
+# Usage: _gos_make_container <target> <container>.
+_gos_make_container() {
+  if _gos_is_root; then
+    # BusyBox opens it to a default ACL until its chmod, so check for a planted go.
+    _gos_root_mkdir u=rwx,go= "$2" && [ -z "$(ls -A "$2")" ]
+  else
+    _gos_sudo_for "$1" mkdir -m 0700 "$2"
+  fi
+}
+
+# Give a tree that must be root's its owner and modes before the swap: in the
+# extraction directory as root, or in a root-only sibling container with sudo.
+# Sets _GOS_PREPARED_STAGE; _gos_release_lock removes the container.
 _gos_prepare_protected_tree() {
   local staged_go_dir="$1" target_path="$2" container
   _GOS_PREPARED_STAGE="$staged_go_dir"
   _gos_target_is_root_owned "$target_path" || return 0
+
+  # Decide by uid: another user can change what a path test on the target says.
+  if _gos_is_root; then
+    if ! _gos_normalize_tree "$target_path" "$staged_go_dir"; then
+      _gos_error "failed to prepare a root-owned Go tree in ${staged_go_dir}."
+      return 1
+    fi
+    # Elsewhere the container could be swapped, or opened by a default ACL.
+    _gos_only_root_can_replace_in "$(_gos_existing_parent_for "$target_path")/." || return 0
+  fi
 
   container="${target_path}.gos-staging.$$"
   _gos_require_free_backup_path "$container" || return 1
   # Arm before mkdir so a deferred TERM still removes the container.
   _GOS_STAGING_DIR="$container"
   _GOS_PREPARED_STAGE="${container}/go"
-  # Numeric IDs because root's group is wheel on macOS. chmod follows symlinks,
-  # and fails on a dangling one, so find leaves them out.
-  if ! _gos_sudo_for "$target_path" mkdir -m 0700 "$container" \
+  if ! _gos_make_container "$target_path" "$container" \
     || ! _gos_sudo_for "$target_path" mv "$staged_go_dir" "$_GOS_PREPARED_STAGE" \
-    || ! _gos_sudo_for "$target_path" chown -Rh 0:0 "$_GOS_PREPARED_STAGE" \
-    || ! _gos_sudo_for "$target_path" find "$_GOS_PREPARED_STAGE" ! -type l -exec chmod u+rwX,go+rX,go-w {} +; then
+    || { ! _gos_is_root && ! _gos_normalize_tree "$target_path" "$_GOS_PREPARED_STAGE"; }; then
     _gos_error "failed to prepare a root-owned Go tree in ${container}."
     return 1
   fi
+}
+
+# Usage: _gos_fill_slot <staged tree> <slot> <backup of the slot, or empty>.
+# Across filesystems mv copies, so an interrupted one leaves a partial slot.
+_gos_fill_slot() {
+  _GOS_FILLING_FROM="$1"
+  _GOS_FILLING_BACKUP="$3"
+  # Arm last, and before mv, so the EXIT trap only acts on a slot mv started on.
+  _GOS_FILLING_SLOT="$2"
+  _gos_sudo_for "$2" mv "$1" "$2" || return 1
+  _GOS_FILLING_SLOT=""
+}
+
+# mv removes its source last: while that exists, the slot is not complete. Once
+# a recorded backup is gone, the slot holds the previous Go again.
+_gos_discard_partial_slot() {
+  local slot="$_GOS_FILLING_SLOT" backup="$_GOS_FILLING_BACKUP"
+  if [ -n "$slot" ] && [ -e "$_GOS_FILLING_FROM" ] \
+    && { [ -e "$slot" ] || [ -L "$slot" ]; } \
+    && { [ -z "$backup" ] || [ -e "$backup" ] || [ -L "$backup" ]; }; then
+    _gos_sudo_for "$slot" rm -rf "$slot" \
+      || _gos_warning "could not remove the incomplete ${slot}${backup:+; the previous Go is at ${backup}}."
+  fi
+  _GOS_FILLING_SLOT=""
 }
 
 # Activate a new Go installation transactionally: back up whatever occupies
@@ -3615,12 +3725,13 @@ _gos_activate_install() {
     fi
   else
     _gos_progress "Activating new Go installation..."
-    if ! _gos_sudo mv "$source" "$GOS_INSTALL_DIR"; then
+    if ! _gos_fill_slot "$source" "$GOS_INSTALL_DIR" "$backup_dir"; then
       _gos_error "failed to move new Go installation into place."
       # Disarm the trap only if the restore succeeded: a failed restore leaves
       # the slot empty with the backup intact, exactly the state the EXIT trap
       # exists to repair.
       _gos_restore_backup "$backup_dir" && GOS_ACTIVATION_BACKUP=""
+      _gos_discard_partial_slot
       return 1
     fi
   fi
@@ -4038,7 +4149,7 @@ _gos_install_version() {
   local version=$1
   local include_all_checksums="${2:-false}"
   local activate="${3:-true}"
-  local ext tmp_dir stage_dir staged_go_dir version_dir replacement_backup=""
+  local ext tmp_dir work_parent="/tmp" stage_dir staged_go_dir version_dir replacement_backup=""
 
   _gos_validate_version "$version" || return 1
   # A gos each/bisect iteration whose restore failed still owns the trap's
@@ -4080,10 +4191,20 @@ _gos_install_version() {
 
   # Use a unique temp directory to prevent symlink/TOCTOU attacks.
   # The EXIT/INT/TERM trap removes it on every exit path.
-  tmp_dir=$(mktemp -d) || {
+  if _gos_is_root; then
+    # Root changes owners and modes by path in there, so nobody may swap it.
+    if [ "${TMPDIR:-/tmp}" != "/tmp" ] && ! work_parent=$(_gos_root_only_dir "$TMPDIR"); then
+      _gos_warning "TMPDIR is missing, or another account can replace ${TMPDIR}, so root uses /tmp. To use another place, set TMPDIR to a directory only root can change."
+      work_parent="/tmp"
+    fi
+    tmp_dir=$(mktemp -d "${work_parent}/tmp.XXXXXXXXXX") || tmp_dir=""
+  else
+    tmp_dir=$(mktemp -d) || tmp_dir=""
+  fi
+  if [ -z "$tmp_dir" ]; then
     _gos_error "failed to create temp directory."
     return 1
-  }
+  fi
   GOS_TMP_DIR="$tmp_dir"
   stage_dir="${tmp_dir}/stage"
   staged_go_dir="${stage_dir}/go"
@@ -4152,9 +4273,10 @@ _gos_install_version() {
         return 1
       fi
     fi
-    if ! _gos_sudo_for "$version_dir" mv "$_GOS_PREPARED_STAGE" "$version_dir"; then
+    if ! _gos_fill_slot "$_GOS_PREPARED_STAGE" "$version_dir" "$replacement_backup"; then
       _gos_error "failed to move new Go installation into ${GOS_VERSIONS_DIR}."
       _gos_restore_replacement_backup || true
+      _gos_discard_partial_slot
       return 1
     fi
     if [ "$activate" = "true" ]; then
