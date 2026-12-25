@@ -8327,12 +8327,12 @@ cmd_self_uninstall() {
       case "$orphan" in
         'orphaned|'*) orphan="${orphan#*|}" ;;
         *)
-          echo "Keeping staging directory at ${orphan#*|}: a gos lock covers it."
+          echo "Keeping staging directory at $(_gos_printable "${orphan#*|}"): a gos lock covers it."
           continue
           ;;
       esac
       [ "$dry_run" = "true" ] || _gos_remove_staging_dir "$orphan" || continue
-      echo "${verb} orphaned staging directory: ${orphan}"
+      echo "${verb} orphaned staging directory: $(_gos_printable "$orphan")"
     done 3< <(_gos_staging_dirs)
     if _gos_versions_mode && [ -d "$GOS_VERSIONS_DIR" ]; then
       while IFS= read -r installed <&3; do
@@ -8579,13 +8579,13 @@ cmd_prune() {
     staging_dir="${record#*|}"
     if [ "${record%%|*}" != "orphaned" ]; then
       if [ "$prune_rollback" = "true" ] && ! _gos_json_enabled; then
-        echo "Keeping staging directory at ${staging_dir}: a gos lock covers it."
+        echo "Keeping staging directory at $(_gos_printable "$staging_dir"): a gos lock covers it."
       fi
       continue
     fi
     staging_found=$((staging_found + 1))
     if [ "$prune_rollback" != "true" ]; then
-      _gos_json_enabled || echo "Orphaned staging directory found at ${staging_dir} (remove it with: gos prune --rollback, which also removes the rollback copy; to keep that copy: sudo rm -rf $(_gos_shquote_posix "$staging_dir"))."
+      _gos_json_enabled || echo "Orphaned staging directory found at $(_gos_printable "$staging_dir") (remove it with: gos prune --rollback, which also removes the rollback copy; to keep that copy: sudo rm -rf $(_gos_printable "$(_gos_shquote_posix "$staging_dir")"))."
       continue
     fi
     if [ "$dry_run" != "true" ]; then
@@ -8594,7 +8594,7 @@ cmd_prune() {
         *)
           # As above, only touch the tree under its lock.
           if [ -z "$GOS_VERSIONS_LOCK_DIR" ]; then
-            _gos_json_enabled || echo "Keeping orphaned staging directory at ${staging_dir}: gos holds no lock on ${GOS_VERSIONS_DIR}. Retry gos prune --rollback when gos doctor shows no versions lock."
+            _gos_json_enabled || echo "Keeping orphaned staging directory at $(_gos_printable "$staging_dir"): gos holds no lock on $(_gos_printable "$GOS_VERSIONS_DIR"). Retry gos prune --rollback when gos doctor shows no versions lock."
             continue
           fi
           ;;
@@ -8602,7 +8602,7 @@ cmd_prune() {
       _gos_remove_staging_dir "$staging_dir" || continue
     fi
     staging_removed=$((staging_removed + 1))
-    _gos_json_enabled || echo "${removal_verb} orphaned staging directory at ${staging_dir}."
+    _gos_json_enabled || echo "${removal_verb} orphaned staging directory at $(_gos_printable "$staging_dir")."
   done 3< <(_gos_staging_dirs)
 
   if _gos_json_enabled; then
