@@ -43,7 +43,7 @@ env_line="$output"
   || fail "env POSIX quoting did not preserve the hostile path exactly"
 GOS_TEST_INSTALL_DIR="$hostile_dir" run_gos "$case_dir" bash "$script" env --fish
 [ "$status" -eq 0 ] || fail "env --fish with hostile quoting matrix failed: ${output}"
-assert_contains "$output" "fish_add_path --path '" "env fish quotes hostile path"
+assert_contains "$output" "fish_add_path --move --path '" "env fish quotes hostile path"
 assert_contains "$output" "\$weird;go/bin'" "env fish preserves dollar/semicolon"
 if command -v fish >/dev/null 2>&1; then
   fish_check="${test_root}/env-fish-check.fish"
@@ -107,7 +107,9 @@ run_gos "$case_dir" bash "$script" env
 assert_contains "$output" "export PATH='${case_dir}/go/bin':\"\$PATH\"" "env posix"
 run_gos "$case_dir" bash "$script" env --fish
 [ "$status" -eq 0 ] || fail "env --fish failed: ${output}"
-assert_contains "$output" "fish_add_path --path '${case_dir}/go/bin'" "env fish"
+assert_contains "$output" "fish_add_path --move --path '${case_dir}/go/bin'" "env fish"
+run_gos "$case_dir" bash "$script" env --auto --fish
+assert_contains "$output" "fish_add_path --path '${case_dir}/go/bin'" "env fish keeps the pin first when sourced again"
 run_gos "$case_dir" bash "$script" env --json
 [ "$status" -eq 0 ] || fail "env --json failed: ${output}"
 assert_json "$output" "env --json"
@@ -1071,3 +1073,205 @@ for hook_shell in bash zsh; do
     || fail "${hook_shell} auto-switch hook tripped errexit or an ERR trap: ${hook_out}"
 done
 pass "auto-switch hook preserves the exit status without tripping errexit or ERR traps"
+
+# Manifests and directory names come from cloned repositories: their bytes must
+# not drive the terminal, and a version gos rejects must not be used or skipped.
+case_dir="${test_root}/hostile-project"
+mkdir -p "$case_dir"
+run_in() {
+  local dir="$1"
+  shift
+  cd "$dir"
+  run_gos "$case_dir" bash "$script" "$@"
+  cd "$OLDPWD"
+}
+# Usage: assert_invalid_pin <dir> <manifest> <version as shown>
+assert_invalid_pin() {
+  local dir="$1" manifest="$2" shown="$3" args name
+  for args in '' status 'status --json' 'use --print' 'use --print --json' 'run -- true' doctor __project-version; do
+    name="gos ${args} in ${dir##*/}"
+    # shellcheck disable=SC2086 # each entry is a list of arguments
+    run_in "$dir" $args
+    assert_terminal_safe "$output" "$name"
+    [ ! -s "${case_dir}/urls.log" ] || fail "${name} must stay offline"
+    case "$args" in
+      use* | run*)
+        assert_status 2 "$status" "$name" "$output"
+        assert_contains "$output" "Error: invalid version format '${shown}' in ${manifest}." "$name"
+        ;;
+      __project-version)
+        assert_status 0 "$status" "$name" "$output"
+        [ -z "$output" ] || fail "${name} must print nothing: ${output}"
+        ;;
+      'status --json')
+        assert_status 0 "$status" "$name" "$output"
+        assert_contains "$output" '"project":null' "$name"
+        ;;
+      doctor)
+        assert_contains "$output" "warn - project: project manifest ${manifest} has an unrecognized Go version '${shown}'" "$name"
+        ;;
+      *)
+        assert_status 0 "$status" "$name" "$output"
+        assert_contains "$output" "invalid ('${shown}' in ${manifest} is not a version gos accepts)" "$name"
+        ;;
+    esac
+  done
+}
+# Usage: assert_invalid_manifest <case> <file> <contents> <version as shown>
+assert_invalid_manifest() {
+  local dir="${case_dir}/$1"
+  mkdir -p "$dir"
+  printf '%s' "$3" >"${dir}/$2"
+  assert_invalid_pin "$dir" "${dir}/$2" "$4"
+}
+assert_invalid_manifest go-version-osc .go-version $'1.24.0\a\033]0;pwn\a\n' '1.24.0??]0;pwn?'
+assert_invalid_manifest go-version-c1 .go-version $'1.24.3\302\2332J\n' '1.24.3?2J'
+assert_invalid_manifest go-version-path .go-version $'../evil\n' '../evil'
+assert_invalid_manifest go-version-pipe .go-version $'1.24.3|/etc/forged\n' '1.24.3|/etc/forged'
+# A cut version must stay invalid, and must not end inside a UTF-8 character.
+digits=$(printf '%300s' '' | tr ' ' 1)
+assert_invalid_manifest go-version-cut .go-version "1.${digits}x" "1.${digits:0:253}..."
+LC_ALL=C assert_invalid_manifest go-version-cut-utf8 .go-version "1.24${digits//1/é}" '1.24...'
+assert_invalid_manifest tool-versions .tool-versions $'golang 1.24\033[31mINJ\n' '1.24?[31mINJ'
+assert_invalid_manifest go-mod go.mod $'module x\n\ngo 1.24\033[31mINJ\n' '1.24?[31mINJ'
+
+# An invalid go.work must not fall back to a valid child go.mod or parent pin.
+mkdir -p "${case_dir}/parent/work/child" "${case_dir}/parent/no-mod" "${case_dir}/elsewhere"
+printf '1.21.6\n' >"${case_dir}/parent/.go-version"
+printf 'module x\n\ngo 1.21.6\n' >"${case_dir}/parent/work/child/go.mod"
+for payload in $'\033[31mINJ=?[31mINJ' '.3|x=.3|x'; do
+  printf 'go 1.24%s\n' "${payload%=*}" >"${case_dir}/parent/work/go.work"
+  assert_invalid_pin "${case_dir}/parent/work/child" "${case_dir}/parent/work/go.work" "1.24${payload#*=}"
+  mv "${case_dir}/parent/work/go.work" "${case_dir}/elsewhere/go.work"
+  for dir in work/child no-mod; do
+    GOWORK="${case_dir}/elsewhere/go.work" \
+      assert_invalid_pin "${case_dir}/parent/${dir}" "${case_dir}/elsewhere/go.work" "1.24${payload#*=}"
+  done
+done
+pass "a manifest version gos does not accept is reported masked and never used"
+
+# __project-version runs on every prompt, so a long pin must not stall the shell.
+dir="${case_dir}/long"
+mkdir -p "$dir"
+for manifest in $'.go-version=1.2' $'.tool-versions=golang 1.2' $'go.mod=go 1.2'; do
+  rm -f "${dir}/.go-version" "${dir}/.tool-versions"
+  printf '%s%s\n' "${manifest#*=}" "$long_payload" >"${dir}/${manifest%%=*}"
+  for args in __project-version '' status 'doctor --json' 'use --print' 'use --print --json' 'run -- true'; do
+    # Every reader ends in the same code, so one of them is enough for the rest.
+    [ "$args" = __project-version ] || [ "${manifest%%=*}" = go.mod ] || continue
+    SECONDS=0
+    # shellcheck disable=SC2086 # each entry is a list of arguments
+    run_in "$dir" $args
+    assert_fast "$SECONDS" "gos ${args} with a long ${manifest%%=*}"
+    assert_terminal_safe "$output" "gos ${args} with a long ${manifest%%=*}"
+  done
+done
+pass "a long manifest version does not slow gos or the auto-switch hook down"
+
+# The macOS awk stops at an invalid byte in a UTF-8 locale and quotes the line.
+dir="${case_dir}/latin1"
+mkdir -p "$dir"
+printf 'module x // caf\351 \033[31mINJ\n\ngo 1.24.3\n' >"${dir}/go.mod"
+for locale in C en_US.UTF-8; do
+  # The shell itself warns on stderr when the machine lacks the locale.
+  LC_ALL="$locale" GOS_TEST_STDERR_FILE="${case_dir}/stderr" run_in "$dir" use --print
+  assert_status 0 "$status" "use --print with an invalid byte in go.mod under ${locale}" "$output"
+  assert_terminal_safe "$(<"${case_dir}/stderr")" "use --print with an invalid byte in go.mod under ${locale}"
+  [ "$output" = go1.24.3 ] || fail "invalid byte in go.mod under ${locale}: $(printf '%s' "$output" | cat -v)"
+done
+pass "an invalid byte in go.mod does not hide its version or reach the terminal"
+
+# Every message that names a path, with every payload in the directory name.
+hostile_dir="${case_dir}/d"$'\033[31m_\302\2332J_\nFORGED|x'
+shown_dir="${case_dir}/d?[31m_?2J_?FORGED|x"
+mkdir -p "$hostile_dir"
+for pin in none empty invalid valid; do
+  case "$pin" in
+    none)
+      expected="found from ${shown_dir} upward"
+      ;;
+    empty)
+      : >"${hostile_dir}/.go-version"
+      expected="${shown_dir}/.go-version"
+      ;;
+    invalid)
+      printf '../evil\n' >"${hostile_dir}/.go-version"
+      expected="'../evil' in ${shown_dir}/.go-version"
+      ;;
+    valid)
+      printf '1.24.3\n' >"${hostile_dir}/.go-version"
+      expected="${shown_dir}/.go-version"
+      ;;
+  esac
+  for args in '' status doctor 'use --print' use 'run -- true'; do
+    name="gos ${args} in a hostile directory (${pin} pin)"
+    # shellcheck disable=SC2086 # each entry is a list of arguments
+    run_in "$hostile_dir" $args
+    assert_terminal_safe "$output" "$name"
+    case "${pin}:${args}" in
+      none:doctor | 'valid:use --print') ;;
+      invalid:doctor | empty:doctor) assert_contains "$output" "${shown_dir}/.go-version" "$name" ;;
+      valid:use | valid:run*) assert_contains "$output" "Using Go 1.24.3 from ${expected}" "$name" ;;
+      *) assert_contains "$output" "$expected" "$name" ;;
+    esac
+    case "${pin}:${args}" in
+      empty: | empty:status) assert_contains "$output" "unreadable (no Go version could be read from ${expected})" "$name" ;;
+    esac
+  done
+done
+printf '1.20rc1\n' >"${hostile_dir}/.go-version"
+run_in "$hostile_dir"
+assert_terminal_safe "$output" 'bare gos in a hostile directory (active pin)'
+assert_contains "$output" "Project: go1.20rc1 (${shown_dir}/.go-version)" 'bare gos in a hostile directory (active pin)'
+
+# PATH can name a project directory too, for example through direnv.
+mkdir -p "${hostile_dir}/bin"
+cp "${fake_bin}/go" "${hostile_dir}/bin/go"
+for args in '' status; do
+  # shellcheck disable=SC2086 # each entry is a list of arguments
+  run_gos "$case_dir" env PATH="${hostile_dir}/bin:${fake_bin}:${original_path}" bash "$script" $args
+  assert_terminal_safe "$output" "gos ${args} with a hostile PATH directory"
+  assert_contains "$output" "${shown_dir}/bin/go" "gos ${args} shows the Go path masked"
+done
+
+# The shell and awk name the file in their own errors, so those must not show.
+for manifest in .go-version .tool-versions go.mod; do
+  rm -f "${hostile_dir}/.go-version" "${hostile_dir}/.tool-versions"
+  printf 'golang 1.24.3\n' >"${hostile_dir}/${manifest}"
+  chmod 000 "${hostile_dir}/${manifest}"
+  if [ -r "${hostile_dir}/${manifest}" ]; then
+    skip_assertion "unreadable ${manifest} (this account can read any file)"
+    continue
+  fi
+  for args in 'use --print' 'run -- true'; do
+    # shellcheck disable=SC2086 # each entry is a list of arguments
+    run_in "$hostile_dir" $args
+    assert_status 1 "$status" "gos ${args} with an unreadable ${manifest}" "$output"
+    [ "$output" = "Error: could not read a Go version from ${shown_dir}/${manifest} (permission denied)." ] \
+      || fail "gos ${args} with an unreadable ${manifest}: $(printf '%s' "$output" | cat -v)"
+  done
+  run_in "$hostile_dir" doctor
+  assert_contains "$output" "from ${shown_dir}/${manifest} (permission denied)" "doctor with an unreadable ${manifest}"
+  assert_contains "$output" "Make ${shown_dir}/${manifest} readable." "doctor with an unreadable ${manifest}"
+done
+pass "a directory name cannot drive the terminal or forge output lines"
+
+# Ordinary files and names keep working and print unchanged in any locale.
+plain_dir="${case_dir}/"$'caf\303\251 \360\237\230\200 a\342\200\214b'
+mkdir -p "$plain_dir"
+for manifest in $'.go-version=1.24.3\r\n' $'.go-version=go1.24.3\n' $'.go-version=gogo1.24.3\n' \
+  $'.tool-versions=nodejs\t24.0.0\033[31m\r\ngolang\t1.24.3\r\n'; do
+  rm -f "${plain_dir}/.go-version" "${plain_dir}/.tool-versions"
+  printf '%s' "${manifest#*=}" >"${plain_dir}/${manifest%%=*}"
+  run_in "$plain_dir" use --print
+  assert_status 0 "$status" "use --print with an ordinary ${manifest%%=*}" "$output"
+  [ "$output" = go1.24.3 ] || fail "an ordinary ${manifest%%=*} changed: $(printf '%s' "$output" | cat -v)"
+done
+for locale in C en_US.UTF-8; do
+  for args in '' status doctor; do
+    # shellcheck disable=SC2086 # each entry is a list of arguments
+    LC_ALL="$locale" run_in "$plain_dir" $args
+    assert_contains "$output" "${plain_dir}/.tool-versions" "gos ${args} shows a UTF-8 path unchanged under ${locale}"
+  done
+done
+pass "ordinary manifests and UTF-8 paths are unaffected by masking"
