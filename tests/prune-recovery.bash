@@ -407,43 +407,48 @@ for command_args in "prune" "prune --rollback"; do
 done
 pass "the printed sudo rm commands quote the staging path"
 
-# A project's environment file can set these paths.
-case_dir="${test_root}/staging-hostile"
-hostile_dir="${case_dir}/p"$'\033[31m\302\2332J'
-shown_dir="${case_dir}/p?[31m?2J"
-versions_dir="${hostile_dir}/versions"
-create_old_install "${hostile_dir}/go"
-mkdir -p "${hostile_dir}/go.gos-staging.999999" "${versions_dir}/go1.21.6.gos-staging.999999" \
-  "${versions_dir}/go1.21.6.gos-staging.$$" "${versions_dir}/.gos-lock" "${case_dir}/bin"
-printf '%s\n' "$$" >"${versions_dir}/.gos-lock/pid"
-cp "$script" "${case_dir}/bin/gos"
-chmod 555 "$versions_dir"
-for command_args in "prune" "self-uninstall --all --dry-run" "prune --rollback"; do
-  # shellcheck disable=SC2086 # Split the command on purpose.
-  XDG_DATA_HOME="${case_dir}/xdg" XDG_CONFIG_HOME="${case_dir}/xdg" \
-    GOS_TEST_INSTALL_DIR="${hostile_dir}/go" GOS_TEST_VERSIONS_DIR="$versions_dir" \
-    run_gos "$case_dir" env PATH="${fake_bin}:${original_path}" bash "${case_dir}/bin/gos" $command_args
-  staging_lines=$(printf '%s\n' "$output" | grep 'staging director')
-  assert_terminal_safe "$staging_lines" "${command_args} with staging in a hostile path"
-  case "$command_args" in
-    prune)
-      assert_contains "$staging_lines" "found at ${shown_dir}/go.gos-staging.999999 (" "prune masks the staging path"
-      assert_contains "$staging_lines" "sudo rm -rf '${shown_dir}/go.gos-staging.999999')." "prune masks the command it prints"
-      ;;
-    self-uninstall*)
-      assert_contains "$staging_lines" "Would remove orphaned staging directory: ${shown_dir}/go.gos-staging.999999" "${command_args} masks the staging path"
-      assert_contains "$staging_lines" "Keeping staging directory at ${shown_dir}/versions/go1.21.6.gos-staging.$$:" "${command_args} masks the staging in use"
-      ;;
-    *)
-      assert_contains "$staging_lines" "Removed orphaned staging directory at ${shown_dir}/go.gos-staging.999999." "${command_args} masks what it removed"
-      assert_contains "$staging_lines" "Keeping staging directory at ${shown_dir}/versions/go1.21.6.gos-staging.$$:" "${command_args} masks the staging in use"
-      [ -w "$versions_dir" ] \
-        || assert_contains "$staging_lines" "go1.21.6.gos-staging.999999: gos holds no lock on ${shown_dir}/versions." "${command_args} masks the tree it cannot lock"
-      ;;
-  esac
-done
-chmod 755 "$versions_dir"
-pass "staging messages mask terminal controls in the path"
+# A project's environment file can set these paths. Git Bash rejects a versions
+# directory, so gos prints no staging line for it there.
+if [ -n "$side_by_side_cases" ]; then
+  case_dir="${test_root}/staging-hostile"
+  hostile_dir="${case_dir}/p"$'\033[31m\302\2332J'
+  shown_dir="${case_dir}/p?[31m?2J"
+  versions_dir="${hostile_dir}/versions"
+  create_old_install "${hostile_dir}/go"
+  mkdir -p "${hostile_dir}/go.gos-staging.999999" "${versions_dir}/go1.21.6.gos-staging.999999" \
+    "${versions_dir}/go1.21.6.gos-staging.$$" "${versions_dir}/.gos-lock" "${case_dir}/bin"
+  printf '%s\n' "$$" >"${versions_dir}/.gos-lock/pid"
+  cp "$script" "${case_dir}/bin/gos"
+  chmod 555 "$versions_dir"
+  for command_args in "prune" "self-uninstall --all --dry-run" "prune --rollback"; do
+    # shellcheck disable=SC2086 # Split the command on purpose.
+    XDG_DATA_HOME="${case_dir}/xdg" XDG_CONFIG_HOME="${case_dir}/xdg" \
+      GOS_TEST_INSTALL_DIR="${hostile_dir}/go" GOS_TEST_VERSIONS_DIR="$versions_dir" \
+      run_gos "$case_dir" env PATH="${fake_bin}:${original_path}" bash "${case_dir}/bin/gos" $command_args
+    staging_lines=$(printf '%s\n' "$output" | grep 'staging director')
+    assert_terminal_safe "$staging_lines" "${command_args} with staging in a hostile path"
+    case "$command_args" in
+      prune)
+        assert_contains "$staging_lines" "found at ${shown_dir}/go.gos-staging.999999 (" "prune masks the staging path"
+        assert_contains "$staging_lines" "sudo rm -rf '${shown_dir}/go.gos-staging.999999')." "prune masks the command it prints"
+        ;;
+      self-uninstall*)
+        assert_contains "$staging_lines" "Would remove orphaned staging directory: ${shown_dir}/go.gos-staging.999999" "${command_args} masks the staging path"
+        assert_contains "$staging_lines" "Keeping staging directory at ${shown_dir}/versions/go1.21.6.gos-staging.$$:" "${command_args} masks the staging in use"
+        ;;
+      *)
+        assert_contains "$staging_lines" "Removed orphaned staging directory at ${shown_dir}/go.gos-staging.999999." "${command_args} masks what it removed"
+        assert_contains "$staging_lines" "Keeping staging directory at ${shown_dir}/versions/go1.21.6.gos-staging.$$:" "${command_args} masks the staging in use"
+        [ -w "$versions_dir" ] \
+          || assert_contains "$staging_lines" "go1.21.6.gos-staging.999999: gos holds no lock on ${shown_dir}/versions." "${command_args} masks the tree it cannot lock"
+        ;;
+    esac
+  done
+  chmod 755 "$versions_dir"
+  pass "staging messages mask terminal controls in the path"
+else
+  skip_assertion "staging messages in a hostile path need side-by-side mode"
+fi
 
 # A staging directory that cannot be deleted is harmless: warn, keep it, leave
 # it out of what was removed, finish everything else and exit 0.
