@@ -99,11 +99,49 @@ for holder in self no-pid other-host other-pid stale; do
       assert_not_contains "$status_text" "Staging:" "${holder} lock: status"
       assert_contains "$status_json" '"orphaned_staging":2' "${holder} lock: status --json"
       assert_contains "$doctor_text" "warn - residue: 2 orphaned staging dir(s) from interrupted installs are using disk space" "${holder} lock: doctor"
+      assert_contains "$doctor_text" "fix - Remove them with: gos prune --rollback, which also removes the rollback copy." "${holder} lock: doctor fix"
       assert_contains "$dry_run_text" "Would remove orphaned staging directory at ${case_dir}/go.gos-staging.$$." "${holder} lock: dry run"
       ;;
   esac
 done
 pass "a staging directory its lock may still own is reported as in use, never as residue"
+
+# One gos's install slot can be a version directory of another gos, so each
+# must see the lock of the other kind while the creator is alive.
+for creator in install-slot versions-tree; do
+  case_dir="${test_root}/staging-shared-path-${creator}"
+  versions_dir="${case_dir}/versions"
+  container="${versions_dir}/go1.26.0.gos-staging.$$"
+  if [ "$creator" = install-slot ]; then
+    lock_dir="${versions_dir}/go1.26.0.gos-lock"
+    scanner_install="${case_dir}/go" scanner_versions="$versions_dir"
+  else
+    lock_dir="${versions_dir}/.gos-lock"
+    scanner_install="${versions_dir}/go1.26.0" scanner_versions=""
+  fi
+  mkdir -p "${container}/go" "$lock_dir"
+  printf '%s\n' "$$" >"${lock_dir}/pid"
+  for scan_args in "status --json" "prune --rollback" "self-uninstall --all"; do
+    # A copy, because self-uninstall removes the script it runs from.
+    mkdir -p "${case_dir}/bin" && cp "$script" "${case_dir}/bin/gos"
+    # shellcheck disable=SC2086 # Split the command on purpose.
+    XDG_DATA_HOME="${case_dir}/xdg" XDG_CONFIG_HOME="${case_dir}/xdg" \
+      GOS_TEST_INSTALL_DIR="$scanner_install" GOS_TEST_VERSIONS_DIR="$scanner_versions" \
+      run_gos "$case_dir" bash "${case_dir}/bin/gos" $scan_args
+    assert_status 0 "$status" "${scan_args} beside a live ${creator} install" "$output"
+    [ -d "${container}/go" ] || fail "${scan_args} removed the staging of a live ${creator} install"
+    case "$scan_args" in
+      status*) assert_contains "$output" '"orphaned_staging":0' "${scan_args} beside a live ${creator} install" ;;
+      *) assert_contains "$output" "Keeping staging directory at ${container}: a gos lock covers it." "${scan_args} beside a live ${creator} install" ;;
+    esac
+  done
+  rm -rf "$lock_dir"
+  GOS_TEST_INSTALL_DIR="$scanner_install" GOS_TEST_VERSIONS_DIR="$scanner_versions" \
+    run_gos "$case_dir" bash "$script" prune --rollback
+  assert_status 0 "$status" "prune --rollback once the ${creator} lock is gone" "$output"
+  [ ! -e "$container" ] || fail "prune --rollback retained staging once the ${creator} lock was gone"
+done
+pass "gos never takes another gos's live staging for residue when their paths overlap"
 
 # An install that finishes during the probe takes its container and then its
 # lock away, so the container listed a moment earlier is not residue.
@@ -112,7 +150,7 @@ mkdir -p "${case_dir}/go.gos-staging.4242"
 run_gos "$case_dir" bash -c '
   . "$1"
   _gos_lock_state() {
-    rmdir "${GOS_INSTALL_DIR}.gos-staging.4242"
+    rmdir "${GOS_INSTALL_DIR}.gos-staging.4242" 2>/dev/null
     printf "none||\n"
   }
   _gos_staging_dirs | tr "\0" "\n"

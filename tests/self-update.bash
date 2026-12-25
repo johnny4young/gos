@@ -243,6 +243,16 @@ assert_status 0 "$status" "self-uninstall default" "$output"
 
 cp "$script" "${case_dir}/bin/gos"
 chmod +x "${case_dir}/bin/gos"
+XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" \
+  run_gos "$case_dir" bash "${case_dir}/bin/gos" self-uninstall --all
+assert_status 0 "$status" "flat self-uninstall --all" "$output"
+[ ! -e "${case_dir}/go" ] || fail "flat self-uninstall --all did not remove managed Go"
+[ ! -e "${case_dir}/bin/gos" ] || fail "flat self-uninstall --all did not remove gos script"
+
+# Side by side, with staging directories that killed installs left behind.
+cp "$script" "${case_dir}/bin/gos"
+chmod +x "${case_dir}/bin/gos"
+mkdir -p "${case_dir}/go/bin"
 staging_dirs="${case_dir}/go.gos-staging.999999 ${case_dir}/versions/go1.21.6.gos-staging.999999"
 for dir in $staging_dirs; do mkdir -p "${dir}/go"; done
 XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" GOS_TEST_VERSIONS_DIR="${case_dir}/versions" \
@@ -251,6 +261,15 @@ for dir in $staging_dirs; do
   assert_contains "$output" "Would remove orphaned staging directory: ${dir}" "self-uninstall --all --dry-run"
   [ -d "${dir}/go" ] || fail "self-uninstall --all --dry-run deleted ${dir}"
 done
+# The preview names a directory whose creator still holds the lock.
+mkdir -p "${case_dir}/go.gos-lock" "${case_dir}/go.gos-staging.$$"
+printf '%s\n' "$$" >"${case_dir}/go.gos-lock/pid"
+XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" GOS_TEST_VERSIONS_DIR="${case_dir}/versions" \
+  run_gos "$case_dir" bash "${case_dir}/bin/gos" self-uninstall --all --dry-run
+assert_status 0 "$status" "self-uninstall --all --dry-run beside a live install" "$output"
+assert_contains "$output" "Keeping staging directory at ${case_dir}/go.gos-staging.$$: a gos lock covers it." "dry-run names staging in use"
+assert_not_contains "$output" "Would remove orphaned staging directory: ${case_dir}/go.gos-staging.$$" "dry-run never previews removing staging in use"
+rm -rf "${case_dir}/go.gos-lock" "${case_dir}/go.gos-staging.$$"
 XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" GOS_TEST_VERSIONS_DIR="${case_dir}/versions" \
   run_gos "$case_dir" bash "${case_dir}/bin/gos" self-uninstall --all
 [ ! -e "${case_dir}/versions" ] && [ ! -e "${case_dir}/go.gos-staging.999999" ] \

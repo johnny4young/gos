@@ -868,7 +868,10 @@ them and remove any you no longer need with `rm -ri`. An install that needed
 `sudo` or ran as root can also leave a root-owned `*.gos-staging.*` directory
 next to its target when it is killed (`SIGKILL`), the power fails or its
 `sudo rm -rf` fails. It never holds recovery state, so prune removes it even if
-the active Go is broken; `sudo rm -rf` works too once no gos is running.
+the active Go is broken; to keep the rollback copy, remove only that directory
+with `sudo rm -rf` once no gos is running. A staging directory that gos cannot
+remove, or that sits in a read-only shared versions tree it cannot lock, stays
+with a warning, and the command still exits `0`.
 
 ### Remove the gos command
 
@@ -944,8 +947,8 @@ scripts. It does not test network reachability or the Windows launcher. Use the 
 |---|---|---|
 | `go version` still shows the old Go after `gos install` | Another Go is earlier on `PATH` (Homebrew, a manual install) | `gos which` shows which binary wins; put `$GOS_INSTALL_DIR/bin` first, or `eval "$(gos env)"` |
 | `Error: another gos operation is running` | A previous gos was interrupted, or one is running | `gos status` and `gos doctor` show the lock path, host, and pid; set `GOS_LOCK_WAIT=<seconds>` to wait for concurrent local operations, or remove `${GOS_INSTALL_DIR:-/usr/local/go}.gos-lock` (`$GOS_VERSIONS_DIR/.gos-lock` in side-by-side mode) only after verifying no gos operation is running (strip any trailing slash from the path first) |
-| `Residue:` in `gos status`, or `Orphaned backup found` / `Orphaned staging directory found` in `gos prune` | An install was interrupted, or could not remove its staging directory with `sudo` | `gos prune --rollback` removes staging directories, and removes backups only after the active binary successfully reports its local Go version; repair a broken active install first (`gos prune --rollback` also discards the rollback copy, so use `gos rollback` before pruning if that copy is your working Go) |
-| `Staging:` in `gos status` | A protected install is running, or was killed and left its lock | If no gos operation is running, remove the lock directory that `gos doctor` names, then run `gos prune --rollback` |
+| `Residue:` in `gos status`, or `Orphaned backup found` / `Orphaned staging directory found` in `gos prune` | An install was interrupted, or could not remove its staging directory with `sudo` | If the install was killed, first remove the stale lock that `gos doctor` names. `gos prune --rollback` removes staging directories (one that it cannot remove stays, with a warning and exit `0`), and removes backups only after the active binary successfully reports its local Go version; repair a broken active install first (`gos prune --rollback` also discards the rollback copy, so use `gos rollback` before pruning if that copy is your working Go; to remove only staging directories and keep that copy, run the `sudo rm -rf` command that `gos prune` prints for each one) |
+| `Staging:` in `gos status` | A protected install is running, or was killed and left a lock that gos cannot tell from a live one (no pid, a reused pid, another host, or unreadable) | `gos prune --rollback --dry-run` names the directory, `<target>.gos-staging.<pid>`. If no gos operation is running, remove its lock (`<target>.gos-lock`, or `.gos-lock` in the same directory), then run `gos prune --rollback` |
 | `Rollback: broken link` | The side-by-side version the rollback pointed at was uninstalled | `gos prune --rollback`; the next install creates a new rollback |
 | Password prompt on every install | `GOS_INSTALL_DIR` is root-owned (`/usr/local/go`) | Set `GOS_INSTALL_DIR` under your home directory; gos only escalates for the directory it writes |
 | `checksum verification required ...` / `refusing to install unverified archive` (exit 4) | Checksum metadata or a local SHA256 tool is missing (fail-closed by default), or `GOS_REQUIRE_CHECKSUM` is enforced | Install `jq` or `python3` plus `sha256sum`/`shasum`/`sha256`/`cksum`, pass `--sha256` for offline `--from-file`, or explicitly set `GOS_ALLOW_UNVERIFIED=1` when `GOS_REQUIRE_CHECKSUM` is unset |

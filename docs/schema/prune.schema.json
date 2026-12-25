@@ -61,7 +61,7 @@
     "orphaned_staging_removed": {
       "type": "integer",
       "minimum": 0,
-      "description": "Of those, removed (only with --rollback)."
+      "description": "Of those, removed (only with --rollback). One that gos cannot remove, or whose read-only versions tree it cannot lock, is kept with a warning on stderr, and the command still exits 0."
     }
   },
   "required": [
