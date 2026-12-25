@@ -173,6 +173,17 @@ GOS_TEST_STDERR_FILE="${case_dir}/stderr" run_gos "$case_dir" bash "$script" sta
 assert_status 2 "$status" 'JSON error with a hostile argument' "$output"
 assert_json "$output" 'JSON error with a hostile argument'
 assert_contains "$output" '1.2\u001b[31m' 'JSON errors keep the exact text, escaped'
+SECONDS=0
+run_gos "$case_dir" bash "$script" install "1.2${long_payload}"
+assert_fast "$SECONDS" 'install with a long argument'
+assert_status 2 "$status" 'install with a long argument' 'output omitted'
+assert_terminal_safe "$output" 'install with a long argument'
+# Other invisible characters, such as U+200C, and lone bytes are left alone.
+# shellcheck disable=SC2016 # The child shell expands these.
+run_gos "$case_dir" bash -c '. "$1"; _gos_printable "$2"' bash "$sourceable_script" \
+  $'a\342\200\250b\342\200\256c\342\201\246d\342\201\251 \342\200\214\342\200\224\303\233\351\r\n'
+[ "$output" = $'a?b?c?d? \342\200\214\342\200\224\303\233\351??' ] \
+  || fail "unexpected masking: $(printf '%s' "$output" | cat -v)"
 pass "command-line text in messages cannot drive the terminal"
 
 case_dir="${test_root}/checksum-policy"
