@@ -149,6 +149,43 @@ run_gos "$case_dir" bash "$script" install ""
 assert_contains "$output" "Usage: gos install <version>" "empty version usage"
 pass "unsafe or malformed versions are rejected before any network access"
 
+# Scripts and CI jobs pass on arguments they did not write.
+case_dir="${test_root}/hostile-arguments"
+hostile=$'1.2\033[31m\302\2332J\nFORGED|x'
+shown='1.2?[31m?2J?FORGED|x'
+for args in install use "" "status --"; do
+  # shellcheck disable=SC2086 # each entry is a command and an argument prefix
+  case "$args" in
+    'status --') run_gos "$case_dir" bash "$script" status "--${hostile}" ;;
+    *) run_gos "$case_dir" bash "$script" $args "$hostile" ;;
+  esac
+  assert_nonzero_status "$status" "gos ${args} with a hostile argument" "$output"
+  assert_terminal_safe "$output" "gos ${args} with a hostile argument"
+  assert_contains "$output" "$shown" "gos ${args} shows the argument masked"
+done
+for printer in _gos_error _gos_warning _gos_progress '_gos_print_styled_value 33 value='; do
+  # shellcheck disable=SC2016 # The child shell expands these.
+  run_gos "$case_dir" bash -c '. "$1"; $2 "$3"' bash "$sourceable_script" "$printer" "$hostile"
+  assert_terminal_safe "$output" "$printer"
+  assert_contains "$output" "$shown" "$printer"
+done
+GOS_TEST_STDERR_FILE="${case_dir}/stderr" run_gos "$case_dir" bash "$script" status --json "--${hostile}"
+assert_status 2 "$status" 'JSON error with a hostile argument' "$output"
+assert_json "$output" 'JSON error with a hostile argument'
+assert_contains "$output" '1.2\u001b[31m' 'JSON errors keep the exact text, escaped'
+SECONDS=0
+run_gos "$case_dir" bash "$script" install "1.2${long_payload}"
+assert_fast "$SECONDS" 'install with a long argument'
+assert_status 2 "$status" 'install with a long argument' 'output omitted'
+assert_terminal_safe "$output" 'install with a long argument'
+# Other invisible characters, such as U+200C, and lone bytes are left alone.
+# shellcheck disable=SC2016 # The child shell expands these.
+run_gos "$case_dir" bash -c '. "$1"; _gos_printable "$2"' bash "$sourceable_script" \
+  $'a\342\200\250b\342\200\256c\342\201\246d\342\201\251 \342\200\214\342\200\224\303\233\351\r\n'
+[ "$output" = $'a?b?c?d? \342\200\214\342\200\224\303\233\351??' ] \
+  || fail "unexpected masking: $(printf '%s' "$output" | cat -v)"
+pass "command-line text in messages cannot drive the terminal"
+
 case_dir="${test_root}/checksum-policy"
 GOS_TEST_REQUIRE_CHECKSUM=required run_gos "$case_dir" bash "$script" install 1.21.6
 [ "$status" -ne 0 ] || fail "install should reject an unknown checksum policy"
@@ -361,6 +398,8 @@ assert_contains "$output" "unexpected argument for gos use" "use trailing argume
   assert_contains "$output" "unexpected argument for gos pin" "pin trailing argument"
   [ ! -f .go-version ] || fail "pin with a trailing argument must not write .go-version"
 )
+subshell_status=$?
+[ "$subshell_status" -eq 0 ] || fail "pin trailing argument subshell exited ${subshell_status}"
 run_gos "$case_dir" bash "$script" rollback extra
 [ "$status" -ne 0 ] || fail "rollback with trailing argument should fail"
 assert_contains "$output" "unexpected argument for gos rollback" "rollback trailing argument"

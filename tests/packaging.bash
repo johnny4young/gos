@@ -48,6 +48,67 @@ assert_file_contains "${tmp_dir}/zip-list.txt" "gos/gos.cmd"
 assert_file_contains "${tmp_dir}/zip-list.txt" "gos/uninstall.ps1"
 assert_file_contains "${tmp_dir}/zip-list.txt" "gos/LICENSE"
 
+unzip -tq "$zip_one" >/dev/null || fail "Windows package must pass the zip integrity test"
+
+# Without a fixed line ending, core.autocrlf changes the packaged bytes.
+packaged_eol="$(git check-attr eol -- LICENSE gos.sh packaging/windows/*)"
+loose_eol="$(grep -Ev ': eol: (lf|crlf)$' <<<"$packaged_eol" || true)"
+[ -z "$loose_eol" ] || fail "packaged files need an eol rule in .gitattributes: ${loose_eol}"
+
+# Fixed inputs must give fixed bytes, whatever the runner's tools, file modes,
+# umask, mtimes or time zone.
+golden="${tmp_dir}/golden"
+mkdir -p "$golden/scripts" "$golden/packaging/windows" "$golden/no-python"
+cp scripts/build-windows-package.bash "$golden/scripts/"
+printf 'gos\n' >"$golden/gos.sh"
+printf 'license\n' >"$golden/LICENSE"
+printf 'cmd\r\n' >"$golden/packaging/windows/gos.cmd"
+printf 'uninstall\n' >"$golden/packaging/windows/uninstall.ps1"
+chmod 600 "$golden/gos.sh"
+(umask 077 && TZ=Etc/GMT-14 bash "$golden/scripts/build-windows-package.bash" "$golden/out.zip")
+[ "$(sha256_file "$golden/out.zip")" = "b5058a54c7e9553367c4d5c29e280b33bb7bc5184b9eee9a05d67cac45e537ad" ] \
+  || fail "Windows package bytes changed for fixed inputs"
+
+# A failed build exits 1 and leaves no zip, not even a previous one.
+assert_build_fails() {
+  local label="$1" message="$2" out="$3" output status
+  shift 3
+  set +e
+  output="$(env "$@" "$BASH" "$golden/scripts/build-windows-package.bash" "$out" 2>&1)"
+  status=$?
+  set -e
+  assert_status 1 "$status" "$label" "$output"
+  assert_contains "$output" "$message" "$label"
+  [ ! -e "$out" ] || fail "$label must leave no zip"
+}
+
+mv "$golden/LICENSE" "$golden/LICENSE.saved"
+assert_build_fails "missing input" "Error: LICENSE is missing, unreadable or empty." "$golden/out.zip"
+mv "$golden/LICENSE.saved" "$golden/LICENSE"
+
+printf 'old\n' >"$golden/out.zip"
+: >"$golden/gos.sh"
+assert_build_fails "empty input" "Error: gos.sh is missing, unreadable or empty." "$golden/out.zip"
+printf 'gos\n' >"$golden/gos.sh"
+
+printf 'old\n' >"$golden/out.zip"
+ln -s "$(command -v dirname)" "$(command -v rm)" "$golden/no-python/"
+assert_build_fails "missing python3" "Error: python3 is required" "$golden/out.zip" PATH="$golden/no-python"
+
+# A write that dies halfway must not leave a partial zip.
+mkdir "$golden/broken-python"
+# shellcheck disable=SC2016 # the fake python3 expands $3, not this shell.
+printf '#!/bin/sh\nprintf partial >"$3"\nexit 1\n' >"$golden/broken-python/python3"
+chmod 755 "$golden/broken-python/python3"
+assert_build_fails "interrupted write" "Error: could not build" "$golden/out.zip" PATH="$golden/broken-python:$PATH"
+
+# A file as parent directory fails for root too, unlike a read-only mode.
+: >"$golden/not-a-dir"
+assert_build_fails "unwritable output" "Error: cannot" "$golden/not-a-dir/out.zip"
+
+[ -z "$(find "$golden" -name '.gos-zip.*')" ] \
+  || fail "build-windows-package must remove its temporary directory"
+
 tmp_repo="${tmp_dir}/repo"
 mkdir -p "$tmp_repo"
 cp -R LICENSE gos.sh packaging scripts "$tmp_repo/"
@@ -57,6 +118,8 @@ test_sha="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   cd "$tmp_repo"
   bash scripts/update-packaging.bash 9.8.7 "$test_sha"
 )
+subshell_status=$?
+[ "$subshell_status" -eq 0 ] || fail "update-packaging subshell exited ${subshell_status}"
 
 windows_url="https://github.com/johnny4young/gos/releases/download/v9.8.7/gos-windows.zip"
 assert_file_contains "$tmp_repo/packaging/chocolatey/gos.nuspec" "<version>9.8.7</version>"

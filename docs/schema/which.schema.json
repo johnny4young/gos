@@ -21,7 +21,7 @@
     "version": {
       "type": "string",
       "pattern": "^go[0-9]+\\.[0-9]+(\\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$",
-      "description": "Requested side-by-side version; present only when one was given."
+      "description": "Requested side-by-side version; a bare X.Y is reported as the installed version it resolved to. Present only when one was given."
     }
   },
   "required": [

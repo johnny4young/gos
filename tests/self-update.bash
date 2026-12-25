@@ -245,6 +245,35 @@ cp "$script" "${case_dir}/bin/gos"
 chmod +x "${case_dir}/bin/gos"
 XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" \
   run_gos "$case_dir" bash "${case_dir}/bin/gos" self-uninstall --all
+assert_status 0 "$status" "flat self-uninstall --all" "$output"
+[ ! -e "${case_dir}/go" ] || fail "flat self-uninstall --all did not remove managed Go"
+[ ! -e "${case_dir}/bin/gos" ] || fail "flat self-uninstall --all did not remove gos script"
+
+# Side by side, with staging directories that killed installs left behind.
+cp "$script" "${case_dir}/bin/gos"
+chmod +x "${case_dir}/bin/gos"
+mkdir -p "${case_dir}/go/bin"
+staging_dirs="${case_dir}/go.gos-staging.999999 ${case_dir}/versions/go1.21.6.gos-staging.999999"
+for dir in $staging_dirs; do mkdir -p "${dir}/go"; done
+XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" GOS_TEST_VERSIONS_DIR="${case_dir}/versions" \
+  run_gos "$case_dir" bash "${case_dir}/bin/gos" self-uninstall --all --dry-run
+for dir in $staging_dirs; do
+  assert_contains "$output" "Would remove orphaned staging directory: ${dir}" "self-uninstall --all --dry-run"
+  [ -d "${dir}/go" ] || fail "self-uninstall --all --dry-run deleted ${dir}"
+done
+# The preview names a directory whose creator still holds the lock.
+mkdir -p "${case_dir}/go.gos-lock" "${case_dir}/go.gos-staging.$$"
+printf '%s\n' "$$" >"${case_dir}/go.gos-lock/pid"
+XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" GOS_TEST_VERSIONS_DIR="${case_dir}/versions" \
+  run_gos "$case_dir" bash "${case_dir}/bin/gos" self-uninstall --all --dry-run
+assert_status 0 "$status" "self-uninstall --all --dry-run beside a live install" "$output"
+assert_contains "$output" "Keeping staging directory at ${case_dir}/go.gos-staging.$$: a gos lock covers it." "dry-run names staging in use"
+assert_not_contains "$output" "Would remove orphaned staging directory: ${case_dir}/go.gos-staging.$$" "dry-run never previews removing staging in use"
+rm -rf "${case_dir}/go.gos-lock" "${case_dir}/go.gos-staging.$$"
+XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" GOS_TEST_VERSIONS_DIR="${case_dir}/versions" \
+  run_gos "$case_dir" bash "${case_dir}/bin/gos" self-uninstall --all
+[ ! -e "${case_dir}/versions" ] && [ ! -e "${case_dir}/go.gos-staging.999999" ] \
+  || fail "self-uninstall --all left staging directories behind: ${output}"
 assert_status 0 "$status" "self-uninstall --all" "$output"
 [ ! -e "${case_dir}/go" ] || fail "self-uninstall --all did not remove managed Go"
 [ ! -e "${case_dir}/bin/gos" ] || fail "self-uninstall --all did not remove gos script"
@@ -256,3 +285,141 @@ assert_status 0 "$status" "self-uninstall skips git checkout script" "$output"
 assert_contains "$output" "Skipped removing gos script: runs from a git checkout" "self-uninstall git guard"
 [ -f "${case_dir}/git-repo/gos" ] || fail "self-uninstall deleted a git checkout script"
 pass "self-uninstall safely previews and removes gos artifacts while respecting git checkouts and unrelated files"
+
+# Lock and download stay stubbed: these paths name real files on some hosts, and
+# a regression run as root would replace them.
+# shellcheck disable=SC2016 # expanded by the child shell
+managed_probe='
+  . "$1"
+  fake_path="$2"
+  _gos_self_path() { printf "%s\n" "$fake_path"; }
+  _gos_acquire_lock() { echo "LOCK $1"; }
+  _gos_download() { echo "DOWNLOAD $1"; return 1; }
+  shift 2
+  "$@"
+'
+case_dir="${test_root}/self-update-managed"
+mkdir -p "${case_dir}/home"
+for managed_path in /usr/bin/gos /usr/share/gos/gos.sh /nix/store/abc-gos/bin/gos \
+  /c/ProgramData/chocolatey/lib/gos/tools/gos/gos.sh \
+  /c/Users/u/AppData/Local/Microsoft/WinGet/Packages/gos_x/gos.sh; do
+  run_gos "$case_dir" bash -c "$managed_probe" _ "$sourceable_script" "$managed_path" cmd_self_update
+  assert_nonzero_status "$status" "self-update of ${managed_path}" "$output"
+  assert_contains "$output" "${managed_path} is managed by a system package manager" "self-update names the owner of ${managed_path}"
+  assert_not_contains "$output" "LOCK" "self-update must not lock ${managed_path}"
+  assert_not_contains "$output" "DOWNLOAD" "self-update must not download for ${managed_path}"
+  case "$managed_path" in
+    /usr/*) assert_contains "$output" "GOS_BIN_DIR=/usr/local/bin" "self-update way out of ${managed_path}" ;;
+    *) assert_not_contains "$output" "GOS_BIN_DIR" "self-update reinstall advice for ${managed_path}" ;;
+  esac
+
+  HOME="${case_dir}/home" XDG_DATA_HOME="${case_dir}/data" XDG_CONFIG_HOME="${case_dir}/config" \
+    run_gos "$case_dir" bash -c "$managed_probe" _ "$sourceable_script" "$managed_path" cmd_self_uninstall --dry-run
+  assert_status 0 "$status" "self-uninstall --dry-run of ${managed_path}" "$output"
+  assert_contains "$output" "managed by a system package manager (${managed_path})" "self-uninstall skips ${managed_path}"
+done
+
+run_gos "$case_dir" bash -c "$managed_probe" _ "$sourceable_script" /opt/homebrew/Cellar/gos/1.0.0/bin/gos cmd_self_update
+assert_nonzero_status "$status" "self-update of a Homebrew install" "$output"
+assert_contains "$output" "this gos was installed with Homebrew. Update it with: brew upgrade gos" "self-update Homebrew message"
+assert_not_contains "$output" "LOCK" "self-update must not lock a Homebrew install"
+
+run_gos "$case_dir" bash -c "$managed_probe" _ "$sourceable_script" /usr/local/bin/gos cmd_self_update
+assert_contains "$output" "LOCK /usr/local/bin/gos.gos-lock" "self-update proceeds for /usr/local/bin/gos"
+
+# shellcheck disable=SC2016 # expanded by the child shell
+run_gos "$case_dir" bash -c 'cd / && . "$1" && _gos_script_manager gos' _ "$sourceable_script"
+assert_status 0 "$status" "script manager of a path without a slash" "$output"
+
+for owner_pattern in '*/Cellar/*' '/usr/share/* | /nix/*'; do
+  [ "$(grep -cF -- "$owner_pattern" "$script")" -eq 1 ] || fail "gos.sh must list '${owner_pattern}' once, in the shared helper"
+done
+pass "self-update and self-uninstall leave package-managed scripts alone"
+
+# A checkout above the script, such as dotfiles in $HOME, owns it only when git tracks it.
+# git_fixture <args...>: git without the caller's repository variables.
+git_fixture() (
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+  git "$@"
+)
+case_dir="${test_root}/self-update-parent-git"
+mkdir -p "${case_dir}/h/.local/bin"
+parent_root="$(cd "${case_dir}/h" && pwd -P)"
+parent_script="${parent_root}/.local/bin/gos"
+sed 's/^GOS_VERSION=.*/GOS_VERSION="9.9.9"/' "$script" >"${case_dir}/release-gos.sh"
+cp "$script" "$parent_script"
+original_self_update_sha="$(sha256_file "$parent_script")"
+
+# parent_self_update: self-update offline, without the host's gh.
+parent_self_update() {
+  GOS_TEST_PARSERS=none GOS_TEST_SELFUPDATE_SCRIPT="${case_dir}/release-gos.sh" \
+    run_gos "$case_dir" bash "$parent_script" self-update
+}
+# assert_tracked_refusal <label>: the tracked script was refused before any download.
+assert_tracked_refusal() {
+  assert_nonzero_status "$status" "$1" "$output"
+  assert_contains "$output" "this gos is tracked by the git checkout at '${parent_root}'. Update it there." "$1"
+  [ "$(sha256_file "$parent_script")" = "$original_self_update_sha" ] || fail "${1}: the tracked script changed"
+  [ ! -s "${case_dir}/urls.log" ] || fail "${1}: reached the network"
+}
+assert_parent_uninstall_skips() {
+  HOME="${case_dir}/home" XDG_DATA_HOME="${case_dir}/data" XDG_CONFIG_HOME="${case_dir}/config" \
+    run_gos "$case_dir" bash "$parent_script" self-uninstall --dry-run
+  assert_contains "$output" "runs from a git checkout at ${parent_root}" "$1"
+}
+
+if host_git="$(command -v git)"; then
+  git_fixture init -q "$parent_root"
+  git_fixture -C "$parent_root" add -f .local/bin/gos
+
+  parent_self_update
+  assert_status 0 "$status" "self-update of a tracked script without git installed" "$output"
+  cp "$script" "$parent_script"
+
+  ln -s "$host_git" "${tools_bin}/git"
+  parent_self_update
+  assert_tracked_refusal "self-update of a script tracked by a parent checkout"
+  GIT_CEILING_DIRECTORIES="$parent_root" parent_self_update
+  assert_tracked_refusal "self-update under GIT_CEILING_DIRECTORIES"
+  GIT_COMMON_DIR="${case_dir}/missing" parent_self_update
+  assert_tracked_refusal "self-update under a stale GIT_COMMON_DIR"
+  GIT_GLOB_PATHSPECS=1 parent_self_update
+  assert_tracked_refusal "self-update under GIT_GLOB_PATHSPECS"
+  assert_parent_uninstall_skips "self-uninstall of a tracked script"
+
+  git_fixture -C "$parent_root" rm -qf --cached .local/bin/gos
+  assert_parent_uninstall_skips "self-uninstall of an untracked script under a checkout"
+  parent_self_update
+  assert_status 0 "$status" "self-update of an untracked script under a parent checkout" "$output"
+  grep -q '^GOS_VERSION="9.9.9"$' "$parent_script" || fail "self-update skipped an untracked script under a parent checkout"
+  rm -f "${tools_bin}/git"
+  pass "self-update refuses a script tracked by a parent checkout and updates an untracked one"
+else
+  skip_assertion "self-update in a parent checkout needs git"
+fi
+
+# check_hint <label> <script path, or empty when unresolvable> <expected hint>
+check_hint() {
+  # shellcheck disable=SC2016 # expanded by the child shell
+  GOS_TEST_GO_VERSION=1.20.0 run_gos "$case_dir" bash -c '
+    . "$1"
+    fake_path="$2"
+    _gos_self_path() { [ -n "$fake_path" ] && printf "%s\n" "$fake_path"; }
+    cmd_check
+  ' _ "$sourceable_script" "$2"
+  assert_status 0 "$status" "check hint: ${1}" "$output"
+  assert_contains "$output" "gos v9.9.9 is available. ${3}" "check hint: ${1}"
+}
+check_hint "system package" /usr/bin/gos "Update with: your system package manager"
+check_hint "Homebrew" /opt/homebrew/Cellar/gos/1.0.0/bin/gos "Update with: brew upgrade gos"
+check_hint "unresolvable script" "" "Update with: gos self-update"
+mkdir -p "${case_dir}/clone/.git"
+check_hint "checkout" "${case_dir}/clone/gos.sh" "Update with: git -C '${case_dir}/clone' pull"
+if [ -n "$host_git" ]; then
+  check_hint "untracked under a checkout" "$parent_script" "Update with: gos self-update"
+  git_fixture -C "$parent_root" add -f .local/bin/gos
+  check_hint "tracked by a parent checkout" "$parent_script" "Update it in the git checkout at '${parent_root}'"
+else
+  skip_assertion "check hint in a parent checkout needs git"
+fi
+pass "check suggests the update command that fits the install"

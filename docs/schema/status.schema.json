@@ -62,7 +62,7 @@
         "object",
         "null"
       ],
-      "description": "Go version requested by the nearest .go-version, .tool-versions, go.work (honoring GOWORK), or go.mod; null when none.",
+      "description": "Go version requested by the nearest .go-version, .tool-versions, go.work (honoring GOWORK), or go.mod; null when none, or when its version cannot be used.",
       "additionalProperties": false,
       "required": [
         "version",
@@ -209,6 +209,11 @@
           "description": "Owning process id, or null when unknown."
         }
       }
+    },
+    "orphaned_staging": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Leftover .gos-staging.* directories from interrupted protected installs. Directories a gos lock may still cover are not counted."
     },
     "gos_version": {
       "type": "string",

@@ -251,6 +251,7 @@ run_installer() {
   output="$(
     cd "$case_dir"
     PATH="${GOS_TEST_EXTRA_PATH:+${GOS_TEST_EXTRA_PATH}:}${GOS_TEST_BASE_PATH:-${gh_bin}:${fake_bin}:${original_path}}" \
+      SHELL="${GOS_TEST_SHELL:-/bin/bash}" \
       GOS_TEST_GH_LOG="$gh_log" \
       GOS_TEST_GH_MODE="${GOS_TEST_GH_MODE:-verified}" \
       GOS_REQUIRE_ATTESTATION="${GOS_TEST_REQUIRE_ATTESTATION:-}" \
@@ -340,9 +341,16 @@ assert_installed "$bin_dir" "existing bin"
 # the install dir is not on PATH (the test bin dir never is).
 assert_contains "$output" "Next steps:" "existing bin prints next steps"
 assert_contains "$output" "gos latest" "existing bin suggests installing Go"
+assert_contains "$output" "Add Go to your PATH now and in your shell profile:" "existing bin suggests the Go PATH step"
+# shellcheck disable=SC2016 # The command is printed, not run.
+assert_contains "$output" '      eval "$(gos env)"' "existing bin prints the Go PATH command"
 assert_contains "$output" "gos completions" "existing bin suggests enabling completions"
 assert_contains "$output" "gos help" "existing bin points to help"
 assert_contains "$output" "not there yet" "existing bin warns when the bin dir is off PATH"
+GOS_TEST_SHELL=/usr/bin/fish run_installer "next_steps_fish" "existing"
+assert_status 0 "$status" "fish next steps" "$output"
+assert_contains "$output" "      gos env --fish | source" "fish next steps print the Go PATH command"
+assert_not_contains "$output" 'eval "' "fish next steps have no POSIX command"
 pass "existing GOS_BIN_DIR still works and prints next steps"
 
 chmod_case_dir="${test_root}/chmod_failure"
