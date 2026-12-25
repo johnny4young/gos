@@ -145,9 +145,21 @@ jobs:
       contents: write
       pull-requests: write
     steps:
+      # PRs opened with GITHUB_TOKEN wait for approval before CI runs. Without the
+      # App configured, the job falls back to that.
+      - name: Create release App token
+        id: app-token
+        if: vars.RELEASE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           fetch-depth: 0
 
       - name: Configure git user
@@ -192,7 +204,7 @@ jobs:
 
       - name: Open release pull request
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.validate-release-ref.outputs.version }}
           TAG: ${{ needs.validate-release-ref.outputs.tag }}
           ALLOW_OVERWRITE: ${{ github.event.inputs.overwrite_release_branch }}
@@ -216,7 +228,7 @@ jobs:
           Automated release preparation for \`${TAG}\`.
 
           ### Next steps
-          1. Select **Approve workflows to run** and wait for CI to pass.
+          1. Wait for CI to pass. If it has not started, select **Approve workflows to run**.
           2. Merge into \`main\`. If \`main\` moves first, rerun the Release workflow instead of updating this branch.
           3. Tag the merge commit to publish the assets, the Homebrew tap, and the AUR PR:
           \`\`\`bash
@@ -505,14 +517,27 @@ jobs:
       contents: write
       pull-requests: write
     steps:
+      # PRs opened with GITHUB_TOKEN wait for approval before CI runs. Without the
+      # App configured, the job falls back to that.
+      - name: Create release App token
+        id: app-token
+        if: vars.RELEASE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: main
+          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           persist-credentials: true
 
       - name: Update PKGBUILD and .SRCINFO from the release tarball
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.validate-release-ref.outputs.tag }}
         run: |
           : "${TAG:?missing release tag}"
@@ -537,7 +562,7 @@ jobs:
           git commit -m "chore(aur): point the package at ${TAG}"
           git push --force-with-lease="refs/heads/${BRANCH}:${REMOTE_SHA}" origin "HEAD:refs/heads/${BRANCH}"
 
-          PR_BODY="Automated AUR metadata update pointing \`packaging/aur/PKGBUILD\` and \`packaging/aur/.SRCINFO\` at \`${TAG}\`. Select **Approve workflows to run**, then merge once CI passes."
+          PR_BODY="Automated AUR metadata update pointing \`packaging/aur/PKGBUILD\` and \`packaging/aur/.SRCINFO\` at \`${TAG}\`. Merge once CI passes. If it has not started, select **Approve workflows to run**."
           # --head also matches forks that reuse the branch name.
           existing_pr=$(gh pr list --head "$BRANCH" --base main --state open --json number,isCrossRepository --jq 'map(select(.isCrossRepository | not))[0].number // empty')
           if [ -n "$existing_pr" ]; then
@@ -545,4 +570,4 @@ jobs:
           else
             gh pr create --base main --head "$BRANCH" --title "chore(aur): point the package at ${TAG}" --body "$PR_BODY"
           fi
-          echo "::notice::Opened AUR metadata PR for ${TAG}; approve its workflows, merge once CI is green and publish from a checkout of ssh://aur@aur.archlinux.org/gos.git (packaging/README.md)."
+          echo "::notice::Opened AUR metadata PR for ${TAG}; merge once CI is green (approve its workflows if it has not started) and publish from a checkout of ssh://aur@aur.archlinux.org/gos.git (packaging/README.md)."

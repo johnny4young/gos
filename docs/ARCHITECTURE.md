@@ -33,7 +33,7 @@ Sections, in file order, with the functions that matter:
 | Checksums and cache | `_gos_sha256` (`sha256sum`, `shasum`, BSD `sha256 -q`, NetBSD `cksum -a sha256 -q`), `_gos_try_cache`, `_gos_store_cache`, per-archive `.partial.lock` concurrency guard, fail-closed checksum policy (`GOS_REQUIRE_CHECKSUM` / `GOS_ALLOW_UNVERIFIED`), the `.sha256` companion fallback. |
 | Privilege and locking | `_gos_needs_sudo` / `_gos_sudo` / `_gos_sudo_for` (escalation decided per target path), `_gos_acquire_lock` / `_gos_release_lock` / `_gos_lock_state`. |
 | Activation | `_gos_activate_install` (move or link), `_gos_activate_rollback`, `_gos_restore_backup`, `_gos_rollback_state`, `_gos_obtain_archive` (package name, checksum, cache/download/local file, verification; shared with `gos verify`), `_gos_install_version` (the whole install pipeline), `_gos_warn_path_go` (warns when the user's shell will not run the activated Go; `_gos_predict_path_go` is the one place that predicts what the auto-switch hook does next, so change it together with the hooks). |
-| Project resolution | `.go-version` / `.tool-versions` / `go.work` (`GOWORK`) / `go.mod` readers, `_gos_find_go_work`, `_gos_find_go_mod`, `_gos_resolve_project_version`, `_gos_resolve_installed_version`. An explicit `GOWORK` file with a version loses only to pins at or below the nearest `go.mod` or, without one, in the start directory; the auto-switch hooks keep their cache key wide enough to notice a `go.mod` appearing above an ancestor pin. |
+| Project resolution | `.go-version` / `.tool-versions` / `go.work` (`GOWORK`) / `go.mod` readers, `_gos_find_go_work`, `_gos_find_go_mod`, `_gos_resolve_project_version` (returns 1 when nothing is declared, 2 when a manifest has no version, 3 when gos does not accept the version, cut with a `...` mark when it is long), `_gos_resolve_installed_version`. An explicit `GOWORK` file with a version loses only to pins at or below the nearest `go.mod` or, without one, in the start directory; the auto-switch hooks keep their cache key wide enough to notice a `go.mod` appearing above an ancestor pin. |
 | Version ordering | `_gos_sort_versions` (awk, semantic: beta < rc < release), `_gos_go_version_is_newer`, `_gos_newest_per_minor`, `_gos_semver_is_newer` for gos's own version. |
 | Commands | one `cmd_<name>` per command in the manifest, plus hidden `cmd___commands`, `cmd___versions`, `cmd___project_version` used by completions and the auto-switch hook. |
 | Completions | the three shell completions embedded as heredocs between `# gos-completions:<shell>:begin/end` markers (generated, never edited by hand). |
@@ -400,6 +400,11 @@ Invariant, enforced by `tests/workflows.bash`: every function that writes under
   invalid arguments/configuration, 3 a download/feed failure, 4 a verification
   failure, and 5 a blocking mutation lock. `gos each` keeps exit 1 when any
   version fails; `gos run` passes through its child command's exit status.
+- Text gos did not write (manifests, paths, arguments, lock files) may hold
+  terminal escapes. The shared printers mask it with `_gos_printable`; a direct
+  `printf` or `echo` of such text must call it too. Data on stdout (`which`,
+  `env`, JSON) keeps the exact value. Do not run `${text//...}` on text of any
+  length: Bash 3.2 takes minutes on a few kilobytes.
 - `--json` (leading or per command) is the stable machine contract for the
   commands listed in `gos help`; fields are only ever added. Every document is
   described by a JSON Schema in `docs/schema/` and `tests/json-schema.bash`
@@ -450,12 +455,13 @@ staging/backup/publication/receipt failures, recovery preservation, and PATH
 idempotency. PATH tests use a registry substitute on every host and a disposable
 HKCU key on Windows, never the user's `Environment` key.
 
-`scripts/validate-local.bash` runs everything CI runs; `--strict` fails when an
-optional tool CI requires is missing locally.
+`scripts/validate-local.bash` runs everything CI runs with the `bash` on `PATH`;
+`--strict` fails when an optional tool CI requires is missing locally.
 
 ## Bash 3.2 rules
 
-macOS ships bash 3.2 and CI runs the suites under `/bin/bash` there, so:
+macOS ships bash 3.2, and the `Bash 3.2 compatibility` CI step runs the suites
+with upstream 3.2 built on Linux, so:
 
 - no `mapfile`/`readarray`, `declare -A`, `${var^^}`/`${var,,}`, `local -n`,
   `|&`, or `globstar`;
@@ -464,6 +470,9 @@ macOS ships bash 3.2 and CI runs the suites under `/bin/bash` there, so:
 - never `local x=$(cmd)`: the `local` masks the exit status;
 - keep regexes in a variable and match with `[[ $s =~ $pattern ]]` under
   `local LC_ALL=C`;
+- upstream 3.2, unlike Apple's build, ignores `set -e` when a `( ... )` or a
+  pipeline ending in a loop or group fails: read from a here-string, or save
+  `$?` right after `)` and check it (`( ... ) || ...` disables `set -e` inside);
 - guard every command substitution whose failure matters
   (`x=$(cmd) || x=""`), since `set -e` aborts on a failing assignment;
 - prefer parameter expansion over `dirname`/`basename`/`grep` in code that runs

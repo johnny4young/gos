@@ -302,6 +302,8 @@ mkdir -p "$case_dir/project"
   [ "$status" -eq 0 ] || fail "pin failed: ${output}"
   [ "$(<.go-version)" = "1.21.6" ] || fail "pin did not write normalized .go-version"
 )
+subshell_status=$?
+[ "$subshell_status" -eq 0 ] || fail "pin subshell exited ${subshell_status}"
 pass "pin writes normalized .go-version"
 
 case_dir="${test_root}/use-go-version"
