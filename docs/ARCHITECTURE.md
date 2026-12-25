@@ -111,7 +111,8 @@ one:
    archive caching until sumdb passes). `_gos_sumdb_authenticate` checks the
    sumdb signature and inclusion proof before the module zip download, with
    Python embedded in `_gos_sumdb_note_helper`. Only a `python3` that is missing
-   or fails its probe leaves the signature unchecked (exit `4` with
+   or fails its probe (`_gos_sumdb_python`, run from `/` so that the current
+   directory cannot choose the interpreter) leaves the signature unchecked (exit `4` with
    `GOS_REQUIRE_SUMDB_SIGNATURE=1`); every later failure is a rejection, so a
    server cannot downgrade the check. Any mismatch or fetch error aborts with
    exit `4` without caching or touching `GOS_INSTALL_DIR`. Preflight rejects

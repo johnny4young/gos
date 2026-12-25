@@ -190,7 +190,7 @@ Done. That's the whole setup.
 | `tar` / `unzip` | `tar` for macOS/Linux, `unzip` for Windows. |
 | `sudo` | Required for the default install path (`/usr/local/go`). Not needed if you set `GOS_HOME` or override `GOS_INSTALL_DIR`. |
 | `sha256sum`, `shasum`, `sha256`, or `cksum` | Computes the SHA256 of downloads (coreutils on Linux, Perl `shasum` on macOS, `sha256 -q` on FreeBSD/OpenBSD/DragonFly, `cksum -a sha256 -q` on NetBSD). Missing verification fails closed (exit `4`) by default unless `GOS_ALLOW_UNVERIFIED=1` is set. |
-| `jq` or `python3` (optional) | Parses the go.dev feed for checksums and platform lists; without them gos scrapes the feed and verifies through the `.sha256` companion file. With `GOS_VERIFY=sumdb`, `python3` also checks the sumdb signature. `python3` is pre-installed on macOS. |
+| `jq` or `python3` (optional) | Parses the go.dev feed for checksums and platform lists; without them gos scrapes the feed and verifies through the `.sha256` companion file. With `GOS_VERIFY=sumdb`, `python3` also checks the sumdb signature. On macOS, `python3` comes with the Command Line Tools (`xcode-select --install`). |
 
 > **Windows users:** install with PowerShell or Git Bash. The installed `gos`
 > command runs through Git Bash today, so install [Git for Windows](https://gitforwindows.org/)

@@ -2975,22 +2975,31 @@ _gos_parse_sumdb_h1() {
 # Never read it from the environment: it is what the signature is checked against.
 _GOS_SUMDB_KEY='sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8'
 
-# Whether python3 can check the sumdb signature.
-_gos_has_sumdb_signature_tool() {
-  local python3_path
-  python3_path=$(command -v python3) || return 1
+_GOS_SUMDB_PYTHON_HINT="Install a python3 that works in any directory (on macOS: xcode-select --install)."
+_GOS_SUMDB_PYTHON_REQUIRED="GOS_REQUIRE_SUMDB_SIGNATURE=1 requires a working python3 to check the sumdb signature. ${_GOS_SUMDB_PYTHON_HINT}"
+
+# Print the real path of the python3 that checks the sumdb signature. Resolving
+# it from / keeps version-manager shims and relative PATH entries from letting
+# the current directory choose it.
+_gos_sumdb_python() (
+  cd / || exit 1
+  python=$(command -v python3) || exit 1
   # This macOS path is a shim that may offer to install the developer tools.
-  if [ "$python3_path" = "/usr/bin/python3" ] && [ "$(_gos_os)" = "darwin" ]; then
-    xcode-select -p >/dev/null 2>&1 </dev/null || return 1
+  if [ "$python" = "/usr/bin/python3" ] && [ "$(_gos_os)" = "darwin" ]; then
+    xcode-select -p >/dev/null 2>&1 </dev/null || exit 1
   fi
-  python3 -I -c 'import base64, hashlib; hashlib.sha512()' >/dev/null 2>&1 </dev/null
-}
+  python=$("$python" -I -c 'import sys; print(sys.executable)' 2>/dev/null </dev/null) || exit 1
+  python="${python%$'\r'}"
+  "$python" -I -c 'import base64, hashlib; hashlib.sha512()' >/dev/null 2>&1 </dev/null || exit 1
+  printf '%s\n' "$python"
+)
 
 # Read ./sumdb-lookup and check its Ed25519 signature. "tiles" then prints the
 # tiles the inclusion proof needs and "ok"; "check" recomputes the tree root from
 # them and prints "verified". A failure prints a fixed reason and exits 1.
 _gos_sumdb_note_helper() {
-  python3 -I - "$1" "$_GOS_SUMDB_KEY" <<'GOS_SUMDB_PY'
+  local python="$1" mode="$2"
+  "$python" -I - "$mode" "$_GOS_SUMDB_KEY" <<'GOS_SUMDB_PY'
 import base64, hashlib, sys
 
 KEY = sys.argv[2]
@@ -3175,30 +3184,46 @@ except Exception as e:
 GOS_SUMDB_PY
 }
 
+# Download <url> to <file>, at most <max> bytes. Each attempt starts over, as a
+# curl retry on stdout would append to the bytes already written.
+_gos_sumdb_download() {
+  local url="$1" file="$2" max="$3" netrc_mode="$4" rc=0
+  for _ in 1 2 3; do
+    rc=0
+    _gos_download_capped "$url" "$file" "$max" - "$netrc_mode" 2>/dev/null </dev/null || rc=$?
+    [ "$rc" -eq 1 ] || break
+  done
+  return "$rc"
+}
+
 # Check that the downloaded lookup is signed by sum.golang.org and that its
 # record is in the signed tree. Any failure here is exit 4: once python3 works,
 # nothing the server sends or omits may downgrade the check to "unchecked".
 _gos_sumdb_authenticate() {
-  local work_dir="$1" sumdb_base="$2" netrc_mode="$3" mod_prefix="$4" quiet="$5"
+  local work_dir="$1" sumdb_base="$2" netrc_mode="$3" mod_prefix="$4" quiet="$5" python="$6"
   local out path file rc=0 width
-  out=$(CDPATH='' cd -- "$work_dir" && _gos_sumdb_note_helper tiles 2>/dev/null) || rc=$?
+  local no_result="python3 (${python}) failed while checking the sumdb signature for ${mod_prefix}."
+  out=$(CDPATH='' cd -- "$work_dir" && _gos_sumdb_note_helper "$python" tiles 2>/dev/null) || rc=$?
   # Python on Windows ends its lines with CRLF.
   out="${out//$'\r'/}"
   if [ "$rc" -ne 0 ] || [ "${out##*$'\n'}" != "ok" ]; then
     out="${out##*$'\n'}"
-    _gos_sumdb_fail "$quiet" "sumdb response for ${mod_prefix} is not a valid record signed by sum.golang.org (${out:-no result})."
+    if [ -n "$out" ]; then
+      out="sumdb response for ${mod_prefix} is not a valid record signed by sum.golang.org (${out})."
+    fi
+    _gos_sumdb_fail "$quiet" "${out:-$no_result}"
     return 1
   fi
 
   for path in ${out%ok}; do
     file="${work_dir}/${path//\//_}"
     rc=0
-    _gos_download_capped "${sumdb_base}/${path}" "$file" 8192 "" "$netrc_mode" 2>/dev/null </dev/null || rc=$?
+    _gos_sumdb_download "${sumdb_base}/${path}" "$file" 8192 "$netrc_mode" || rc=$?
     # Servers may drop a partial tile once the full one exists.
     if [ "$rc" -eq 1 ] && [ "$path" != "${path%.p/*}" ]; then
       width="${path##*/}"
       rc=0
-      { _gos_download_capped "${sumdb_base}/${path%.p/*}" "${file}.full" 8192 "" "$netrc_mode" 2>/dev/null </dev/null \
+      { _gos_sumdb_download "${sumdb_base}/${path%.p/*}" "${file}.full" 8192 "$netrc_mode" \
         && [ "$(wc -c <"${file}.full" | tr -d ' ')" = "8192" ] \
         && head -c "$((width * 32))" "${file}.full" >"$file"; } || rc=1
     fi
@@ -3209,11 +3234,14 @@ _gos_sumdb_authenticate() {
   done
 
   rc=0
-  out=$(CDPATH='' cd -- "$work_dir" && _gos_sumdb_note_helper check 2>/dev/null) || rc=$?
+  out=$(CDPATH='' cd -- "$work_dir" && _gos_sumdb_note_helper "$python" check 2>/dev/null) || rc=$?
   out="${out//$'\r'/}"
   if [ "$rc" -ne 0 ] || [ "$out" != "verified" ]; then
     out="${out##*$'\n'}"
-    _gos_sumdb_fail "$quiet" "sumdb record for ${mod_prefix} is not included in the signed tree (${out:-no result})."
+    if [ -n "$out" ]; then
+      out="sumdb record for ${mod_prefix} is not included in the signed tree (${out})."
+    fi
+    _gos_sumdb_fail "$quiet" "${out:-$no_result}"
     return 1
   fi
 }
@@ -3303,7 +3331,8 @@ _gos_sumdb_fail() {
 
 # Independently verify a staged or installed Go tree against sum.golang.org and
 # proxy.golang.org (golang.org/toolchain@v0.0.1-go<version>.<os>-<arch>).
-# Always fails closed with exit 4 (verification) on missing tools, pre-1.21
+# Fails closed with exit 4 (verification) on missing tools (without python3 it
+# succeeds and leaves _GOS_SUMDB_SIGNATURE="unchecked" for the caller), pre-1.21
 # versions, network errors, h1: mismatch, unexpected symlinks, or file
 # discrepancies. Also rejects files under the space-separated extra_dirs that
 # are absent from the verified module zip. When quiet is true, records _GOS_SUMDB_ERROR without
@@ -3315,7 +3344,7 @@ _gos_verify_sumdb() {
   local sumdb_base goproxy_base lookup_url zip_url rc
   local sumdb_netrc="netrc" goproxy_netrc="netrc"
   local expected_h1 actual_h1 zip_stage zip_root
-  local ver_major ver_minor ver_rest LC_ALL=C digits_re='^[0-9]+$'
+  local ver_major ver_minor ver_rest LC_ALL=C digits_re='^[0-9]+$' python=""
   _GOS_SUMDB_ERROR=""
   _GOS_SUMDB_SIGNATURE=""
   # Later steps cd into trees and read work files, so a relative TMPDIR breaks.
@@ -3361,16 +3390,16 @@ _gos_verify_sumdb() {
   # A netrc "default" entry matches any host, so keep it from the public ones.
   [ "$sumdb_base" != "https://sum.golang.org" ] || sumdb_netrc="no-netrc"
   [ "$goproxy_base" != "https://proxy.golang.org" ] || goproxy_netrc="no-netrc"
-  if ! _gos_has_sumdb_signature_tool; then
+  if ! python=$(_gos_sumdb_python); then
     if [ "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" = "1" ]; then
-      _gos_sumdb_fail "$quiet" "GOS_REQUIRE_SUMDB_SIGNATURE=1 requires a working python3 to check the sumdb signature."
+      _gos_sumdb_fail "$quiet" "$_GOS_SUMDB_PYTHON_REQUIRED"
       return 1
     fi
     _GOS_SUMDB_SIGNATURE="unchecked"
     if [ "$sumdb_base" = "https://sum.golang.org" ]; then
       _gos_progress "The sumdb signature will not be checked (no usable python3)."
     else
-      _gos_warning "the hash from ${sumdb_base} is not authenticated: checking its sumdb signature needs a working python3. Install python3."
+      _gos_warning "the hash from ${sumdb_base} is not authenticated: checking its sumdb signature needs a working python3. ${_GOS_SUMDB_PYTHON_HINT}"
     fi
   fi
   lookup_url="${sumdb_base}/lookup/${mod_prefix}"
@@ -3396,15 +3425,12 @@ _gos_verify_sumdb() {
     return 1
   fi
   if [ "$_GOS_SUMDB_SIGNATURE" != "unchecked" ]; then
-    _gos_sumdb_authenticate "$work_dir" "$sumdb_base" "$sumdb_netrc" "$mod_prefix" "$quiet" || return 1
+    _gos_sumdb_authenticate "$work_dir" "$sumdb_base" "$sumdb_netrc" "$mod_prefix" "$quiet" "$python" || return 1
     _GOS_SUMDB_SIGNATURE="verified"
   fi
 
-  for _ in 1 2 3; do
-    rc=0
-    _gos_download_capped "$zip_url" "${work_dir}/toolchain.zip" "$_GOS_TOOLCHAIN_ZIP_MAX_BYTES" - "$goproxy_netrc" 2>/dev/null || rc=$?
-    [ "$rc" -eq 1 ] || break
-  done
+  rc=0
+  _gos_sumdb_download "$zip_url" "${work_dir}/toolchain.zip" "$_GOS_TOOLCHAIN_ZIP_MAX_BYTES" "$goproxy_netrc" || rc=$?
   if [ "$rc" -eq 2 ]; then
     _gos_sumdb_fail "$quiet" "toolchain module zip for ${mod_prefix} exceeds ${_GOS_TOOLCHAIN_ZIP_MAX_BYTES} bytes."
     return 1
@@ -4254,6 +4280,10 @@ _gos_install_version() {
   fi
   # Guard only what is about to be downloaded; installed toolchains stay usable.
   _gos_check_platform_support "$version" || return 1
+  if [ "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" = "1" ] && ! _gos_sumdb_python >/dev/null; then
+    _gos_fail verification "$_GOS_SUMDB_PYTHON_REQUIRED"
+    return 1
+  fi
 
   # Use a unique temp directory to prevent symlink/TOCTOU attacks.
   # The EXIT/INT/TERM trap removes it on every exit path.
@@ -8815,12 +8845,12 @@ cmd_doctor() {
 
   local verify_policy_error
   if verify_policy_error=$(_gos_validate_verify_policy 2>&1); then
-    if [ "${GOS_VERIFY:-}" != "sumdb" ] || _gos_has_sumdb_signature_tool; then
+    if [ "${GOS_VERIFY:-}" != "sumdb" ] || _gos_sumdb_python >/dev/null; then
       _gos_doctor_check "ok" "verify-policy" "GOS_VERIFY is valid"
     elif [ "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" = "1" ]; then
-      _gos_doctor_check "problem" "verify-policy" "GOS_REQUIRE_SUMDB_SIGNATURE=1 but python3 is missing or does not work" "Install python3."
+      _gos_doctor_check "problem" "verify-policy" "GOS_REQUIRE_SUMDB_SIGNATURE=1 but python3 is missing or does not work" "$_GOS_SUMDB_PYTHON_HINT"
     elif [ "$(_gos_sumdb_base_url)" != "https://sum.golang.org" ]; then
-      _gos_doctor_check "warn" "verify-policy" "GOS_SUMDB_URL is not authenticated: its signature cannot be checked without a working python3" "Install python3."
+      _gos_doctor_check "warn" "verify-policy" "GOS_SUMDB_URL is not authenticated: its signature cannot be checked without a working python3" "$_GOS_SUMDB_PYTHON_HINT"
     else
       _gos_doctor_check "ok" "verify-policy" "GOS_VERIFY is valid; the sumdb signature will not be checked without a working python3"
     fi

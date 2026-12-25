@@ -136,9 +136,10 @@ For Go toolchain installs:
   database signed with another key and a mirror without `/tile/` are rejected.
   Without a working `python3`, `gos` says that the signature was not checked
   and the hash relies on HTTPS to `GOS_SUMDB_URL`;
-  `GOS_REQUIRE_SUMDB_SIGNATURE=1` exits `4` instead. `gos` does not check the
-  database's second signature (ML-DSA-44), which recent Go releases also
-  require, or that the tree is consistent between runs.
+  `GOS_REQUIRE_SUMDB_SIGNATURE=1` exits `4` instead. `gos` looks for `python3`
+  from `/`, so a version pinned only in the current directory is not used. `gos`
+  does not check the database's second signature (ML-DSA-44), which recent Go
+  releases also require, or that the tree is consistent between runs.
 - `GOS_SUMDB_URL` and `GOS_GOPROXY_URL` reject an embedded user, password, or
   token with exit `2` before any network access, without printing it: it would
   be visible to other local users in the `curl` or `wget` command line. Private
