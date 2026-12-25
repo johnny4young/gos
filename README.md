@@ -834,7 +834,7 @@ gos self-uninstall             # remove gos cache, completions, and script (keep
 gos self-uninstall --all       # also remove managed Go installations, rollback, and versions
 ```
 
-`gos self-uninstall` never blindly deletes shared directories and refuses to delete Homebrew-managed or git-checkout scripts (printing the exact command instead). For manual step-by-step removal, follow the checklist below.
+`gos self-uninstall` never blindly deletes shared directories and refuses to delete scripts managed by Homebrew or a system package manager, or inside a git checkout (saying why instead). For manual step-by-step removal, follow the checklist below.
 
 ### Optional: remove managed Go data first
 
@@ -967,6 +967,7 @@ scripts. It does not test network reachability or the Windows launcher. Use the 
 | `Error: another gos operation is running` | A previous gos was interrupted, or one is running | `gos status` and `gos doctor` show the lock path, host, and pid; set `GOS_LOCK_WAIT=<seconds>` to wait for concurrent local operations, or remove `${GOS_INSTALL_DIR:-/usr/local/go}.gos-lock` (`$GOS_VERSIONS_DIR/.gos-lock` in side-by-side mode) only after verifying no gos operation is running (strip any trailing slash from the path first) |
 | `Residue:` or `Orphaned backup found` in `gos status` | An install was interrupted between renames | `gos prune --rollback` removes residue only after the active binary successfully reports its local Go version; repair a broken active install first (`gos prune --rollback` also discards the rollback copy, so use `gos rollback` before pruning if that copy is your working Go) |
 | `Rollback: broken link` | The side-by-side version the rollback pointed at was uninstalled | `gos prune --rollback`; the next install creates a new rollback |
+| `gos self-update` refuses: Homebrew, `managed by a system package manager`, or a git checkout | Whatever installed that script also updates it | Use the command it prints, or update the package or checkout. If you copied `gos` to `/usr/bin` by hand, remove it and run the [installer](#curl--bash) with `GOS_BIN_DIR=/usr/local/bin` |
 | Password prompt on every install | `GOS_INSTALL_DIR` is root-owned (`/usr/local/go`) | Set `GOS_INSTALL_DIR` under your home directory; gos only escalates for the directory it writes |
 | `checksum verification required ...` / `refusing to install unverified archive` (exit 4) | Checksum metadata or a local SHA256 tool is missing (fail-closed by default), or `GOS_REQUIRE_CHECKSUM` is enforced | Install `jq` or `python3` plus `sha256sum`/`shasum`/`sha256`/`cksum`, pass `--sha256` for offline `--from-file`, or explicitly set `GOS_ALLOW_UNVERIFIED=1` when `GOS_REQUIRE_CHECKSUM` is unset |
 | `could not fetch ...` (exit 3) | go.dev, the mirror, or a proxy is unreachable | Check `HTTPS_PROXY`; `GOS_DOWNLOAD_MIRROR` moves only archive downloads, metadata always comes from go.dev |

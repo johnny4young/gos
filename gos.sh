@@ -5176,7 +5176,7 @@ cmd_check() {
   fi
 
   if [ -n "$gos_latest" ] && [ "$gos_up_to_date" = "false" ]; then
-    _gos_print_styled_value 33 '' "gos v${gos_latest} is available. Update with: gos self-update"
+    _gos_print_styled_value 33 '' "gos v${gos_latest} is available. $(_gos_self_update_hint)"
   fi
 }
 
@@ -6801,7 +6801,7 @@ cmd_self_verify() {
   fi
   if [ "$checksum_state" != "match" ]; then
     _gos_fail verification "the running gos does not match release v${GOS_VERSION}."
-    echo "A git checkout or a locally edited script differs on purpose; otherwise reinstall with the installer or 'gos self-update'." >&2
+    echo "A git checkout or a locally edited script differs on purpose; otherwise reinstall gos the way you installed it (the installer or your package manager)." >&2
   elif [ "$attestation" = "unavailable" ] && _gos_require_attestation; then
     _gos_fail verification "GOS_REQUIRE_ATTESTATION=1 but the build attestation of gos v${GOS_VERSION} is unavailable."
   else
@@ -7868,8 +7868,76 @@ _gos_self_path() {
   printf '%s/%s\n' "$(cd "$(dirname "$src")" && pwd)" "$(basename "$src")"
 }
 
+# Who owns the script at <path>: homebrew, system, git|<root>, or nothing.
+_gos_script_manager() {
+  local path="$1" dir parent
+  case "$path" in
+    */Cellar/* | */homebrew/* | */linuxbrew/*)
+      echo homebrew
+      return 0
+      ;;
+    /usr/bin/* | /usr/share/* | /nix/* | */chocolatey/lib/* | */WinGet/Packages/*)
+      echo system
+      return 0
+      ;;
+  esac
+  dir=$(_gos_dirname "$path")
+  while :; do
+    if [ -e "${dir}/.git" ]; then
+      printf 'git|%s\n' "$dir"
+      return 0
+    fi
+    # Stops at / and, for a path without a slash, at "."
+    parent=$(_gos_dirname "$dir")
+    [ "$parent" != "$dir" ] || return 0
+    dir="$parent"
+  done
+}
+
+# Same, but a parent checkout (say, dotfiles in $HOME) counts only when git
+# tracks the script. If git cannot answer, nobody owns it, so updates still work.
+_gos_script_updater() {
+  local path="$1" owner root
+  owner=$(_gos_script_manager "$path")
+  case "$owner" in
+    'git|'*)
+      root="${owner#git|}"
+      # Inherited repository variables would make git answer for another repository.
+      if [ "$root" != "$(_gos_dirname "$path")" ] && ! (
+        unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
+          GIT_GLOB_PATHSPECS GIT_ICASE_PATHSPECS
+        git --literal-pathspecs -c core.fsmonitor=false -C "$root" \
+          ls-files --error-unmatch -- "${path#"${root%/}"/}"
+      ) >/dev/null 2>&1; then
+        return 0
+      fi
+      ;;
+  esac
+  [ -z "$owner" ] || printf '%s\n' "$owner"
+}
+
+# Print how to update the running script, for the "newer gos" notice.
+_gos_self_update_hint() {
+  local path owner="" root
+  path=$(_gos_self_path) || path=""
+  [ -z "$path" ] || owner=$(_gos_script_updater "$path")
+  case "$owner" in
+    homebrew) echo "Update with: brew upgrade gos" ;;
+    system) echo "Update with: your system package manager" ;;
+    'git|'*)
+      root="${owner#git|}"
+      if [ "$root" = "$(_gos_dirname "$path")" ]; then
+        echo "Update with: git -C '${root}' pull"
+      else
+        echo "Update it in the git checkout at '${root}'"
+      fi
+      ;;
+    *) echo "Update with: gos self-update" ;;
+  esac
+}
+
 cmd_self_update() {
-  local script_path script_dir tmp_dir new_script checksums
+  local script_path owner tmp_dir new_script checksums
   local expected_sha expected_sha_candidates expected_sha_count actual_sha
   local new_version new_version_candidates new_version_count
 
@@ -7883,19 +7951,33 @@ cmd_self_update() {
     _gos_error "could not resolve the path of the running gos script."
     return 1
   }
-  script_dir=$(_gos_dirname "$script_path")
 
-  # Package-manager installs own this file; self-updating would fight them.
-  case "$script_path" in
-    */Cellar/* | */homebrew/* | */linuxbrew/*)
+  # Whoever installed this file updates it; self-updating would fight them.
+  owner=$(_gos_script_updater "$script_path")
+  case "$owner" in
+    homebrew)
       _gos_error "this gos was installed with Homebrew. Update it with: brew upgrade gos"
       return 1
       ;;
+    system)
+      _gos_error "${script_path} is managed by a system package manager. Update gos with that package manager."
+      case "$script_path" in
+        /usr/bin/* | /usr/share/*)
+          echo "If you put it there yourself, remove it and run the installer with GOS_BIN_DIR=/usr/local/bin (see the README installation section)." >&2
+          ;;
+      esac
+      return 1
+      ;;
+    'git|'*)
+      owner="${owner#git|}"
+      if [ "$owner" = "$(_gos_dirname "$script_path")" ]; then
+        _gos_error "this gos runs from a git checkout. Update it with: git -C '${owner}' pull"
+      else
+        _gos_error "this gos is tracked by the git checkout at '${owner}'. Update it there."
+      fi
+      return 1
+      ;;
   esac
-  if [ -e "${script_dir}/.git" ]; then
-    _gos_error "this gos runs from a git checkout. Update it with: git -C '${script_dir}' pull"
-    return 1
-  fi
 
   # Serialize replacement by the resolved script path, not GOS_INSTALL_DIR.
   # Two shells can manage different Go roots while updating the same gos file;
@@ -8085,7 +8167,7 @@ cmd_self_update() {
 
 cmd_self_uninstall() {
   local dry_run="false" remove_all="false" arg verb took_lock="false"
-  local raw_src="${BASH_SOURCE[0]:-}" script_path="" script_dir="" check_dir=""
+  local raw_src="${BASH_SOURCE[0]:-}" script_path="" owner=""
   local script_removable="false" script_skip_reason=""
 
   for arg in "$@"; do
@@ -8114,32 +8196,27 @@ cmd_self_uninstall() {
   if [ -n "$raw_src" ] && [ -L "$raw_src" ]; then
     script_skip_reason="${raw_src} is a symlink (remove the symlink or package manually)"
   elif script_path=$(_gos_self_path); then
-    script_dir=$(_gos_dirname "$script_path")
+    owner=$(_gos_script_manager "$script_path")
     case "$script_path" in
-      /dev/* | /proc/*)
+      /dev/* | /proc/*) owner="device" ;;
+    esac
+    case "$owner" in
+      device)
         script_skip_reason="not a regular installed script (${script_path})"
         ;;
-      */Cellar/* | */homebrew/* | */linuxbrew/*)
+      homebrew)
         script_skip_reason="installed with Homebrew (remove with: brew uninstall gos)"
         ;;
-      /usr/bin/* | /usr/share/* | /nix/*)
+      system)
         script_skip_reason="managed by a system package manager (${script_path})"
         ;;
       *)
         if [ ! -f "$script_path" ] || [ -L "$script_path" ]; then
           script_skip_reason="not a regular file (${script_path})"
+        elif [ "$owner" != "${owner#git|}" ]; then
+          script_skip_reason="runs from a git checkout at ${owner#git|} (remove that clone manually)"
         else
-          # Walk upward for .git so scripts inside a repo subdirectory are caught too.
-          check_dir="$script_dir"
-          while :; do
-            if [ -e "${check_dir}/.git" ]; then
-              script_skip_reason="runs from a git checkout at ${check_dir} (remove that clone manually)"
-              break
-            fi
-            [ "$check_dir" = "/" ] && break
-            check_dir=$(_gos_dirname "$check_dir")
-          done
-          [ -n "$script_skip_reason" ] || script_removable="true"
+          script_removable="true"
         fi
         ;;
     esac
