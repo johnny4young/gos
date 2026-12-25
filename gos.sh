@@ -3664,7 +3664,7 @@ _gos_activate_install() {
   _gos_verify_unlocked_switch_target || return 1
 
   _gos_progress "Done! ${_gos_checked_version}"
-  _gos_warn_path_go || true
+  (_gos_warn_path_go) || true
 }
 
 # Fail with the right message when the rollback slot is empty or a dangling
@@ -3743,7 +3743,7 @@ _gos_activate_rollback() {
 
   _gos_warn_tree_ownership "$GOS_INSTALL_DIR"
   echo "Rolled back! ${_gos_checked_version}"
-  _gos_warn_path_go || true
+  (_gos_warn_path_go) || true
 }
 
 # A local archive is checked as the host's build unless its name or GOS_ARCH
@@ -4699,6 +4699,7 @@ _gos_print_path_setup() {
 }
 
 # After an activation, warn when the user's shell will run another go or none.
+# Call it in a subshell: a broken stderr must not end gos once Go is active.
 _gos_warn_path_go() {
   local bin="${GOS_INSTALL_DIR}/bin" new version when="now" where=""
   # This PATH is not the user's: the action adds bin for later steps only, and
