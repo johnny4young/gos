@@ -85,11 +85,14 @@ version actually runs that Go binary instead of letting Go 1.21+'s `go.env`
 - When `--toolchain` is omitted and the caller explicitly exported a non-local
   `GOTOOLCHAIN`, `each` and `bisect` honor that exported value and print a
   one-time warning on stderr; otherwise they export `GOTOOLCHAIN=local`.
-- Under effective `local` policy, Go 1.21+ versions strictly lower than the nearest
-  `go.mod` `go` directive (ignoring `toolchain`) are skipped cleanly (`each`
-  marks them skipped without failing a run where at least one version ran and
-  passed, and exits `1` if every requested version is skipped; `bisect` stops
-  with an error when `--good` is below it).
+- Under effective `local` policy, Go 1.21+ versions strictly lower than the
+  project's minimum are skipped cleanly (`each` marks them skipped without
+  failing a run where at least one version ran and passed, and exits `1` if
+  every requested version is skipped; `bisect` stops with an error when `--good`
+  or `--bad` is below it, and skips versions in between without running them).
+  The minimum is the higher `go` directive (ignoring `toolchain`) of the
+  applicable `go.work` (honoring `GOWORK`) and the nearest `go.mod`; a `go.mod`
+  in a directory above the workspace file's does not count.
 
 User commands launched by `gos run`, `gos each`, and `gos bisect` also retain
 Bash-imported exported caller values, including names such as `version`
@@ -667,7 +670,7 @@ With `--json`, a failed command prints one `{"error":{"code":"usage|network|veri
 | `NO_COLOR` | `gos` | unset | The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS\_NO\_COLOR=1). |
 | `TERM` | `gos` | from the terminal | TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json. |
 | `GOTOOLCHAIN` | `gos` | unset | Read by gos doctor (which also probes go env GOTOOLCHAIN when unset) and by gos each/bisect (which default to GOTOOLCHAIN=local unless GOTOOLCHAIN is explicitly exported non-local or --toolchain=inherit is passed). |
-| `GOWORK` | `gos` | `auto` | Controls go.work discovery during project version resolution and auto-switching (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them). |
+| `GOWORK` | `gos` | `auto` | Controls go.work discovery during project version resolution, auto-switching, and the minimum version for gos each and gos bisect (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them). |
 | `XDG_CACHE_HOME` | `gos` | `$HOME/.cache` | Base of the default GOS\_CACHE\_DIR. |
 | `XDG_DATA_HOME` | `gos` | `$HOME/.local/share` | Where gos completions bash --install and zsh --install write their files (bash-completion/completions/gos, zsh/site-functions/\_gos). |
 | `XDG_CONFIG_HOME` | `gos` | `$HOME/.config` | Where gos completions fish --install writes fish/completions/gos.fish. |

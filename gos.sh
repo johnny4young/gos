@@ -4332,18 +4332,36 @@ _gos_find_go_mod() {
   done
 }
 
-# Return the `go` directive from the nearest go.mod (walking upward from $1),
-# ignoring any `toolchain` directive. Returns 1 when absent or unrecognized.
-_gos_find_go_mod_min_version() {
-  local start_dir="${1:-$PWD}" dir candidate version
+# Print "<version>|<file>" for the `go` line `go` enforces from $1: go.work's
+# when a workspace applies, or the nearest go.mod's when that one is stricter.
+# `toolchain` lines are ignored. Returns 1 when neither declares a usable version.
+_gos_find_go_min_version() {
+  local start_dir="${1:-$PWD}" dir candidate version min="" source="" work_dir=""
   local LC_ALL=C
   local pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
 
   dir=$(CDPATH='' cd -- "$start_dir" 2>/dev/null && pwd) || return 1
-  candidate=$(_gos_find_go_mod "$dir") || return 1
-  version=$(_gos_read_go_mod_version "$candidate" go-only 2>/dev/null) || return 1
-  [[ "$version" =~ $pattern ]] || return 1
-  printf '%s\n' "$version"
+  if candidate=$(_gos_find_go_work "$dir"); then
+    candidate="${candidate#*|}"
+    work_dir="${candidate//\\//}"
+    work_dir=$(CDPATH='' cd -- "${work_dir%/*}/" 2>/dev/null && pwd) || work_dir=""
+    work_dir="${work_dir%/}"
+    version=$(_gos_read_go_mod_version "$candidate" go-only 2>/dev/null) || version=""
+    if [[ "$version" =~ $pattern ]]; then
+      min="$version" source="$candidate"
+    fi
+  fi
+  # `go` ignores a go.mod in a directory above the workspace's.
+  if candidate=$(_gos_find_go_mod "$dir") \
+    && [[ "${work_dir}/" != "${candidate%/*}/"?* ]]; then
+    version=$(_gos_read_go_mod_version "$candidate" go-only 2>/dev/null) || version=""
+    if [[ "$version" =~ $pattern ]] \
+      && { [ -z "$min" ] || _gos_go_line_outranks_toolchain "$version" "$min"; }; then
+      min="$version" source="$candidate"
+    fi
+  fi
+  [ -n "$min" ] || return 1
+  printf '%s|%s\n' "$min" "$source"
 }
 
 _gos_go_version_major_minor() {
@@ -4354,9 +4372,9 @@ _gos_go_version_major_minor() {
   printf '%s.%s\n' "$major" "$minor"
 }
 
-# True when <version> would refuse the go.mod minimum <min>. Go 1.20 and older
-# treat the go line as advisory, so they never qualify. A bare X.Y on either
-# side names a whole minor (Go orders 1.21 before 1.21rc1), so only
+# True when <version> would refuse the go.work/go.mod minimum <min>. Go 1.20
+# and older treat the go line as advisory, so they never qualify. A bare X.Y on
+# either side names a whole minor (Go orders 1.21 before 1.21rc1), so only
 # major.minor is compared then.
 _gos_version_below_go_mod() {
   local min="$1" version="$2" version_minor
@@ -5155,17 +5173,20 @@ _gos_validate_toolchain_arg() {
 # Resolve the each/bisect GOTOOLCHAIN policy: an explicit --toolchain wins;
 # otherwise force local unless the caller exported a non-local GOTOOLCHAIN,
 # which is honored with a warning. Under local, _gos_go_mod_min holds the
-# nearest go.mod `go` directive, if any.
+# go.work/go.mod minimum, if any, and _gos_go_min_source names its file.
 _gos_resolve_toolchain_policy() {
-  local cmd_name="$1" policy="${2:-local}"
+  local cmd_name="$1" policy="${2:-local}" found
   if [ -z "${2:-}" ] && [ -n "${GOTOOLCHAIN:-}" ] && [ "$GOTOOLCHAIN" != "local" ]; then
     policy="inherit"
     _gos_warning "GOTOOLCHAIN=${GOTOOLCHAIN} is exported; gos ${cmd_name} may run a different Go version than requested (pass --toolchain=local to force GOTOOLCHAIN=local or --toolchain=inherit to silence this warning)."
   fi
-  _gos_go_mod_min=""
+  _gos_go_mod_min="" _gos_go_min_source=""
   if [ "$policy" = "local" ]; then
     _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN=1
-    _gos_go_mod_min=$(_gos_find_go_mod_min_version "$PWD") || _gos_go_mod_min=""
+    if found=$(_gos_find_go_min_version "$PWD"); then
+      _gos_go_mod_min="${found%%|*}"
+      _gos_go_min_source="${found##*[/\\]}"
+    fi
   fi
 }
 
@@ -5348,8 +5369,8 @@ cmd_each() {
 
   _gos_resolve_toolchain_policy each "$toolchain_arg"
 
-  # Vet every install before the first command runs. Versions go.mod skips are
-  # never used, and ambiguous minors fail in the loop below.
+  # Vet every install before the first command runs. Versions below the minimum
+  # are never used, and ambiguous minors fail in the loop below.
   local resolved
   local -a usable=()
   for raw_version in "${requested[@]}"; do
@@ -5387,12 +5408,12 @@ cmd_each() {
     fi
     if [ -n "$skip_version" ]; then
       if [ "$skip_version" != "$version" ]; then
-        _gos_print_styled_value 33 '' "skipped: module requires go${_gos_go_mod_min} (go${version} resolved to go${skip_version}; request go${_gos_go_mod_min} or newer)"
+        _gos_print_styled_value 33 '' "skipped: ${_gos_go_min_source} requires go${_gos_go_mod_min} (go${version} resolved to go${skip_version}; request go${_gos_go_mod_min} or newer)"
       else
-        _gos_print_styled_value 33 '' "skipped: module requires go${_gos_go_mod_min}"
+        _gos_print_styled_value 33 '' "skipped: ${_gos_go_min_source} requires go${_gos_go_mod_min}"
       fi
       skipped=$((skipped + 1))
-      result_label+=("go${skip_version} (skipped: module requires go${_gos_go_mod_min})")
+      result_label+=("go${skip_version} (skipped: ${_gos_go_min_source} requires go${_gos_go_mod_min})")
       result_ok+=("skip")
       continue
     fi
@@ -5596,10 +5617,17 @@ cmd_bisect() {
   local -a skipped=()
 
   # Verify endpoints before searching so inverted or non-reproducing commands fail clearly.
-  # Candidates ascend from --good, so only --good can fall below go.mod's minimum.
+  # An endpoint below the minimum cannot run.
   if [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "${candidates[$low]}"; then
-    _gos_print_styled_value 33 '' "[bisect] go${candidates[$low]} -> skip (module requires go${_gos_go_mod_min})" >&2
-    _gos_error "expected --good version go${candidates[$low]} to pass, but it was skipped because go.mod requires go${_gos_go_mod_min} (raise --good to at least go${_gos_go_mod_min})."
+    _gos_print_styled_value 33 '' "[bisect] go${candidates[$low]} -> skip (${_gos_go_min_source} requires go${_gos_go_mod_min})" >&2
+    _gos_error "expected --good version go${candidates[$low]} to pass, but it was skipped because ${_gos_go_min_source} requires go${_gos_go_mod_min} (raise --good to at least go${_gos_go_mod_min})."
+    return 1
+  fi
+  # Go 1.20 and older ignore the minimum, so a runnable --good can still leave
+  # later candidates below it.
+  if [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "${candidates[$high]}"; then
+    _gos_print_styled_value 33 '' "[bisect] go${candidates[$high]} -> skip (${_gos_go_min_source} requires go${_gos_go_mod_min})" >&2
+    _gos_error "expected --bad version go${candidates[$high]} to fail, but it was skipped because ${_gos_go_min_source} requires go${_gos_go_mod_min} (raise --bad to at least go${_gos_go_mod_min})."
     return 1
   fi
   # Check the whole range up front: a refused midpoint would otherwise count as
@@ -5651,6 +5679,11 @@ cmd_bisect() {
     fi
 
     ver="${candidates[$probe_idx]}"
+    if [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "$ver"; then
+      _gos_print_styled_value 33 '' "[bisect] go${ver} -> skip (${_gos_go_min_source} requires go${_gos_go_mod_min})" >&2
+      skipped[probe_idx]=1
+      continue
+    fi
     if ! _gos_ensure_version_dir "$ver" true; then
       # Treat an unavailable midpoint (e.g. missing archive for this platform) as skipped.
       GOS_EXIT_CODE=""
@@ -9492,7 +9525,7 @@ GOS_NO_COLOR|gos|unset|Set to 1 to disable interactive color and symbol styling.
 NO_COLOR|gos|unset|The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS_NO_COLOR=1).
 TERM|gos|from the terminal|TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json.
 GOTOOLCHAIN|gos|unset|Read by gos doctor (which also probes go env GOTOOLCHAIN when unset) and by gos each/bisect (which default to GOTOOLCHAIN=local unless GOTOOLCHAIN is explicitly exported non-local or --toolchain=inherit is passed).
-GOWORK|gos|auto|Controls go.work discovery during project version resolution and auto-switching (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them).
+GOWORK|gos|auto|Controls go.work discovery during project version resolution, auto-switching, and the minimum version for gos each and gos bisect (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them).
 XDG_CACHE_HOME|gos|$HOME/.cache|Base of the default GOS_CACHE_DIR.
 XDG_DATA_HOME|gos|$HOME/.local/share|Where gos completions bash --install and zsh --install write their files (bash-completion/completions/gos, zsh/site-functions/_gos).
 XDG_CONFIG_HOME|gos|$HOME/.config|Where gos completions fish --install writes fish/completions/gos.fish.
