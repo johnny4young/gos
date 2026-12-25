@@ -594,8 +594,8 @@ _gos_json_escape() {
   # or PATH entry can carry one) as \uXXXX. Only the rare string that contains
   # one pays for the per-byte loop.
   case "$value" in
-    *[$'\001'-$'\037'$'\177']* | *$'\302'[$'\200'-$'\237']* \
-      | *$'\342\200'[$'\250'-$'\256']* | *$'\342\201'[$'\246'-$'\251']*)
+    *[$'\001'-$'\037'$'\177']* | *$'\302'[$'\200'-$'\237']* | \
+      *$'\342\200'[$'\250'-$'\256']* | *$'\342\201'[$'\246'-$'\251']*)
       local escaped="" char code i
       for ((i = 0; i < ${#value}; i++)); do
         char=${value:i:1}
