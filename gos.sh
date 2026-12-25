@@ -2095,9 +2095,9 @@ _gos_only_root_can_replace_in() {
     && [ -n "$(find "$1" -prune \( -perm -1000 -o ! -perm -0020 ! -perm -0002 \))" ]
 }
 
-# Whether an installed Go tree that must belong to root is safe from other
-# accounts. When it is not, returns 1 and sets _gos_ownership_problem and
-# _gos_ownership_fix.
+# Whether an installed Go tree is safe from other accounts, if its parent belongs
+# to root; the owner of any other parent can replace the tree anyway. When it is
+# not, returns 1 and sets _gos_ownership_problem and _gos_ownership_fix.
 _gos_check_tree_ownership() {
   local tree parent path uid mode quoted sudo="sudo " problem=""
   _gos_ownership_problem="" _gos_ownership_fix=""
@@ -2607,10 +2607,9 @@ _gos_acquire_versions_lock() {
   fi
 }
 
-# Usage: _gos_root_mkdir <symbolic mode> <dir>. Create one directory as root.
-# Linux ignores the umask below a default ACL, so the mode needs -m. But -m can
-# run chmod by path (BusyBox, macOS), which follows a planted link, so use it
-# only where nobody can plant one; macOS has no default ACLs and skips it.
+# Usage: _gos_root_mkdir <symbolic mode> <dir>. On Linux a default ACL overrides
+# the umask, so the mode needs -m. But -m can run chmod by path, which follows a
+# planted link, so use it only where nobody can plant one.
 _gos_root_mkdir() {
   local mode="$1" parent name
   parent=$(_gos_dirname "$2")

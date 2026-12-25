@@ -808,11 +808,12 @@ other accounts cannot modify root's files, but the owner of the parent directory
 can still replace the whole tree, and may need `sudo` to update it.
 
 `gos doctor`, `gos rollback`, and `gos install`, `gos use` or `gos latest` with a
-version that is already installed warn when that Go should belong to root but its
-directory, `bin` or `bin/go` belongs to another account or is writable by group
-or others. They do not check other files, the target of a symlinked `bin` or
-`bin/go`, or whether others can write the parent directory, and the
-`gos env --auto` hook does not check at all. The printed command fixes the owner
+version that is already installed warn when that Go is in a protected directory
+that belongs to root, but its own directory, `bin` or `bin/go` belongs to another
+account or is writable by group or others. They do not check a Go inside another
+user's directory, other files, the target of a symlinked `bin` or `bin/go`, or
+whether others can write the parent directory, and the `gos env --auto` hook does
+not check at all. The printed command fixes the owner
 and permissions but keeps the contents: if another account may have changed that
 Go, remove its directory and install the version again.
 
