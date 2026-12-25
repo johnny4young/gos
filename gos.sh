@@ -4333,35 +4333,25 @@ _gos_find_go_mod() {
 }
 
 # Print "<version>|<file>" for the `go` line `go` enforces from $1: go.work's
-# when a workspace applies, or the nearest go.mod's when that one is stricter.
-# `toolchain` lines are ignored. Returns 1 when neither declares a usable version.
+# when a workspace applies, else the nearest go.mod's. In a workspace `go` ignores
+# an unlisted go.mod, and Go 1.21+ rejects a listed one above go.work's line on
+# every version. `toolchain` lines are ignored. Returns 1 when no minimum applies.
 _gos_find_go_min_version() {
-  local start_dir="${1:-$PWD}" dir candidate version min="" source="" work_dir=""
+  local start_dir="${1:-$PWD}" dir source version
   local LC_ALL=C
   local pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
 
+  # `go` reads neither file in GOPATH mode.
+  [ "${GO111MODULE:-}" != "off" ] || return 1
   dir=$(CDPATH='' cd -- "$start_dir" 2>/dev/null && pwd) || return 1
-  if candidate=$(_gos_find_go_work "$dir"); then
-    candidate="${candidate#*|}"
-    work_dir="${candidate//\\//}"
-    work_dir=$(CDPATH='' cd -- "${work_dir%/*}/" 2>/dev/null && pwd) || work_dir=""
-    work_dir="${work_dir%/}"
-    version=$(_gos_read_go_mod_version "$candidate" go-only 2>/dev/null) || version=""
-    if [[ "$version" =~ $pattern ]]; then
-      min="$version" source="$candidate"
-    fi
+  if source=$(_gos_find_go_work "$dir"); then
+    source="${source#*|}"
+  else
+    source=$(_gos_find_go_mod "$dir") || return 1
   fi
-  # `go` ignores a go.mod in a directory above the workspace's.
-  if candidate=$(_gos_find_go_mod "$dir") \
-    && [[ "${work_dir}/" != "${candidate%/*}/"?* ]]; then
-    version=$(_gos_read_go_mod_version "$candidate" go-only 2>/dev/null) || version=""
-    if [[ "$version" =~ $pattern ]] \
-      && { [ -z "$min" ] || _gos_go_line_outranks_toolchain "$version" "$min"; }; then
-      min="$version" source="$candidate"
-    fi
-  fi
-  [ -n "$min" ] || return 1
-  printf '%s|%s\n' "$min" "$source"
+  version=$(_gos_read_go_mod_version "$source" go-only 2>/dev/null) || return 1
+  [[ "$version" =~ $pattern ]] || return 1
+  printf '%s|%s\n' "$version" "$source"
 }
 
 _gos_go_version_major_minor() {
@@ -5630,9 +5620,16 @@ cmd_bisect() {
     _gos_error "expected --bad version go${candidates[$high]} to fail, but it was skipped because ${_gos_go_min_source} requires go${_gos_go_mod_min} (raise --bad to at least go${_gos_go_mod_min})."
     return 1
   fi
-  # Check the whole range up front: a refused midpoint would otherwise count as
-  # skipped and blur the result.
-  _gos_check_versions_arch bisect "${candidates[@]}" || return 1
+  # Check every version that can run up front: a refused midpoint would otherwise
+  # count as skipped and blur the result.
+  local -a usable=()
+  for ver in "${candidates[@]}"; do
+    if [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "$ver"; then
+      continue
+    fi
+    usable+=("$ver")
+  done
+  _gos_check_versions_arch bisect "${usable[@]}" || return 1
 
   _gos_ensure_version_dir "${candidates[$low]}" true || return 1
   rc=0
@@ -9525,6 +9522,7 @@ GOS_NO_COLOR|gos|unset|Set to 1 to disable interactive color and symbol styling.
 NO_COLOR|gos|unset|The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS_NO_COLOR=1).
 TERM|gos|from the terminal|TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json.
 GOTOOLCHAIN|gos|unset|Read by gos doctor (which also probes go env GOTOOLCHAIN when unset) and by gos each/bisect (which default to GOTOOLCHAIN=local unless GOTOOLCHAIN is explicitly exported non-local or --toolchain=inherit is passed).
+GO111MODULE|gos|unset|When off, gos each and gos bisect apply no minimum version from go.work or go.mod, because go reads neither file.
 GOWORK|gos|auto|Controls go.work discovery during project version resolution, auto-switching, and the minimum version for gos each and gos bisect (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them).
 XDG_CACHE_HOME|gos|$HOME/.cache|Base of the default GOS_CACHE_DIR.
 XDG_DATA_HOME|gos|$HOME/.local/share|Where gos completions bash --install and zsh --install write their files (bash-completion/completions/gos, zsh/site-functions/_gos).

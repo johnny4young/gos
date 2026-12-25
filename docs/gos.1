@@ -142,6 +142,9 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .B GOTOOLCHAIN
 \&Read by gos doctor (which also probes go env GOTOOLCHAIN when unset) and by gos each/bisect (which default to GOTOOLCHAIN=local unless GOTOOLCHAIN is explicitly exported non-local or \-\-toolchain=inherit is passed). Default: unset.
 .TP
+.B GO111MODULE
+\&When off, gos each and gos bisect apply no minimum version from go.work or go.mod, because go reads neither file. Default: unset.
+.TP
 .B GOWORK
 \&Controls go.work discovery during project version resolution, auto-switching, and the minimum version for gos each and gos bisect (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them). Default: auto.
 .TP

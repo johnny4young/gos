@@ -357,11 +357,17 @@ write_go_file "${custom}/ws/go.work" "go 1.20"
 write_go_file "${custom}/ws/go.mod" "go 1.20"
 check_each_minimum "each absolute GOWORK" "${custom}/ws" "${custom}/ext/custom.work" 1.21.6 "custom.work 1.99"
 
-unrelated="${min_root}/unrelated"
-write_go_file "${unrelated}/ext/custom.work" "go 1.21"
-write_go_file "${unrelated}/ws/m/go.mod" "go 1.99"
-check_each_minimum "each stricter go.mod with GOWORK elsewhere" "${unrelated}/ws/m" "${unrelated}/ext/custom.work" 1.21.6 "go.mod 1.99"
-check_each_minimum "each GOWORK path through .." "${unrelated}/ws/m" "${unrelated}/ws/m/../../ext/custom.work" 1.21.6 "go.mod 1.99"
+# In a workspace `go` checks go.work's line alone: it never reads an unlisted
+# module's, and rejects a listed one that asks for more on every version.
+write_go_file "${ws}/tools/go.mod" "go 1.99"
+check_each_minimum "each unlisted module" "${ws}/tools" - 1.22rc1 runs
+check_each_minimum "each unlisted module below go.work" "${ws}/tools" - 1.21.6 "go.work 1.22"
+check_each_minimum "each unlisted module with GOWORK=off" "${ws}/tools" off 1.22rc1 "go.mod 1.99"
+check_each_minimum "each GOWORK elsewhere" "${ws}/tools" "${custom}/ws/go.work" 1.21.6 runs
+
+GO111MODULE=off check_each_minimum "each GO111MODULE=off ignores go.work" "${ws}/mod" - 1.21.6 runs
+GO111MODULE=off check_each_minimum "each GO111MODULE=off ignores go.mod" "$mod_high" - 1.21.6 runs
+GO111MODULE=auto check_each_minimum "each GO111MODULE=auto" "${ws}/mod" - 1.21.6 "go.work 1.22"
 
 # `go` ignores a go.mod in a directory above the workspace file's.
 above="${min_root}/above"
@@ -371,6 +377,8 @@ for work_line in "go 1.21" "use ./m"; do
   check_each_minimum "each go.mod above go.work (${work_line})" "${above}/ws" - 1.21.6 runs
   check_each_minimum "each go.mod above explicit GOWORK (${work_line})" "${above}/ws" "${above}/ws/go.work" 1.21.6 runs
 done
+ln -s above "${min_root}/link"
+check_each_minimum "each go.mod above GOWORK through a symlink" "${min_root}/link/ws" "${above}/ws/go.work" 1.21.6 runs
 
 # name|go.work directive|go.mod directive|version|expected
 while IFS='|' read -r name work_line mod_line version expected; do
@@ -379,19 +387,13 @@ while IFS='|' read -r name work_line mod_line version expected; do
   write_go_file "${pair}/m/go.mod" "$mod_line"
   check_each_minimum "each ${name}" "${pair}/m" - "$version" "$expected"
 done <<'MINIMUMS'
-go.work without go line|use ./m|go 1.99|1.21.6|go.mod 1.99
-neither file has a go line|use ./m||1.21.6|runs
-stricter go.mod|go 1.21|go 1.99|1.21.6|go.mod 1.99
+go.work without go line|use ./m|go 1.99|1.21.6|runs
+stricter go.mod|go 1.21|go 1.99|1.21.6|runs
 equal lines|go 1.99|go 1.99|1.21.6|go.work 1.99
 go.work rc over bare minor|go 1.22rc2|go 1.22|1.22rc1|go.work 1.22rc2
-go.mod patch over bare minor|go 1.21|go 1.21.0|1.21rc1|go.mod 1.21.0
-malformed go.work line|go 1.99-custom|go 1.99|1.21.6|go.mod 1.99
+malformed go.work line|go 1.99-custom|go 1.99|1.21.6|runs
 advisory for Go 1.20|go 1.99|go 1.20|1.20.0|runs
 MINIMUMS
-
-write_go_file "${min_root}/same-dir/go.work" "use ."
-write_go_file "${min_root}/same-dir/go.mod" "go 1.99"
-check_each_minimum "each go.mod beside go.work" "${min_root}/same-dir" - 1.21.6 "go.mod 1.99"
 
 write_go_file "${min_root}/toolchain/go.work" "go 1.21" "toolchain go1.99.0"
 check_each_minimum "each ignores go.work toolchain" "${min_root}/toolchain" - 1.21.6 runs
@@ -403,17 +405,7 @@ popd >/dev/null
 assert_status 0 "$status" "each --toolchain=inherit does not skip on go.work" "$output"
 assert_contains "$output" "TC=<unset> VER=1.21.6" "each inherit runs below the go.work minimum"
 
-unreadable="${min_root}/unreadable"
-write_go_file "${unreadable}/go.work" "go 1.21"
-write_go_file "${unreadable}/m/go.mod" "go 1.99"
-chmod 000 "${unreadable}/go.work"
-if [ -r "${unreadable}/go.work" ]; then
-  skip_assertion "each unreadable go.work fallback skipped (file stays readable)"
-else
-  check_each_minimum "each unreadable go.work" "${unreadable}/m" - 1.21.6 "go.mod 1.99"
-fi
-chmod 644 "${unreadable}/go.work"
-pass "each takes the minimum from the applicable go.work and the nearest go.mod and names the file"
+pass "each takes the minimum from the applicable go.work, or the nearest go.mod without one, and names the file"
 
 # ─── 5. bisect GOTOOLCHAIN policy, --toolchain, and go.mod/go.work skips ─────
 
