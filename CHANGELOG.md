@@ -23,6 +23,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Installing or verifying Go no longer fails with "contains unsafe or unexpected path" when the locale is `C` or unset, as in most Debian containers, cron jobs and some SSH sessions: `tar` quotes the non-ASCII file name in the official archives there, and `gos` read the quote as a path separator.
+- `--json` output now escapes C1, bidirectional and line separator characters in every locale; in a `C` locale they reached the terminal as they were.
 - `gos-windows.zip` is now stored uncompressed (a larger download), so its checksum no longer depends on the compression tool or the Git line-ending settings of the machine that builds it.
 - `gos prune --rollback` no longer stops after the first orphaned backup, reporting success, when `sudo` reads standard input.
 - **Security:** `gos` now rejects a `.tar.gz` archive with a setuid or setgid file or directory (exit `4`), in every install and when `gos verify` reads the archive; `gos verify` does not check the modes of the installed files. A repackaged `--from-file` archive could leave such a file, owned by root, in an install run as root. Official Go archives have none; to fix your own package, run `chmod -R a-s go` before archiving it. Installs owned by root also clear those bits, including the setgid that directories inherit from their parent, and so does the repair command that `gos` prints. To clear them in a tree that an earlier version installed, run `sudo find /usr/local/go ! -type l -exec chmod a-s {} +`.

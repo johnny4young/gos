@@ -1126,6 +1126,7 @@ assert_invalid_manifest() {
 }
 assert_invalid_manifest go-version-osc .go-version $'1.24.0\a\033]0;pwn\a\n' '1.24.0??]0;pwn?'
 assert_invalid_manifest go-version-c1 .go-version $'1.24.3\302\2332J\n' '1.24.3?2J'
+LC_ALL=C assert_invalid_manifest go-version-c1-c .go-version $'1.24.3\302\2332J\n' '1.24.3?2J'
 assert_invalid_manifest go-version-path .go-version $'../evil\n' '../evil'
 assert_invalid_manifest go-version-pipe .go-version $'1.24.3|/etc/forged\n' '1.24.3|/etc/forged'
 # A cut version must stay invalid, and must not end inside a UTF-8 character.

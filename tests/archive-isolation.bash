@@ -234,6 +234,10 @@ make_tar(os.path.join(root, "plain-modes.tar.gz"), [
     ("go/src/Strings", "dir", None),
     ("go/src/Strings/README.S", "file", b"x", 0o644),
 ])
+make_tar(os.path.join(root, "non-ascii.tar.gz"), [
+    good_go,
+    ("go/test/issue.dir/\u00defoo.go", "file", b"x", 0o644),
+])
 PYTAR
 for evil_kind in evil-traversal evil-outside evil-symlink evil-hardlink evil-root-symlink evil-empty \
   evil-special-setuid evil-special-setgid evil-special-inert evil-special-setgid-dir; do
@@ -258,6 +262,21 @@ GOS_TEST_SHA256_VALUE="$plain_sha" run_gos "$case_dir" bash "$script" install 1.
 assert_status 0 "$status" "names containing s and S" "$output"
 [ -f "${case_dir}/go/src/Strings/README.S" ] || fail "an archive with plain modes was not installed"
 pass "archive pre-inspection reads special bits from the mode, not from entry names"
+
+# Official archives have a non-ASCII name, which tar quotes in a C locale.
+plain_sha=$(sha256_file "${test_root}/non-ascii.tar.gz")
+case_dir="${test_root}/non-ascii"
+LC_ALL=C GOS_TEST_SHA256_VALUE="$plain_sha" run_gos "$case_dir" bash "$script" install 1.21.6 --from-file "${test_root}/non-ascii.tar.gz" --sha256 "$plain_sha"
+assert_status 0 "$status" "a non-ASCII name in a C locale" "$output"
+[ -f "${case_dir}/go/test/issue.dir/"$'\303\236foo.go' ] || fail "the non-ASCII file was not installed"
+for entry in 'go/x\\303y' 'go/..\\303' 'go/../\303' '\303/x'; do
+  printf '%s\n' "$entry" >"${test_root}/listing"
+  if bash -c '. "$1"; _gos_normalize_tar_listing "$2" && _gos_inspect_archive_entries_file label "$2"' \
+    bash "$sourceable_script" "${test_root}/listing" >/dev/null 2>&1; then
+    fail "listing accepted: ${entry}"
+  fi
+done
+pass "a non-ASCII archive name installs in a C locale, and backslashes and traversal are still rejected"
 
 # gos verify inspects the archive it downloads, even when its digest is official.
 case_dir="${test_root}/verify-special"
