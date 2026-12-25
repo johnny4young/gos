@@ -336,9 +336,10 @@ Process ownership stays with the callers:
   effective `local` toolchain policy, Go 1.21+ versions strictly older than the
   minimum from `_gos_find_go_min_version` are skipped; any failed version or an
   all-skipped run (zero commands executed) makes the aggregate exit status `1`.
-  The minimum is the higher `go` directive (ignoring `toolchain`) of the
-  applicable `go.work` and the nearest `go.mod`, unless that `go.mod` is in a
-  directory above the workspace file's.
+  The minimum is the `go` directive (ignoring `toolchain`) of the applicable
+  `go.work` or, without a workspace, of the nearest `go.mod`. A module's own line
+  never counts in a workspace: `go` ignores unlisted modules, and Go 1.21+ rejects
+  a listed one above `go.work`'s line on every version.
 - `cmd_bisect` calls the same helper inside a separate subshell for each probed
   version across an ordered range, interpreting exit `0` as good, `125` as
   skip, `>= 126` as abort, and other non-zero codes as bad. Under effective
