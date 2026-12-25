@@ -496,12 +496,20 @@ case "${2:-}" in
     chmod u+w "$GOS_TEST_RO_TREE"
     mkdir "${GOS_TEST_RO_TREE}/.gos-lock" && printf '%s\n' "$GOS_TEST_HOLDER_PID" >"${GOS_TEST_RO_TREE}/.gos-lock/pid"
     cp -R "${GOS_TEST_RO_TREE}/go1.21.6" "${GOS_TEST_RO_TREE}/go1.21.6.gos-backup.999"
+    mkdir "${GOS_TEST_RO_TREE}/go1.21.6.gos-staging.999" "${GOS_TEST_RO_TREE}/go1.21.6.gos-staging.${GOS_TEST_HOLDER_PID}"
     chmod u-w "$GOS_TEST_RO_TREE"
     ;;
+  *.gos-rollback) [ -z "${GOS_TEST_STUCK_ROLLBACK:-}" ] || exit 1 ;;
 esac
 exec /bin/rm "$@"
 RACE_RM
-    cat >"${race_dir}/bin/sudo" <<'LIFT_SUDO'
+    # Only waiting for a lock sleeps.
+    cat >"${race_dir}/bin/sleep" <<'LOG_SLEEP'
+#!/usr/bin/env bash
+echo "$*" >>"$GOS_TEST_SLEEP_LOG"
+exec /bin/sleep "$@"
+LOG_SLEEP
+    cat >"${case_dir}/bin/lift-sudo" <<'LIFT_SUDO'
 #!/usr/bin/env bash
 chmod u+w "$GOS_TEST_RO_TREE"
 "$@"
@@ -509,7 +517,8 @@ status=$?
 chmod u-w "$GOS_TEST_RO_TREE"
 exit "$status"
 LIFT_SUDO
-    chmod +x "${race_dir}/bin/rm" "${race_dir}/bin/sudo"
+    cp "${case_dir}/bin/lift-sudo" "${race_dir}/bin/sudo"
+    chmod +x "${race_dir}/bin/rm" "${race_dir}/bin/sleep" "${race_dir}/bin/sudo"
     chmod 555 "$race_versions"
     GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$race_versions" GOS_TEST_CACHE_DIR="${race_dir}/cache" \
       run_gos "$race_dir" env PATH="${race_dir}/bin:${fake_bin}:${original_path}" \
@@ -519,16 +528,103 @@ LIFT_SUDO
     assert_status 0 "$status" "prune --rollback racing another root's replacement" "$output"
     [ -d "${race_versions}/go1.21.6.gos-backup.999" ] || fail "prune removed a backup another gos created under its versions lock"
     assert_contains "$output" "Keeping orphaned backup at ${race_versions}/go1.21.6.gos-backup.999" "prune explains the kept backup"
-    rm -rf "${race_versions}/.gos-lock" "${race_versions}/go1.21.6.gos-backup.999"
+    assert_contains "$output" "Keeping orphaned staging directory at ${race_versions}/go1.21.6.gos-staging.999: gos holds no lock on ${race_versions}" "prune explains the unlocked staging"
+    assert_contains "$output" "Keeping staging directory at ${race_versions}/go1.21.6.gos-staging.$$: a gos lock covers it." "prune explains the staging in use"
+    [ -d "${race_versions}/go1.21.6.gos-staging.999" ] && [ -d "${race_versions}/go1.21.6.gos-staging.$$" ] \
+      || fail "prune removed a staging directory without the versions lock"
+    rm -rf "${race_versions}/go1.21.6.gos-backup.999"
 
-    # Without residue or a usable sudo, the read-only tree still allows prune.
+    # Listed before the decision: prune tries the tree lock without waiting, so
+    # it keeps them while a lock is there and removes them with sudo once free.
+    mkdir -p "${root_b}.gos-rollback"
+    for lock_owner in live-stuck-rollback live stale none; do
+      stuck_rollback=""
+      prune_flags=(--rollback)
+      case "$lock_owner" in
+        live-stuck-rollback) stuck_rollback=1 prune_flags+=(--json) ;;
+        stale) printf '999999\n' >"${race_versions}/.gos-lock/pid" ;;
+        none) rm -rf "${race_versions}/.gos-lock" ;;
+      esac
+      chmod 555 "$race_versions"
+      GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$race_versions" GOS_TEST_CACHE_DIR="${race_dir}/cache" \
+        run_gos "$race_dir" env PATH="${race_dir}/bin:${fake_bin}:${original_path}" GOS_LOCK_WAIT=5 \
+        GOS_TEST_SLEEP_LOG="${race_dir}/sleep.log" GOS_TEST_STUCK_ROLLBACK="$stuck_rollback" \
+        GOS_TEST_RO_TREE="$race_versions" bash "$script" prune "${prune_flags[@]}"
+      chmod 755 "$race_versions"
+      [ ! -e "${race_dir}/sleep.log" ] || fail "prune --rollback waited for the versions lock (${lock_owner})"
+      if [ "$lock_owner" = none ]; then
+        assert_status 0 "$status" "prune --rollback with staging in a read-only tree" "$output"
+        [ -z "$(find "$race_versions" -name '*.gos-staging.*')" ] || fail "prune retained staging in a read-only tree"
+        [ ! -e "${race_versions}/.gos-lock" ] || fail "prune left the versions lock behind"
+        continue
+      fi
+      [ -d "${race_versions}/go1.21.6.gos-staging.999" ] && [ -d "${race_versions}/go1.21.6.gos-staging.$$" ] \
+        || fail "prune removed a staging directory without the versions lock (${lock_owner})"
+      if [ "$lock_owner" = live-stuck-rollback ]; then
+        # A later failure must not inherit the lock's exit code, class or message.
+        assert_status 1 "$status" "prune --rollback failing after a busy tree" "$output"
+        assert_contains "$output" '{"error":{"code":"failure","message":"command failed with exit status 1."}}' "a later failure reports itself"
+        continue
+      fi
+      assert_status 0 "$status" "prune --rollback with staging under a ${lock_owner} versions lock" "$output"
+      assert_contains "$output" "Retry gos prune --rollback when gos doctor shows no versions lock." "prune says when to retry"
+      if [ "$lock_owner" = live ]; then
+        assert_contains "$output" "Warning: could not lock ${race_versions}; keeping its leftover staging directories." "prune explains the busy tree"
+      else
+        assert_contains "$output" "Warning: stale gos lock found at ${race_versions}/.gos-lock; keeping the leftover staging directories in ${race_versions}. gos doctor prints the command that removes the lock." "prune names the stale lock"
+      fi
+    done
+
+    # Without a usable sudo, the read-only tree still allows prune: clean, or
+    # with staging that only an admin can remove.
     printf '#!/usr/bin/env bash\nexit 1\n' >"${race_dir}/bin/sudo"
-    chmod 555 "$race_versions"
-    GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$race_versions" GOS_TEST_CACHE_DIR="${race_dir}/cache" \
-      run_gos "$race_dir" env PATH="${race_dir}/bin:${fake_bin}:${original_path}" bash "$script" prune --rollback
-    chmod 755 "$race_versions"
-    assert_status 0 "$status" "prune --rollback in a clean read-only tree without sudo" "$output"
+    rm -f "${race_dir}/bin/rm"
+    for tree_case in clean staging staging-json; do
+      prune_flags=(--rollback)
+      [ "$tree_case" != staging-json ] || prune_flags+=(--json)
+      [ "$tree_case" = clean ] || mkdir -p "${race_versions}/go1.21.6.gos-staging.999"
+      : >"${race_dir}/cache/go1.19.0.darwin-arm64.tar.gz"
+      mkdir -p "${root_b}.gos-rollback"
+      chmod 555 "$race_versions"
+      GOS_TEST_INSTALL_DIR="$root_b" GOS_TEST_VERSIONS_DIR="$race_versions" GOS_TEST_CACHE_DIR="${race_dir}/cache" \
+        GOS_TEST_STDERR_FILE="${race_dir}/stderr" \
+        run_gos "$race_dir" env PATH="${race_dir}/bin:${fake_bin}:${original_path}" \
+        bash "$script" prune "${prune_flags[@]}"
+      chmod 755 "$race_versions"
+      assert_status 0 "$status" "prune --rollback in a read-only tree without sudo (${tree_case})" "$output"
+      [ ! -e "${race_dir}/cache/go1.19.0.darwin-arm64.tar.gz" ] && [ ! -e "${root_b}.gos-rollback" ] \
+        || fail "prune --rollback skipped the cache or the rollback copy (${tree_case})"
+      [ ! -e "${root_b}.gos-lock" ] || fail "prune --rollback left its install lock behind (${tree_case})"
+      if [ "$tree_case" = clean ]; then
+        assert_file_not_contains "${race_dir}/stderr" "could not lock"
+      else
+        [ -d "${race_versions}/go1.21.6.gos-staging.999" ] || fail "prune --rollback removed staging without a lock"
+        assert_file_contains "${race_dir}/stderr" "Warning: could not lock ${race_versions}"
+        assert_file_not_contains "${race_dir}/stderr" "Error:"
+      fi
+    done
+    assert_contains "$output" '"orphaned_staging_found":1,"orphaned_staging_removed":0' "prune --json counts the kept staging"
     pass "prune --rollback never removes tree residue it did not list under the versions lock"
+
+    # A sudo that reads stdin must not swallow the list of paths left to remove.
+    drain_dir="${test_root}/sudo-drains-stdin"
+    mkdir -p "${drain_dir}/opt" "${drain_dir}/bin"
+    create_old_install "${drain_dir}/opt/go"
+    for suffix in backup.1 backup.2 backup.3 staging.1 staging.2 staging.3; do
+      create_old_install "${drain_dir}/opt/go.gos-${suffix}"
+    done
+    { echo '#!/usr/bin/env bash' && echo 'cat >/dev/null' && sed 1d "${case_dir}/bin/lift-sudo"; } >"${drain_dir}/bin/sudo"
+    chmod +x "${drain_dir}/bin/sudo"
+    chmod 555 "${drain_dir}/opt"
+    GOS_TEST_INSTALL_DIR="${drain_dir}/opt/go" \
+      run_gos "$drain_dir" env PATH="${drain_dir}/bin:${fake_bin}:${original_path}" \
+      GOS_TEST_RO_TREE="${drain_dir}/opt" bash "$script" prune --rollback --json </dev/null
+    chmod 755 "${drain_dir}/opt"
+    assert_status 0 "$status" "prune --rollback with a sudo that drains stdin" "$output"
+    assert_contains "$output" '"orphaned_backups_found":3,"orphaned_backups_removed":3' "every backup is removed"
+    assert_contains "$output" '"orphaned_staging_found":3,"orphaned_staging_removed":3' "every staging directory is removed"
+    [ "$(ls -A "${drain_dir}/opt")" = go ] || fail "prune --rollback left residue: $(ls -A "${drain_dir}/opt")"
+    pass "a sudo that reads stdin does not cut the prune --rollback listing short"
   else
     skip_assertion "read-only shared tree case skipped: the read-only bit is not enforced here"
   fi

@@ -105,6 +105,16 @@ assert_contains "$output" '"install_dir":"'"${case_dir}"'/versions/go1.21.6"' "v
 GOS_TEST_VERSIONS_DIR="${case_dir}/versions" run_gos "$case_dir" bash "$script" verify 1.20.0
 assert_status 1 "$status" "verify uninstalled side-by-side version" "$output"
 assert_contains "$output" "go1.20.0 is not installed under ${case_dir}/versions." "verify uninstalled version message"
+# Copies of 1.21.6: only the header, which names the choice, matters here.
+cp -R "${case_dir}/versions/go1.21.6" "${case_dir}/versions/go1.21.10"
+for bare_release in 1.20 1.20.5; do
+  mkdir -p "${case_dir}/versions/go${bare_release}/bin"
+  cp "${case_dir}/versions/go1.21.6/bin/go" "${case_dir}/versions/go${bare_release}/bin/go"
+done
+GOS_TEST_VERSIONS_DIR="${case_dir}/versions" run_gos "$case_dir" bash "$script" verify 1.21
+assert_contains "$output" "Verifying go1.21.10 at" "verify picks the newest installed patch of a bare minor"
+GOS_TEST_VERSIONS_DIR="${case_dir}/versions" run_gos "$case_dir" bash "$script" verify 1.20
+assert_contains "$output" "Verifying go1.20 at" "verify keeps the exact bare release"
 pass "verify handles side-by-side installs"
 
 case_dir="${test_root}/verify-usage"

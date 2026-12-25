@@ -31,6 +31,9 @@ commands, and changelog links aligned.
      `johnny4young/homebrew-tap`. The `update-formula` job uses it to publish
      `Formula/gos.rb` there. When the secret is absent (for example on a fork),
      the job warns and skips instead of failing the release.
+   - Optional: `RELEASE_APP_CLIENT_ID` (a variable) and `RELEASE_APP_PRIVATE_KEY`
+     let a GitHub App open the release and AUR PRs, so CI starts without
+     approval. See [Release App](#release-app-optional).
 4. Verify `CHANGELOG.md` has `## [Unreleased]` immediately after the intro.
    Add curated bullets for every user-facing change before cutting a maintainer
    release; `tests/changelog.bash` fails a post-tag branch whose `Unreleased`
@@ -54,6 +57,8 @@ commands, and changelog links aligned.
    commands below keep release-candidate evidence explicit for CI/release parity.
    Use `scripts/validate-local.bash --required-only` only for non-release local
    triage, and note any optional local-tool skips in the PR.
+   On macOS, run `export PATH="/bin:$PATH"` in that shell first, so the whole
+   block uses Apple's Bash 3.2 even when Homebrew Bash is installed.
 
 ```bash
 scripts/validate-local.bash
@@ -86,6 +91,37 @@ shfmt -d -i 2 -ci -bn .
 fish --no-config --no-execute completions/gos.fish
 ```
 
+## Release App (optional)
+
+CI on a PR opened with `GITHUB_TOKEN` waits for approval. To have a GitHub App
+open the release and AUR PRs instead, follow these steps in order. The variable
+turns it on, so it goes last.
+
+1. Create a private GitHub App with **Contents** and **Pull requests** set to
+   read and write, and its webhook off. Install it only on this repository. Note
+   its Client ID (not the App ID) and its slug, and generate a private key.
+2. Store the key, then delete the local file:
+
+   ```bash
+   gh secret set RELEASE_APP_PRIVATE_KEY -R johnny4young/gos < key.pem
+   ```
+
+3. Merge a PR that adds this to `.github/centinela.json`. Otherwise Centinela
+   reviews the App's PRs, and its open threads block the merge. The list replaces
+   the defaults, so keep them:
+
+   ```json
+   "skipAuthors": ["dependabot[bot]", "renovate[bot]", "github-actions[bot]", "release-please[bot]", "<app-slug>[bot]"]
+   ```
+
+4. Turn it on:
+
+   ```bash
+   gh variable set RELEASE_APP_CLIENT_ID -R johnny4young/gos --body <client-id>
+   ```
+
+To go back to `GITHUB_TOKEN`, delete the variable.
+
 ## Run the Release
 
 1. Open GitHub Actions.
@@ -100,9 +136,9 @@ fish --no-config --no-execute completions/gos.fish
    - `version-bump` updates `gos.sh`, promotes `Unreleased` notes into the
      release section, updates Chocolatey and Winget metadata, pushes
      `release/vX.Y.Z`, and opens the `release: vX.Y.Z` PR against `main`.
-6. On that PR, select **Approve workflows to run** (PRs opened with
-   `GITHUB_TOKEN` wait for approval), wait for the required checks, and merge
-   it. If `main` moves first, or the `CHANGELOG.md` date is no longer today,
+6. On that PR, wait for the required checks and merge it. Without the
+   [Release App](#release-app-optional), select **Approve workflows to run**
+   first. If `main` moves first, or the `CHANGELOG.md` date is no longer today,
    start a new `Release` run from `main` instead of updating the branch. It
    replaces the branch, but stops if it has manual commits. Select
    `overwrite_release_branch` to discard them.
@@ -124,7 +160,7 @@ git fetch origin main && git tag vX.Y.Z "$(gh pr view release/vX.Y.Z --json merg
      (`packaging/Formula/gos.rb`) and pushes it to `johnny4young/homebrew-tap`
      over `TAP_DEPLOY_KEY` via `scripts/update-homebrew-tap.sh`.
    - `update-aur` opens the `chore/aur-vX.Y.Z` PR updating `PKGBUILD`/`.SRCINFO`;
-     approve its workflows and merge once green.
+     merge once green, approving its workflows first if CI has not started.
 
 Do not manually create the tag before merging the `release: vX.Y.Z` PR. That
 bypasses the version-bump PR that keeps `gos.sh`, `CHANGELOG.md`, and package
@@ -197,8 +233,8 @@ bash tests/packaging.bash
    `release` job moves it for stable releases only.
 9. Confirm the `update-aur` job opened the `chore(aur): point the package at
    vX.Y.Z` PR (it runs `scripts/update-aur.bash` against the release tarball
-   and `tests/packaging.bash`), approve its workflows, wait for CI, and merge
-   it into `main` promptly: until then the non-required `AUR Sync` check stays
+   and `tests/packaging.bash`), wait for CI (approve its workflows if it has
+   not started), and merge it into `main` promptly: until then the non-required `AUR Sync` check stays
    red on every CI run, without blocking other pull requests. That merge keeps the AUR metadata
    in sync in the repository only. **The AUR package is not published yet**,
    so skip the push to `ssh://aur@aur.archlinux.org/gos.git` until the channel
@@ -248,5 +284,9 @@ git commit -am "chore(aur): point the package at vX.Y.Z"
 - If the Homebrew update fails after the GitHub release is published, rerun only
   the repaired Homebrew update path or patch the tap with the same release
   archive URL and SHA256.
+- If `Create release App token` fails, check `RELEASE_APP_PRIVATE_KEY`,
+  `RELEASE_APP_CLIENT_ID`, and the App's installation and permissions, then
+  rerun the failed job. In `update-aur` this happens after the release is
+  published. Do not add `id-token: write`, even if the error suggests it.
 - If a bad release is published, create a follow-up patch release instead of
   mutating assets users may already have downloaded.

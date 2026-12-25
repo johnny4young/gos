@@ -550,6 +550,38 @@ assert(update_aur_runs.include?("gh pr create"), "update-aur must open a PR inst
   assert(runs.include?("map(select(.isCrossRepository | not))"), "#{job_name} must not update a fork PR that reuses its branch name")
   assert(runs.include?("Approve workflows to run"), "#{job_name} must tell the maintainer to approve CI on its PR")
 end
+# A PR or push made with GITHUB_TOKEN waits for approval before CI runs. An
+# unset variable keeps that token, so forks need no App.
+app_token_or_default = "${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}"
+all_jobs = workflows.flat_map { |path, config| config.fetch("jobs").map { |name, job| ["#{path}:#{name}", job] } }
+pr_jobs, other_jobs = all_jobs.partition { |_, job| (job["steps"] || []).any? { |step| step["run"].to_s.include?("gh pr create") } }
+assert(pr_jobs.map(&:first) == %w[version-bump update-aur].map { |name| ".github/workflows/release.yml:#{name}" }, "only version-bump and update-aur may open pull requests")
+pr_jobs.each do |name, job|
+  steps = job.fetch("steps")
+  token_step = steps.first
+  assert(steps.count { |step| step["uses"].to_s.start_with?("actions/create-github-app-token@") } == 1 && token_step["uses"].to_s.start_with?("actions/create-github-app-token@"), "#{name} must create one App token, before its checkout")
+  assert(token_step["id"] == "app-token" && token_step["if"] == "vars.RELEASE_APP_CLIENT_ID != ''", "#{name} must skip the App token while RELEASE_APP_CLIENT_ID is unset")
+  assert(token_step["with"] == {
+    "client-id" => "${{ vars.RELEASE_APP_CLIENT_ID }}",
+    "private-key" => "${{ secrets.RELEASE_APP_PRIVATE_KEY }}",
+    "permission-contents" => "write",
+    "permission-pull-requests" => "write"
+  }, "#{name} must limit the App token to this repository, contents and pull requests")
+  assert(!token_step.key?("continue-on-error"), "#{name} must fail when the configured App key is broken")
+  assert(job["permissions"].is_a?(Hash) && !job["permissions"].key?("id-token"), "#{name} must not grant id-token, or an empty App key falls back to OIDC")
+  checkout = steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
+  assert(checkout.dig("with", "token") == app_token_or_default && checkout.dig("with", "persist-credentials") != false, "#{name} must push with the App token, or GITHUB_TOKEN without it")
+  pr_step = steps.find { |step| step["run"].to_s.include?("gh pr create") }
+  assert(pr_step.dig("env", "GH_TOKEN") == app_token_or_default, "#{name} must open its PR with the App token, or GITHUB_TOKEN without it")
+end
+# In the release job, an App token would make the v1 tag push start another Release run.
+other_jobs.each do |name, job|
+  assert(!job.to_s.match?(/RELEASE_APP_|create-github-app-token|steps\.app-token/), "#{name} must not use the release App")
+end
+assert(workflows.values.sum { |config| config.to_s.scan("RELEASE_APP_PRIVATE_KEY").length } == 2, "only the two App token steps may read RELEASE_APP_PRIVATE_KEY")
+all_jobs.each do |name, job|
+  assert(job["secrets"] != "inherit", "#{name} must not offer every repository secret to a reusable workflow")
+end
 assert(update_formula_runs.include?("--kind formula"), "update-formula must publish a formula to the tap")
 assert(update_formula_runs.include?("--template packaging/Formula/gos.rb"), "update-formula must regenerate the formula from the in-repo template")
 update_formula_env = update_formula_steps.flat_map { |step| (step["env"] || {}).to_a }
@@ -781,6 +813,25 @@ assert(!matrix_os.include?("macos-latest"), "smoke matrix must not consume share
 
 smoke_runs = ci_jobs.dig("smoke", "steps").map { |step| step["run"].to_s }.join("\n")
 smoke_steps = ci_jobs.dig("smoke", "steps")
+bash32_build = step_named(smoke_steps, "Build Bash 3.2")
+assert(bash32_build && bash32_build["if"] == "runner.os == 'Linux'", "smoke job must build Bash 3.2 on Linux")
+assert(bash32_build.dig("env", "BASH32_VERSION").to_s.match?(/\A3\.2\.\d+\z/), "the Bash 3.2 build must pin a 3.2 release")
+assert(bash32_build.dig("env", "BASH32_SHA256").to_s.match?(/\A[0-9a-f]{64}\z/), "the Bash 3.2 build must pin a SHA-256 checksum")
+bash32_suites = step_named(smoke_steps, "Bash 3.2 compatibility")
+assert(bash32_suites && bash32_suites["if"] == "runner.os == 'Linux'", "smoke job must run the suites under Bash 3.2 on Linux")
+bash32_build_run = bash32_build["run"].to_s
+assert(bash32_build_run.include?('&& printf \'%s  %s\n\' "$BASH32_SHA256" "$archive" | sha256sum -c -; then break; fi'), "the Bash 3.2 build must try the next mirror when a download has the wrong checksum")
+assert(bash32_build_run.include?(%q{
+printf '%s  %s\n' "$BASH32_SHA256" "$archive" | sha256sum -c -
+tar -xzf }), "the Bash 3.2 build must stop on a wrong checksum before unpacking")
+assert([bash32_build, bash32_suites].none? { |step| step.key?("continue-on-error") }, "the Bash 3.2 steps must fail the smoke job")
+# Compared whole: an added `|| true` or `exit 0` would keep every line present and prove nothing.
+assert(bash32_suites["run"].to_s.lines.map(&:strip) == [
+  'export PATH="${RUNNER_TEMP}/bash32:${PATH}"',
+  %q{bash -c 'echo "$BASH_VERSION"; [ "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}" = 3.2 ]'},
+  "git ls-files -z '*.sh' '*.bash' | xargs -0 -n 1 bash -n --",
+  'bash scripts/run-tests.bash --jobs 2 --summary "${RUNNER_TEMP}/test-summary-bash32.json"',
+], "the Bash 3.2 step must put the built Bash first on PATH, assert its version, then check the syntax and run every suite, with no failure ignored")
 parser_dependencies = step_named(smoke_steps, "Require feed parser matrix dependencies")
 assert(parser_dependencies, "smoke job must require jq and python3 for the feed parser matrix")
 assert(parser_dependencies["if"] == "runner.os != 'Windows'", "feed parser dependencies must be required wherever feature tests run")
@@ -949,6 +1000,13 @@ assert(!architecture.empty?, "repository must include docs/ARCHITECTURE.md")
 end
 assert(contributing.include?("`./gos.sh version`") && contributing.include?("`./gos.sh help`") && contributing.include?("CLI smoke checks"), "CONTRIBUTING must document local CLI smoke checks")
 assert(contributing.include?("optional") && contributing.include?("ShellCheck/shfmt/zsh/Fish/PowerShell checks"), "CONTRIBUTING must explain optional local validation tools")
+[["CONTRIBUTING.md", contributing], ["docs/ARCHITECTURE.md", architecture]].each do |name, text|
+  flat = text.gsub(/\s+/, " ")
+  ["suites under `/bin/bash` on macOS", "suites under `/bin/bash` there", "native macOS Bash 3.2 observations"].each do |stale|
+    assert(!flat.include?(stale), "#{name} must not claim that CI runs the suites on macOS")
+  end
+  assert(flat.include?("`Bash 3.2 compatibility`"), "#{name} must name the Linux Bash 3.2 CI step")
+end
 
 [
   "pwsh",
@@ -995,6 +1053,8 @@ end
   "install.ps1",
   "gos-windows.zip",
   "checksums.txt",
+  "RELEASE_APP_CLIENT_ID",
+  "RELEASE_APP_PRIVATE_KEY",
   "Homebrew",
   "PowerShell",
   "Chocolatey",
