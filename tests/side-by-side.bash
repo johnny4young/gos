@@ -476,12 +476,29 @@ if ln -s "$script" "$coverage_probe" 2>/dev/null && [ -L "$coverage_probe" ]; th
   pass "each resolves minors before its go.mod and architecture checks"
 
   # Go 1.20 and older published a bare X.Y release.
-  minor_case bare-release 1.20 1.20.5
-  minor_gos which 1.20
-  assert_contains "$output" "${versions_dir}/go1.20/bin/go" "which keeps an exact bare release"
-  minor_gos run 1.20 go version
-  assert_contains "$output" "go version go1.20.5 " "run 1.20 picks the newest patch"
-  pass "which keeps an exact bare release while run picks the newest patch"
+  minor_case bare-release 1.20.5 1.20
+  printf '1.20\n' >"${case_dir}/project/.go-version"
+  for minor_check in \
+    "__project-version|1.20" \
+    "which 1.20|${versions_dir}/go1.20/bin/go" \
+    "run 1.20 go version|go version go1.20 " \
+    "run -- go version|go version go1.20 " \
+    "each 1.20 -- go version|go version go1.20 " \
+    "status|, matches active)" \
+    "status --json|\"resolved\":null,\"matches_active\":true"; do
+    read -r -a minor_args <<<"${minor_check%%|*}"
+    minor_gos "${minor_args[@]}"
+    assert_status 0 "$status" "${minor_check%%|*} with an exact bare release" "$output"
+    assert_contains "$output" "${minor_check#*|}" "${minor_check%%|*} selects the exact bare release"
+    assert_not_contains "$output" "1.20.5" "${minor_check%%|*} ignores the newer patch"
+    [ ! -s "${case_dir}/urls.log" ] || fail "${minor_check%%|*} must stay offline"
+  done
+  minor_case bare-release-use 1.20 1.20.5
+  minor_gos use 1.20
+  assert_status 0 "$status" "use with an exact bare release" "$output"
+  [ ! -s "${case_dir}/urls.log" ] || fail "use 1.20 must not look for a newer patch"
+  [ "$(readlink "${case_dir}/go")" = "${versions_dir}/go1.20" ] || fail "use 1.20 must activate the exact bare release"
+  pass "every selecting command keeps an exact bare release over a newer patch"
 
   # GOS_HOME derives install, versions, and cache directories in one knob.
   case_dir="${test_root}/gos-home"

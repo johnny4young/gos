@@ -4899,9 +4899,15 @@ cmd_install() {
     fi
   fi
 
-  local current
+  _gos_install_exact "$version"
+}
+
+# Install and activate exactly this version: unlike cmd_install, a bare X.Y is
+# not looked up in the feed. Callers hold the lock.
+_gos_install_exact() {
+  local version="$1" current
   current=$(_gos_current)
-  if [ -z "$from_file" ] && [ "$current" = "$version" ]; then
+  if [ -z "$GOS_ARCHIVE_FROM_FILE" ] && [ "$current" = "$version" ]; then
     if _gos_active_install_matches "$version"; then
       echo "Already on Go ${version}, nothing to do."
       return 0
@@ -4961,9 +4967,9 @@ _gos_check_versions_arch() {
   [ "$refused" = "false" ]
 }
 
-# Set _gos_selected_version and _gos_selected_from for run and each: newest
-# installed stable patch, else the feed's, else an installed rc or beta, else
-# X.Y itself. Call it in the parent shell so the feed stays warm.
+# Set _gos_selected_version and _gos_selected_from for run and each: installed
+# stable release, else the feed's, else an installed rc or beta, else X.Y
+# itself. Call it in the parent shell so the feed stays warm.
 _gos_select_minor() {
   local version="$1" resolved
   _gos_selected_version="$version"
@@ -5104,7 +5110,7 @@ cmd_run() {
     return 1
   fi
   # A leading -- with no version runs the command with the version the
-  # surrounding project requests, resolved exactly like gos use. The notice
+  # surrounding project requests, resolved like gos run <version>. The notice
   # goes to stderr so the command's stdout stays clean for pipes.
   if [ "$version" = "--" ]; then
     if [ "$#" -eq 0 ]; then
@@ -5592,8 +5598,8 @@ cmd___project_version() {
   version="${version#go}"
   _gos_validate_version "$version" >/dev/null 2>&1 || return 0
   # A bare X.Y (the common go.mod form) names a minor, not a directory: the
-  # shell hook builds go<version>/bin from this output, so print the newest
-  # installed match, offline. With none, the minor is unchanged and the hook hints.
+  # shell hook builds go<version>/bin from this output, so print the installed
+  # match, offline. With none, the minor is unchanged and the hook hints.
   version=$(_gos_resolve_installed_version "$version")
   printf '%s\n' "$version"
 }
@@ -5649,8 +5655,9 @@ _gos_installed_versions() {
   return 0
 }
 
-# Print the newest installed stable release of a bare X.Y. With include_pre, an
-# rc or beta is used when no stable release of that minor is installed.
+# Print the installed stable release a bare X.Y selects: X.Y itself (a real
+# release up to Go 1.20), else its newest patch. With include_pre, an rc or
+# beta is used when no stable release of that minor is installed.
 _gos_newest_installed_patch() {
   local LC_ALL=C version="$1" include_pre="${2:-false}" matches newest
   local minor_re='^[0-9]+\.[0-9]+$'
@@ -5661,6 +5668,12 @@ _gos_newest_installed_patch() {
       | grep -E "^${version//./\\.}(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$" \
       | _gos_sort_versions
   ) || return 1
+  case $'\n'"$matches"$'\n' in
+    *$'\n'"$version"$'\n'*)
+      printf '%s\n' "$version"
+      return 0
+      ;;
+  esac
   newest=$(printf '%s\n' "$matches" | grep -Ev 'rc|beta' | tail -n 1) || newest=""
   if [ -z "$newest" ] && [ "$include_pre" = "true" ]; then
     newest="${matches##*$'\n'}"
@@ -5669,8 +5682,8 @@ _gos_newest_installed_patch() {
   printf '%s\n' "$newest"
 }
 
-# Print the newest installed match of a bare X.Y. Any other version, or one with
-# no match, is printed unchanged.
+# Print the installed match of a bare X.Y. Any other version, or one with no
+# match, is printed unchanged.
 _gos_resolve_installed_version() {
   local version="$1"
   if ! _gos_version_is_bare_minor "$version" || ! _gos_newest_installed_patch "$version" true; then
@@ -5927,12 +5940,8 @@ cmd_which() {
     _gos_validate_version "$version" || return 1
     _gos_require_versions_mode "gos which <version>" || return 1
     _gos_validate_versions_dir || return 1
+    version=$(_gos_resolve_installed_version "$version")
     version_dir=$(_gos_version_dir_for "$version")
-    # Go 1.20 and older published a bare X.Y release: an exact match wins.
-    if [ ! -x "${version_dir}/bin/go" ]; then
-      version=$(_gos_resolve_installed_version "$version")
-      version_dir=$(_gos_version_dir_for "$version")
-    fi
     go_path="${version_dir}/bin/go"
     if [ ! -x "$go_path" ]; then
       _gos_error "go${version} is not installed under ${GOS_VERSIONS_DIR}."
@@ -6002,9 +6011,7 @@ cmd_verify() {
 
   if [ -n "$version" ]; then
     _gos_validate_version "$version" || return 1
-    if ! _gos_versions_mode || [ ! -x "$(_gos_version_dir_for "$version")/bin/go" ]; then
-      version=$(_gos_resolve_installed_version "$version")
-    fi
+    version=$(_gos_resolve_installed_version "$version")
     if _gos_versions_mode; then
       _gos_validate_versions_dir || return 1
       target_dir=$(_gos_version_dir_for "$version")
@@ -6701,7 +6708,8 @@ cmd_use() {
       local requested_ver="${target#go}" resolved_local=""
       if _gos_versions_mode && _gos_version_is_bare_minor "$requested_ver"; then
         if resolved_local=$(_gos_newest_installed_patch "$requested_ver"); then
-          requested_ver="$resolved_local"
+          _gos_validate_platform_policy && _gos_acquire_lock && _gos_install_exact "$resolved_local"
+          return
         fi
       fi
       cmd_install "$requested_ver"
