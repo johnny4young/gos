@@ -31,7 +31,7 @@ Sections, in file order, with the functions that matter:
 | Helpers | `_gos_cleanup_tmp` (the EXIT trap), lazy `_gos_os`/`_gos_arch`/`_gos_macos_version` (arch honors `GOS_ARCH` and detects macOS Rosetta 2), minimum macOS guard (`_gos_min_macos_for_go`, `_gos_platform_supports`, `GOS_ALLOW_UNSUPPORTED_OS`), JSON escaping, color gating (`_gos_color_enabled` is TTY-only and off under `--json`/`NO_COLOR`), `_gos_error`/`_gos_warning`/`_gos_progress`, path validation (`_gos_reject_unsafe_path`, `_gos_validate_install_dir`, `_gos_validate_versions_dir`, `_gos_validate_cache_dir`), download helpers (`_gos_download`, `_gos_download_stdout`, BusyBox `wget` detection). |
 | Go downloads feed | `_gos_feed_json` (memoized per run, optional on-disk TTL cache), the jq → python3 → grep parser cascade (`_gos_feed_versions`, `_gos_fetch_checksum`, `_gos_platforms_for_version`), `_gos_resolve_latest` (macOS-compatible latest selection), `_gos_resolve_bare_minor`. |
 | Checksums and cache | `_gos_sha256` (`sha256sum`, `shasum`, BSD `sha256 -q`, NetBSD `cksum -a sha256 -q`), `_gos_try_cache`, `_gos_store_cache`, per-archive `.partial.lock` concurrency guard, fail-closed checksum policy (`GOS_REQUIRE_CHECKSUM` / `GOS_ALLOW_UNVERIFIED`), the `.sha256` companion fallback. |
-| Privilege and locking | `_gos_needs_sudo` / `_gos_sudo` / `_gos_sudo_for` (escalation decided per target path), `_gos_acquire_lock` / `_gos_release_lock` / `_gos_lock_state`. |
+| Privilege and locking | `_gos_needs_sudo` / `_gos_sudo` / `_gos_sudo_for` (escalation decided per target path), `_gos_check_tree_ownership`, `_gos_acquire_lock` / `_gos_release_lock` / `_gos_lock_state`. |
 | Activation | `_gos_activate_install` (move or link), `_gos_activate_rollback`, `_gos_restore_backup`, `_gos_rollback_state`, `_gos_obtain_archive` (package name, checksum, cache/download/local file, verification; shared with `gos verify`), `_gos_install_version` (the whole install pipeline). |
 | Project resolution | `.go-version` / `.tool-versions` / `go.work` (`GOWORK`) / `go.mod` readers, `_gos_find_go_work`, `_gos_find_go_mod`, `_gos_resolve_project_version` (returns 1 when nothing is declared, 2 when a manifest has no version, 3 when gos does not accept the version, cut with a `...` mark when it is long), `_gos_resolve_installed_version`. An explicit `GOWORK` file with a version loses only to pins at or below the nearest `go.mod` or, without one, in the start directory; the auto-switch hooks keep their cache key wide enough to notice a `go.mod` appearing above an ancestor pin. |
 | Version ordering | `_gos_sort_versions` (awk, semantic: beta < rc < release), `_gos_go_version_is_newer`, `_gos_newest_per_minor`, `_gos_semver_is_newer` for gos's own version. |
@@ -219,16 +219,22 @@ is the user's, and vice versa. No user-controlled string is ever interpolated
 into a `sudo sh -c`.
 
 When a Go tree's target needs `sudo`, or gos already runs as root and the
-target's parent belongs to root (`_gos_target_is_root_owned`, which `gos doctor`
-shares), `_gos_prepare_protected_tree` moves the validated tree into a root-only
-(`0700`) sibling of the target, sets its owner to `0:0` and its modes to
-`u+rwX,go+rX,go-w`, and only then the backup and swap start.
+target's parent belongs to root (`_gos_target_is_root_owned`, also used by
+`_gos_check_tree_ownership`), `_gos_prepare_protected_tree` moves the validated
+tree into a root-only (`0700`) sibling of the target, sets its owner to `0:0`
+and its modes to `u+rwX,go+rX,go-w`, and only then the backup and swap start.
 The result does not depend on the caller's umask, and the user can no longer
 open it for writing. A file that a process of the same user already had open for
 writing before the move stays writable through that descriptor, and the tree is
 not validated again. `_gos_release_lock` removes the container.
 Trees in user-writable targets stay owned by the user, and root leaves a tree
 in a user-owned parent as extracted.
+
+Trees installed by older versions may still be writable by other accounts.
+`_gos_check_tree_ownership` reads the owner and mode of the tree, `bin` and
+`bin/go`; `gos doctor`, `gos rollback` and switches to an installed version
+share it. It only warns and prints the repair command. Rollback and switches
+warn after validation, so the command names the tree that is now active.
 
 ## Trust boundaries
 
