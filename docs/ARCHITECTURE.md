@@ -109,10 +109,13 @@ one:
    (capped at Go's 500 MiB module limit) and staged `go` tree byte-for-byte
    before the `--from-file` `go version` probe (rejecting unexpected symlinks
    and unexpected files under `bin/`, `pkg/`, `src/`, `lib/`, and deferring
-   archive caching until sumdb passes); `gos` does not verify the sumdb Ed25519 tree-head
-   signature or Merkle inclusion proof, so this protects against single-origin
-   `go.dev`/`dl.google.com` or mirror compromise while relying on HTTPS
-   transport trust to `GOS_SUMDB_URL`. Any mismatch or fetch error aborts with
+   archive caching until sumdb passes). `_gos_sumdb_authenticate` checks the
+   sumdb signature and inclusion proof before the module zip download, with
+   Python embedded in `_gos_sumdb_note_helper`. Only a `python3` that is missing
+   or fails its probe (`_gos_sumdb_python`, run from `/` so that the current
+   directory cannot choose the interpreter) leaves the signature unchecked (exit `4` with
+   `GOS_REQUIRE_SUMDB_SIGNATURE=1`); every later failure is a rejection, so a
+   server cannot downgrade the check. Any mismatch or fetch error aborts with
    exit `4` without caching or touching `GOS_INSTALL_DIR`. Preflight rejects
    credentials in either URL (they would show in `ps`); only endpoints changed
    from the public defaults pass `--netrc-optional` to `curl`.
@@ -328,7 +331,9 @@ does not run it.
   installed tree against `sum.golang.org` and `proxy.golang.org` (`h1:` dirhash
   plus byte-for-byte comparison, and no extra files under `bin/`, `src/`,
   `lib/` or `pkg/tool/`), recording `"sumdb": "verified"|"failed"` with a
-  `"sumdb_error"` reason on failure, or `"skipped"` when unset.
+  `"sumdb_error"` reason on failure, or `"skipped"` when unset. When verified,
+  `"sumdb_signature"` is `"verified"`, or `"unchecked"` without a usable
+  `python3`.
   Like installs, it snapshots cached archives before hashing; it downloads
   privately without writing shared cache entries or resumable partials
   (verification takes no mutation lock). `gos self-verify`

@@ -24,6 +24,15 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 0
 fi
 
+# Fixtures are signed with a test seed, so the scripts under test trust its key.
+# Only the known-answer test uses the production key.
+production_lib="${test_root}/gos-production-lib.sh"
+sed '$d' "$script" >"$production_lib"
+test_sumdb_key="sum.golang.org+1164c9b7+AYqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29c"
+script="${test_root}/gos.sh"
+sed "s|^_GOS_SUMDB_KEY=.*|_GOS_SUMDB_KEY='${test_sumdb_key}'|" "${repo_root}/gos.sh" >"$script"
+[ "$(grep -cF "$test_sumdb_key" "$script")" -eq 1 ] || fail "could not replace the sumdb verifier key"
+
 # Strip main "$@" so pure helpers can be unit-tested directly under Bash.
 sourceable_script="${test_root}/gos-lib.sh"
 sed '$d' "$script" >"$sourceable_script"
@@ -139,7 +148,18 @@ pass "sumdb endpoint validation accepts '@' in paths, ports, and IPv6 hosts"
 fixtures_dir="${test_root}/fixtures"
 mkdir -p "$fixtures_dir"
 
-python3 - "$fixtures_dir" <<'PY'
+# Tiles that the recorded response below needs; the deep fixture tree has its size.
+deep_tiles="${test_root}/deep-tiles"
+cat >"$deep_tiles" <<'TILES'
+tile/8/3/000.p/4
+tile/8/2/002
+tile/8/1/760
+tile/8/0/x194/811
+tile/8/2/004.p/116
+tile/8/1/x001/140.p/249
+tile/8/0/x292/089.p/214
+TILES
+python3 - "$fixtures_dir" "$test_sumdb_key" "$deep_tiles" <<'PY'
 import base64
 import hashlib
 import io
@@ -153,6 +173,7 @@ import zipfile
 
 warnings.filterwarnings("ignore", message="Duplicate name:")
 out = sys.argv[1]
+records = {}
 
 
 def build_toolchain(version, os_name, arch, tar_overrides=None, zip_overrides=None, zip_mode="normal"):
@@ -215,14 +236,10 @@ def build_toolchain(version, os_name, arch, tar_overrides=None, zip_overrides=No
         lines.append(f"{h}  {prefix}/{rel}\n")
     h1 = "h1:" + base64.b64encode(hashlib.sha256("".join(lines).encode()).digest()).decode("ascii")
 
-    lookup_path = os.path.join(out, f"{mod_ver}.lookup")
-    with open(lookup_path, "w") as lf:
-        lf.write(
-            f"34531161\n"
-            f"golang.org/toolchain {mod_ver} {h1}\n"
-            f"golang.org/toolchain {mod_ver}/go.mod h1:8wlg68NqwW7eMnI1aABk/C2pDYXj8mrMY4TyRfiLeS0=\n\n"
-            f"go.sum database tree\n73678074\nn01UFRGRhncy6m+BhqtpeqagFsJfAjkt1JAjwExcvJM=\n"
-        )
+    records[mod_ver] = (
+        f"golang.org/toolchain {mod_ver} {h1}\n"
+        f"golang.org/toolchain {mod_ver}/go.mod h1:8wlg68NqwW7eMnI1aABk/C2pDYXj8mrMY4TyRfiLeS0=\n"
+    ).encode()
 
     return {"version": f"go{version}", "stable": "rc" not in version, "files": [{"filename": tar_name, "os": os_name, "arch": arch, "kind": "archive", "sha256": tar_sha}]}
 
@@ -245,6 +262,177 @@ with open(os.path.join(out, "feed.json"), "w") as ff:
 # Also build a tampered zip for 1.24.0 (differs from 1.24.0's sumdb h1:).
 with zipfile.ZipFile(os.path.join(out, "v0.0.1-go1.24.0.darwin-arm64.tampered.zip"), "w") as zf:
     zf.writestr("golang.org/toolchain@v0.0.1-go1.24.0.darwin-arm64/VERSION", b"go1.24.0-tampered\n")
+
+
+# Minimal Ed25519 signer. It shares no code with the verifier in gos.sh.
+P, L = 2**255 - 19, 2**252 + 27742317777372353535851937790883648493
+D = -121665 * pow(121666, P - 2, P) % P
+BASE = (15112221349535400772501151409588531511454012693041857206046113283949847762202, 4 * pow(5, P - 2, P) % P)
+
+
+def add(p, q):
+    (a, b), (c, d) = p, q
+    t = D * a * b * c * d
+    return ((a * d + b * c) * pow(1 + t, P - 2, P) % P, (b * d + a * c) * pow(1 - t, P - 2, P) % P)
+
+
+def mul(s, p):
+    q = (0, 1)
+    for bit in bin(s)[2:]:
+        q = add(q, q)
+        if bit == "1":
+            q = add(q, p)
+    return q
+
+
+def encode(p):
+    return (p[1] | (p[0] & 1) << 255).to_bytes(32, "little")
+
+
+def num(*parts):
+    return int.from_bytes(hashlib.sha512(b"".join(parts)).digest(), "little")
+
+
+class Key:
+    def __init__(self, seed):
+        h = hashlib.sha512(seed).digest()
+        self.a = int.from_bytes(h[:32], "little") & ((1 << 254) - 8) | (1 << 254)
+        self.prefix, self.pub = h[32:], encode(mul(self.a, BASE))
+        self.id = hashlib.sha256(b"sum.golang.org\n\x01" + self.pub).digest()[:4]
+
+    # A given commitment encodes the identity point, so its nonce is zero.
+    def sign(self, msg, commitment=None):
+        nonce = 0 if commitment else num(self.prefix, msg) % L
+        commitment = commitment or encode(mul(nonce, BASE))
+        s = (nonce + num(commitment, self.pub, msg) * self.a) % L
+        return commitment + s.to_bytes(32, "little")
+
+
+def sig_line(key_id, sig, name="sum.golang.org"):
+    return f"\u2014 {name} {base64.b64encode(key_id + sig).decode()}\n".encode()
+
+
+key, other_key = Key(b"\x01" * 32), Key(b"\x02" * 32)
+verifier = f"sum.golang.org+{key.id.hex()}+{base64.b64encode(bytes([1]) + key.pub).decode()}"
+assert verifier == sys.argv[2], verifier
+
+
+# A tree of 300 records: a full and a partial tile at level 0, one at level 1.
+def node(a, b):
+    return hashlib.sha256(b"\x01" + a + b).digest()
+
+
+def root_of(hashes):
+    if len(hashes) == 1:
+        return hashes[0]
+    k = 1 << ((len(hashes) - 1).bit_length() - 1)
+    return node(root_of(hashes[:k]), root_of(hashes[k:]))
+
+
+SIZE = 300
+target = "v0.0.1-go1.24.0.darwin-arm64"
+leaves = [b"example.com/m v1.0.%d h1:x\n" % i for i in range(SIZE)]
+index = {mod_ver: 250 + i for i, mod_ver in enumerate(records)}
+index[target] = 290
+for mod_ver, record in records.items():
+    leaves[index[mod_ver]] = record
+level0 = [hashlib.sha256(b"\x00" + leaf).digest() for leaf in leaves]
+level1 = [root_of(level0[:256])]
+root = root_of(level0)
+
+# The full copies stand for a server whose tree has grown since the lookup.
+filler = [hashlib.sha256(b"later %d" % i).digest() for i in range(256)]
+for path, hashes in {
+    "0/000": level0[:256],
+    "0/001.p/44": level0[256:],
+    "0/001": (level0[256:] + filler)[:256],
+    "1/000.p/1": level1,
+    "1/000": (level1 + filler)[:256],
+}.items():
+    with open(os.path.join(out, "tile-" + path.replace("/", "_")), "wb") as tf:
+        tf.write(b"".join(hashes))
+
+
+def tree_note(size=b"%d" % SIZE, root=root, extra=b""):
+    return b"go.sum database tree\n%s\n%s\n%s" % (size, base64.b64encode(root), extra)
+
+
+def write_lookup(name, record, record_id, note, sigs):
+    with open(os.path.join(out, name + ".lookup"), "wb") as lf:
+        lf.write(b"%s\n%s\n%s\n%s" % (record_id, record, note, sigs))
+
+
+note = tree_note()
+sig = key.sign(note)
+good = sig_line(key.id, sig)
+# The real database also signs with ML-DSA-44, under the same name.
+unknown = sig_line(b"\xc9\x87\x40\x7f", b"\x05" * 2420)
+for mod_ver, record in records.items():
+    write_lookup(mod_ver, record, b"%d" % index[mod_ver], note, good + unknown)
+
+record, record_id = records[target], b"%d" % index[target]
+
+
+def case(name, record=record, record_id=record_id, note=note, sigs=None):
+    write_lookup(f"{target}.{name}", record, record_id, note, sig_line(key.id, key.sign(note)) if sigs is None else sigs)
+
+
+extra_note = tree_note(extra=b"extra line\n\nanother\n")
+case("extra-line", note=extra_note)
+
+# A tree as large as the recorded one, with tiles at levels 0 to 3. Every hash
+# outside the path to the record is made up when a tile or the root needs it.
+DEEP_ID, DEEP_SIZE = 49871717, 74774998
+
+
+def deep(lo, hi):
+    if hi - lo in (1, 256, 256**2, 256**3) and (hi - lo == 1 or not lo <= DEEP_ID < hi):
+        return hashlib.sha256(b"\x00" + record if lo == DEEP_ID else b"deep %d %d" % (lo, hi)).digest()
+    k = 1 << ((hi - lo - 1).bit_length() - 1)
+    return node(deep(lo, lo + k), deep(lo + k, hi))
+
+
+for path in open(sys.argv[3]).read().split():
+    level, *groups = path.split(".p/")[0].split("/")[2:]
+    start, unit = int("".join(groups).replace("x", "")) * 256, 256 ** int(level)
+    width = int(path.split(".p/")[1]) if ".p/" in path else 256
+    with open(os.path.join(out, "tile-" + path[len("tile/8/"):].replace("/", "_")), "wb") as tf:
+        tf.write(b"".join(deep(i * unit, (i + 1) * unit) for i in range(start, start + width)))
+case("deep-tree", record_id=b"%d" % DEEP_ID, note=tree_note(b"%d" % DEEP_SIZE, deep(0, DEEP_SIZE)))
+# Only the first signature of a known key counts, as in Go's note package.
+case("repeated-signature", sigs=unknown + good + sig_line(key.id, other_key.sign(note)))
+
+forged = record.replace(record.split()[2], b"h1:" + base64.b64encode(b"\x07" * 32), 1)
+case("forged-hash", record=forged)
+case("other-id", record_id=b"289")
+case("other-root", note=tree_note(root=b"\x07" * 32), sigs=good)
+case("other-size", note=tree_note(size=b"301"), sigs=good)
+case("altered-signature", sigs=sig_line(key.id, sig[:40] + bytes([sig[40] ^ 1]) + sig[41:]))
+case("no-signature", sigs=b"")
+case("unknown-signature", sigs=unknown)
+case("other-key", sigs=sig_line(other_key.id, other_key.sign(note)))
+case("other-key-forged-id", sigs=sig_line(key.id, other_key.sign(note)))
+case("other-name", sigs=sig_line(key.id, sig, "sum.example.com"))
+case("invalid-then-valid", sigs=sig_line(key.id, other_key.sign(note)) + good)
+case("malformed-line", sigs=good + b"- not a signature\n")
+case("cut-signatures", sigs=(good + unknown)[:-1])
+case("control-byte", note=tree_note(extra=b"extra\x01line\n"))
+case("bad-utf8", note=tree_note(extra=b"extra\xffline\n"))
+case("padded-id", record_id=b"0" + record_id)
+case("padded-size", note=tree_note(size=b"0300"))
+case("id-outside-tree", record_id=b"300")
+case("short-root", note=tree_note(root=root[:31]))
+case("other-note", note=note.replace(b"go.sum", b"go.mod"))
+case("short-note", note=b"go.sum database tree\n300\n")
+with open(os.path.join(out, f"{target}.no-note.lookup"), "wb") as lf:
+    lf.write(record_id + b"\n" + record + b"\n")
+
+# These satisfy the verification equation, but are not its only valid encoding.
+high_s = (int.from_bytes(sig[32:], "little") + L).to_bytes(32, "little")
+case("high-s", sigs=sig_line(key.id, sig[:32] + high_s))
+case("trailing-byte", sigs=sig_line(key.id, sig + b"\x00"))
+case("point-above-p", sigs=sig_line(key.id, key.sign(note, (P + 1).to_bytes(32, "little"))))
+case("point-negative-zero", sigs=sig_line(key.id, key.sign(note, (1 | 1 << 255).to_bytes(32, "little"))))
 PY
 
 # Fake bin: fake uname + fake curl; real tar, unzip, shasum/sha256sum, base64, awk, sort.
@@ -267,13 +455,18 @@ set -euo pipefail
 output=""
 url=""
 netrc=""
+retry=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o)
       output="$2"
       shift 2
       ;;
-    --proto | --proto-redir | --connect-timeout | --max-time | --speed-limit | --speed-time | --retry | -C)
+    --retry)
+      retry=1
+      shift 2
+      ;;
+    --proto | --proto-redir | --connect-timeout | --max-time | --speed-limit | --speed-time | -C)
       shift 2
       ;;
     --netrc-optional)
@@ -307,10 +500,41 @@ case "$url" in
       exit 22
     fi
     mod_ver="${url##*@}"
+    case "${GOS_TEST_SUMDB_MODE:-ok}" in
+      case:*) mod_ver="${mod_ver}.${GOS_TEST_SUMDB_MODE#case:}" ;;
+    esac
     cat "${GOS_TEST_FIXTURES}/${mod_ver}.lookup"
     if [ "${GOS_TEST_SUMDB_MODE:-ok}" = "oversized" ]; then
       head -c 2000000 /dev/zero
     fi
+    ;;
+  https://sum.golang.org/tile/8/* | https://sumdb.corp.example/tile/8/* | https://sumdb.corp.example/@team/db/tile/8/*)
+    tile="${url##*/tile/8/}"
+    tile_file="${GOS_TEST_FIXTURES}/tile-${tile//\//_}"
+    case "${GOS_TEST_TILE_MODE:-ok}:${tile}" in
+      missing:* | full-only:*.p/* | short-full:*.p/*)
+        echo "curl: (22) The requested URL returned error: 404" >&2
+        exit 22
+        ;;
+      short:0/* | short-full:0/*) head -c 64 "$tile_file" ;;
+      cut:0/001.p/44)
+        # curl --retry resends the body after the bytes already on stdout.
+        if [ "$(grep -cFx "$url" "$GOS_TEST_URL_LOG")" -lt 3 ]; then
+          head -c 64 "$tile_file"
+          [ -n "$retry" ] || exit 18
+        fi
+        cat "$tile_file"
+        ;;
+      altered:0/*)
+        head -c 32 /dev/zero
+        tail -c +33 "$tile_file"
+        ;;
+      oversized:0/*)
+        cat "$tile_file"
+        head -c 100000 /dev/zero
+        ;;
+      *) cat "$tile_file" ;;
+    esac
     ;;
   https://proxy.golang.org/golang.org/toolchain/@v/*.zip | https://proxy.corp.example/golang.org/toolchain/@v/*.zip | https://proxy.corp.example/@team/go/golang.org/toolchain/@v/*.zip)
     if [ "${GOS_TEST_GOPROXY_MODE:-ok}" = "fail" ]; then
@@ -333,7 +557,12 @@ case "$url" in
 esac
 FAKE_CURL
 
-chmod +x "${fake_bin}/uname" "${fake_bin}/curl"
+# The fake uname says Darwin, but Linux runners have no xcode-select.
+printf '#!/usr/bin/env bash\nexit 0\n' >"${fake_bin}/xcode-select"
+# Retries must wait, but not in this suite.
+# shellcheck disable=SC2016
+printf '#!/usr/bin/env bash\necho "$1" >>"${GOS_TEST_URL_LOG%%.log}-sleep.log"\n' >"${fake_bin}/sleep"
+chmod +x "${fake_bin}/uname" "${fake_bin}/curl" "${fake_bin}/xcode-select" "${fake_bin}/sleep"
 
 run_sumdb_gos() {
   local case_dir="$1"
@@ -365,6 +594,8 @@ run_sumdb_gos() {
       GOS_TEST_URL_LOG="${case_dir}/urls.log" \
       GOS_TEST_SUMDB_MODE="${GOS_TEST_SUMDB_MODE:-ok}" \
       GOS_TEST_GOPROXY_MODE="${GOS_TEST_GOPROXY_MODE:-ok}" \
+      GOS_TEST_TILE_MODE="${GOS_TEST_TILE_MODE:-ok}" \
+      GOS_REQUIRE_SUMDB_SIGNATURE="${GOS_TEST_REQUIRE_SIGNATURE:-}" \
       bash "$script" "$@" 2>&3
   )"
   status=$?
@@ -484,18 +715,19 @@ grep -qx "https://proxy.golang.org/golang.org/toolchain/@v/v0.0.1-go1.24.0.darwi
 
 GOS_TEST_VERIFY="sumdb" GOS_TEST_STDERR_FILE="${case_dir}/verify-sumdb.err" run_sumdb_gos "$case_dir" verify --json
 assert_status 0 "$status" "sumdb verify --json" "$output"
-assert_contains "$output" '"sumdb":"verified","ok":true}' "verify --json reports sumdb verified"
+assert_contains "$output" '"sumdb":"verified","sumdb_signature":"verified","ok":true}' "verify --json reports sumdb verified"
 python3 - "${repo_root}/docs/schema/verify.schema.json" "$output" <<'PY'
 import json, sys
 schema = json.load(open(sys.argv[1]))
 doc = json.loads(sys.argv[2])
 assert doc["sumdb"] in schema["properties"]["sumdb"]["enum"]
-assert set(doc.keys()) == set(schema["required"])
+assert set(schema["required"]) <= set(doc) <= set(schema["properties"])
+assert doc["sumdb_signature"] in schema["properties"]["sumdb_signature"]["enum"]
 PY
 
 GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" verify
 assert_status 0 "$status" "sumdb verify text" "$output"
-assert_contains "$output" "sumdb: verified." "verify text reports sumdb verified"
+assert_contains "$output" "sumdb: verified."$'\n'"sumdb signature: verified."$'\n' "verify text reports sumdb verified"
 pass "GOS_VERIFY=sumdb verifies _go.mod-mapped toolchain on install and verify independently of mirror"
 
 # Prerelease naming and custom HTTPS sumdb/goproxy endpoints.
@@ -521,6 +753,7 @@ GOS_TEST_VERIFY="sumdb" GOS_TEST_MIRROR="https://mirror.example/dl" \
 assert_status 0 "$status" "custom endpoints with '@' in the path" "$output"
 for endpoint_url in \
   "https://sumdb.corp.example/@team/db/lookup/golang.org/toolchain@v0.0.1-go1.24.0.darwin-arm64" \
+  "https://sumdb.corp.example/@team/db/tile/8/0/001.p/44" \
   "https://proxy.corp.example/@team/go/golang.org/toolchain/@v/v0.0.1-go1.24.0.darwin-arm64.zip"; do
   grep -Fqx "${endpoint_url} netrc" "${case_dir}/urls-netrc.log" \
     || fail "endpoint request must use its path and read netrc: $(cat "${case_dir}/urls-netrc.log")"
@@ -572,6 +805,7 @@ GOS_TEST_VERIFY="sumdb" GOS_TEST_GOPROXY_MODE="tampered-zip" \
   run_sumdb_gos "$case_dir" verify --json
 assert_status 4 "$status" "verify --json tampered zip" "$output"
 assert_contains "$output" '"sumdb":"failed","sumdb_error":"sumdb h1: mismatch' "verify --json reports sumdb failed with its reason"
+assert_not_contains "$output" "sumdb_signature" "verify --json has no signature state when sumdb fails"
 assert_contains "$output" '"ok":false}' "verify --json reports ok false"
 assert_not_contains "$output" '"error"' "verify --json must emit report, not error document"
 [ "$(printf '%s\n' "$output" | grep -c .)" -eq 1 ] \
@@ -674,6 +908,7 @@ GOS_TEST_VERIFY="sumdb" GOS_TEST_GOPROXY_MODE="fail" run_sumdb_gos "$case_dir" i
 assert_status 4 "$status" "unreachable goproxy" "$output"
 assert_contains "$output" "failed to download toolchain module zip" "unreachable goproxy message"
 [ ! -e "${case_dir}/go" ] || fail "unreachable goproxy must not activate"
+[ "$(cat "${case_dir}/urls-sleep.log" 2>&1)" = $'1\n2' ] || fail "three failed downloads must wait 1 s, then 2 s, and not after the last one"
 
 case_dir="${test_root}/sumdb-oversized"
 GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_MODE="oversized" run_sumdb_gos "$case_dir" install 1.24.0
@@ -742,6 +977,319 @@ assert_contains "$output" "requires Go 1.21 or newer" "pre-1.21 message"
 [ ! -e "${case_dir}/cache/go1.20.14.darwin-arm64.tar.gz" ] \
   || fail "pre-1.21 sumdb failure must not populate archive cache"
 pass "unreachable sumdb/goproxy and pre-1.21 toolchains abort fail-closed with exit 4"
+
+# ---- 7b. The lookup must be signed and its record must be in the tree -------
+
+lookup_mod="golang.org/toolchain@v0.0.1-go1.24.0.darwin-arm64"
+not_signed="sumdb response for ${lookup_mod} is not a valid record signed by sum.golang.org"
+not_included="sumdb record for ${lookup_mod} is not included in the signed tree"
+no_proof="could not download the inclusion proof for ${lookup_mod} from"
+
+assert_sumdb_rejected() {
+  local name="$1" message="$2"
+  assert_status 4 "$status" "$name" "$output"
+  assert_contains "$output" "$message" "$name"
+  assert_not_contains "$output" "erified (h1:" "$name must not be reported as verified"
+  ! grep -q '\.zip$' "${case_dir}/urls.log" || fail "${name} must fail before the module zip download"
+  [ ! -e "${case_dir}/go" ] || fail "${name} must not activate"
+  [ ! -e "${case_dir}/cache/go1.24.0.darwin-arm64.tar.gz" ] || fail "${name} must not populate the archive cache"
+}
+
+while IFS='|' read -r lookup_case message; do
+  case_dir="${test_root}/lookup-${lookup_case}"
+  GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_MODE="case:${lookup_case}" run_sumdb_gos "$case_dir" install 1.24.0
+  assert_sumdb_rejected "sumdb lookup ${lookup_case}" "$message"
+done <<CASES
+forged-hash|${not_included} (inclusion).
+other-id|${not_included} (inclusion).
+other-root|${not_signed} (signature).
+other-size|${not_signed} (signature).
+altered-signature|${not_signed} (signature).
+other-key-forged-id|${not_signed} (signature).
+invalid-then-valid|${not_signed} (signature).
+high-s|${not_signed} (signature).
+trailing-byte|${not_signed} (signature).
+point-above-p|${not_signed} (point).
+point-negative-zero|${not_signed} (point).
+unknown-signature|${not_signed} (no known signature).
+other-key|${not_signed} (no known signature).
+other-name|${not_signed} (no known signature).
+no-signature|${not_signed} (signatures).
+cut-signatures|${not_signed} (signatures).
+malformed-line|${not_signed} (signature line).
+no-note|${not_signed} (note).
+other-note|${not_signed} (note).
+short-note|${not_signed} (note).
+control-byte|${not_signed} (control character).
+bad-utf8|${not_signed} (UnicodeDecodeError).
+padded-id|${not_signed} (number).
+padded-size|${not_signed} (number).
+id-outside-tree|${not_signed} (record outside tree).
+short-root|${not_signed} (root).
+CASES
+pass "lookups with an altered, foreign, missing, malformed or non-canonical signature fail with exit 4"
+
+for lookup_case in extra-line repeated-signature deep-tree; do
+  case_dir="${test_root}/lookup-${lookup_case}"
+  GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_MODE="case:${lookup_case}" run_sumdb_gos "$case_dir" install 1.24.0
+  assert_status 0 "$status" "sumdb lookup ${lookup_case}" "$output"
+done
+[ "$(sed -n 's|^https://sum.golang.org/tile/|tile/|p' "${case_dir}/urls.log")" = "$(cat "$deep_tiles")" ] \
+  || fail "tiles of a deep tree: $(cat "${case_dir}/urls.log")"
+pass "extra signed note lines, repeated signatures and deep trees are accepted, as Go does"
+
+for sumdb_url in "" "https://sumdb.corp.example"; do
+  while IFS='|' read -r tile_mode message; do
+    case_dir="${test_root}/tile-${tile_mode}-${sumdb_url:+custom}"
+    GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="$sumdb_url" GOS_TEST_TILE_MODE="$tile_mode" \
+      run_sumdb_gos "$case_dir" install 1.24.0
+    assert_sumdb_rejected "${tile_mode} proof tile (${sumdb_url:-default URL})" "$message"
+  done <<CASES
+missing|${no_proof} ${sumdb_url:-https://sum.golang.org}.
+short-full|${no_proof} ${sumdb_url:-https://sum.golang.org}.
+oversized|${no_proof} ${sumdb_url:-https://sum.golang.org}.
+short|${not_included} (tile size).
+altered|${not_included} (inclusion).
+CASES
+done
+case_dir="${test_root}/tile-full-only"
+GOS_TEST_VERIFY="sumdb" GOS_TEST_TILE_MODE="full-only" run_sumdb_gos "$case_dir" install 1.24.0
+assert_status 0 "$status" "partial tile replaced by its full tile" "$output"
+grep -qx "https://sum.golang.org/tile/8/0/001" "${case_dir}/urls.log" \
+  || fail "a missing partial tile must be read from the full one: $(cat "${case_dir}/urls.log")"
+pass "missing, short, oversized or altered proof tiles fail with exit 4 on any URL"
+case_dir="${test_root}/tile-cut"
+GOS_TEST_VERIFY="sumdb" GOS_TEST_TILE_MODE="cut" run_sumdb_gos "$case_dir" install 1.24.0
+assert_status 0 "$status" "proof tile connection cut twice" "$output"
+[ "$(grep -c '/tile/8/0/001.p/44$' "${case_dir}/urls.log")" -eq 3 ] || fail "a cut proof tile must be fetched again"
+[ "$(cat "${case_dir}/urls-sleep.log" 2>&1)" = $'1\n2' ] || fail "a proof tile must be fetched again after 1 s, then 2 s"
+pass "a proof tile whose connection is cut is fetched again from the start"
+
+# A response recorded from sum.golang.org (without its ML-DSA-44 signature),
+# checked with the production key.
+known_dir="${test_root}/known-answer"
+mkdir -p "$known_dir"
+cat >"${known_dir}/recorded" <<'LOOKUP'
+49871717
+golang.org/toolchain v0.0.1-go1.26.0.linux-amd64 h1:1p2G5COR51f8Q3EQ4HLJQDDL2ytLEqfL/yTawB0Jr8w=
+golang.org/toolchain v0.0.1-go1.26.0.linux-amd64/go.mod h1:8wlg68NqwW7eMnI1aABk/C2pDYXj8mrMY4TyRfiLeS0=
+
+go.sum database tree
+74774998
+/0QxR7I4JhZOnUJttoJPC3NFFZ0w1zy+rTfjp3xR7j0=
+
+— sum.golang.org Az3grkYv27ZNgRhzZOf7NfWUIT0VAVX7bkOyoRMjousPMzcRMIv/i5J/lw20FTQCAWvVNle5dS6u8H8R5MoL8xrIigw=
+LOOKUP
+known_answer() {
+  # shellcheck disable=SC2016
+  bash -c '. "$1"; cd "$2" && _gos_sumdb_note_helper python3 tiles' bash "$production_lib" "$known_dir"
+}
+cp "${known_dir}/recorded" "${known_dir}/sumdb-lookup"
+known_out="$(known_answer)" || fail "a real sum.golang.org response must verify: ${known_out}"
+[ "$known_out" = "$(cat "$deep_tiles")"$'\n'"ok" ] || fail "tiles of a real response: ${known_out}"
+sed 's/^74774998$/74774999/' "${known_dir}/recorded" >"${known_dir}/sumdb-lookup"
+! known_out="$(known_answer)" || fail "an altered sum.golang.org response must not verify"
+[ "$known_out" = "signature" ] || fail "altered sum.golang.org response reason: ${known_out}"
+pass "the production key verifies a recorded sum.golang.org response"
+
+# ---- 7c. Without a usable python3, gos says that the signature is unchecked -
+
+if command -v jq >/dev/null 2>&1; then
+  nopy_bin="${test_root}/nopy-bin"
+  failpy_bin="${test_root}/failpy-bin"
+  mkdir -p "$nopy_bin" "$failpy_bin"
+  for cmd in bash sh cat cp mv rm mkdir mktemp find xargs awk sort uniq head tail grep sed tr cut tar gzip unzip jq shasum sha256sum base64 \
+    wc date ln ls stat chmod chown touch sleep id hostname readlink dirname basename rmdir ps env perl sync df; do
+    if p=$(command -v "$cmd" 2>/dev/null); then
+      ln -sf "$p" "${nopy_bin}/${cmd}"
+    fi
+  done
+  printf '#!/usr/bin/env bash\nexit 9\n' >"${failpy_bin}/python3"
+  chmod +x "${failpy_bin}/python3"
+
+  for python_case in "missing|${nopy_bin}" "failing|${failpy_bin}:${nopy_bin}"; do
+    python_state="${python_case%%|*}"
+    GOS_TEST_PATH_OVERRIDE="${fake_bin}:${python_case#*|}"
+    case_dir="${test_root}/python-${python_state}"
+    GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" install 1.24.0
+    assert_status 0 "$status" "install with ${python_state} python3" "$output"
+    assert_contains "$output" "The sumdb signature will not be checked (no usable python3)." "notice with ${python_state} python3"
+    ! grep -q '/tile/' "${case_dir}/urls.log" || fail "${python_state} python3 must not download proof tiles"
+    GOS_TEST_VERIFY="sumdb" GOS_TEST_STDERR_FILE="${case_dir}/verify.err" run_sumdb_gos "$case_dir" verify --json
+    assert_contains "$output" '"sumdb":"verified","sumdb_signature":"unchecked","ok":true}' "verify --json with ${python_state} python3"
+    GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" verify
+    assert_contains "$output" "sumdb signature: not checked (no usable python3)." "verify with ${python_state} python3"
+    assert_not_contains "$output" "sumdb signature: verified" "verify with ${python_state} python3"
+    GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" doctor --json
+    assert_contains "$output" '"name":"verify-policy","status":"ok","message":"GOS_VERIFY is valid; the sumdb signature will not be checked' "doctor with ${python_state} python3"
+    GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="https://sumdb.corp.example" run_sumdb_gos "$case_dir" doctor --json
+    assert_contains "$output" '"name":"verify-policy","status":"warn"' "doctor with ${python_state} python3 and a custom URL"
+    GOS_TEST_VERIFY="sumdb" GOS_TEST_REQUIRE_SIGNATURE=1 run_sumdb_gos "$case_dir" doctor --json
+    assert_contains "$output" '"name":"verify-policy","status":"problem"' "strict doctor with ${python_state} python3"
+    assert_contains "$output" "xcode-select --install" "strict doctor hint with ${python_state} python3"
+    GOS_TEST_VERIFY="sumdb" GOS_TEST_REQUIRE_SIGNATURE=1 GOS_TEST_STDERR_FILE="${case_dir}/strict.err" \
+      run_sumdb_gos "$case_dir" verify --json
+    assert_status 4 "$status" "strict verify with ${python_state} python3" "$output"
+    assert_contains "$output" '"sumdb":"failed","sumdb_error":"GOS_REQUIRE_SUMDB_SIGNATURE=1 requires' "strict verify with ${python_state} python3"
+
+    case_dir="${test_root}/python-${python_state}-custom"
+    GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="https://sumdb.corp.example" run_sumdb_gos "$case_dir" install 1.24.0
+    assert_status 0 "$status" "custom URL with ${python_state} python3" "$output"
+    assert_contains "$output" "Warning: the hash from https://sumdb.corp.example is not authenticated" "custom URL warning with ${python_state} python3"
+
+    case_dir="${test_root}/python-${python_state}-strict"
+    GOS_TEST_VERIFY="sumdb" GOS_TEST_REQUIRE_SIGNATURE=1 run_sumdb_gos "$case_dir" install 1.24.0
+    assert_sumdb_rejected "strict mode with ${python_state} python3" "GOS_REQUIRE_SUMDB_SIGNATURE=1 requires a working python3"
+    [ ! -s "${case_dir}/urls.log" ] || fail "strict mode must fail before any download"
+  done
+  unset GOS_TEST_PATH_OVERRIDE
+  pass "without a usable python3 the signature is reported as unchecked, or fails in strict mode"
+
+  # A version manager can answer differently in each directory. The one gos runs
+  # in must neither provide the python3 nor hide the one that works elsewhere.
+  dirpy_bin="${test_root}/dirpy-bin"
+  project_dir="${test_root}/python-project"
+  mkdir -p "$dirpy_bin" "$project_dir"
+  : >"${project_dir}/python-pin"
+  cat >"${dirpy_bin}/python3" <<FAKE_PYTHON
+#!/usr/bin/env bash
+if [ -e python-pin ]; then here=pinned; else here=broken; fi
+[ "\$here" = "\$GOS_TEST_PYTHON" ] || exit 126
+# The check itself must run the resolved interpreter, not this shim.
+[ "\${2:-}" != "-" ] || exit 126
+exec "$(command -v python3)" "\$@"
+FAKE_PYTHON
+  chmod +x "${dirpy_bin}/python3"
+  GOS_TEST_PATH_OVERRIDE="${fake_bin}:${dirpy_bin}:${nopy_bin}"
+  cd "$project_dir"
+  # "pinned" works only in the project; "broken" works everywhere else.
+  while IFS='|' read -r python_mode signature notice; do
+    export GOS_TEST_PYTHON="$python_mode"
+    case_dir="${test_root}/python-dir-${python_mode}"
+    GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" install 1.24.0
+    assert_status 0 "$status" "python3 ${python_mode} in the project" "$output"
+    assert_contains "$output" "$notice" "python3 ${python_mode} in the project"
+    GOS_TEST_VERIFY="sumdb" GOS_TEST_STDERR_FILE="${case_dir}/verify.err" run_sumdb_gos "$case_dir" verify --json
+    assert_contains "$output" "\"sumdb_signature\":\"${signature}\"" "verify with python3 ${python_mode} in the project"
+    GOS_TEST_VERIFY="sumdb" GOS_TEST_REQUIRE_SIGNATURE=1 run_sumdb_gos "$case_dir" doctor --json
+    if [ "$signature" = "verified" ]; then
+      assert_contains "$output" '"name":"verify-policy","status":"ok","message":"GOS_VERIFY is valid"' "doctor with python3 ${python_mode} in the project"
+    else
+      assert_contains "$output" '"name":"verify-policy","status":"problem"' "doctor with python3 ${python_mode} in the project"
+    fi
+  done <<'CASES'
+pinned|unchecked|The sumdb signature will not be checked (no usable python3).
+broken|verified|Sumdb verified (h1:
+CASES
+  cd "$repo_root"
+  unset GOS_TEST_PATH_OVERRIDE GOS_TEST_PYTHON
+  pass "the current directory does not choose the python3 that checks the signature"
+
+  # /usr/bin/python3 on macOS is a shim until the developer tools are installed.
+  if [ -x /usr/bin/python3 ]; then
+    shim_bin="${test_root}/shim-bin"
+    mkdir -p "$shim_bin"
+    printf '#!/usr/bin/env bash\nexit 2\n' >"${shim_bin}/xcode-select"
+    chmod +x "${shim_bin}/xcode-select"
+    ln -s "$(command -v jq)" "${shim_bin}/jq"
+    case_dir="${test_root}/python-shim"
+    GOS_TEST_VERIFY="sumdb" GOS_TEST_PATH_OVERRIDE="${shim_bin}:${fake_bin}:/usr/bin:/bin" run_sumdb_gos "$case_dir" install 1.24.0
+    assert_status 0 "$status" "macOS python3 shim" "$output"
+    assert_contains "$output" "The sumdb signature will not be checked" "macOS python3 shim notice"
+    pass "the macOS python3 shim is not run without the developer tools"
+  else
+    skip_assertion "the macOS shim check needs /usr/bin/python3"
+  fi
+else
+  skip_assertion "the checks without python3 need jq to parse the feed"
+fi
+
+# Once the probe passes, a python3 that stops working is a failure. Exit status
+# 0 is not enough either: the helper must print its exact result.
+real_python="$(command -v python3)"
+brokenpy_bin="${test_root}/brokenpy-bin"
+mkdir -p "$brokenpy_bin"
+cat >"${brokenpy_bin}/python3" <<FAKE_PYTHON
+#!/usr/bin/env bash
+case "\${3:-}" in *sys.executable*) exec echo "\$0" ;; esac
+if [ "\${2:-}" = "-" ]; then
+  case "\${GOS_TEST_PYTHON}:\$3" in
+    crash:tiles | crash-check:check) exit 137 ;;
+    silent:tiles | silent-check:check) exit 0 ;;
+    crlf:*)
+      set -o pipefail
+      "${real_python}" "\$@" | sed "s/\\\$/\$(printf '\\r')/"
+      exit
+      ;;
+  esac
+fi
+exec "${real_python}" "\$@"
+FAKE_PYTHON
+chmod +x "${brokenpy_bin}/python3"
+python_failed="python3 (${brokenpy_bin}/python3) failed while checking the sumdb signature for ${lookup_mod}."
+while IFS='|' read -r python_mode message; do
+  case_dir="${test_root}/python-${python_mode}"
+  GOS_TEST_PYTHON="$python_mode" GOS_TEST_VERIFY="sumdb" \
+    GOS_TEST_PATH_OVERRIDE="${fake_bin}:${brokenpy_bin}:${original_path}" run_sumdb_gos "$case_dir" install 1.24.0
+  if [ -z "$message" ]; then
+    assert_status 0 "$status" "python3 that prints CRLF" "$output"
+    GOS_TEST_PYTHON="$python_mode" GOS_TEST_VERIFY="sumdb" \
+      GOS_TEST_PATH_OVERRIDE="${fake_bin}:${brokenpy_bin}:${original_path}" run_sumdb_gos "$case_dir" verify
+    assert_contains "$output" "sumdb signature: verified." "python3 that prints CRLF"
+  else
+    assert_sumdb_rejected "python3 mode ${python_mode}" "$message"
+    assert_not_contains "$output" "not a valid record" "python3 mode ${python_mode} must not blame the server"
+  fi
+done <<CASES
+crash|${python_failed}
+silent|${python_failed}
+crash-check|${python_failed}
+silent-check|${python_failed}
+crlf|
+CASES
+pass "a python3 that fails or prints nothing during the check fails with exit 4"
+
+# Python on Windows writes text to a pipe in the ANSI code page, and its path
+# has to be converted for Git Bash.
+winpy_bin="${test_root}/winpy-bin"
+mkdir -p "${winpy_bin}/José"
+cat >"${winpy_bin}/python3" <<'FAKE_PYTHON'
+#!/usr/bin/env bash
+case "${3:-}" in *sys.executable*) ;; *) exit 9 ;; esac
+exec "$GOS_TEST_REAL_PYTHON" -I -c '
+import sys
+sys.executable = sys.argv[2]
+sys.stdout.reconfigure(encoding="cp1252")
+exec(sys.argv[1])' "$3" 'C:\Users\José\python.exe'
+FAKE_PYTHON
+cat >"${winpy_bin}/cygpath" <<'FAKE_CYGPATH'
+#!/usr/bin/env bash
+[ "$1 $2" = '-u C:\Users\José\python.exe' ] || exit 1
+printf '%s\n' "${0%/*}/José/python.exe"
+FAKE_CYGPATH
+# shellcheck disable=SC2016
+printf '#!/usr/bin/env bash\nexec "$GOS_TEST_REAL_PYTHON" "$@"\n' >"${winpy_bin}/José/python.exe"
+chmod +x "${winpy_bin}/python3" "${winpy_bin}/cygpath" "${winpy_bin}/José/python.exe"
+status=0
+# shellcheck disable=SC2016
+output="$(PATH="${winpy_bin}:${fake_bin}:${original_path}" GOS_TEST_REAL_PYTHON="$real_python" \
+  bash -c '. "$1"; _gos_sumdb_python' bash "$sourceable_script" 2>&1)" || status=$?
+assert_status 0 "$status" "python3 in a non-ASCII Windows path" "$output"
+[ "$output" = "${winpy_bin}/José/python.exe" ] || fail "python3 in a non-ASCII Windows path: ${output}"
+pass "a python3 in a non-ASCII Windows path is found and converted for Git Bash"
+
+case_dir="${test_root}/invalid-strict"
+GOS_TEST_VERIFY="sumdb" GOS_TEST_REQUIRE_SIGNATURE="yes" run_sumdb_gos "$case_dir" install 1.24.0
+assert_status 2 "$status" "invalid GOS_REQUIRE_SUMDB_SIGNATURE" "$output"
+assert_contains "$output" "GOS_REQUIRE_SUMDB_SIGNATURE='yes' must be unset, '0', or '1'" "invalid GOS_REQUIRE_SUMDB_SIGNATURE message"
+[ ! -s "${case_dir}/urls.log" ] || fail "invalid GOS_REQUIRE_SUMDB_SIGNATURE must fail before network access"
+GOS_TEST_REQUIRE_SIGNATURE=1 run_sumdb_gos "$case_dir" install 1.24.0
+assert_status 2 "$status" "GOS_REQUIRE_SUMDB_SIGNATURE without GOS_VERIFY" "$output"
+assert_contains "$output" "has no effect without GOS_VERIFY=sumdb" "GOS_REQUIRE_SUMDB_SIGNATURE without GOS_VERIFY message"
+[ ! -s "${case_dir}/urls.log" ] || fail "GOS_REQUIRE_SUMDB_SIGNATURE without GOS_VERIFY must fail before network access"
+GOS_TEST_REQUIRE_SIGNATURE=0 run_sumdb_gos "$case_dir" install 1.24.0
+assert_status 0 "$status" "GOS_REQUIRE_SUMDB_SIGNATURE=0 without GOS_VERIFY" "$output"
+pass "GOS_REQUIRE_SUMDB_SIGNATURE is validated before any download"
 
 # ---- 8. Malicious module zips (duplicate, zip-slip, symlink) fail closed ----
 
