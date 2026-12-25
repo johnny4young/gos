@@ -4508,13 +4508,9 @@ _gos_path_without_hook() {
   printf '%s\n' "${path%:}"
 }
 
-# Predict the go that the shell runs after its next prompt, when a loaded hook
-# reads the project again. _gos_path_go and _gos_path_state describe PATH
-# without the hook's entry; _gos_path_hook says what the hook does on top:
-#   ""      no pin applies, so that go is the one that runs
-#   pin     it puts go<_gos_path_pin> first, and that go runs elsewhere
-#   unsure  it may keep or reorder PATH here, and that go runs elsewhere
-# Returns 1 when the managed Go will run, or when gos cannot tell.
+# Predict the go that runs after the next prompt. _gos_path_go and _gos_path_state
+# ignore the hook's PATH entry; _gos_path_hook is "pin" when the hook puts its pin
+# first. Returns 1 when the activated version will run or gos cannot tell.
 _gos_predict_path_go() {
   local pinned_go
   _gos_path_hook="" _gos_path_pin=""
@@ -4533,7 +4529,8 @@ _gos_predict_path_go() {
       if [ "${GOS_AUTO_PWD:-}" = "$PWD" ] && [ "${pinned_go%/*}" -ef "${GOS_AUTO_BIN:-}" ] \
         && ! [ "$(_gos_active_go_path)" -ef "$pinned_go" ]; then
         _gos_path_hook="unsure"
-      elif [ "$pinned_go" -ef "${GOS_INSTALL_DIR}/bin/go" ]; then
+      elif [ "$pinned_go" -ef "${GOS_INSTALL_DIR}/bin/go" ] \
+        || [ "$_gos_path_pin" = "$(_gos_extract_go_version "$_gos_checked_version")" ]; then
         return 1
       fi
     fi

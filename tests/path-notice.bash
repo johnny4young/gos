@@ -214,10 +214,9 @@ assert_contains "$output" "Current: none (no Go installation found)" "check with
 assert_contains "$output" "Install it with: gos latest" "check with a broken go"
 pass "bare gos and gos check tell a Go outside PATH from no Go"
 
-# The auto-switch hook, sourced as a user's shell does. Each case sets the
-# project up, runs one line, and checks what the next prompt runs there and in a
-# directory without a pin: expected is "<selected pin>|<next go>|<outside go>".
-# Every version that gos names must then match what the real shell ran.
+# Run one line in a real shell with the auto-switch hook loaded. Expected is
+# "<selected pin>|<next go in the project>|<go outside it>", and every version
+# that gos names must match what that shell ran.
 hook_case() {
   local name="$1" before="$2" command="$3" expected="$4" selected next outside done_go sentence
   hook_dir="${test_root}/hook-${hook_shell##*/}-${name}"
@@ -299,6 +298,11 @@ hook_cases() {
 
   hook_case "use-pin" "$pin" "gos use" "1.20.0|1.20.0|1.20.0"
   assert_silent "activating the pin"
+
+  # shellcheck disable=SC2016 # Expanded by the session.
+  hook_case "rollback-copy" "$pin" 'cp -R "$GOS_VERSIONS_DIR/go1.20.0" "$GOS_INSTALL_DIR.gos-rollback"; gos rollback' "1.20.0|1.20.0|1.20.0"
+  assert_contains "$output" "Rolled back! go version go1.20.0" "rolling back to a copy of the pin"
+  assert_silent "rolling back to a copy of the pin"
 
   hook_case "pin-and-use" "$pin" "gos pin 1.21.5 && gos use" "1.20.0|1.21.5|1.21.5"
   assert_silent "pin and use"

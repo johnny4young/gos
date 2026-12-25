@@ -710,6 +710,8 @@ eval "$(gos env --auto)"        # bash / zsh
 gos env --auto --fish | source  # fish
 ```
 
+If your profile also has the plain `gos env` line, put it before the `--auto` line.
+
 The hook is offline and only changes the current shell's `PATH` when the
 project version is already installed under `GOS_VERSIONS_DIR` (or
 `$GOS_HOME/versions`). A bare minor
