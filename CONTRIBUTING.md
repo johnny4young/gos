@@ -107,8 +107,14 @@ portability rules below in full.
 gos targets bash 3.2 (the stock `/bin/bash` on macOS), so avoid bash 4+
 constructs such as `mapfile`, `declare -A`, `${var^^}`, and unguarded
 `"${array[@]}"` on possibly-empty arrays under `set -u` (use
-`${array[@]:+"${array[@]}"}`). CI runs the suites under `/bin/bash` on macOS
-to enforce that floor.
+`${array[@]:+"${array[@]}"}`).
+
+The Ubuntu smoke job enforces that floor: its `Bash 3.2 compatibility` step
+runs every suite with Bash 3.2 built from source. It does not cover Apple's
+Bash build or BSD `sed`, `tar` and `mktemp`, so on a Mac run
+`PATH="/bin:$PATH" scripts/validate-local.bash` before a release. The prefix
+picks `/bin/bash` over a Homebrew Bash; the BSD tools come from `/usr/bin`
+unless GNU `gnubin` directories precede it.
 
 ## Optional suite observations
 
@@ -118,7 +124,7 @@ host/target OS, Bash version and source HEAD/dirty state. It adds no runtime
 dependency and does not change test criteria or the portable wave scheduler.
 The summary is written atomically even when a child fails; missing/corrupt
 status, duration or log evidence fails closed. Exported sources have a null HEAD.
-CI retains separate current-Bash and native macOS Bash 3.2 observations.
+CI retains separate current-Bash and Bash 3.2 observations from Linux.
 Compare unchanged source/fixtures and matching runner/interpreter classes before
 proposing scheduling changes; these coarse measurements are not a claimed saving.
 
