@@ -583,24 +583,38 @@ _gos_json_enabled() {
 }
 
 _gos_json_escape() {
-  local value="$1"
+  # Bytes, so that the result does not depend on the caller's locale.
+  local LC_ALL=C value="$1"
   value=${value//\\/\\\\}
   value=${value//\"/\\\"}
   value=${value//$'\n'/\\n}
   value=${value//$'\r'/\\r}
   value=${value//$'\t'/\\t}
-  # Any other control character (a symlink target or PATH entry can carry
-  # one) would make the document invalid; escape it as \u00XX. Only the
-  # rare string that contains one pays for the per-character loop.
+  # Escape any other control, bidi or line separator character (a symlink target
+  # or PATH entry can carry one) as \uXXXX. Only the rare string that contains
+  # one pays for the per-byte loop.
   case "$value" in
-    *[[:cntrl:]]*)
+    *[$'\001'-$'\037'$'\177']* | *$'\302'[$'\200'-$'\237']* | \
+      *$'\342\200'[$'\250'-$'\256']* | *$'\342\201'[$'\246'-$'\251']*)
       local escaped="" char code i
       for ((i = 0; i < ${#value}; i++)); do
         char=${value:i:1}
-        case "$char" in
-          [[:cntrl:]])
+        case "${value:i:3}" in
+          [$'\001'-$'\037'$'\177']*)
             printf -v code '%d' "'$char"
             printf -v char '\\u%04x' "$code"
+            ;;
+          $'\302'[$'\200'-$'\237']*)
+            printf -v code '%d' "'${value:i+1:1}"
+            printf -v char '\\u%04x' "$((code & 255))"
+            i=$((i + 1))
+            ;;
+          $'\342\200'[$'\250'-$'\256']* | $'\342\201'[$'\246'-$'\251']*)
+            printf -v code '%d' "'${value:i+2:1}"
+            code=$((code & 63))
+            [ "${value:i+1:1}" = $'\200' ] || code=$((code + 64))
+            printf -v char '\\u20%02x' "$code"
+            i=$((i + 2))
             ;;
         esac
         escaped="${escaped}${char}"
@@ -2734,6 +2748,13 @@ _gos_inspect_archive_entries_file() {
   fi
 }
 
+# In a C locale, tar lists a non-ASCII byte as \303, which is not a path separator:
+# show it as %303. A real backslash is listed as \\ and becomes //, still rejected.
+_gos_normalize_tar_listing() {
+  LC_ALL=C sed 's|\\\\|//|g; s|\\\([23][0-7][0-7]\)|%\1|g' "$1" >"$1.normalized" \
+    && mv -f "$1.normalized" "$1"
+}
+
 # Pre-validate tar entry types and link targets from `tar -tv*` output before
 # extraction so hardlinks, device nodes, FIFOs, setuid/setgid modes, and
 # symlink-dir-before-file chains are blocked before tar touches stage_dir.
@@ -2926,8 +2947,10 @@ _gos_extract_zip_tar() {
     _gos_zip_list_failed "$tar_cmd" "$err_file"
     return 3
   fi
+  _gos_normalize_tar_listing "$entries_file" || return 1
   _gos_inspect_archive_entries_file "$archive_label" "$entries_file" "$expected_root" || return 1
-  if ! "$tar_cmd" -tvf "$tmp_file" >"$verbose_file" 2>/dev/null; then
+  if ! "$tar_cmd" -tvf "$tmp_file" >"$verbose_file" 2>/dev/null \
+    || ! _gos_normalize_tar_listing "$verbose_file"; then
     _gos_error "failed to inspect zip archive metadata: ${archive_label}."
     return 1
   fi
@@ -3034,12 +3057,14 @@ _gos_extract_archive() {
   if [ "$ext" = "zip" ]; then
     _gos_extract_zip "$tmp_file" "$stage_dir" "$entries_file" "$verbose_file" "$archive_label" || return 1
   else
-    if ! tar -tzf "$tmp_file" >"$entries_file" 2>/dev/null; then
+    if ! tar -tzf "$tmp_file" >"$entries_file" 2>/dev/null \
+      || ! _gos_normalize_tar_listing "$entries_file"; then
       _gos_error "failed to list archive entries: ${archive_label}."
       return 1
     fi
     _gos_inspect_archive_entries_file "$archive_label" "$entries_file" || return 1
-    if ! tar -tvzf "$tmp_file" >"$verbose_file" 2>/dev/null; then
+    if ! tar -tvzf "$tmp_file" >"$verbose_file" 2>/dev/null \
+      || ! _gos_normalize_tar_listing "$verbose_file"; then
       _gos_error "failed to inspect archive metadata: ${archive_label}."
       return 1
     fi
