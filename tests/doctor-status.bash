@@ -597,10 +597,15 @@ chmod +x "${case_dir}/bin/stat" "${case_dir}/bin/id"
 
 # Usage: run_ownership_gos <install-dir> <root-owned paths> <gos arguments...>
 run_ownership_gos() {
-  local install_dir="$1" root_owned="$2"
-  shift 2
+  run_ownership_gos_with : "$@"
+}
+
+# Same, after running <setup> in the shell that becomes gos.
+run_ownership_gos_with() {
+  local setup="$1" install_dir="$2" root_owned="$3"
+  shift 3
   GOS_TEST_INSTALL_DIR="$install_dir" GOS_TEST_ROOT_OWNED="$root_owned" GOS_TEST_REAL_STAT="$(command -v stat)" \
-    run_gos "$case_dir" env PATH="${ownership_bin}:${fake_bin}:${original_path}" bash "$script" "$@"
+    run_gos "$case_dir" env PATH="${ownership_bin}:${fake_bin}:${original_path}" bash -c "${setup}"' && exec bash "$@"' _ "$script" "$@"
 }
 
 run_ownership_doctor() {
@@ -612,8 +617,9 @@ tree_paths() {
   printf '%s:%s:%s' "$1" "$1/bin" "$1/bin/go"
 }
 
+# Usage: ownership_fix <tree> [sudo ]   (root needs no sudo)
 ownership_fix() {
-  printf '%s' "Run: sudo chown -Rh 0:0 '$1' && sudo find '$1' ! -type l -exec chmod u+rwX,go+rX,go-w {} +"
+  printf '%s' "If another account may have changed this Go, remove '$1' and install it again. Otherwise run: ${2:-}chown -Rh 0:0 '$1' && ${2:-}find '$1' ! -type l -exec chmod u+rwX,go+rX,go-w {} +"
 }
 
 if ! ln -s "${case_dir}/home/go1.21.6" "${case_dir}/link/go" 2>/dev/null || [ ! -L "${case_dir}/link/go" ] \
@@ -650,7 +656,7 @@ else
   chmod u+w "${case_dir}/root" "${case_dir}/link"
 
   assert_contains "$user_tree_output" "warn - install-ownership: ${case_dir}/root/go is owned by uid 1000 inside root-owned parent ${case_dir}/root" "doctor ownership warning"
-  assert_contains "$user_tree_output" "sudo chown -Rh 0:0 '${case_dir}/root/go' && sudo find '${case_dir}/root/go' ! -type l -exec chmod u+rwX,go+rX,go-w {} +" "doctor ownership fix"
+  assert_contains "$user_tree_output" "fix - $(ownership_fix "${case_dir}/root/go" "sudo ")" "doctor ownership fix"
   assert_not_contains "$root_tree_output" "install-ownership" "doctor ownership with a root-owned tree"
   assert_not_contains "$link_output" "install-ownership" "doctor ownership with a link into a user-owned versions dir"
   assert_not_contains "$user_parent_output" "install-ownership" "doctor ownership with a read-only parent the user owns"
@@ -684,7 +690,7 @@ GOS_TEST_UID=0 run_ownership_doctor "$go_tree" "$root_tree"
 assert_contains "$output" "warn - install-ownership: ${go_tree}/bin/go is writable by group or others (mode 777) inside root-owned parent ${case_dir}/root" "doctor ownership with a writable bin/go"
 assert_contains "$output" "fix - $(ownership_fix "$go_tree")" "doctor ownership fix for a writable bin/go"
 # Run the mode half of the printed command; the owner half needs a real root.
-repair="${output#*"&& sudo find"}"
+repair="${output#*"&& find"}"
 eval "find${repair%%$'\n'*}"
 GOS_TEST_UID=0 run_ownership_doctor "$go_tree" "$root_tree"
 assert_not_contains "$output" "install-ownership" "doctor ownership after the printed repair"
@@ -757,7 +763,7 @@ assert_activation_warns() {
   assert_contains "$activation_stderr" "Warning: ${problem}." "$2 warns on stderr"
   assert_contains "$activation_stderr" "$fix" "$2 prints the repair command on stderr"
   assert_not_contains "$output" "root-owned parent" "$2 keeps the warning out of stdout"
-  assert_not_contains "$output" "sudo chown" "$2 keeps the repair command out of stdout"
+  assert_not_contains "$output" "chown" "$2 keeps the repair command out of stdout"
 }
 
 assert_activation_quiet() {
@@ -777,6 +783,27 @@ prepare_activation flat-writable flat
 chmod 777 "${case_dir}/go.gos-rollback/bin/go"
 run_activation "${active_parent}:$(tree_paths "$active_tree")" rollback
 assert_activation_warns "${active_tree}/bin/go is writable by group or others (mode 777)" "rollback to a tree with a writable bin/go"
+
+prepare_activation flat-preview flat
+run_activation "$active_parent" rollback --dry-run
+assert_status 0 "$status" "rollback preview" "${output} ${activation_stderr}"
+assert_contains "$output" "Would roll back to go1.21.6" "rollback preview output"
+assert_contains "$activation_stderr" "Warning: ${active_tree}.gos-rollback is owned by uid 1000 inside root-owned parent ${active_parent}." "rollback preview warns on stderr"
+assert_contains "$activation_stderr" "$(ownership_fix "${active_tree}.gos-rollback")" "rollback preview names the tree where it is now"
+assert_not_contains "$output" "root-owned parent" "rollback preview keeps the warning out of stdout"
+run_activation "${active_parent}:$(tree_paths "${active_tree}.gos-rollback")" rollback --dry-run
+assert_status 0 "$status" "rollback preview of a root-owned tree" "${output} ${activation_stderr}"
+assert_not_contains "$activation_stderr" "root-owned parent" "rollback preview of a root-owned tree stays quiet"
+
+# The new Go is already active, so a warning nobody can read must not fail it.
+# "broken" opens a pipe for writing and then closes its only reader.
+for stderr in 'closed: exec 2>&-' 'broken: mkfifo pipe && exec 3<>pipe 2>pipe 3>&-'; do
+  prepare_activation "flat-stderr-${stderr%%:*}" flat
+  GOS_TEST_UID=0 run_ownership_gos_with "cd '${case_dir}' && ${stderr#*: }" "${case_dir}/go" "$active_parent" rollback
+  activation_stderr=""
+  assert_activated "rollback with ${stderr%%:*} stderr"
+  assert_contains "$output" "Rolled back!" "rollback with ${stderr%%:*} stderr reports success"
+done
 
 prepare_activation flat-healthy flat
 run_activation "${active_parent}:$(tree_paths "$active_tree")" rollback

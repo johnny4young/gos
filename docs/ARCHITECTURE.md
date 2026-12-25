@@ -234,7 +234,11 @@ Trees installed by older versions may still be writable by other accounts.
 `_gos_check_tree_ownership` reads the owner and mode of the tree, `bin` and
 `bin/go`; `gos doctor`, `gos rollback` and switches to an installed version
 share it. It only warns and prints the repair command. Rollback and switches
-warn after validation, so the command names the tree that is now active.
+warn after validation, so the command names the tree that is now active; that
+validation has already run its `bin/go`. `gos rollback --dry-run` checks the tree
+in the rollback slot. The check does not walk the tree, follow a symlinked `bin`
+or `bin/go` (the repair would not reach the target), or read the parent's mode,
+and the auto-switch hook does not run it.
 
 ## Trust boundaries
 

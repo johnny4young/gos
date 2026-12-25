@@ -799,9 +799,16 @@ parent directory belongs to root, the installed tree is owned by root and
 readable by every account, like a manual `sudo tar -C /usr/local -xzf`. Under
 `GOS_HOME` or any other user-writable directory it stays owned by your user. If
 gos runs as root and the parent directory belongs to another user, the tree keeps
-the owner stored in the archive. `gos doctor`, `gos rollback` and switching to an
-installed version warn when other accounts can write a Go that should belong to
-root, and print the command to fix it.
+the owner stored in the archive.
+
+`gos doctor`, `gos rollback`, and `gos install`, `gos use` or `gos latest` with a
+version that is already installed warn when that Go should belong to root but its
+directory, `bin` or `bin/go` belongs to another account or is writable by group
+or others. They do not check other files, the target of a symlinked `bin` or
+`bin/go`, or whether others can write the parent directory, and the
+`gos env --auto` hook does not check at all. The printed command fixes the owner
+and permissions but keeps the contents: if another account may have changed that
+Go, remove its directory and install the version again.
 
 ---
 
