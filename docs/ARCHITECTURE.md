@@ -100,7 +100,8 @@ one:
    verified snapshot.
 4. Pre-inspect archive entries (`tar -tzf`/`-tvzf`, `unzip -Z1`/`-Z`, or
    PowerShell `ZipFile`) to reject path traversal, absolute paths, entries
-   outside `go/`, device/FIFO/hardlink entries, and symlinks; extract into a
+   outside `go/`, device/FIFO/hardlink entries, and symlinks; archives listed
+   with `tar` are also rejected for any setuid or setgid entry. Extract into a
    temp staging directory (`mktemp -d`, removed by the EXIT trap), verify no
    escaping symlinks were created, and check that `go/bin/go` exists. When
    `GOS_VERIFY=sumdb` is set (Go 1.21+), fetch the `h1:` digest over HTTPS from
@@ -227,8 +228,8 @@ into a `sudo sh -c`.
 When a Go tree's target needs `sudo`, or gos already runs as root
 (`_gos_target_is_root_owned`, also used by `_gos_check_tree_ownership`),
 `_gos_prepare_protected_tree` sets the validated tree's owner to `0:0` and its
-modes to `u+rwX,go+rX,go-w`, and only then the backup and swap start. The order
-depends on the uid, never on a path test another user could influence:
+modes to `a-s,u+rwX,go+rX,go-w`, and only then the backup and swap start. The
+order depends on the uid, never on a path test another user could influence:
 
 - With `sudo`, the tree first moves into a root-only (`0700`) sibling of the
   target, and gets its owner and modes there.

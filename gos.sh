@@ -2137,7 +2137,7 @@ _gos_check_tree_ownership() {
   uid=$(id -u 2>/dev/null) || uid="$EUID"
   [ "$uid" != "0" ] || sudo=""
   # The command keeps the contents, which another account may have changed.
-  _gos_ownership_fix="If another account may have changed this Go, remove ${quoted} and install it again. Otherwise run: ${sudo}chown -Rh 0:0 ${quoted} && ${sudo}find ${quoted} ! -type l -exec chmod u+rwX,go+rX,go-w {} +"
+  _gos_ownership_fix="If another account may have changed this Go, remove ${quoted} and install it again. Otherwise run: ${sudo}chown -Rh 0:0 ${quoted} && ${sudo}find ${quoted} ! -type l -exec chmod ${_GOS_ROOT_TREE_MODES} {} +"
   return 1
 }
 
@@ -2724,8 +2724,8 @@ _gos_inspect_archive_entries_file() {
 }
 
 # Pre-validate tar entry types and link targets from `tar -tv*` output before
-# extraction so hardlinks, device nodes, FIFOs, and symlink-dir-before-file
-# chains are blocked before tar touches stage_dir.
+# extraction so hardlinks, device nodes, FIFOs, setuid/setgid modes, and
+# symlink-dir-before-file chains are blocked before tar touches stage_dir.
 _gos_inspect_tar_verbose_file() {
   local archive_label="$1" verbose_file="$2" reject_symlinks="${3:-false}" line mode target
   while IFS= read -r line || [ -n "$line" ]; do
@@ -2733,9 +2733,14 @@ _gos_inspect_tar_verbose_file() {
     [ -n "$line" ] || continue
     mode="${line%%[[:space:]]*}"
     case "$mode" in
+      -*[sS]* | d*[sS]*)
+        _gos_fail verification "archive ${archive_label} contains a setuid or setgid entry: ${line//[[:cntrl:]]/?}. If you built this archive, run 'chmod -R a-s go' before packaging it."
+        return 1
+        ;;
       -* | d*)
+        # BusyBox lists a hard link as "file -> target".
         case "$line" in
-          *' link to '*)
+          *' link to '* | *' -> '*)
             _gos_fail verification "archive ${archive_label} contains a hardlink entry."
             return 1
             ;;
@@ -2749,6 +2754,10 @@ _gos_inspect_tar_verbose_file() {
         # Reject symlinks with absolute targets, drive letters, or '..' traversal
         # before extraction; stage verification checks resolved paths afterwards.
         case "$line" in
+          *' -> '*' -> '*)
+            _gos_fail verification "archive ${archive_label} contains ambiguous symlink entry."
+            return 1
+            ;;
           *' -> '*)
             target="${line##* -> }"
             case "$target" in
@@ -3586,11 +3595,15 @@ _gos_verify_unlocked_switch_target() {
   fi
 }
 
+# Shared with the repair command in _gos_check_tree_ownership. a-s because chown
+# keeps setgid on directories, and a parent directory can pass it on.
+_GOS_ROOT_TREE_MODES="a-s,u+rwX,go+rX,go-w"
+
 # Numeric IDs because root's group is wheel on macOS. chmod follows symlinks,
 # and fails on a dangling one, so find leaves them out.
 _gos_normalize_tree() {
   _gos_sudo_for "$1" chown -Rh 0:0 "$2" \
-    && _gos_sudo_for "$1" find "$2" ! -type l -exec chmod u+rwX,go+rX,go-w {} + \
+    && _gos_sudo_for "$1" find "$2" ! -type l -exec chmod "$_GOS_ROOT_TREE_MODES" {} + \
     || return 1
   # macOS tar restores archived ACLs, which can grant writes whatever the mode.
   # Only Apple's tools know ACLs, so ask Bash for the real system, not PATH.

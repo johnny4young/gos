@@ -738,7 +738,7 @@ tree_paths() {
 
 # Usage: ownership_fix <tree> [sudo ]   (root needs no sudo)
 ownership_fix() {
-  printf '%s' "If another account may have changed this Go, remove '$1' and install it again. Otherwise run: ${2:-}chown -Rh 0:0 '$1' && ${2:-}find '$1' ! -type l -exec chmod u+rwX,go+rX,go-w {} +"
+  printf '%s' "If another account may have changed this Go, remove '$1' and install it again. Otherwise run: ${2:-}chown -Rh 0:0 '$1' && ${2:-}find '$1' ! -type l -exec chmod a-s,u+rwX,go+rX,go-w {} +"
 }
 
 if ! ln -s "${case_dir}/home/go1.21.6" "${case_dir}/link/go" 2>/dev/null || [ ! -L "${case_dir}/link/go" ] \
