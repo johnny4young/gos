@@ -52,6 +52,16 @@
       "type": "integer",
       "minimum": 0,
       "description": "Of those, removed (only with --rollback, and only when the active Go reports its local version)."
+    },
+    "orphaned_staging_found": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Leftover .gos-staging.* directories from interrupted protected installs found. Directories a gos lock may still cover are not counted."
+    },
+    "orphaned_staging_removed": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Of those, removed (only with --rollback)."
     }
   },
   "required": [

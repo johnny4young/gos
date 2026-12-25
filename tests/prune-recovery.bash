@@ -276,6 +276,65 @@ BROKEN_123
   [ ! -e "${versions_dir}/go1.23.0.gos-backup.123" ] || fail "prune retained version backup after target recovered"
   [ -x "${versions_dir}/go1.23.0/bin/go" ] || fail "prune harmed target version directory"
   pass "prune --rollback probes each replacement backup against its own version tree"
+
+  # Staging containers never hold recovery state: they go even while the active
+  # Go is broken, but only as real directories with the exact name gos creates.
+  case_dir="${test_root}/staging-residue"
+  versions_dir="${case_dir}/versions"
+  create_old_install "${versions_dir}/go1.24.0" 1.24.0
+  printf '#!/usr/bin/env bash\nexit 7\n' >"${versions_dir}/go1.24.0/bin/go"
+  ln -s "${versions_dir}/go1.24.0" "${case_dir}/go"
+  create_old_install "${case_dir}/go.gos-backup.123"
+  staging_dirs="${case_dir}/go.gos-staging.999999 ${versions_dir}/go1.27.5.gos-staging.999999"
+  for dir in $staging_dirs; do create_old_install "${dir}/go" 1.27.5; done
+  create_old_install "${case_dir}/unrelated"
+  # The first container also holds a link: removing it must not follow it.
+  ln -s "${case_dir}/unrelated" "${case_dir}/go.gos-staging.999999/link"
+  ln -s "${case_dir}/unrelated" "${case_dir}/go.gos-staging.777"
+  ln -s "${case_dir}/unrelated" "${versions_dir}/go1.27.5.gos-staging.777"
+  : >"${case_dir}/go.gos-staging.778"
+  foreign_dirs="${case_dir}/go.gos-staging. ${case_dir}/go.gos-staging.12a ${case_dir}/go.gos-staging.old.gos-staging.12 ${case_dir}/go.gos-staging.012
+${case_dir}/go2.gos-staging.12 ${versions_dir}/go1.27.5.gos-staging.12-keep ${versions_dir}/go1-mine.gos-staging.12
+${versions_dir}/go1.27.5.gos-staging.old.gos-staging.12 ${versions_dir}/golang.gos-staging.12 ${versions_dir}/.gos-staging.12"
+  for dir in $foreign_dirs; do mkdir "$dir"; done
+
+  GOS_TEST_VERSIONS_DIR="$versions_dir" GOS_TEST_STDERR_FILE="${case_dir}/status-stderr" \
+    run_gos "$case_dir" bash "$script" status --json
+  assert_status 0 "$status" "status --json with staging residue" "$output"
+  validate_against_schema status "$output" "status with staging residue"
+  assert_contains "$output" '"orphaned_backups":1' "staging does not change the backup count"
+  assert_contains "$output" '"orphaned_staging":2' "status --json counts only gos staging directories"
+  GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" status
+  assert_contains "$output" "Residue:      2 orphaned staging dir(s) (clean with: gos prune --rollback)" "status text with staging residue"
+  GOS_TEST_VERSIONS_DIR="$versions_dir" GOS_TEST_STDERR_FILE="${case_dir}/doctor-stderr" \
+    run_gos "$case_dir" bash "$script" doctor --json
+  validate_against_schema doctor "$output" "doctor with staging residue"
+  assert_contains "$output" '"name":"residue","status":"warn","message":"1 orphaned backup(s) and 2 orphaned staging dir(s) from interrupted installs' "doctor --json names both residues"
+
+  for prune_args in "" "--rollback --dry-run" "--rollback"; do
+    # shellcheck disable=SC2086 # Split the flag list on purpose.
+    GOS_TEST_VERSIONS_DIR="$versions_dir" GOS_TEST_STDERR_FILE="${case_dir}/prune-stderr" \
+      run_gos "$case_dir" bash "$script" prune $prune_args --json
+    assert_status 0 "$status" "prune ${prune_args} --json with staging residue" "$output"
+    validate_against_schema prune "$output" "prune ${prune_args} with staging residue"
+    staging_removed=2
+    [ -n "$prune_args" ] || staging_removed=0
+    assert_contains "$output" "\"orphaned_backups_found\":1,\"orphaned_backups_removed\":0,\"orphaned_staging_found\":2,\"orphaned_staging_removed\":${staging_removed}" "prune ${prune_args} counts"
+    for dir in $staging_dirs; do
+      if [ "$prune_args" = "--rollback" ]; then
+        [ ! -e "$dir" ] || fail "prune --rollback retained ${dir}"
+      else
+        [ -d "${dir}/go" ] || fail "prune ${prune_args} removed ${dir}"
+      fi
+    done
+  done
+  for dir in $foreign_dirs "${case_dir}/go.gos-backup.123"; do
+    [ -d "$dir" ] || fail "prune --rollback removed ${dir}"
+  done
+  [ -L "${case_dir}/go.gos-staging.777" ] && [ -L "${versions_dir}/go1.27.5.gos-staging.777" ] \
+    && [ -f "${case_dir}/go.gos-staging.778" ] || fail "prune --rollback removed a link or a file"
+  [ -x "${case_dir}/unrelated/bin/go" ] || fail "prune --rollback followed a link out of a staging directory"
+  pass "prune --rollback removes only gos staging directories, without probing the active Go or following links"
 fi
 
 # An install slot nested in GOS_VERSIONS_DIR keeps its residue tied to the
@@ -295,6 +354,26 @@ assert_status 0 "$status" "prune with nested install slot" "$output"
 assert_not_contains "$output" "Would remove orphaned backup" "nested install residue needs a healthy active Go"
 assert_contains "$output" "Keeping orphaned backup at ${sdk_dir}/go1.gos-current.1: the active Go" "nested install residue uses the active-install guard"
 pass "install slot nested in GOS_VERSIONS_DIR keeps residue under the active-install guard"
+
+# Every transient slot gos.sh creates needs a scan that reports and removes it.
+slot_kinds=$(grep -ohE '\.gos-[a-z]+\.\$\$' "$script" | sed 's/^\.gos-//; s/\..*//' | sort -u)
+[ "$(printf '%s\n' "$slot_kinds" | wc -l)" -ge 3 ] || fail "expected at least three transient slots: ${slot_kinds}"
+for kind in $slot_kinds; do
+  case_dir="${test_root}/slot-${kind}"
+  create_old_install "${case_dir}/go"
+  create_old_install "${case_dir}/go.gos-${kind}.999999"
+  run_gos "$case_dir" bash "$script" status
+  assert_contains "$output" "Residue:      1 orphaned" "status reports a leftover ${kind} slot"
+  run_gos "$case_dir" bash "$script" doctor
+  assert_contains "$output" "warn - residue: 1 orphaned" "doctor reports a leftover ${kind} slot"
+  run_gos "$case_dir" bash "$script" prune
+  assert_contains "$output" "found at ${case_dir}/go.gos-${kind}.999999 (remove it with: gos prune --rollback)." "prune names a leftover ${kind} slot"
+  [ -d "${case_dir}/go.gos-${kind}.999999" ] || fail "plain prune removed the ${kind} slot"
+  run_gos "$case_dir" bash "$script" prune --rollback
+  assert_status 0 "$status" "prune --rollback with a leftover ${kind} slot" "$output"
+  [ ! -e "${case_dir}/go.gos-${kind}.999999" ] || fail "prune --rollback retained the ${kind} slot"
+done
+pass "status, doctor and prune cover every transient slot gos creates"
 
 # GOS_VERSIONS_DIR validation: prune --rollback and rollback reject invalid
 # GOS_VERSIONS_DIR with exit 2, while cache-only prune still succeeds.

@@ -334,6 +334,14 @@ if [ -n "${GOS_TEST_RM_FAIL_TARGET:-}" ] && [ "$target" = "$GOS_TEST_RM_FAIL_TAR
   exit 1
 fi
 
+# shellcheck disable=SC2254 # The injected target glob is intentional.
+case "$target" in
+  ${GOS_TEST_RM_FAIL_GLOB:-})
+    echo "fake rm failure: $target" >&2
+    exit 1
+    ;;
+esac
+
 if [ -n "${GOS_TEST_RM_KILL_AFTER_TARGET_GLOB:-}" ] \
   && [ ! -e "${GOS_TEST_RM_KILL_AFTER_ONCE_MARKER:-}" ]; then
   # shellcheck disable=SC2254 # The injected target glob is intentional.
@@ -684,6 +692,23 @@ sudo rm -rf go.gos-staging' ] || fail "protected ownership: unexpected sudo step
       [ -z "$residue" ] || fail "${scenario}: left behind ${residue}"
     done
     pass "a failed or interrupted protected install leaves no lock or staging container"
+
+    # The container a failed cleanup strands is what status and prune look for.
+    create_old_install "${test_root}/protected_cleanup_fail/usr/local/go"
+    chmod u-w "${test_root}/protected_cleanup_fail/usr/local"
+    GOS_TEST_RM_FAIL_GLOB="*.gos-staging.*" run_install "protected_cleanup_fail" "ok" "protected-parent"
+    chmod u+w "$protected_parent"
+    assert_status 0 "$status" "failed staging cleanup" "$output"
+    assert_contains "$output" "Warning: could not remove ${install_dir}.gos-staging." "failed staging cleanup"
+    report=$(PATH="${fake_bin}:${original_path}" GOS_INSTALL_DIR="$install_dir" GOS_VERSIONS_DIR="" \
+      GOS_CACHE_DIR="${case_dir}/cache" bash "$script" status --json 2>/dev/null)
+    assert_contains "$report" '"orphaned_staging":1' "status after a failed staging cleanup"
+    report=$(PATH="$original_path" GOS_INSTALL_DIR="$install_dir" GOS_VERSIONS_DIR="" \
+      GOS_CACHE_DIR="${case_dir}/cache" bash "$script" prune --rollback --json 2>/dev/null)
+    assert_contains "$report" '"orphaned_staging_found":1,"orphaned_staging_removed":1' "prune after a failed staging cleanup"
+    residue=$(find "$protected_parent" -mindepth 1 -maxdepth 1 ! -name go)
+    [ -z "$residue" ] || fail "prune after a failed staging cleanup: left behind ${residue}"
+    pass "status and prune --rollback handle the container a failed cleanup leaves"
 
     create_old_install "${test_root}/protected_parent_sbs/usr/local/go"
     mkdir -p "${test_root}/protected_parent_sbs/home/.gos"

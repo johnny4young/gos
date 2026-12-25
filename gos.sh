@@ -3353,6 +3353,49 @@ _gos_orphaned_backups() {
   fi
 }
 
+# Staging containers of protected installs. Prints NUL-delimited records:
+# orphaned|<path>, or covered|<path> when the lock guarding that path may still
+# belong to its creator. Only real directories named exactly as gos names them.
+_gos_staging_dirs() {
+  local dir base state
+  for dir in "${GOS_INSTALL_DIR}.gos-staging."*; do
+    [ "${dir%.gos-staging.*}" = "$GOS_INSTALL_DIR" ] || continue
+    state=$(_gos_staging_state "$dir" "$(_gos_lock_dir)") || continue
+    printf '%s|%s\0' "$state" "$dir"
+  done
+  if _gos_versions_dir_is_valid && [ -d "$GOS_VERSIONS_DIR" ]; then
+    for dir in "${GOS_VERSIONS_DIR}"/go[0-9]*.gos-staging.*; do
+      base="${dir%.gos-staging.*}"
+      # An install slot nested here was already listed above.
+      [ "$base" != "$GOS_INSTALL_DIR" ] || continue
+      _gos_version_syntax_is_valid "${base##*/go}" || continue
+      state=$(_gos_staging_state "$dir" "$(_gos_versions_lock_dir)") || continue
+      printf '%s|%s\0' "$state" "$dir"
+    done
+  fi
+}
+
+# Print orphaned or covered for a staging container and the lock guarding it;
+# fail when it is not one gos created. The suffix is its creator's pid.
+_gos_staging_state() {
+  local dir="$1" lock_dir="$2" pid state="orphaned"
+  pid="${dir##*.gos-staging.}"
+  case "$pid" in '' | 0* | *[!0-9]*) return 1 ;; esac
+  { [ -d "$dir" ] && [ ! -L "$dir" ]; } || return 1
+  # Under our own lock nobody else can be using it.
+  if [ "$lock_dir" != "$GOS_LOCK_DIR" ] && [ "$lock_dir" != "$GOS_VERSIONS_LOCK_DIR" ]; then
+    case "$(_gos_lock_state "$lock_dir")" in
+      "held|${pid}|"* | 'held||'*) state="covered" ;;
+      'none|'* | 'stale|'* | 'held|'*) ;;
+      *) state="covered" ;;
+    esac
+  fi
+  # An install removes its container before its lock, so one that finished
+  # during the probe is gone by now.
+  [ -d "$dir" ] || return 1
+  printf '%s\n' "$state"
+}
+
 # Size of a regular file in bytes (0 on failure), portable across stat flavors.
 _gos_file_size_bytes() {
   local size
@@ -6393,7 +6436,7 @@ cmd_self_verify() {
 cmd_status() {
   local active go_path source layout layout_target resolved project_version project_source project_resolved
   local project_matches="null" rollback_available="false" rollback_version="" rollback_state rollback_target stats cache_count cache_bytes
-  local orphan orphaned_backups=0 lock_dir lock_raw lock_rest lock_pid="" lock_host="" lock_state="none"
+  local orphan orphaned_backups=0 orphaned_staging=0 covered_staging=0 lock_dir lock_raw lock_rest lock_pid="" lock_host="" lock_state="none"
   local versions_lock_dir="" versions_lock_raw versions_lock_rest versions_lock_pid="" versions_lock_host="" versions_lock_state="none"
   local supported_minors="" active_support="unknown" active_supported_json="null" project_support="unknown"
   local support_newest="" support_older="" active_minor="" project_minor=""
@@ -6457,6 +6500,12 @@ cmd_status() {
   while IFS= read -r -d '' orphan; do
     orphaned_backups=$((orphaned_backups + 1))
   done < <(_gos_orphaned_backups)
+  while IFS= read -r -d '' orphan; do
+    case "$orphan" in
+      'orphaned|'*) orphaned_staging=$((orphaned_staging + 1)) ;;
+      *) covered_staging=$((covered_staging + 1)) ;;
+    esac
+  done < <(_gos_staging_dirs)
   lock_dir=$(_gos_lock_dir)
   lock_raw=$(_gos_lock_state "$lock_dir")
   lock_state="${lock_raw%%|*}"
@@ -6536,7 +6585,7 @@ cmd_status() {
     _gos_json_lock "$lock_state" "$lock_pid"
     printf ',"versions_lock":'
     _gos_json_lock "$versions_lock_state" "$versions_lock_pid"
-    printf ',"gos_version":'
+    printf ',"orphaned_staging":%s,"gos_version":' "$orphaned_staging"
     _gos_json_string "$GOS_VERSION"
     printf '}\n'
     return 0
@@ -6596,6 +6645,12 @@ cmd_status() {
   fi
   if [ "$orphaned_backups" -gt 0 ]; then
     _gos_print_styled_value 33 'Residue:      ' "${orphaned_backups} orphaned backup(s)" ' (clean with: gos prune --rollback)'
+  fi
+  if [ "$orphaned_staging" -gt 0 ]; then
+    _gos_print_styled_value 33 'Residue:      ' "${orphaned_staging} orphaned staging dir(s)" ' (clean with: gos prune --rollback)'
+  fi
+  if [ "$covered_staging" -gt 0 ]; then
+    printf 'Staging:      %s dir(s) kept by a gos lock (in use, or left by a killed install)\n' "$covered_staging"
   fi
   if [ "$lock_state" = "held" ]; then
     printf 'Lock:         held by PID %s\n' "${lock_pid:-unknown}"
@@ -7814,6 +7869,14 @@ cmd_self_uninstall() {
       fi
       echo "${verb} orphaned backup: ${orphan}"
     done 3< <(_gos_orphaned_backups)
+    while IFS= read -r -d '' orphan <&3; do
+      # A real run holds both locks, so only a dry run sees covered records.
+      case "$orphan" in 'orphaned|'*) orphan="${orphan#*|}" ;; *) continue ;; esac
+      if [ "$dry_run" != "true" ]; then
+        _gos_sudo_for "$orphan" rm -rf "$orphan" || return 1
+      fi
+      echo "${verb} orphaned staging directory: ${orphan}"
+    done 3< <(_gos_staging_dirs)
     if _gos_versions_mode && [ -d "$GOS_VERSIONS_DIR" ]; then
       while IFS= read -r installed <&3; do
         [ -n "$installed" ] || continue
@@ -7901,6 +7964,9 @@ cmd_prune() {
       while IFS= read -r -d '' residue; do
         case "$residue" in "${GOS_VERSIONS_DIR}"/*) tree_residue="true" ;; esac
       done < <(_gos_orphaned_backups)
+      while IFS= read -r -d '' residue; do
+        case "$residue" in "orphaned|${GOS_VERSIONS_DIR}"/*) tree_residue="true" ;; esac
+      done < <(_gos_staging_dirs)
       if [ "$tree_residue" = "true" ]; then
         _gos_acquire_versions_lock || return 1
       fi
@@ -7990,7 +8056,8 @@ cmd_prune() {
   # when its corresponding Go tree is healthy, and only with --rollback.
   local orphan orphans_removed=0 orphans_found=0 active_version="" active_checked="false"
   local target_dir target_version target_problem
-  while IFS= read -r -d '' orphan; do
+  # The listing goes on fd 3 because sudo may read stdin.
+  while IFS= read -r -d '' orphan <&3; do
     orphans_found=$((orphans_found + 1))
     if [ "$prune_rollback" != "true" ]; then
       _gos_json_enabled || echo "Orphaned backup found at ${orphan} (remove it with: gos prune --rollback)."
@@ -8037,7 +8104,40 @@ cmd_prune() {
     else
       _gos_json_enabled || echo "Keeping orphaned backup at ${orphan}: the active Go could not report its local version. Repair the active install before retrying gos prune --rollback."
     fi
-  done < <(_gos_orphaned_backups)
+  done 3< <(_gos_orphaned_backups)
+
+  # Staging never holds recovery state, so its removal probes no Go: the lock
+  # covering each directory decides.
+  local record staging_dir staging_found=0 staging_removed=0
+  while IFS= read -r -d '' record <&3; do
+    staging_dir="${record#*|}"
+    if [ "${record%%|*}" != "orphaned" ]; then
+      if [ "$prune_rollback" = "true" ] && ! _gos_json_enabled; then
+        echo "Keeping staging directory at ${staging_dir}: a gos lock covers it."
+      fi
+      continue
+    fi
+    staging_found=$((staging_found + 1))
+    if [ "$prune_rollback" != "true" ]; then
+      _gos_json_enabled || echo "Orphaned staging directory found at ${staging_dir} (remove it with: gos prune --rollback)."
+      continue
+    fi
+    if [ "$dry_run" != "true" ]; then
+      case "$staging_dir" in
+        "${GOS_INSTALL_DIR}".gos-*) ;;
+        *)
+          # As above: it may belong to an install that started meanwhile.
+          if [ -z "$GOS_VERSIONS_LOCK_DIR" ]; then
+            _gos_json_enabled || echo "Keeping orphaned staging directory at ${staging_dir}: it appeared while gos held no lock on ${GOS_VERSIONS_DIR}. Retry gos prune --rollback."
+            continue
+          fi
+          ;;
+      esac
+      _gos_sudo_for "$staging_dir" rm -rf "$staging_dir" || return 1
+    fi
+    staging_removed=$((staging_removed + 1))
+    _gos_json_enabled || echo "${removal_verb} orphaned staging directory at ${staging_dir}."
+  done 3< <(_gos_staging_dirs)
 
   if _gos_json_enabled; then
     printf '{"dry_run":%s,"removed_archives":%s,"removed_bytes":%s,"removed_feed_files":%s,"removed_feed_bytes":%s,"cache_dir":' \
@@ -8045,7 +8145,8 @@ cmd_prune() {
     _gos_json_string "$GOS_CACHE_DIR"
     printf ',"rollback":'
     _gos_json_string "$rollback_state"
-    printf ',"orphaned_backups_found":%s,"orphaned_backups_removed":%s}\n' "$orphans_found" "$orphans_removed"
+    printf ',"orphaned_backups_found":%s,"orphaned_backups_removed":%s,"orphaned_staging_found":%s,"orphaned_staging_removed":%s}\n' \
+      "$orphans_found" "$orphans_removed" "$staging_found" "$staging_removed"
   fi
 }
 
@@ -8466,14 +8567,24 @@ cmd_doctor() {
   # Crash residue and the lock are diagnosable state, so doctor reports them
   # like status does. Neither is a "problem": an interrupted install left the
   # backup on purpose, and a held lock means another gos is simply running.
-  local orphan doctor_orphans=0
+  local orphan doctor_orphans=0 doctor_staging=0 doctor_covered=0 doctor_residue=""
   while IFS= read -r -d '' orphan; do
     doctor_orphans=$((doctor_orphans + 1))
   done < <(_gos_orphaned_backups)
-  if [ "$doctor_orphans" -eq 0 ]; then
-    _gos_doctor_check "ok" "residue" "no orphaned backups from interrupted installs"
+  while IFS= read -r -d '' orphan; do
+    case "$orphan" in
+      'orphaned|'*) doctor_staging=$((doctor_staging + 1)) ;;
+      *) doctor_covered=$((doctor_covered + 1)) ;;
+    esac
+  done < <(_gos_staging_dirs)
+  [ "$doctor_orphans" -eq 0 ] || doctor_residue="${doctor_orphans} orphaned backup(s)"
+  [ "$doctor_staging" -eq 0 ] || doctor_residue="${doctor_residue:+${doctor_residue} and }${doctor_staging} orphaned staging dir(s)"
+  if [ -n "$doctor_residue" ]; then
+    _gos_doctor_check "warn" "residue" "${doctor_residue} from interrupted installs are using disk space" "Remove them with: gos prune --rollback"
+  elif [ "$doctor_covered" -gt 0 ]; then
+    _gos_doctor_check "ok" "residue" "no orphaned backups; ${doctor_covered} staging dir(s) kept by a gos lock (in use, or left by a killed install)"
   else
-    _gos_doctor_check "warn" "residue" "${doctor_orphans} orphaned backup(s) from interrupted installs are using disk space" "Remove them with: gos prune --rollback"
+    _gos_doctor_check "ok" "residue" "no orphaned backups or staging directories from interrupted installs"
   fi
 
   local doctor_lock_dir doctor_lock_raw doctor_lock_rest doctor_lock_state doctor_lock_pid doctor_lock_host

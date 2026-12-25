@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 - `GOS_LOCK_WAIT` environment variable (non-negative integer seconds, default `0` = fail-fast) to let mutating commands wait for each locally held mutation lock (per lock, not per command) before failing with exit `5` (useful for parallel CI matrices sharing `GOS_VERSIONS_DIR`; stale and foreign-host locks still fail fast, and `gos doctor` reports `lock-wait`).
 - **Security:** The release `install.sh` and `install.ps1` now verify the build attestation of the `gos` they download when `gh` is available: a failed verification aborts and keeps any existing `gos`, and an unavailable one prints a warning. `GOS_REQUIRE_ATTESTATION=1` makes it mandatory, also for a local `install.ps1 -PackagePath` package, and refuses unpinned installers from `main`. The README and `SECURITY.md` show how to verify an installer before running it.
+- `gos status` and `gos doctor` now report the root-only `*.gos-staging.<pid>` directories that a killed protected install, or one whose `sudo rm -rf` failed, leaves next to its target (a full Go tree each), and `gos prune --rollback` and `gos self-uninstall --all` remove them. A directory that a gos lock may still cover is shown as in use and never removed. The JSON output adds `orphaned_staging` (`gos status`) and `orphaned_staging_found` / `orphaned_staging_removed` (`gos prune`).
 
 ### Changed
 
@@ -20,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- `gos prune --rollback` no longer stops after the first orphaned backup, reporting success, when `sudo` reads standard input.
 - The `gos env --auto` hook no longer resets `$?`, so a Bash `PROMPT_COMMAND` sees the exit status of the last command, without triggering `errexit` or `ERR` traps.
 - Go installed under a path that needs `sudo`, such as the default `/usr/local/go` or a protected `GOS_VERSIONS_DIR`, is now owned by root and readable by every account, as with a manual `sudo tar` install; it used to stay owned by the user, with permissions that depended on their umask. `gos doctor` warns about an existing user-owned tree and prints the command to fix it. Tools that write into that `GOROOT`, such as `go install std`, now need `sudo`. Installs under `GOS_HOME` or any other user-writable directory stay owned by the user.
 - Go installed by running `gos` itself as root, such as `sudo gos install` or in a container, is now owned by root and readable by every account when the target's parent directory belongs to root; it used to keep the owner and permissions stored in the archive, so a repackaged `--from-file` archive could leave `/usr/local/go` writable by another account. A restrictive root umask no longer keeps such an install, or the parent directories created for it, private. Targets inside a user-owned directory are left as before.

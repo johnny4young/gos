@@ -380,7 +380,7 @@ gos has no database; its state is the filesystem:
 | `$GOS_INSTALL_DIR` | Active Go: a real directory (flat) or a symlink into the versions tree (side-by-side). |
 | `$GOS_INSTALL_DIR.gos-rollback` | The previous installation, target of `gos rollback`. A dangling link here means its version was uninstalled (`gos prune --rollback` clears it). |
 | `$GOS_INSTALL_DIR.gos-backup.<pid>`, `.gos-current.<pid>` | Transient slots of an activation in progress; crash residue if left behind (`gos status`/`doctor` report it; `gos prune --rollback` removes it only after the active binary successfully reports a recognizable local Go version). |
-| `$GOS_INSTALL_DIR.gos-staging.<pid>`, `$GOS_VERSIONS_DIR/go<version>.gos-staging.<pid>` | Root-only container of a tree being prepared for a protected target. Only `SIGKILL` leaves it behind; remove it with `sudo rm -rf`. |
+| `$GOS_INSTALL_DIR.gos-staging.<pid>`, `$GOS_VERSIONS_DIR/go<version>.gos-staging.<pid>` | Root-only container of a tree being prepared for a protected target. Left behind only by `SIGKILL`, a power loss or a failed `sudo rm -rf`: `gos status`/`doctor` report it, and `gos prune --rollback` and `gos self-uninstall --all` remove it without probing any Go, because it never holds recovery state. A container that the lock guarding its path may still own is reported as in use and never removed. |
 | `$GOS_INSTALL_DIR.gos-lock/{pid,host}` | The activation-root mutation lock. |
 | `$GOS_VERSIONS_DIR/.gos-lock/{pid,host}` | The shared side-by-side versions-tree mutation lock (acquired after `$GOS_INSTALL_DIR.gos-lock`, released first). |
 | `<resolved gos script>.gos-lock/{pid,host}` | The path-scoped self-update lock. |

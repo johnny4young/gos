@@ -210,6 +210,11 @@
         }
       }
     },
+    "orphaned_staging": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Leftover .gos-staging.* directories from interrupted protected installs. Directories a gos lock may still cover are not counted."
+    },
     "gos_version": {
       "type": "string",
       "description": "Running gos version, without v prefix."

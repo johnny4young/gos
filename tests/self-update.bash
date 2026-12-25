@@ -243,8 +243,18 @@ assert_status 0 "$status" "self-uninstall default" "$output"
 
 cp "$script" "${case_dir}/bin/gos"
 chmod +x "${case_dir}/bin/gos"
-XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" \
+staging_dirs="${case_dir}/go.gos-staging.999999 ${case_dir}/versions/go1.21.6.gos-staging.999999"
+for dir in $staging_dirs; do mkdir -p "${dir}/go"; done
+XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" GOS_TEST_VERSIONS_DIR="${case_dir}/versions" \
+  run_gos "$case_dir" bash "${case_dir}/bin/gos" self-uninstall --all --dry-run
+for dir in $staging_dirs; do
+  assert_contains "$output" "Would remove orphaned staging directory: ${dir}" "self-uninstall --all --dry-run"
+  [ -d "${dir}/go" ] || fail "self-uninstall --all --dry-run deleted ${dir}"
+done
+XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" GOS_TEST_VERSIONS_DIR="${case_dir}/versions" \
   run_gos "$case_dir" bash "${case_dir}/bin/gos" self-uninstall --all
+[ ! -e "${case_dir}/versions" ] && [ ! -e "${case_dir}/go.gos-staging.999999" ] \
+  || fail "self-uninstall --all left staging directories behind: ${output}"
 assert_status 0 "$status" "self-uninstall --all" "$output"
 [ ! -e "${case_dir}/go" ] || fail "self-uninstall --all did not remove managed Go"
 [ ! -e "${case_dir}/bin/gos" ] || fail "self-uninstall --all did not remove gos script"

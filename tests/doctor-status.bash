@@ -60,6 +60,68 @@ assert_contains "$output" '"name":"lock","status":"warn"' "doctor json lock warn
 rm -rf "${case_dir}/go.gos-backup.4242" "${case_dir}/go.gos-lock"
 pass "doctor reports crash residue and a stale lock without touching them"
 
+# Only the lock that covers a staging directory tells an install in progress
+# from residue; a lock gos cannot attribute covers it too.
+for holder in self no-pid other-host other-pid stale; do
+  case_dir="${test_root}/staging-lock-${holder}"
+  mkdir -p "${case_dir}/go.gos-staging.$$/go" "${case_dir}/go.gos-lock" \
+    "${case_dir}/versions/go1.21.6.gos-staging.$$/go" "${case_dir}/versions/.gos-lock"
+  for lock_dir in "${case_dir}/go.gos-lock" "${case_dir}/versions/.gos-lock"; do
+    case "$holder" in
+      self) printf '%s\n' "$$" >"${lock_dir}/pid" ;;
+      other-host) printf '%s\n' "$$" >"${lock_dir}/pid" && echo elsewhere.example >"${lock_dir}/host" ;;
+      other-pid) printf '%s\n' "$PPID" >"${lock_dir}/pid" ;;
+      stale) echo 99999999 >"${lock_dir}/pid" ;;
+    esac
+  done
+  GOS_TEST_VERSIONS_DIR="${case_dir}/versions" run_gos "$case_dir" bash "$script" status
+  status_text="$output"
+  GOS_TEST_VERSIONS_DIR="${case_dir}/versions" run_gos "$case_dir" bash "$script" status --json
+  status_json="$output"
+  GOS_TEST_VERSIONS_DIR="${case_dir}/versions" run_gos "$case_dir" bash "$script" doctor
+  doctor_text="$output"
+  GOS_TEST_VERSIONS_DIR="${case_dir}/versions" run_gos "$case_dir" bash "$script" prune --rollback --dry-run
+  dry_run_text="$output"
+  GOS_TEST_VERSIONS_DIR="${case_dir}/versions" run_gos "$case_dir" bash "$script" prune --rollback
+  assert_status 5 "$status" "prune --rollback under a ${holder} lock" "$output"
+  [ -d "${case_dir}/go.gos-staging.$$/go" ] && [ -d "${case_dir}/versions/go1.21.6.gos-staging.$$/go" ] \
+    || fail "prune --rollback removed staging under a ${holder} lock"
+  case "$holder" in
+    self | no-pid | other-host)
+      assert_contains "$status_text" "Staging:      2 dir(s) kept by a gos lock (in use, or left by a killed install)" "${holder} lock: status"
+      assert_not_contains "$status_text" "Residue:" "${holder} lock: status"
+      assert_contains "$status_json" '"orphaned_staging":0' "${holder} lock: status --json"
+      assert_contains "$doctor_text" "ok - residue: no orphaned backups; 2 staging dir(s) kept by a gos lock" "${holder} lock: doctor"
+      assert_contains "$dry_run_text" "Keeping staging directory at ${case_dir}/go.gos-staging.$$: a gos lock covers it." "${holder} lock: dry run"
+      assert_not_contains "$dry_run_text" "Would remove orphaned staging" "${holder} lock: dry run"
+      ;;
+    *)
+      assert_not_contains "$status_text" "Staging:" "${holder} lock: status"
+      assert_contains "$status_json" '"orphaned_staging":2' "${holder} lock: status --json"
+      assert_contains "$doctor_text" "warn - residue: 2 orphaned staging dir(s) from interrupted installs are using disk space" "${holder} lock: doctor"
+      assert_contains "$dry_run_text" "Would remove orphaned staging directory at ${case_dir}/go.gos-staging.$$." "${holder} lock: dry run"
+      ;;
+  esac
+done
+pass "a staging directory its lock may still own is reported as in use, never as residue"
+
+# An install that finishes during the probe takes its container and then its
+# lock away, so the container listed a moment earlier is not residue.
+case_dir="${test_root}/staging-probe-race"
+mkdir -p "${case_dir}/go.gos-staging.4242"
+run_gos "$case_dir" bash -c '
+  . "$1"
+  _gos_lock_state() {
+    rmdir "${GOS_INSTALL_DIR}.gos-staging.4242"
+    printf "none||\n"
+  }
+  _gos_staging_dirs | tr "\0" "\n"
+' bash "$sourceable_script"
+assert_status 0 "$status" "staging probe race" "$output"
+[ ! -e "${case_dir}/go.gos-staging.4242" ] || fail "staging probe race: the lock was never probed"
+[ -z "$output" ] || fail "a finished install was listed as staging residue: ${output}"
+pass "an install finishing during the scan is not residue"
+
 case_dir="${test_root}/doctor-unreadable-lock"
 mkdir -p "${case_dir}/go.gos-lock" "${case_dir}/versions/.gos-lock" "${case_dir}/bin"
 if ! readonly_bit_enforced "${case_dir}/go.gos-lock"; then
@@ -67,6 +129,7 @@ if ! readonly_bit_enforced "${case_dir}/go.gos-lock"; then
 else
   printf '#!/usr/bin/env bash\n: >"%s/sudo-called"\nexit 1\n' "$case_dir" >"${case_dir}/bin/sudo"
   chmod +x "${case_dir}/bin/sudo"
+  mkdir -p "${case_dir}/go.gos-staging.123" "${case_dir}/versions/go1.21.6.gos-staging.123"
   chmod 000 "${case_dir}/go.gos-lock" "${case_dir}/versions/.gos-lock"
   GOS_TEST_VERSIONS_DIR="${case_dir}/versions" run_gos "$case_dir" \
     env PATH="${case_dir}/bin:${fake_bin}:${original_path}" bash "$script" doctor
@@ -75,6 +138,7 @@ else
   assert_contains "$output" "warn - lock: ${case_dir}/go.gos-lock cannot be read" "doctor unreadable lock"
   assert_contains "$output" "warn - versions-lock: ${case_dir}/versions/.gos-lock cannot be read" "doctor unreadable versions lock"
   assert_not_contains "$output" "rm -rf" "doctor with unreadable locks"
+  assert_contains "$output" "ok - residue: no orphaned backups; 2 staging dir(s) kept by a gos lock" "an unreadable lock covers staging"
   [ ! -e "${case_dir}/sudo-called" ] || fail "doctor called sudo for an unreadable lock"
   pass "doctor warns about unreadable locks without sudo or rm -rf advice"
 fi
