@@ -85,11 +85,14 @@ version actually runs that Go binary instead of letting Go 1.21+'s `go.env`
 - When `--toolchain` is omitted and the caller explicitly exported a non-local
   `GOTOOLCHAIN`, `each` and `bisect` honor that exported value and print a
   one-time warning on stderr; otherwise they export `GOTOOLCHAIN=local`.
-- Under effective `local` policy, Go 1.21+ versions strictly lower than the nearest
-  `go.mod` `go` directive (ignoring `toolchain`) are skipped cleanly (`each`
-  marks them skipped without failing a run where at least one version ran and
-  passed, and exits `1` if every requested version is skipped; `bisect` stops
-  with an error when `--good` is below it).
+- Under effective `local` policy, Go 1.21+ versions strictly lower than the
+  project's minimum are skipped cleanly (`each` marks them skipped without
+  failing a run where at least one version ran and passed, and exits `1` if
+  every requested version is skipped; `bisect` stops with an error when `--good`
+  or `--bad` is below it, and skips versions in between without running them).
+  The minimum is the `go` directive (ignoring `toolchain`) of the applicable
+  `go.work` (honoring `GOWORK`) or, without a workspace, of the nearest `go.mod`.
+  There is none when `GO111MODULE=off` is exported.
 
 User commands launched by `gos run`, `gos each`, and `gos bisect` also retain
 Bash-imported exported caller values, including names such as `version`
@@ -143,9 +146,12 @@ curl -fsSL https://github.com/johnny4young/gos/releases/latest/download/install.
 
 # Install the latest stable Go
 gos latest
+
+# Add Go to your PATH (fish: gos env --fish | source)
+eval "$(gos env)"
 ```
 
-Done. That's the whole setup.
+Add the last line to your shell profile too, after any other Go setup.
 
 ---
 
@@ -571,8 +577,8 @@ upward using the following precedence:
 | 3 | `go.work` (`GOWORK`) | The newer of `toolchain goX.Y.Z` and `go X.Y`, as in `go`; wins over child `go.mod` when a workspace applies. |
 | 4 | `go.mod` | The newer of `toolchain goX.Y.Z` and `go X.Y`, as in `go`; also used as fallback when `go.work` has no version directive. |
 
-An explicit Go entry with a missing version fails instead of silently selecting
-a different toolchain.
+An explicit Go entry with a missing or invalid version fails instead of silently
+selecting a different toolchain.
 
 **`GOWORK` handling** matches `go` workspace discovery:
 
@@ -667,7 +673,8 @@ With `--json`, a failed command prints one `{"error":{"code":"usage|network|veri
 | `NO_COLOR` | `gos` | unset | The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS\_NO\_COLOR=1). |
 | `TERM` | `gos` | from the terminal | TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json. |
 | `GOTOOLCHAIN` | `gos` | unset | Read by gos doctor (which also probes go env GOTOOLCHAIN when unset) and by gos each/bisect (which default to GOTOOLCHAIN=local unless GOTOOLCHAIN is explicitly exported non-local or --toolchain=inherit is passed). |
-| `GOWORK` | `gos` | `auto` | Controls go.work discovery during project version resolution and auto-switching (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them). |
+| `GO111MODULE` | `gos` | unset | When off, gos each and gos bisect apply no minimum version from go.work or go.mod, because go reads neither file. |
+| `GOWORK` | `gos` | `auto` | Controls go.work discovery during project version resolution, auto-switching, and the minimum version for gos each and gos bisect (off disables workspaces, unset or auto walks upward for go.work, an absolute file path selects that workspace file when readable; relative values are ignored, as go rejects them). |
 | `XDG_CACHE_HOME` | `gos` | `$HOME/.cache` | Base of the default GOS\_CACHE\_DIR. |
 | `XDG_DATA_HOME` | `gos` | `$HOME/.local/share` | Where gos completions bash --install and zsh --install write their files (bash-completion/completions/gos, zsh/site-functions/\_gos). |
 | `XDG_CONFIG_HOME` | `gos` | `$HOME/.config` | Where gos completions fish --install writes fish/completions/gos.fish. |
@@ -706,6 +713,8 @@ For per-shell project auto-switching, enable the hook explicitly after setting
 eval "$(gos env --auto)"        # bash / zsh
 gos env --auto --fish | source  # fish
 ```
+
+If your profile also has the plain `gos env` line, put it before the `--auto` line.
 
 The hook is offline and only changes the current shell's `PATH` when the
 project version is already installed under `GOS_VERSIONS_DIR` (or
@@ -794,12 +803,24 @@ gos delegates downloads to `curl`, or `wget` when curl is absent. Set `https_pro
 
 The default layout uses a real Go directory; opt-in side-by-side mode uses an
 activation symlink. Neither mode uses shims. When the target needs `sudo`
-(such as the default `/usr/local/go`), or gos runs as root and the target's
-parent directory belongs to root, the installed tree is owned by root and
-readable by every account, like a manual `sudo tar -C /usr/local -xzf`. Under
-`GOS_HOME` or any other user-writable directory it stays owned by your user. If
-gos runs as root and the parent directory belongs to another user, the tree keeps
-the owner stored in the archive.
+(such as the default `/usr/local/go`), or gos runs as root in any directory, the
+installed tree is owned by root and readable by every account, like a manual
+`sudo tar -C /usr/local -xzf`. Without root, it stays owned by your user under
+`GOS_HOME` or any other directory you can write to.
+
+To install in a home directory, run gos as that user. If root installs there,
+other accounts cannot modify root's files, but the owner of the parent directory
+can still replace the whole tree, and may need `sudo` to update it.
+
+`gos doctor`, `gos rollback`, and `gos install`, `gos use` or `gos latest` with a
+version that is already installed warn when that Go is in a protected directory
+that belongs to root, but its own directory, `bin` or `bin/go` belongs to another
+account or is writable by group or others. They do not check a Go inside another
+user's directory, other files, the target of a symlinked `bin` or `bin/go`, or
+whether others can write the parent directory, and the `gos env --auto` hook does
+not check at all. The printed command fixes the owner
+and permissions but keeps the contents: if another account may have changed that
+Go, remove its directory and install the version again.
 
 ---
 
@@ -940,7 +961,9 @@ scripts. It does not test network reachability or the Windows launcher. Use the 
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| `command not found: go` after `gos latest` | `$GOS_INSTALL_DIR/bin` is not on `PATH` | Run `eval "$(gos env)"` (fish: `gos env --fish \| source`) and add it to your shell profile |
 | `go version` still shows the old Go after `gos install` | Another Go is earlier on `PATH` (Homebrew, a manual install) | `gos which` shows which binary wins; put `$GOS_INSTALL_DIR/bin` first, or `eval "$(gos env)"` |
+| An editor or desktop app cannot find Go, but `go version` works in a terminal | Apps opened from the Dock or a launcher may not get the `PATH` from your shell profile, and may not look in a custom install directory | In the app's settings, select the `go` binary inside the directory that `gos env` prints, or that directory's parent if it asks for `GOROOT`. With `GOS_HOME="$HOME/.gos"` they are `~/.gos/go/bin/go` and `~/.gos/go`, and stay the same when you switch versions |
 | `Error: another gos operation is running` | A previous gos was interrupted, or one is running | `gos status` and `gos doctor` show the lock path, host, and pid; set `GOS_LOCK_WAIT=<seconds>` to wait for concurrent local operations, or remove `${GOS_INSTALL_DIR:-/usr/local/go}.gos-lock` (`$GOS_VERSIONS_DIR/.gos-lock` in side-by-side mode) only after verifying no gos operation is running (strip any trailing slash from the path first) |
 | `Residue:` or `Orphaned backup found` in `gos status` | An install was interrupted between renames | `gos prune --rollback` removes residue only after the active binary successfully reports its local Go version; repair a broken active install first (`gos prune --rollback` also discards the rollback copy, so use `gos rollback` before pruning if that copy is your working Go) |
 | `Rollback: broken link` | The side-by-side version the rollback pointed at was uninstalled | `gos prune --rollback`; the next install creates a new rollback |
