@@ -455,12 +455,13 @@ staging/backup/publication/receipt failures, recovery preservation, and PATH
 idempotency. PATH tests use a registry substitute on every host and a disposable
 HKCU key on Windows, never the user's `Environment` key.
 
-`scripts/validate-local.bash` runs everything CI runs; `--strict` fails when an
-optional tool CI requires is missing locally.
+`scripts/validate-local.bash` runs everything CI runs with the `bash` on `PATH`;
+`--strict` fails when an optional tool CI requires is missing locally.
 
 ## Bash 3.2 rules
 
-macOS ships bash 3.2 and CI runs the suites under `/bin/bash` there, so:
+macOS ships bash 3.2, and the `Bash 3.2 compatibility` CI step runs the suites
+with upstream 3.2 built on Linux, so:
 
 - no `mapfile`/`readarray`, `declare -A`, `${var^^}`/`${var,,}`, `local -n`,
   `|&`, or `globstar`;
@@ -469,6 +470,9 @@ macOS ships bash 3.2 and CI runs the suites under `/bin/bash` there, so:
 - never `local x=$(cmd)`: the `local` masks the exit status;
 - keep regexes in a variable and match with `[[ $s =~ $pattern ]]` under
   `local LC_ALL=C`;
+- upstream 3.2, unlike Apple's build, ignores `set -e` when a `( ... )` or a
+  pipeline ending in a loop or group fails: read from a here-string, or save
+  `$?` right after `)` and check it (`( ... ) || ...` disables `set -e` inside);
 - guard every command substitution whose failure matters
   (`x=$(cmd) || x=""`), since `set -e` aborts on a failing assignment;
 - prefer parameter expansion over `dirname`/`basename`/`grep` in code that runs
