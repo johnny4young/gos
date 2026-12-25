@@ -571,8 +571,8 @@ upward using the following precedence:
 | 3 | `go.work` (`GOWORK`) | The newer of `toolchain goX.Y.Z` and `go X.Y`, as in `go`; wins over child `go.mod` when a workspace applies. |
 | 4 | `go.mod` | The newer of `toolchain goX.Y.Z` and `go X.Y`, as in `go`; also used as fallback when `go.work` has no version directive. |
 
-An explicit Go entry with a missing version fails instead of silently selecting
-a different toolchain.
+An explicit Go entry with a missing or invalid version fails instead of silently
+selecting a different toolchain.
 
 **`GOWORK` handling** matches `go` workspace discovery:
 
@@ -950,6 +950,7 @@ scripts. It does not test network reachability or the Windows launcher. Use the 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `go version` still shows the old Go after `gos install` | Another Go is earlier on `PATH` (Homebrew, a manual install) | `gos which` shows which binary wins; put `$GOS_INSTALL_DIR/bin` first, or `eval "$(gos env)"` |
+| An editor or desktop app cannot find Go, but `go version` works in a terminal | Apps opened from the Dock or a launcher may not get the `PATH` from your shell profile, and may not look in a custom install directory | In the app's settings, select the `go` binary inside the directory that `gos env` prints, or that directory's parent if it asks for `GOROOT`. With `GOS_HOME="$HOME/.gos"` they are `~/.gos/go/bin/go` and `~/.gos/go`, and stay the same when you switch versions |
 | `Error: another gos operation is running` | A previous gos was interrupted, or one is running | `gos status` and `gos doctor` show the lock path, host, and pid; set `GOS_LOCK_WAIT=<seconds>` to wait for concurrent local operations, or remove `${GOS_INSTALL_DIR:-/usr/local/go}.gos-lock` (`$GOS_VERSIONS_DIR/.gos-lock` in side-by-side mode) only after verifying no gos operation is running (strip any trailing slash from the path first) |
 | `Residue:` or `Orphaned backup found` in `gos status` | An install was interrupted between renames | `gos prune --rollback` removes residue only after the active binary successfully reports its local Go version; repair a broken active install first (`gos prune --rollback` also discards the rollback copy, so use `gos rollback` before pruning if that copy is your working Go) |
 | `Rollback: broken link` | The side-by-side version the rollback pointed at was uninstalled | `gos prune --rollback`; the next install creates a new rollback |

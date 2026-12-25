@@ -632,12 +632,41 @@ _gos_color_text() {
   printf '\033[%sm%s\033[0m' "$code" "$text"
 }
 
+# Print external text on one line, with control, bidi, and line separator characters
+# as `?`. A lone C1 byte stays, since UTF-8 letters contain the same bytes. Not with
+# ${text//}, which takes Bash 3.2 minutes on long text.
+_gos_printable() {
+  local LC_ALL=C text="$1"
+  case "$text" in
+    *[$'\001'-$'\037'$'\177']* | *[$'\200'-$'\237']*) ;;
+    *)
+      printf '%s' "$text"
+      return
+      ;;
+  esac
+  printf '%s' "$text" | LC_ALL=C tr '\001-\037\177' '????????????????????????????????' \
+    | LC_ALL=C sed $'s/\302[\200-\237]/?/g; s/\342\200[\250-\256]/?/g; s/\342\201[\246-\251]/?/g'
+}
+
+# Cut long external text, which Bash 3.2 is slow to substitute in. The mark keeps a cut
+# version from looking valid, and no partial UTF-8 character is left before it.
+_gos_cut_text() {
+  local LC_ALL=C text="$1"
+  if [ "${#text}" -gt 255 ]; then
+    text="${text:0:255}"
+    text="${text%"${text##*[!$'\200'-$'\377']}"}..."
+  fi
+  printf '%s' "$text"
+}
+
 # Print "<prefix><value><suffix>" with only the value colored when
 # interactive color is enabled. Must be called at top level, never inside
 # command substitution: there stdout is a pipe, so the TTY check in
 # _gos_color_enabled would always disable color.
 _gos_print_styled_value() {
-  local code="$1" prefix="$2" value="$3" suffix="${4-}"
+  local code="$1" prefix="$2" value suffix
+  value=$(_gos_printable "$3")
+  suffix=$(_gos_printable "${4-}")
   if _gos_color_enabled; then
     printf '%s%s%s\n' "$prefix" "$(_gos_color_text "$code" "$value")" "$suffix"
   else
@@ -665,6 +694,7 @@ GOS_LAST_ERROR=""
 _gos_error() {
   local message="$1"
   GOS_LAST_ERROR="$message"
+  message=$(_gos_printable "$message")
   if _gos_stderr_color_enabled; then
     printf '%s %s\n' "$(_gos_color_text 31 '✗')" "$(_gos_color_text 31 "Error: ${message}")" >&2
   else
@@ -678,7 +708,7 @@ _gos_error() {
 # on-demand install must not corrupt `gos run 1.24 go env GOPATH > out`.
 GOS_PROGRESS_FD=1
 _gos_progress() {
-  printf '%s\n' "$*" >&"$GOS_PROGRESS_FD"
+  printf '%s\n' "$(_gos_printable "$*")" >&"$GOS_PROGRESS_FD"
 }
 
 # Report an error of a known class: usage, network, verification, or lock.
@@ -700,7 +730,8 @@ _gos_fail() {
 }
 
 _gos_warning() {
-  local message="$1"
+  local message
+  message=$(_gos_printable "$1")
   if _gos_stderr_color_enabled; then
     printf '%s %s\n' "$(_gos_color_text 33 '!')" "$(_gos_color_text 33 "Warning: ${message}")" >&2
   else
@@ -740,11 +771,11 @@ _gos_version_syntax_is_valid() {
 }
 
 # Validate version string to prevent path traversal and URL injection.
-# Accepts: 1.22, 1.22.0, 1.23rc1, 1.23beta2
+# Accepts: 1.22, 1.22.0, 1.23rc1, 1.23beta2. $2 names the file it came from.
 _gos_validate_version() {
-  local version="$1"
+  local version="$1" file="${2:-}"
   if ! _gos_version_syntax_is_valid "$version"; then
-    _gos_fail usage "invalid version format '${version}'."
+    _gos_fail usage "invalid version format '${version}'${file:+ in ${file}}."
     echo "Expected format: X.Y[.Z][rcN|betaN]  e.g. 1.22.0, 1.23rc1" >&2
     return 1
   fi
@@ -2355,7 +2386,7 @@ _gos_lock_state_once() {
   esac
   if [ -f "${lock_dir}/host" ]; then
     lock_host=$(sed -n '1p' "${lock_dir}/host" 2>/dev/null || true)
-    lock_host="${lock_host%$'\r'}"
+    lock_host=$(_gos_cut_text "${lock_host%$'\r'}")
     lock_host="${lock_host//|/}"
   fi
   if [ -n "$lock_host" ]; then
@@ -2394,11 +2425,13 @@ _gos_lock_state() {
 }
 
 _gos_report_existing_lock() {
-  local lock_dir="$1" raw="$2" state rest pid host
+  local lock_dir="$1" raw="$2" state rest pid host shown_dir shown_host
   state="${raw%%|*}"
   rest="${raw#*|}"
   pid="${rest%%|*}"
   host="${rest#*|}"
+  shown_dir=$(_gos_printable "$lock_dir")
+  shown_host=$(_gos_printable "$host")
 
   case "$state" in
     held)
@@ -2406,9 +2439,9 @@ _gos_report_existing_lock() {
         _gos_fail lock "another gos operation is running (pid ${pid})."
       else
         _gos_fail lock "another gos operation appears to be running (the lock has no pid recorded)."
-        echo "If no gos install/update is active, remove the lock manually: rm -rf \"${lock_dir}\"" >&2
+        echo "If no gos install/update is active, remove the lock manually: rm -rf \"${shown_dir}\"" >&2
       fi
-      echo "Lock: ${lock_dir}" >&2
+      echo "Lock: ${shown_dir}" >&2
       return 1
       ;;
     unknown)
@@ -2418,13 +2451,13 @@ _gos_report_existing_lock() {
         _gos_fail lock "another gos operation may be running on host ${host:-unknown}."
       fi
       echo "Cannot verify whether a pid on another host or container is still active." >&2
-      echo "Lock: ${lock_dir}" >&2
-      echo "Verify no gos operation is running on ${host:-that host} before removing it manually." >&2
+      echo "Lock: ${shown_dir}" >&2
+      echo "Verify no gos operation is running on ${shown_host:-that host} before removing it manually." >&2
       return 1
       ;;
     unreadable)
       _gos_fail lock "gos lock at ${lock_dir} cannot be read."
-      echo "Inspect its permissions and ownership with: sudo ls -la \"${lock_dir}\"" >&2
+      echo "Inspect its permissions and ownership with: sudo ls -la \"${shown_dir}\"" >&2
       echo "Verify no gos operation is running before removing it manually." >&2
       return 1
       ;;
@@ -2434,7 +2467,7 @@ _gos_report_existing_lock() {
   if [ -n "$pid" ]; then
     echo "The recorded pid (${pid}) is not running." >&2
   fi
-  echo "Remove it manually if no gos install/update is active: rm -rf \"${lock_dir}\"" >&2
+  echo "Remove it manually if no gos install/update is active: rm -rf \"${shown_dir}\"" >&2
   return 1
 }
 
@@ -2455,7 +2488,7 @@ _gos_acquire_lock_path() {
   existing_parent=$(_gos_existing_parent_for "$lock_dir")
   if [ ! -x "$existing_parent" ]; then
     _gos_error "cannot enter ${existing_parent}, so gos cannot lock or use ${lock_parent}."
-    echo "Inspect it with: ls -ld \"${existing_parent}\". If it is meant to be private, choose another GOS_INSTALL_DIR or GOS_VERSIONS_DIR." >&2
+    echo "Inspect it with: ls -ld \"$(_gos_printable "$existing_parent")\". If it is meant to be private, choose another GOS_INSTALL_DIR or GOS_VERSIONS_DIR." >&2
     return 1
   fi
   if [ ! -d "$lock_parent" ]; then
@@ -2481,7 +2514,7 @@ _gos_acquire_lock_path() {
     [ "$lock_state" != "none" ] || continue
     if { [ "$lock_state" = "held" ] || [ "$lock_state" = "unreadable" ]; } && [ "$SECONDS" -lt "$deadline" ]; then
       if [ "$waited" = "false" ]; then
-        echo "Waiting up to ${wait_seconds}s for gos lock at ${lock_dir}..." >&2
+        echo "Waiting up to ${wait_seconds}s for gos lock at $(_gos_printable "$lock_dir")..." >&2
         waited="true"
       fi
       sleep 0.2 2>/dev/null || sleep 1
@@ -4156,12 +4189,12 @@ _gos_read_go_version_file() {
     line="${line#go}"
     printf '%s\n' "$line"
     return 0
-  done <"$file"
+  done 2>/dev/null <"$file"
   return 1
 }
 
 _gos_read_tool_versions_file() {
-  local file="$1" line tool version
+  local file="$1" line tool version incomplete=""
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line%%#*}
     # Trim with parameter expansion, not a sed subprocess per line: the
@@ -4180,14 +4213,18 @@ _gos_read_tool_versions_file() {
       go | golang)
         version="${version#go}"
         if [ -z "$version" ]; then
-          _gos_error "${file}: the ${tool} entry has no version."
-          return 2
+          incomplete="$tool"
+          break
         fi
         printf '%s\n' "$version"
         return 0
         ;;
     esac
-  done <"$file" || return 2
+  done 2>/dev/null <"$file" || return 2
+  if [ -n "$incomplete" ]; then
+    _gos_error "${file}: the ${incomplete} entry has no version."
+    return 2
+  fi
   # A readable multi-tool manifest without Go is not a Go version pin.
   return 1
 }
@@ -4213,7 +4250,8 @@ _gos_go_line_outranks_toolchain() {
 # When $2 is "go-only", ignore `toolchain` and return only the `go` directive.
 _gos_read_go_mod_version() {
   local file="$1" mode="${2:-default}" directives go_version toolchain
-  directives=$(awk -v mode="$mode" '
+  # In a UTF-8 locale the macOS awk stops at an invalid byte and quotes the raw line.
+  directives=$(LC_ALL=C awk -v mode="$mode" '
     {
       sub(/\r$/, "")
       sub(/\/\/.*/, "")
@@ -4236,7 +4274,7 @@ _gos_read_go_mod_version() {
       }
       print go_version " " toolchain
     }
-  ' "$file") || return 1
+  ' "$file" 2>/dev/null) || return 1
   go_version="${directives%% *}"
   toolchain="${directives#* }"
 
@@ -4331,8 +4369,26 @@ _gos_version_below_go_mod() {
   _gos_go_version_is_newer "$min" "$version"
 }
 
-# Prints "<version>|<manifest>". Returns 1 when no manifest exists, or 2 with
-# the manifest path on stdout when the nearest one declares no usable version.
+# Print "<version>|<manifest>", or both on separate lines with status 3 when gos
+# does not accept the version, which may hold a `|` and is cut to keep messages and
+# JSON escaping short. A function status: as an exit code, 3 means network.
+_gos_print_project_version() {
+  local version="${1#go}" manifest="$2"
+  if _gos_version_syntax_is_valid "$version"; then
+    printf '%s|%s\n' "$version" "$manifest"
+    return 0
+  fi
+  printf '%s\n%s\n' "$(_gos_cut_text "$version")" "$manifest"
+  return 3
+}
+
+_gos_unread_manifest_message() {
+  printf 'could not read a Go version from %s' "$1"
+  [ ! -e "$1" ] || [ -r "$1" ] || printf ' (permission denied)'
+}
+
+# Prints "<version>|<manifest>". Returns 1 when no manifest exists, 2 with only
+# the manifest path when the nearest one declares no version, or 3 as above.
 _gos_resolve_project_version() {
   local start_dir="$1" dir candidate version
   local gowork_found="" gowork_mode="" gowork_file="" gowork_dir="" gowork_norm=""
@@ -4366,15 +4422,15 @@ _gos_resolve_project_version() {
         printf '%s\n' "$candidate"
         return 2
       }
-      printf '%s|%s\n' "$version" "$candidate"
-      return 0
+      _gos_print_project_version "$version" "$candidate"
+      return
     fi
 
     candidate="${dir%/}/.tool-versions"
     if [ -f "$candidate" ]; then
       if version=$(_gos_read_tool_versions_file "$candidate"); then
-        printf '%s|%s\n' "$version" "$candidate"
-        return 0
+        _gos_print_project_version "$version" "$candidate"
+        return
       else
         # Status 1 means no Go entry: keep looking in go.work, go.mod, and parents.
         # An unreadable file or explicit incomplete Go entry must still fail.
@@ -4386,8 +4442,8 @@ _gos_resolve_project_version() {
     fi
 
     if [ "$gowork_over_ancestors" = "true" ]; then
-      printf '%s|%s\n' "$gowork_version" "$gowork_file"
-      return 0
+      _gos_print_project_version "$gowork_version" "$gowork_file"
+      return
     fi
 
     if [ -n "$gowork_dir" ] && { [ "$dir" = "$gowork_dir" ] || [ "$dir" -ef "$gowork_dir" ]; }; then
@@ -4396,8 +4452,8 @@ _gos_resolve_project_version() {
         return 2
       fi
       if [ -n "$gowork_version" ]; then
-        printf '%s|%s\n' "$gowork_version" "$gowork_file"
-        return 0
+        _gos_print_project_version "$gowork_version" "$gowork_file"
+        return
       fi
     fi
 
@@ -4410,8 +4466,8 @@ _gos_resolve_project_version() {
         :
       elif [ -n "$gowork_version" ]; then
         if [ "$gowork_mode" = "env" ]; then
-          printf '%s|%s\n' "$gowork_version" "$gowork_file"
-          return 0
+          _gos_print_project_version "$gowork_version" "$gowork_file"
+          return
         fi
         # Auto-discovered go.work lives in an ancestor directory; keep walking
         # so a .go-version or .tool-versions closer to (or alongside) go.work
@@ -4421,8 +4477,8 @@ _gos_resolve_project_version() {
           printf '%s\n' "$candidate"
           return 2
         }
-        printf '%s|%s\n' "$version" "$candidate"
-        return 0
+        _gos_print_project_version "$version" "$candidate"
+        return
       fi
     fi
 
@@ -4436,8 +4492,8 @@ _gos_resolve_project_version() {
     return 2
   fi
   if [ -n "$gowork_version" ]; then
-    printf '%s|%s\n' "$gowork_version" "$gowork_file"
-    return 0
+    _gos_print_project_version "$gowork_version" "$gowork_file"
+    return
   fi
   if [ -n "$gowork_file" ]; then
     printf '%s\n' "$gowork_file"
@@ -5144,7 +5200,7 @@ _gos_exec_version_command() {
 }
 
 cmd_run() {
-  local version="${1:-}" project_resolved project_source
+  local version="${1:-}" project_resolved project_source project_status=0
 
   if [ -z "$version" ]; then
     _gos_fail usage "gos run requires a version or -- and a command."
@@ -5165,20 +5221,27 @@ cmd_run() {
       _gos_usage run
       return 1
     fi
-    if project_resolved=$(_gos_resolve_project_version "$PWD"); then
-      :
-    elif [ "$?" -eq 2 ]; then
-      _gos_error "could not read a Go version from ${project_resolved}."
-      return 1
-    else
-      _gos_error "no version given and no .go-version, .tool-versions, go.work, or go.mod found from ${PWD} upward."
-      _gos_usage run
-      return 1
-    fi
+    project_resolved=$(_gos_resolve_project_version "$PWD") || project_status=$?
+    case "$project_status" in
+      0) ;;
+      2)
+        _gos_error "$(_gos_unread_manifest_message "$project_resolved")."
+        return 1
+        ;;
+      3)
+        _gos_validate_version "${project_resolved%%$'\n'*}" "${project_resolved#*$'\n'}"
+        return 1
+        ;;
+      *)
+        _gos_error "no version given and no .go-version, .tool-versions, go.work, or go.mod found from ${PWD} upward."
+        _gos_usage run
+        return 1
+        ;;
+    esac
     version="${project_resolved%%|*}"
     project_source="${project_resolved#*|}"
     version="${version#go}"
-    echo "Using Go ${version} from ${project_source}" >&2
+    _gos_progress "Using Go ${version} from ${project_source}"
   elif [ "${1:-}" = "--" ]; then
     shift
   fi
@@ -6455,8 +6518,18 @@ cmd_self_verify() {
   return 1
 }
 
+# The project line of status and bare gos when no version can be used.
+_gos_print_unusable_project() {
+  local label="$1" status="$2" resolved="$3"
+  case "$status" in
+    2) _gos_print_styled_value 33 "$label" 'unreadable' " (no Go version could be read from ${resolved})" ;;
+    3) _gos_print_styled_value 33 "$label" 'invalid' " ('${resolved%%$'\n'*}' in ${resolved#*$'\n'} is not a version gos accepts)" ;;
+    *) printf '%snone found from %s upward\n' "$label" "$(_gos_printable "$PWD")" ;;
+  esac
+}
+
 cmd_status() {
-  local active go_path source layout layout_target resolved project_version project_source project_resolved
+  local active go_path source layout layout_target resolved project_status=0 project_version project_source project_resolved
   local project_matches="null" rollback_available="false" rollback_version="" rollback_state rollback_target stats cache_count cache_bytes
   local orphan orphaned_backups=0 lock_dir lock_raw lock_rest lock_pid="" lock_host="" lock_state="none"
   local versions_lock_dir="" versions_lock_raw versions_lock_rest versions_lock_pid="" versions_lock_host="" versions_lock_state="none"
@@ -6489,11 +6562,11 @@ cmd_status() {
     fi
   fi
 
-  resolved=$(_gos_resolve_project_version "$PWD" 2>/dev/null) || resolved=""
+  resolved=$(_gos_resolve_project_version "$PWD" 2>/dev/null) || project_status=$?
   project_version=""
   project_source=""
   project_resolved=""
-  if [ -n "$resolved" ]; then
+  if [ "$project_status" -eq 0 ]; then
     project_version="${resolved%%|*}"
     project_source="${resolved#*|}"
     project_version="${project_version#go}"
@@ -6627,13 +6700,13 @@ cmd_status() {
     _gos_print_styled_value 33 'Support:      ' 'project unsupported' " (project Go ${project_minor} no longer receives security patches; supported: ${support_newest}, ${support_older})"
   fi
   if [ -n "$go_path" ]; then
-    printf 'Go path:      %s (%s)\n' "$go_path" "$source"
+    printf 'Go path:      %s (%s)\n' "$(_gos_printable "$go_path")" "$source"
   else
     printf 'Go path:      not found on PATH\n'
   fi
-  printf 'Install dir:  %s\n' "$GOS_INSTALL_DIR"
+  printf 'Install dir:  %s\n' "$(_gos_printable "$GOS_INSTALL_DIR")"
   if [ -n "$layout_target" ]; then
-    printf 'Layout:       %s -> %s\n' "$layout" "$layout_target"
+    printf 'Layout:       %s -> %s\n' "$layout" "$(_gos_printable "$layout_target")"
   else
     printf 'Layout:       %s\n' "$layout"
   fi
@@ -6648,7 +6721,7 @@ cmd_status() {
       _gos_print_styled_value 33 'Project:      ' "go${project_version}" " (${project_source}, differs from active)"
     fi
   else
-    printf 'Project:      none found from %s upward\n' "$PWD"
+    _gos_print_unusable_project 'Project:      ' "$project_status" "$resolved"
   fi
   if [ "$rollback_available" = "true" ] && [ -n "$rollback_version" ]; then
     printf 'Rollback:     available (go%s)\n' "$rollback_version"
@@ -6680,12 +6753,12 @@ cmd_status() {
   elif [ "$versions_lock_state" = "stale" ]; then
     _gos_print_styled_value 33 'Versions lock: ' 'stale' " (remove with: rm -rf \"${versions_lock_dir}\")"
   fi
-  printf 'Cache:        %s archive(s), %s in %s\n' "$cache_count" "$(_gos_format_bytes "$cache_bytes")" "$GOS_CACHE_DIR"
+  printf 'Cache:        %s archive(s), %s in %s\n' "$cache_count" "$(_gos_format_bytes "$cache_bytes")" "$(_gos_printable "$GOS_CACHE_DIR")"
   printf 'gos:          v%s\n' "$GOS_VERSION"
 }
 
 cmd_use() {
-  local target="" start_dir="" print_only="false" resolved version source arg
+  local target="" start_dir="" print_only="false" resolved project_status=0 version source arg
 
   for arg in "$@"; do
     case "$arg" in
@@ -6754,15 +6827,22 @@ cmd_use() {
     _gos_acquire_lock || return 1
   fi
 
-  if resolved=$(_gos_resolve_project_version "$start_dir"); then
-    :
-  elif [ "$?" -eq 2 ]; then
-    _gos_error "could not read a Go version from ${resolved}."
-    return 1
-  else
-    _gos_error "no .go-version, .tool-versions, go.work, or go.mod found from ${start_dir} upward."
-    return 1
-  fi
+  resolved=$(_gos_resolve_project_version "$start_dir") || project_status=$?
+  case "$project_status" in
+    0) ;;
+    2)
+      _gos_error "$(_gos_unread_manifest_message "$resolved")."
+      return 1
+      ;;
+    3)
+      _gos_validate_version "${resolved%%$'\n'*}" "${resolved#*$'\n'}"
+      return 1
+      ;;
+    *)
+      _gos_error "no .go-version, .tool-versions, go.work, or go.mod found from ${start_dir} upward."
+      return 1
+      ;;
+  esac
 
   version="${resolved%%|*}"
   source="${resolved#*|}"
@@ -6785,7 +6865,7 @@ cmd_use() {
     return 0
   fi
 
-  echo "Using Go ${version} from ${source}"
+  _gos_progress "Using Go ${version} from ${source}"
   cmd_install "$version"
 }
 
@@ -8140,6 +8220,8 @@ _gos_doctor_check() {
     return 0
   fi
 
+  message=$(_gos_printable "$message")
+  fix=$(_gos_printable "$fix")
   if _gos_color_enabled; then
     case "$status" in
       ok) printf '%s %s - %s: %s\n' "$(_gos_color_text 32 '✓')" "$(_gos_color_text 32 "$status")" "$name" "$message" ;;
@@ -8440,13 +8522,16 @@ cmd_doctor() {
     doctor_project_version="${doctor_project_resolved%%|*}"
     doctor_project_source="${doctor_project_resolved#*|}"
     doctor_project_version="${doctor_project_version#go}"
-    if _gos_version_syntax_is_valid "$doctor_project_version"; then
-      _gos_doctor_check "ok" "project" "project requests go${doctor_project_version} (from ${doctor_project_source})"
-    else
-      _gos_doctor_check "warn" "project" "project manifest ${doctor_project_source} has an unrecognized Go version '${doctor_project_version}'" "Fix the Go version in ${doctor_project_source}."
-    fi
+    _gos_doctor_check "ok" "project" "project requests go${doctor_project_version} (from ${doctor_project_source})"
+  elif [ "$doctor_project_status" -eq 3 ]; then
+    doctor_project_version="${doctor_project_resolved%%$'\n'*}"
+    doctor_project_source="${doctor_project_resolved#*$'\n'}"
+    _gos_doctor_check "warn" "project" "project manifest ${doctor_project_source} has an unrecognized Go version '${doctor_project_version}'" "Fix the Go version in ${doctor_project_source}."
   elif [ "$doctor_project_status" -eq 2 ] && [ -n "$doctor_project_resolved" ]; then
-    _gos_doctor_check "warn" "project" "could not read a Go version from ${doctor_project_resolved}" "Add a valid Go version to ${doctor_project_resolved}."
+    local doctor_project_hint="Add a valid Go version to ${doctor_project_resolved}."
+    [ ! -e "$doctor_project_resolved" ] || [ -r "$doctor_project_resolved" ] \
+      || doctor_project_hint="Make ${doctor_project_resolved} readable."
+    _gos_doctor_check "warn" "project" "$(_gos_unread_manifest_message "$doctor_project_resolved")" "$doctor_project_hint"
   fi
 
   if command -v curl &>/dev/null; then
@@ -9752,7 +9837,7 @@ _gos_preflight() {
 }
 
 _gos_brief_status() {
-  local active go_path resolved version source project_resolved
+  local active go_path resolved project_status=0 version source project_resolved
   active=$(_gos_current)
   if [ "$active" = "none" ]; then
     _gos_print_styled_value 33 'Active:  ' 'none' ' (install one with: gos latest)'
@@ -9760,7 +9845,8 @@ _gos_brief_status() {
     go_path=$(_gos_active_go_path 2>/dev/null) || go_path=""
     _gos_print_styled_value 32 'Active:  ' "go${active}" "${go_path:+ (${go_path})}"
   fi
-  if resolved=$(_gos_resolve_project_version "$PWD" 2>/dev/null); then
+  resolved=$(_gos_resolve_project_version "$PWD" 2>/dev/null) || project_status=$?
+  if [ "$project_status" -eq 0 ]; then
     version="${resolved%%|*}"
     version="${version#go}"
     source="${resolved#*|}"
@@ -9774,12 +9860,12 @@ _gos_brief_status() {
       esac
     fi
     if [ "$brief_matches" != "true" ]; then
-      printf "Project: go%s (%s — run 'gos use' to switch)\n" "$version" "$source"
+      printf "Project: go%s (%s — run 'gos use' to switch)\n" "$version" "$(_gos_printable "$source")"
     else
-      printf 'Project: go%s (%s)\n' "$version" "$source"
+      printf 'Project: go%s (%s)\n' "$version" "$(_gos_printable "$source")"
     fi
   else
-    printf 'Project: none found from %s upward\n' "$PWD"
+    _gos_print_unusable_project 'Project: ' "$project_status" "$resolved"
   fi
   printf "Run 'gos help' for the commands and 'gos status' for the full dashboard.\n"
 }

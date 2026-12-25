@@ -60,6 +60,73 @@ assert_contains "$output" '"name":"lock","status":"warn"' "doctor json lock warn
 rm -rf "${case_dir}/go.gos-backup.4242" "${case_dir}/go.gos-lock"
 pass "doctor reports crash residue and a stale lock without touching them"
 
+# Another account may have written the lock, and GOWORK or GOTOOLCHAIN may come
+# from a project's environment file.
+case_dir="${test_root}/hostile-text"
+mkdir -p "${case_dir}/go.gos-lock"
+printf '1\n' >"${case_dir}/go.gos-lock/pid"
+# gos removes `|` from the host, so a run of them is the slow case there.
+for payload in "$long_payload" "$(printf '%6000s' '' | tr ' ' '|')"; do
+  printf '%s\n' "$payload" >"${case_dir}/go.gos-lock/host"
+  for args in status doctor 'install 1.21.6'; do
+    SECONDS=0
+    # shellcheck disable=SC2086 # each entry is a list of arguments
+    run_gos "$case_dir" bash "$script" $args
+    assert_fast "$SECONDS" "gos ${args} with a long lock host"
+    assert_terminal_safe "$output" "gos ${args} with a long lock host"
+  done
+done
+printf 'h\033[31m\302\2332J|x\nFORGED\n' >"${case_dir}/go.gos-lock/host"
+for args in status doctor 'install 1.21.6'; do
+  # shellcheck disable=SC2086 # each entry is a list of arguments
+  run_gos "$case_dir" bash "$script" $args
+  assert_terminal_safe "$output" "gos ${args} with a hostile lock host"
+  assert_contains "$output" 'h?[31m?2Jx' "gos ${args} shows the lock host masked"
+done
+assert_status 5 "$status" 'install with a foreign lock' "$output"
+assert_contains "$output" 'Verify no gos operation is running on h?[31m?2Jx before' 'lock advice masks the host'
+run_gos "$case_dir" bash "$script" doctor --json
+assert_json "$output" 'doctor --json with a hostile lock host'
+assert_contains "$output" 'owned by host h\u001b[31m' 'doctor --json keeps the exact lock host'
+rm -rf "${case_dir}/go.gos-lock"
+hostile=$'x\033[31m\302\2332J\nFORGED|x'
+
+# These paths can come from a project's environment file too. A newline is
+# rejected before they are used, so it is not part of this payload.
+hostile_path="${case_dir}/p"$'\033[31m\302\2332J'
+shown_path="${case_dir}/p?[31m?2J"
+mkdir -p "${hostile_path}/go.gos-lock" "${hostile_path}/target"
+ln -s "${hostile_path}/target" "${hostile_path}/go"
+for lock in stale held unknown; do
+  case "$lock" in
+    stale) printf '99999999\n' >"${hostile_path}/go.gos-lock/pid" ;;
+    held) rm "${hostile_path}/go.gos-lock/pid" ;;
+    unknown) printf 'elsewhere\n' >"${hostile_path}/go.gos-lock/host" ;;
+  esac
+  for args in status 'install 1.21.6'; do
+    # shellcheck disable=SC2086 # each entry is a list of arguments
+    GOS_LOCK_WAIT=1 GOS_TEST_INSTALL_DIR="${hostile_path}/go" GOS_TEST_CACHE_DIR="${hostile_path}/cache" \
+      run_gos "$case_dir" bash "$script" $args
+    assert_terminal_safe "$output" "gos ${args} with a ${lock} lock in a hostile path"
+    case "$args" in
+      status)
+        assert_contains "$output" "Install dir:  ${shown_path}/go" 'status masks the install directory'
+        assert_contains "$output" "-> ${shown_path}/target" 'status masks the layout target'
+        assert_contains "$output" " in ${shown_path}/cache" 'status masks the cache directory'
+        ;;
+      *)
+        assert_status 5 "$status" "install with a ${lock} lock" "$output"
+        assert_contains "$output" "${shown_path}/go.gos-lock" "install shows the ${lock} lock masked"
+        ;;
+    esac
+  done
+done
+GOWORK="$hostile" GOTOOLCHAIN="$hostile" run_gos "$case_dir" bash "$script" doctor
+assert_terminal_safe "$output" 'doctor with hostile GOWORK and GOTOOLCHAIN'
+assert_contains "$output" 'GOWORK=x?[31m?2J?FORGED|x' 'doctor masks GOWORK'
+assert_contains "$output" 'GOTOOLCHAIN=x?[31m?2J?FORGED|x' 'doctor masks GOTOOLCHAIN'
+pass "a lock host, GOWORK, and GOTOOLCHAIN cannot drive the terminal"
+
 case_dir="${test_root}/doctor-unreadable-lock"
 mkdir -p "${case_dir}/go.gos-lock" "${case_dir}/versions/.gos-lock" "${case_dir}/bin"
 if ! readonly_bit_enforced "${case_dir}/go.gos-lock"; then
@@ -140,6 +207,30 @@ if run_tty_ok "$runner" "${case_dir}/status-tty.out" "status color"; then
   assert_contains "$status_tty" $'\033[32mgo' "status tty active version is green"
 fi
 pass "status color is limited to interactive output"
+
+# Masking applies to the project's text, never to the color gos adds around it.
+printf '1.24\033[31mINJ\n' >"${case_dir}/.go-version"
+runner="${case_dir}/invalid-pin-tty.sh"
+cat >"$runner" <<TTY_INVALID_PIN
+#!/usr/bin/env bash
+unset NO_COLOR GOS_NO_COLOR
+export PATH="${fake_bin}:${original_path}" TERM="xterm-256color"
+export GOS_INSTALL_DIR="${case_dir}/go" GOS_CACHE_DIR="${case_dir}/cache"
+cd "${case_dir}" || exit 1
+bash "$script" status
+bash "$script" doctor
+bash "$script" use --print
+exit 0
+TTY_INVALID_PIN
+chmod +x "$runner"
+if run_tty_ok "$runner" "${case_dir}/invalid-pin-tty.out" "invalid pin color"; then
+  pin_tty=$(<"${case_dir}/invalid-pin-tty.out")
+  assert_not_contains "$pin_tty" $'\033[31mINJ' "tty invalid pin payload"
+  assert_contains "$pin_tty" $'\033[33minvalid\033[0m (\'1.24?[31mINJ\'' "tty invalid pin status"
+  assert_contains "$pin_tty" $'\033[33mwarn\033[0m - project: ' "tty invalid pin doctor"
+  assert_contains "$pin_tty" $'\033[31mError: invalid version format \'1.24?[31mINJ\'' "tty invalid pin error"
+fi
+pass "color survives masking on a terminal"
 
 case_dir="${test_root}/list-installed-color"
 mkdir -p "$case_dir/versions/go1.20rc1/bin" "$case_dir/versions/go1.19.9/bin"
