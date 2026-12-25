@@ -240,7 +240,10 @@ if [ "${GOS_TEST_UID:-}" = "0" ]; then
   echo "root mv $*"
   # shellcheck disable=SC2012 # ls is the portable way to print a mode.
   case "$source_path" in
-    *.gos-staging.*/go) echo "root container $(ls -ld "$(dirname "$source_path")" | cut -c 1-10)" ;;
+    *.gos-staging.*/go)
+      echo "root container $(ls -ld "$(dirname "$source_path")" | cut -c 1-10)"
+      [ -z "${GOS_TEST_SCAN_SCRIPT:-}" ] || bash "$GOS_TEST_SCAN_SCRIPT" prune --rollback --dry-run
+      ;;
   esac
 fi
 
@@ -385,6 +388,14 @@ if [ -n "${GOS_TEST_RM_FAIL_TARGET:-}" ] && [ "$target" = "$GOS_TEST_RM_FAIL_TAR
   echo "fake rm failure: $target" >&2
   exit 1
 fi
+
+# shellcheck disable=SC2254 # The injected target glob is intentional.
+case "$target" in
+  ${GOS_TEST_RM_FAIL_GLOB:-})
+    echo "fake rm failure: $target" >&2
+    exit 1
+    ;;
+esac
 
 if [ -n "${GOS_TEST_RM_KILL_AFTER_TARGET_GLOB:-}" ] \
   && [ ! -e "${GOS_TEST_RM_KILL_AFTER_ONCE_MARKER:-}" ]; then
@@ -755,6 +766,23 @@ sudo rm -rf go.gos-staging" ] || fail "protected ownership: unexpected sudo step
     done
     pass "a failed or interrupted protected install leaves no lock or staging container"
 
+    # The container a failed cleanup strands is what status and prune look for.
+    create_old_install "${test_root}/protected_cleanup_fail/usr/local/go"
+    chmod u-w "${test_root}/protected_cleanup_fail/usr/local"
+    GOS_TEST_RM_FAIL_GLOB="*.gos-staging.*" run_install "protected_cleanup_fail" "ok" "protected-parent"
+    chmod u+w "$protected_parent"
+    assert_status 0 "$status" "failed staging cleanup" "$output"
+    assert_contains "$output" "Warning: could not remove ${install_dir}.gos-staging." "failed staging cleanup"
+    report=$(PATH="${fake_bin}:${original_path}" GOS_INSTALL_DIR="$install_dir" GOS_VERSIONS_DIR="" \
+      GOS_CACHE_DIR="${case_dir}/cache" bash "$script" status --json 2>/dev/null)
+    assert_contains "$report" '"orphaned_staging":1' "status after a failed staging cleanup"
+    report=$(PATH="$original_path" GOS_INSTALL_DIR="$install_dir" GOS_VERSIONS_DIR="" \
+      GOS_CACHE_DIR="${case_dir}/cache" bash "$script" prune --rollback --json 2>/dev/null)
+    assert_contains "$report" '"orphaned_staging_found":1,"orphaned_staging_removed":1' "prune after a failed staging cleanup"
+    residue=$(find "$protected_parent" -mindepth 1 -maxdepth 1 ! -name go)
+    [ -z "$residue" ] || fail "prune after a failed staging cleanup: left behind ${residue}"
+    pass "status and prune --rollback handle the container a failed cleanup leaves"
+
     create_old_install "${test_root}/protected_parent_sbs/usr/local/go"
     mkdir -p "${test_root}/protected_parent_sbs/home/.gos"
     chmod u-w "${test_root}/protected_parent_sbs/usr/local"
@@ -1019,6 +1047,30 @@ u=rwx,go= ./go.gos-staging' ] || fail "${name}: unexpected explicit modes: '${cr
   residue=$(find "${test_root}/${name}/usr/local" -mindepth 1 -maxdepth 1 ! -name go)
   [ -z "$residue" ] || fail "${name}: left behind ${residue}"
   pass "a root run refuses a container that another account wrote to"
+
+  # What root creates must match the scan: in use during the install, and
+  # residue once a failed cleanup strands it.
+  for layout in flat side-by-side; do
+    name="root_staging_scan_${layout}"
+    root_owned="${test_root}/${name}" versions_dir="" tree="${test_root}/${name}/usr/local/go"
+    if [ "$layout" = "side-by-side" ]; then
+      versions_dir="${root_owned}/versions" tree="${root_owned}/versions/go1.21.6"
+      mkdir -p "$versions_dir"
+    fi
+    GOS_TEST_UID=0 GOS_TEST_ROOT_OWNED="$root_owned" GOS_TEST_SCAN_SCRIPT="$script" GOS_TEST_RM_FAIL_GLOB="*.gos-staging.*" \
+      run_install "$name" "ok" "default" "$versions_dir"
+    assert_status 0 "$status" "$name" "$output"
+    container=$(find "$root_owned" -name '*.gos-staging.*')
+    case "$container" in "${tree}.gos-staging."*[0-9]) ;; *) fail "${name}: unexpected container: '${container}'" ;; esac
+    assert_contains "$output" "Keeping staging directory at ${container}: a gos lock covers it." "$name during the install"
+    assert_not_contains "$output" "Would remove orphaned staging" "$name during the install"
+    report=$(PATH="$original_path" GOS_INSTALL_DIR="$install_dir" GOS_VERSIONS_DIR="$versions_dir" \
+      GOS_CACHE_DIR="${case_dir}/cache" bash "$script" prune --rollback --json 2>/dev/null)
+    assert_contains "$report" '"orphaned_staging_found":1,"orphaned_staging_removed":1' "$name after the install"
+    [ ! -e "$container" ] || fail "${name}: prune --rollback retained ${container}"
+    assert_new_install_active "$install_dir" "$name"
+  done
+  pass "the staging scan matches the containers a root run creates"
 
   if [ "$(id -u)" -ne 0 ]; then
     # A path test must not send root back to chown inside the container.

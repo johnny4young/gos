@@ -172,7 +172,9 @@ skip the versions lock; installs, uninstalls and `prune --rollback` removals
 inside the tree still take it, escalating if needed, before any check or removal.
 An install rechecks for the version once it holds the lock, only installs
 create a missing tree, and `prune --rollback` keeps any tree residue it did not
-list while holding the lock. Known trade-off of the read-only skip: a switch
+list while holding the lock. In a tree the user cannot write, failing to
+take that lock fails `prune --rollback` only if the tree holds backups: leftover
+staging directories are harmless, so gos warns and keeps them. Known trade-off of the read-only skip: a switch
 there does not block a privileged uninstall or replacement from another root,
 though activation re-checks the symlink target after the swap and fails with
 exit 1 if the target disappeared mid-switch. Stale detection checks the
@@ -435,7 +437,7 @@ gos has no database; its state is the filesystem:
 | `$GOS_INSTALL_DIR` | Active Go: a real directory (flat) or a symlink into the versions tree (side-by-side). |
 | `$GOS_INSTALL_DIR.gos-rollback` | The previous installation, target of `gos rollback`. A dangling link here means its version was uninstalled (`gos prune --rollback` clears it). |
 | `$GOS_INSTALL_DIR.gos-backup.<pid>`, `.gos-current.<pid>` | Transient slots of an activation in progress; crash residue if left behind (`gos status`/`doctor` report it; `gos prune --rollback` removes it only after the active binary successfully reports a recognizable local Go version). |
-| `$GOS_INSTALL_DIR.gos-staging.<pid>`, `$GOS_VERSIONS_DIR/go<version>.gos-staging.<pid>` | Root-only container of a tree being prepared for a protected target. Only `SIGKILL` leaves it behind; remove it with `sudo rm -rf`. |
+| `$GOS_INSTALL_DIR.gos-staging.<pid>`, `$GOS_VERSIONS_DIR/go<version>.gos-staging.<pid>` | Root-only container of a tree being prepared for a protected target. Left behind only by `SIGKILL`, a power loss or a failed `sudo rm -rf`: `gos status`/`doctor` report it, and `gos prune --rollback` and `gos self-uninstall --all` remove it without probing any Go, because it never holds recovery state. A container is reported as in use and never removed while the creator may hold either lock that can guard its path: `<target>.gos-lock` or `.gos-lock` in the same directory (one gos's install slot can be another's version directory). One that cannot be removed, or whose read-only tree cannot be locked, stays with a warning; it is not counted as removed and does not change the exit status of `prune`, `prune --json` or `self-uninstall --all`. |
 | `$GOS_INSTALL_DIR.gos-lock/{pid,host}` | The activation-root mutation lock. |
 | `$GOS_VERSIONS_DIR/.gos-lock/{pid,host}` | The shared side-by-side versions-tree mutation lock (acquired after `$GOS_INSTALL_DIR.gos-lock`, released first). |
 | `<resolved gos script>.gos-lock/{pid,host}` | The path-scoped self-update lock. |
