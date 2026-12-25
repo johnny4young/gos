@@ -898,6 +898,12 @@ GOS_TEST_UID=0 run_ownership_doctor "${case_dir}/go" "$active_parent"
 assert_contains "$output" "warn - install-ownership: ${active_tree} is owned by uid 1000 inside root-owned parent ${active_parent}" "doctor after rollback"
 assert_contains "$output" "fix - $(ownership_fix "$active_tree")" "doctor fix after rollback"
 
+prepare_activation $'flat-\033[31mhostile' flat
+run_activation "$active_parent" rollback
+assert_activated "rollback in a path with a terminal escape"
+assert_contains "$activation_stderr" "$(ownership_fix "${active_tree//$'\033'/?}")" "the repair command shows a terminal escape as ?"
+assert_not_contains "$activation_stderr" $'\033' "the ownership warning keeps terminal escapes out"
+
 prepare_activation flat-writable flat
 chmod 777 "${case_dir}/go.gos-rollback/bin/go"
 run_activation "${active_parent}:$(tree_paths "$active_tree")" rollback

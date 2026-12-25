@@ -177,6 +177,9 @@ unset _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN
 GOS_ACTIVATION_BACKUP=""
 GOS_REPLACEMENT_BACKUP=""
 GOS_REPLACEMENT_TARGET=""
+_GOS_FILLING_SLOT=""
+_GOS_FILLING_FROM=""
+_GOS_FILLING_BACKUP=""
 GOS_SUDO_TARGET=""
 _GOS_SUDO_ERR_FILE=""
 _GOS_SELF_UPDATE_STAGED=""
@@ -258,6 +261,7 @@ _gos_cleanup_tmp() {
   local status=$?
   # A second signal would abort the cleanup and leave a lock behind.
   trap '' INT TERM HUP
+  _gos_discard_partial_slot
   # Restore the backup only if the install slot is genuinely empty. -L catches a
   # side-by-side symlink backup (for which -d would be false) and guards against
   # clobbering a symlink that the activation step already managed to create.
@@ -2072,21 +2076,28 @@ _gos_needs_sudo() {
   return 0
 }
 
-# Whether a new path must belong to root: writing there needs sudo, or gos
-# already runs as root inside a root-owned parent ("/." follows a link). An
-# unreadable owner counts as root's, so a tree never keeps its archived owner.
-_gos_target_is_root_owned() {
-  local uid owner
-  _gos_needs_sudo "$1" && return 0
+_gos_is_root() {
+  local uid
   uid=$(id -u 2>/dev/null) || uid="$EUID"
-  [ "$uid" = "0" ] || return 1
-  owner=$(_gos_path_uid "$(_gos_existing_parent_for "$1")/.") || owner=0
-  [ "$owner" = "0" ]
+  [ "$uid" = "0" ]
 }
 
-# Whether an installed Go tree that must belong to root is safe from other
-# accounts. When it is not, returns 1 and sets _gos_ownership_problem and
-# _gos_ownership_fix.
+# Whether a new path must belong to root: writing there needs sudo, or gos
+# already runs as root, whoever owns the parent.
+_gos_target_is_root_owned() {
+  _gos_needs_sudo "$1" || _gos_is_root
+}
+
+# Whether other accounts cannot replace what root puts in a directory: it is
+# root's, and closed to other writers unless sticky.
+_gos_only_root_can_replace_in() {
+  [ "$(_gos_path_uid "$1")" = "0" ] \
+    && [ -n "$(find "$1" -prune \( -perm -1000 -o ! -perm -0020 ! -perm -0002 \))" ]
+}
+
+# Whether an installed Go tree is safe from other accounts, if its parent belongs
+# to root; the owner of any other parent can replace the tree anyway. When it is
+# not, returns 1 and sets _gos_ownership_problem and _gos_ownership_fix.
 _gos_check_tree_ownership() {
   local tree parent path uid mode quoted sudo="sudo " problem=""
   _gos_ownership_problem="" _gos_ownership_fix=""
@@ -2137,7 +2148,7 @@ _gos_warn_tree_ownership() {
   _gos_check_tree_ownership "$1" && return 0
   (
     _gos_warning "${_gos_ownership_problem}."
-    printf '%s\n' "$_gos_ownership_fix" >&2
+    printf '%s\n' "$(_gos_printable "$_gos_ownership_fix")" >&2
   ) || true
 }
 
@@ -2176,6 +2187,12 @@ _gos_sudo_for_target() {
   if _gos_needs_sudo "$GOS_SUDO_TARGET"; then
     sudo "$@"
     # Explicit status: in a trap, Bash 5 makes a bare return report the earlier one.
+    return $?
+  fi
+  # Root has no use for the sudo retry below, and its stderr file would be in a
+  # TMPDIR whose owner can swap it for a link.
+  if _gos_is_root; then
+    LC_ALL=C "$@"
     return $?
   fi
 
@@ -2590,6 +2607,25 @@ _gos_acquire_versions_lock() {
   fi
 }
 
+# Usage: _gos_root_mkdir <symbolic mode> <dir>. On Linux a default ACL overrides
+# the umask, so the mode needs -m. But -m can run chmod by path, which follows a
+# planted link, so use it only where nobody can plant one.
+_gos_root_mkdir() {
+  local mode="$1" parent name
+  parent=$(_gos_dirname "$2")
+  name="./${2#"${parent}/"}"
+  (
+    umask "$mode"
+    # Stay in the parent: its path can be swapped between the check and mkdir.
+    CDPATH='' cd -P -- "$parent" || exit 1
+    if [ "$(_gos_os)" != "darwin" ] && _gos_only_root_can_replace_in .; then
+      mkdir -m "$mode" "$name"
+    else
+      mkdir "$name"
+    fi
+  )
+}
+
 # Create a directory, with sudo only when needed and mode 0755 when it must be
 # root-owned. One place for this policy so callers cannot drift.
 _gos_ensure_dir() {
@@ -2601,6 +2637,10 @@ _gos_ensure_dir() {
   # mkdir -m sets only the last component's mode, so go level by level to keep a
   # strict root umask from hiding a parent.
   _gos_ensure_dir "$(_gos_dirname "$dir")" || return 1
+  if _gos_is_root; then
+    _gos_root_mkdir u=rwx,go=rx "$dir" || [ -d "$dir" ]
+    return
+  fi
   _gos_sudo_for "$dir" mkdir -p -m 0755 "$dir" && return 0
   return 1
 }
@@ -3546,29 +3586,99 @@ _gos_verify_unlocked_switch_target() {
   fi
 }
 
-# When the target must be root-owned, move the validated tree into a root-only
-# sibling and give it root ownership and world-readable modes, so no other user
-# can open it for writing. Sets _GOS_PREPARED_STAGE to the tree to move into
-# place; _gos_release_lock removes the container.
+# Numeric IDs because root's group is wheel on macOS. chmod follows symlinks,
+# and fails on a dangling one, so find leaves them out.
+_gos_normalize_tree() {
+  _gos_sudo_for "$1" chown -Rh 0:0 "$2" \
+    && _gos_sudo_for "$1" find "$2" ! -type l -exec chmod u+rwX,go+rX,go-w {} + \
+    || return 1
+  # macOS tar restores archived ACLs, which can grant writes whatever the mode.
+  # Only Apple's tools know ACLs, so ask Bash for the real system, not PATH.
+  # chmod -N fails on a volume that cannot store ACLs; -acl finds none there.
+  case "$OSTYPE" in
+    darwin*) _gos_sudo_for "$1" /usr/bin/find "$2" ! -type l -acl -exec /bin/chmod -N {} + ;;
+  esac
+}
+
+# Print the physical path of a directory if only root can replace what is in it
+# or any directory above it. Use that path: a link in the given one can change.
+_gos_root_only_dir() {
+  local dir parent
+  dir=$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
+  parent="$dir"
+  while _gos_only_root_can_replace_in "$parent"; do
+    if [ "$parent" = "/" ]; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+    parent=$(_gos_dirname "$parent")
+  done
+  return 1
+}
+
+# Usage: _gos_make_container <target> <container>.
+_gos_make_container() {
+  if _gos_is_root; then
+    # BusyBox opens it to a default ACL until its chmod, so check for a planted go.
+    _gos_root_mkdir u=rwx,go= "$2" && [ -z "$(ls -A "$2")" ]
+  else
+    _gos_sudo_for "$1" mkdir -m 0700 "$2"
+  fi
+}
+
+# Give a tree that must be root's its owner and modes before the swap: in the
+# extraction directory as root, or in a root-only sibling container with sudo.
+# Sets _GOS_PREPARED_STAGE; _gos_release_lock removes the container.
 _gos_prepare_protected_tree() {
   local staged_go_dir="$1" target_path="$2" container
   _GOS_PREPARED_STAGE="$staged_go_dir"
   _gos_target_is_root_owned "$target_path" || return 0
+
+  # Decide by uid: another user can change what a path test on the target says.
+  if _gos_is_root; then
+    if ! _gos_normalize_tree "$target_path" "$staged_go_dir"; then
+      _gos_error "failed to prepare a root-owned Go tree in ${staged_go_dir}."
+      return 1
+    fi
+    # Elsewhere the container could be swapped, or opened by a default ACL.
+    _gos_only_root_can_replace_in "$(_gos_existing_parent_for "$target_path")/." || return 0
+  fi
 
   container="${target_path}.gos-staging.$$"
   _gos_require_free_backup_path "$container" || return 1
   # Arm before mkdir so a deferred TERM still removes the container.
   _GOS_STAGING_DIR="$container"
   _GOS_PREPARED_STAGE="${container}/go"
-  # Numeric IDs because root's group is wheel on macOS. chmod follows symlinks,
-  # and fails on a dangling one, so find leaves them out.
-  if ! _gos_sudo_for "$target_path" mkdir -m 0700 "$container" \
+  if ! _gos_make_container "$target_path" "$container" \
     || ! _gos_sudo_for "$target_path" mv "$staged_go_dir" "$_GOS_PREPARED_STAGE" \
-    || ! _gos_sudo_for "$target_path" chown -Rh 0:0 "$_GOS_PREPARED_STAGE" \
-    || ! _gos_sudo_for "$target_path" find "$_GOS_PREPARED_STAGE" ! -type l -exec chmod u+rwX,go+rX,go-w {} +; then
+    || { ! _gos_is_root && ! _gos_normalize_tree "$target_path" "$_GOS_PREPARED_STAGE"; }; then
     _gos_error "failed to prepare a root-owned Go tree in ${container}."
     return 1
   fi
+}
+
+# Usage: _gos_fill_slot <staged tree> <slot> <backup of the slot, or empty>.
+# Across filesystems mv copies, so an interrupted one leaves a partial slot.
+_gos_fill_slot() {
+  _GOS_FILLING_FROM="$1"
+  _GOS_FILLING_BACKUP="$3"
+  # Arm last, and before mv, so the EXIT trap only acts on a slot mv started on.
+  _GOS_FILLING_SLOT="$2"
+  _gos_sudo_for "$2" mv "$1" "$2" || return 1
+  _GOS_FILLING_SLOT=""
+}
+
+# mv removes its source last: while that exists, the slot is not complete. Once
+# a recorded backup is gone, the slot holds the previous Go again.
+_gos_discard_partial_slot() {
+  local slot="$_GOS_FILLING_SLOT" backup="$_GOS_FILLING_BACKUP"
+  if [ -n "$slot" ] && [ -e "$_GOS_FILLING_FROM" ] \
+    && { [ -e "$slot" ] || [ -L "$slot" ]; } \
+    && { [ -z "$backup" ] || [ -e "$backup" ] || [ -L "$backup" ]; }; then
+    _gos_sudo_for "$slot" rm -rf "$slot" \
+      || _gos_warning "could not remove the incomplete ${slot}${backup:+; the previous Go is at ${backup}}."
+  fi
+  _GOS_FILLING_SLOT=""
 }
 
 # Activate a new Go installation transactionally: back up whatever occupies
@@ -3615,12 +3725,13 @@ _gos_activate_install() {
     fi
   else
     _gos_progress "Activating new Go installation..."
-    if ! _gos_sudo mv "$source" "$GOS_INSTALL_DIR"; then
+    if ! _gos_fill_slot "$source" "$GOS_INSTALL_DIR" "$backup_dir"; then
       _gos_error "failed to move new Go installation into place."
       # Disarm the trap only if the restore succeeded: a failed restore leaves
       # the slot empty with the backup intact, exactly the state the EXIT trap
       # exists to repair.
       _gos_restore_backup "$backup_dir" && GOS_ACTIVATION_BACKUP=""
+      _gos_discard_partial_slot
       return 1
     fi
   fi
@@ -4038,7 +4149,7 @@ _gos_install_version() {
   local version=$1
   local include_all_checksums="${2:-false}"
   local activate="${3:-true}"
-  local ext tmp_dir stage_dir staged_go_dir version_dir replacement_backup=""
+  local ext tmp_dir work_parent="/tmp" stage_dir staged_go_dir version_dir replacement_backup=""
 
   _gos_validate_version "$version" || return 1
   # A gos each/bisect iteration whose restore failed still owns the trap's
@@ -4080,10 +4191,20 @@ _gos_install_version() {
 
   # Use a unique temp directory to prevent symlink/TOCTOU attacks.
   # The EXIT/INT/TERM trap removes it on every exit path.
-  tmp_dir=$(mktemp -d) || {
+  if _gos_is_root; then
+    # Root changes owners and modes by path in there, so nobody may swap it.
+    if [ "${TMPDIR:-/tmp}" != "/tmp" ] && ! work_parent=$(_gos_root_only_dir "$TMPDIR"); then
+      _gos_warning "TMPDIR is missing, or another account can replace ${TMPDIR}, so root uses /tmp. To use another place, set TMPDIR to a directory only root can change."
+      work_parent="/tmp"
+    fi
+    tmp_dir=$(mktemp -d "${work_parent}/tmp.XXXXXXXXXX") || tmp_dir=""
+  else
+    tmp_dir=$(mktemp -d) || tmp_dir=""
+  fi
+  if [ -z "$tmp_dir" ]; then
     _gos_error "failed to create temp directory."
     return 1
-  }
+  fi
   GOS_TMP_DIR="$tmp_dir"
   stage_dir="${tmp_dir}/stage"
   staged_go_dir="${stage_dir}/go"
@@ -4152,9 +4273,10 @@ _gos_install_version() {
         return 1
       fi
     fi
-    if ! _gos_sudo_for "$version_dir" mv "$_GOS_PREPARED_STAGE" "$version_dir"; then
+    if ! _gos_fill_slot "$_GOS_PREPARED_STAGE" "$version_dir" "$replacement_backup"; then
       _gos_error "failed to move new Go installation into ${GOS_VERSIONS_DIR}."
       _gos_restore_replacement_backup || true
+      _gos_discard_partial_slot
       return 1
     fi
     if [ "$activate" = "true" ]; then
@@ -5054,7 +5176,7 @@ cmd_check() {
   fi
 
   if [ -n "$gos_latest" ] && [ "$gos_up_to_date" = "false" ]; then
-    _gos_print_styled_value 33 '' "gos v${gos_latest} is available. Update with: gos self-update"
+    _gos_print_styled_value 33 '' "gos v${gos_latest} is available. $(_gos_self_update_hint)"
   fi
 }
 
@@ -6723,7 +6845,7 @@ cmd_self_verify() {
   fi
   if [ "$checksum_state" != "match" ]; then
     _gos_fail verification "the running gos does not match release v${GOS_VERSION}."
-    echo "A git checkout or a locally edited script differs on purpose; otherwise reinstall with the installer or 'gos self-update'." >&2
+    echo "A git checkout or a locally edited script differs on purpose; otherwise reinstall gos the way you installed it (the installer or your package manager)." >&2
   elif [ "$attestation" = "unavailable" ] && _gos_require_attestation; then
     _gos_fail verification "GOS_REQUIRE_ATTESTATION=1 but the build attestation of gos v${GOS_VERSION} is unavailable."
   else
@@ -7781,8 +7903,76 @@ _gos_self_path() {
   printf '%s/%s\n' "$(cd "$(dirname "$src")" && pwd)" "$(basename "$src")"
 }
 
+# Who owns the script at <path>: homebrew, system, git|<root>, or nothing.
+_gos_script_manager() {
+  local path="$1" dir parent
+  case "$path" in
+    */Cellar/* | */homebrew/* | */linuxbrew/*)
+      echo homebrew
+      return 0
+      ;;
+    /usr/bin/* | /usr/share/* | /nix/* | */chocolatey/lib/* | */WinGet/Packages/*)
+      echo system
+      return 0
+      ;;
+  esac
+  dir=$(_gos_dirname "$path")
+  while :; do
+    if [ -e "${dir}/.git" ]; then
+      printf 'git|%s\n' "$dir"
+      return 0
+    fi
+    # Stops at / and, for a path without a slash, at "."
+    parent=$(_gos_dirname "$dir")
+    [ "$parent" != "$dir" ] || return 0
+    dir="$parent"
+  done
+}
+
+# Same, but a parent checkout (say, dotfiles in $HOME) counts only when git
+# tracks the script. If git cannot answer, nobody owns it, so updates still work.
+_gos_script_updater() {
+  local path="$1" owner root
+  owner=$(_gos_script_manager "$path")
+  case "$owner" in
+    'git|'*)
+      root="${owner#git|}"
+      # Inherited repository variables would make git answer for another repository.
+      if [ "$root" != "$(_gos_dirname "$path")" ] && ! (
+        unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
+          GIT_GLOB_PATHSPECS GIT_ICASE_PATHSPECS
+        git --literal-pathspecs -c core.fsmonitor=false -C "$root" \
+          ls-files --error-unmatch -- "${path#"${root%/}"/}"
+      ) >/dev/null 2>&1; then
+        return 0
+      fi
+      ;;
+  esac
+  [ -z "$owner" ] || printf '%s\n' "$owner"
+}
+
+# Print how to update the running script, for the "newer gos" notice.
+_gos_self_update_hint() {
+  local path owner="" root
+  path=$(_gos_self_path) || path=""
+  [ -z "$path" ] || owner=$(_gos_script_updater "$path")
+  case "$owner" in
+    homebrew) echo "Update with: brew upgrade gos" ;;
+    system) echo "Update with: your system package manager" ;;
+    'git|'*)
+      root="${owner#git|}"
+      if [ "$root" = "$(_gos_dirname "$path")" ]; then
+        echo "Update with: git -C '${root}' pull"
+      else
+        echo "Update it in the git checkout at '${root}'"
+      fi
+      ;;
+    *) echo "Update with: gos self-update" ;;
+  esac
+}
+
 cmd_self_update() {
-  local script_path script_dir tmp_dir new_script checksums
+  local script_path owner tmp_dir new_script checksums
   local expected_sha expected_sha_candidates expected_sha_count actual_sha
   local new_version new_version_candidates new_version_count
 
@@ -7796,19 +7986,33 @@ cmd_self_update() {
     _gos_error "could not resolve the path of the running gos script."
     return 1
   }
-  script_dir=$(_gos_dirname "$script_path")
 
-  # Package-manager installs own this file; self-updating would fight them.
-  case "$script_path" in
-    */Cellar/* | */homebrew/* | */linuxbrew/*)
+  # Whoever installed this file updates it; self-updating would fight them.
+  owner=$(_gos_script_updater "$script_path")
+  case "$owner" in
+    homebrew)
       _gos_error "this gos was installed with Homebrew. Update it with: brew upgrade gos"
       return 1
       ;;
+    system)
+      _gos_error "${script_path} is managed by a system package manager. Update gos with that package manager."
+      case "$script_path" in
+        /usr/bin/* | /usr/share/*)
+          echo "If you put it there yourself, remove it and run the installer with GOS_BIN_DIR=/usr/local/bin (see the README installation section)." >&2
+          ;;
+      esac
+      return 1
+      ;;
+    'git|'*)
+      owner="${owner#git|}"
+      if [ "$owner" = "$(_gos_dirname "$script_path")" ]; then
+        _gos_error "this gos runs from a git checkout. Update it with: git -C '${owner}' pull"
+      else
+        _gos_error "this gos is tracked by the git checkout at '${owner}'. Update it there."
+      fi
+      return 1
+      ;;
   esac
-  if [ -e "${script_dir}/.git" ]; then
-    _gos_error "this gos runs from a git checkout. Update it with: git -C '${script_dir}' pull"
-    return 1
-  fi
 
   # Serialize replacement by the resolved script path, not GOS_INSTALL_DIR.
   # Two shells can manage different Go roots while updating the same gos file;
@@ -7998,7 +8202,7 @@ cmd_self_update() {
 
 cmd_self_uninstall() {
   local dry_run="false" remove_all="false" arg verb took_lock="false"
-  local raw_src="${BASH_SOURCE[0]:-}" script_path="" script_dir="" check_dir=""
+  local raw_src="${BASH_SOURCE[0]:-}" script_path="" owner=""
   local script_removable="false" script_skip_reason=""
 
   for arg in "$@"; do
@@ -8027,32 +8231,27 @@ cmd_self_uninstall() {
   if [ -n "$raw_src" ] && [ -L "$raw_src" ]; then
     script_skip_reason="${raw_src} is a symlink (remove the symlink or package manually)"
   elif script_path=$(_gos_self_path); then
-    script_dir=$(_gos_dirname "$script_path")
+    owner=$(_gos_script_manager "$script_path")
     case "$script_path" in
-      /dev/* | /proc/*)
+      /dev/* | /proc/*) owner="device" ;;
+    esac
+    case "$owner" in
+      device)
         script_skip_reason="not a regular installed script (${script_path})"
         ;;
-      */Cellar/* | */homebrew/* | */linuxbrew/*)
+      homebrew)
         script_skip_reason="installed with Homebrew (remove with: brew uninstall gos)"
         ;;
-      /usr/bin/* | /usr/share/* | /nix/*)
+      system)
         script_skip_reason="managed by a system package manager (${script_path})"
         ;;
       *)
         if [ ! -f "$script_path" ] || [ -L "$script_path" ]; then
           script_skip_reason="not a regular file (${script_path})"
+        elif [ "$owner" != "${owner#git|}" ]; then
+          script_skip_reason="runs from a git checkout at ${owner#git|} (remove that clone manually)"
         else
-          # Walk upward for .git so scripts inside a repo subdirectory are caught too.
-          check_dir="$script_dir"
-          while :; do
-            if [ -e "${check_dir}/.git" ]; then
-              script_skip_reason="runs from a git checkout at ${check_dir} (remove that clone manually)"
-              break
-            fi
-            [ "$check_dir" = "/" ] && break
-            check_dir=$(_gos_dirname "$check_dir")
-          done
-          [ -n "$script_skip_reason" ] || script_removable="true"
+          script_removable="true"
         fi
         ;;
     esac

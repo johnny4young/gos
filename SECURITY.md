@@ -88,8 +88,8 @@ For Go toolchain installs:
   `johnny4young/gos/.github/workflows/release.yml` when `gh` is available
   (aborting on verification failure, or also when `gh` is unavailable under
   `GOS_REQUIRE_ATTESTATION=1`), syntax-checks it, and only then replaces the
-  running script. It refuses to overwrite Homebrew-managed or git-checkout
-  installs.
+  running script. It refuses to overwrite a script managed by Homebrew or a
+  system package manager, in the root of a git checkout, or tracked by one.
 - Cached archives and completed downloads are snapshotted into private staging
   before hashing; extraction uses that same verified snapshot even if a shared
   cache entry changes. Cache publication uses a temporary sibling and atomic

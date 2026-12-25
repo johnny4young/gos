@@ -143,6 +143,11 @@ the probe exits successfully. Runtime stderr stays visible in its own channel;
 a diagnostic alone cannot identify the toolchain, and a warning does not reject
 otherwise valid stdout.
 
+When the staged tree is on another filesystem than the slot, the activating `mv`
+is a copy. `_gos_fill_slot` records it, so if it is interrupted the EXIT trap
+first removes the partial slot. A slot whose `mv` finished, or that already holds
+the restored Go, is left alone.
+
 Commands that mutate a Go installation hold `GOS_INSTALL_DIR.gos-lock/` (a
 `mkdir` lock with `pid` and `host` files inside) so concurrent installs,
 switches, and rollbacks fail fast instead of racing (or wait up to
@@ -152,7 +157,8 @@ the lock still belongs to this process (`pid` and `host`) before removing it.
 Locks and parent directories created through `sudo` get explicit `0755`/`0644`
 modes, so a strict root umask cannot hide them from the user; release reads its
 own lock with `sudo cat` if it still cannot be read. Parent directories that gos
-creates as root inside a root-owned directory get `0755` too.
+creates as root get `0755` too, except that below a directory other accounts can
+write to they still follow its default ACL.
 In side-by-side mode, mutating commands also acquire `GOS_VERSIONS_DIR/.gos-lock/` in fixed order
 (`GOS_INSTALL_DIR.gos-lock` -> `GOS_VERSIONS_DIR/.gos-lock`, releasing in
 reverse order and rolling back the first lock on contention) so multiple
@@ -218,27 +224,54 @@ attempt fails with a permission error. The decision is made per target path
 is the user's, and vice versa. No user-controlled string is ever interpolated
 into a `sudo sh -c`.
 
-When a Go tree's target needs `sudo`, or gos already runs as root and the
-target's parent belongs to root (`_gos_target_is_root_owned`, also used by
-`_gos_check_tree_ownership`), `_gos_prepare_protected_tree` moves the validated
-tree into a root-only (`0700`) sibling of the target, sets its owner to `0:0`
-and its modes to `u+rwX,go+rX,go-w`, and only then the backup and swap start.
+When a Go tree's target needs `sudo`, or gos already runs as root
+(`_gos_target_is_root_owned`, also used by `_gos_check_tree_ownership`),
+`_gos_prepare_protected_tree` sets the validated tree's owner to `0:0` and its
+modes to `u+rwX,go+rX,go-w`, and only then the backup and swap start. The order
+depends on the uid, never on a path test another user could influence:
+
+- With `sudo`, the tree first moves into a root-only (`0700`) sibling of the
+  target, and gets its owner and modes there.
+- As root, gos sets the tree's owner and modes only in its private extraction
+  directory. It resolves `TMPDIR` once and uses only that physical path. If
+  another account can replace it (a `TMPDIR` in someone's home), gos warns and
+  extracts in `/tmp`. The tree then goes through the sibling only if the parent
+  is root's and closed to other writers, or sticky; the sibling keeps the last
+  rename atomic across filesystems.
+
+On macOS both orders also remove the ACLs that `tar` restores from an archive.
+Only files that have one are touched, because `chmod -N` fails on volumes that
+cannot store ACLs, such as ExFAT.
+
+`_gos_root_mkdir` creates root's directories from inside their parent. On Linux it
+uses `mkdir -m` when only root can replace entries in that parent, because a
+default ACL there overrides the umask. Elsewhere it uses only the umask: `-m` can
+run `chmod` by path, which follows a link planted by anyone who can write there.
+
+Root's file commands also skip the `sudo` retry, which keeps their stderr in a
+`TMPDIR` file that its owner could swap for a link.
+
+As root, the owner is `0:0` even in another user's directory. That user can plant
+a link in the slot, and `mv` follows it: `0:0` does not stop that, but it keeps
+the redirected tree out of their hands.
+
 The result does not depend on the caller's umask, and the user can no longer
 open it for writing. A file that a process of the same user already had open for
 writing before the move stays writable through that descriptor, and the tree is
 not validated again. `_gos_release_lock` removes the container.
-Trees in user-writable targets stay owned by the user, and root leaves a tree
-in a user-owned parent as extracted.
+Without root, trees in user-writable targets stay owned by the user.
 
 Trees installed by older versions may still be writable by other accounts.
 `_gos_check_tree_ownership` reads the owner and mode of the tree, `bin` and
 `bin/go`; `gos doctor`, `gos rollback` and switches to an installed version
-share it. It only warns and prints the repair command. Rollback and switches
-warn after validation, so the command names the tree that is now active; that
-validation has already run its `bin/go`. `gos rollback --dry-run` checks the tree
-in the rollback slot. The check does not walk the tree, follow a symlinked `bin`
-or `bin/go` (the repair would not reach the target), or read the parent's mode,
-and the auto-switch hook does not run it.
+share it. It only looks at trees whose parent belongs to root: the owner of any
+other parent can replace the whole tree, whoever owns it. It only warns and
+prints the repair command. Rollback and switches warn after validation, so the
+command names the tree that is now active; that validation has already run its
+`bin/go`. `gos rollback --dry-run` checks the tree in the rollback slot. The
+check does not walk the tree, follow a symlinked `bin` or `bin/go` (the repair
+would not reach the target), or read the parent's mode, and the auto-switch hook
+does not run it.
 
 ## Trust boundaries
 
@@ -264,6 +297,14 @@ and the auto-switch hook does not run it.
   copy identical and the PowerShell error markers equal. Both `install.sh` and
   `gos self-update` stage the replacement via `O_EXCL` `mktemp` in the
   destination directory with explicit `0755` permissions before atomic `mv`.
+- `_gos_script_manager` decides who owns the running script (Homebrew, a system
+  package manager, a git checkout, or nobody) for both `self-update` and
+  `self-uninstall`; add new package-manager paths there. The two commands differ
+  only for a script below a checkout's root: `self-uninstall` keeps it, because
+  it deletes, while `self-update` and the `gos check` hint
+  (`_gos_script_updater`) refuse only when git tracks it, so dotfiles in `$HOME`
+  do not block updates. If git is missing or fails, including its
+  `safe.directory` refusal, `self-update` proceeds.
 - `gos self-uninstall` never removes files inside a git checkout (walking upward
   for `.git`), symlinks, Homebrew-managed paths, or system/package-managed
   directories, scopes cache cleanup to `go[0-9]*.*` while respecting active
