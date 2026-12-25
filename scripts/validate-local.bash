@@ -132,6 +132,7 @@ run_optional_powershell() {
   local powershell_file
   local powershell_parse_script
   local -a powershell_args=()
+  local subshell_status
 
   if [ "$run_optional_checks" -eq 0 ]; then
     printf '== skipped: pwsh/powershell optional checks disabled ==\n'
@@ -184,6 +185,9 @@ foreach ($file in $args) {
     printf '%s\n' "$powershell_parse_script" >"${powershell_parse_dir}/parse.ps1"
     run "${powershell_args[@]}" -File "${powershell_parse_dir}/parse.ps1" "${powershell_files[@]}"
   )
+  # Upstream Bash 3.2 ignores errexit for a failed ( ... ).
+  subshell_status=$?
+  [ "$subshell_status" -eq 0 ] || return "$subshell_status"
   run "${powershell_args[@]}" -File tests/install-ps1.ps1
 }
 
