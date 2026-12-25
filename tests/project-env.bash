@@ -1111,6 +1111,10 @@ assert_invalid_manifest go-version-osc .go-version $'1.24.0\a\033]0;pwn\a\n' '1.
 assert_invalid_manifest go-version-c1 .go-version $'1.24.3\302\2332J\n' '1.24.3?2J'
 assert_invalid_manifest go-version-path .go-version $'../evil\n' '../evil'
 assert_invalid_manifest go-version-pipe .go-version $'1.24.3|/etc/forged\n' '1.24.3|/etc/forged'
+# A cut version must stay invalid, and must not end inside a UTF-8 character.
+digits=$(printf '%300s' '' | tr ' ' 1)
+assert_invalid_manifest go-version-cut .go-version "1.${digits}x" "1.${digits:0:253}..."
+LC_ALL=C assert_invalid_manifest go-version-cut-utf8 .go-version "1.24${digits//1/é}" '1.24...'
 assert_invalid_manifest tool-versions .tool-versions $'golang 1.24\033[31mINJ\n' '1.24?[31mINJ'
 assert_invalid_manifest go-mod go.mod $'module x\n\ngo 1.24\033[31mINJ\n' '1.24?[31mINJ'
 
@@ -1226,9 +1230,12 @@ for manifest in .go-version .tool-versions go.mod; do
     # shellcheck disable=SC2086 # each entry is a list of arguments
     run_in "$hostile_dir" $args
     assert_status 1 "$status" "gos ${args} with an unreadable ${manifest}" "$output"
-    [ "$output" = "Error: could not read a Go version from ${shown_dir}/${manifest}." ] \
+    [ "$output" = "Error: could not read a Go version from ${shown_dir}/${manifest} (permission denied)." ] \
       || fail "gos ${args} with an unreadable ${manifest}: $(printf '%s' "$output" | cat -v)"
   done
+  run_in "$hostile_dir" doctor
+  assert_contains "$output" "from ${shown_dir}/${manifest} (permission denied)" "doctor with an unreadable ${manifest}"
+  assert_contains "$output" "Make ${shown_dir}/${manifest} readable." "doctor with an unreadable ${manifest}"
 done
 pass "a directory name cannot drive the terminal or forge output lines"
 

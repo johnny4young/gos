@@ -644,8 +644,19 @@ _gos_printable() {
       return
       ;;
   esac
-  printf '%s' "$text" | LC_ALL=C tr '\001-\037\177' '[?*]' \
+  printf '%s' "$text" | LC_ALL=C tr '\001-\037\177' '????????????????????????????????' \
     | LC_ALL=C sed $'s/\302[\200-\237]/?/g; s/\342\200[\250-\256]/?/g; s/\342\201[\246-\251]/?/g'
+}
+
+# Cut long external text, which Bash 3.2 is slow to substitute in. The mark keeps a cut
+# version from looking valid, and no partial UTF-8 character is left before it.
+_gos_cut_text() {
+  local LC_ALL=C text="$1"
+  if [ "${#text}" -gt 255 ]; then
+    text="${text:0:255}"
+    text="${text%"${text##*[!$'\200'-$'\377']}"}..."
+  fi
+  printf '%s' "$text"
 }
 
 # Print "<prefix><value><suffix>" with only the value colored when
@@ -2312,9 +2323,7 @@ _gos_lock_state_once() {
   esac
   if [ -f "${lock_dir}/host" ]; then
     lock_host=$(sed -n '1p' "${lock_dir}/host" 2>/dev/null || true)
-    # No host name is longer, and Bash 3.2 is slow to substitute in long text.
-    lock_host="${lock_host:0:255}"
-    lock_host="${lock_host%$'\r'}"
+    lock_host=$(_gos_cut_text "${lock_host%$'\r'}")
     lock_host="${lock_host//|/}"
   fi
   if [ -n "$lock_host" ]; then
@@ -4304,8 +4313,13 @@ _gos_print_project_version() {
     printf '%s|%s\n' "$version" "$manifest"
     return 0
   fi
-  printf '%s\n%s\n' "${version:0:255}" "$manifest"
+  printf '%s\n%s\n' "$(_gos_cut_text "$version")" "$manifest"
   return 3
+}
+
+_gos_unread_manifest_message() {
+  printf 'could not read a Go version from %s' "$1"
+  [ ! -e "$1" ] || [ -r "$1" ] || printf ' (permission denied)'
 }
 
 # Prints "<version>|<manifest>". Returns 1 when no manifest exists, 2 with only
@@ -5146,7 +5160,7 @@ cmd_run() {
     case "$project_status" in
       0) ;;
       2)
-        _gos_error "could not read a Go version from ${project_resolved}."
+        _gos_error "$(_gos_unread_manifest_message "$project_resolved")."
         return 1
         ;;
       3)
@@ -6752,7 +6766,7 @@ cmd_use() {
   case "$project_status" in
     0) ;;
     2)
-      _gos_error "could not read a Go version from ${resolved}."
+      _gos_error "$(_gos_unread_manifest_message "$resolved")."
       return 1
       ;;
     3)
@@ -8460,7 +8474,10 @@ cmd_doctor() {
     doctor_project_source="${doctor_project_resolved#*$'\n'}"
     _gos_doctor_check "warn" "project" "project manifest ${doctor_project_source} has an unrecognized Go version '${doctor_project_version}'" "Fix the Go version in ${doctor_project_source}."
   elif [ "$doctor_project_status" -eq 2 ] && [ -n "$doctor_project_resolved" ]; then
-    _gos_doctor_check "warn" "project" "could not read a Go version from ${doctor_project_resolved}" "Add a valid Go version to ${doctor_project_resolved}."
+    local doctor_project_hint="Add a valid Go version to ${doctor_project_resolved}."
+    [ ! -e "$doctor_project_resolved" ] || [ -r "$doctor_project_resolved" ] \
+      || doctor_project_hint="Make ${doctor_project_resolved} readable."
+    _gos_doctor_check "warn" "project" "$(_gos_unread_manifest_message "$doctor_project_resolved")" "$doctor_project_hint"
   fi
 
   if command -v curl &>/dev/null; then
