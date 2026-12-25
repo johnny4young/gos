@@ -146,6 +146,24 @@ run_runner --list invalid
 assert_status 2 "$status" 'tracked suite missing on disk' "$output"
 pass 'runner rejects malformed metadata and missing suites instead of reporting green'
 
+# Upstream Bash 3.2 can lose the status of a failed ( ... ): a printed failure
+# must fail the suite even when it exits 0.
+cat >"${fixture}/tests/reported.bash" <<'SUITE'
+#!/usr/bin/env bash
+printf 'not ok - swallowed failure\n' >&2
+exit 0
+SUITE
+git -C "$fixture" add tests/reported.bash
+for mode in 1 2; do
+  summary="${test_root}/reported-${mode}.json"
+  run_runner --jobs "$mode" --summary "$summary" reported pass
+  assert_status 1 "$status" "reported failure jobs=${mode}" "$output"
+  assert_contains "$output" 'tests/reported.bash (FAILED, reported-failure)' 'swallowed failure is named'
+  ruby -rjson -e 'suite = JSON.parse(File.read(ARGV[0])).fetch("suites").find { |row| row["path"] == "tests/reported.bash" }; abort "swallowed failure accepted" unless suite["status"] == "failed" && suite["reason"] == "reported-failure" && suite["exitStatus"] == 0' "$summary" || fail 'a printed failure fails the suite in the summary'
+done
+git -C "$fixture" rm -qf tests/reported.bash
+pass 'runner fails a suite that prints a failed assertion and exits 0'
+
 # Opt-in summaries preserve every selected result in deterministic order and
 # identify the exact interpreter/source rather than claiming scheduler savings.
 for mode in 1 2; do

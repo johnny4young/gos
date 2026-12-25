@@ -361,6 +361,8 @@ assert_contains "$output" "unexpected argument for gos use" "use trailing argume
   assert_contains "$output" "unexpected argument for gos pin" "pin trailing argument"
   [ ! -f .go-version ] || fail "pin with a trailing argument must not write .go-version"
 )
+subshell_status=$?
+[ "$subshell_status" -eq 0 ] || fail "pin trailing argument subshell exited ${subshell_status}"
 run_gos "$case_dir" bash "$script" rollback extra
 [ "$status" -ne 0 ] || fail "rollback with trailing argument should fail"
 assert_contains "$output" "unexpected argument for gos rollback" "rollback trailing argument"
