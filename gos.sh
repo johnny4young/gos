@@ -256,7 +256,7 @@ _gos_cleanup_sudo_err_file() {
 
 _gos_cleanup_lock_err_file() {
   if [ -n "$_GOS_LOCK_ERR_FILE" ] && [ -f "$_GOS_LOCK_ERR_FILE" ] && [ ! -L "$_GOS_LOCK_ERR_FILE" ]; then
-    rm -f "$_GOS_LOCK_ERR_FILE"
+    rm -f -- "$_GOS_LOCK_ERR_FILE"
   fi
   _GOS_LOCK_ERR_FILE=""
 }
@@ -681,6 +681,42 @@ _gos_printable() {
     | LC_ALL=C sed $'s/\302[\200-\237]/?/g; s/\342\200[\250-\256]/?/g; s/\342\201[\246-\251]/?/g'
 }
 
+# Replace invalid UTF-8 byte sequences with `?` while preserving valid UTF-8.
+_gos_utf8_clean() {
+  local LC_ALL=C text="$1"
+  case "$text" in
+    *[$'\200'-$'\377']*) ;;
+    *)
+      printf '%s' "$text"
+      return
+      ;;
+  esac
+  local out="" i len="${#text}"
+  for ((i = 0; i < len; i++)); do
+    case "${text:i:4}" in
+      [$'\001'-$'\177']*)
+        out="${out}${text:i:1}"
+        ;;
+      [$'\302'-$'\337'][$'\200'-$'\277']*)
+        out="${out}${text:i:2}"
+        i=$((i + 1))
+        ;;
+      $'\340'[$'\240'-$'\277'][$'\200'-$'\277']* | [$'\341'-$'\354'$'\356'$'\357'][$'\200'-$'\277'][$'\200'-$'\277']* | $'\355'[$'\200'-$'\237'][$'\200'-$'\277']*)
+        out="${out}${text:i:3}"
+        i=$((i + 2))
+        ;;
+      $'\360'[$'\220'-$'\277'][$'\200'-$'\277'][$'\200'-$'\277'] | [$'\361'-$'\363'][$'\200'-$'\277'][$'\200'-$'\277'][$'\200'-$'\277'] | $'\364'[$'\200'-$'\217'][$'\200'-$'\277'][$'\200'-$'\277'])
+        out="${out}${text:i:4}"
+        i=$((i + 3))
+        ;;
+      *)
+        out="${out}?"
+        ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
 # Cut long external text, which Bash 3.2 is slow to substitute in. The mark keeps a cut
 # version from looking valid, and no partial UTF-8 character is left before it.
 _gos_cut_text() {
@@ -776,9 +812,17 @@ _gos_warning() {
 
 # Recognize output mode without validating or consuming the arguments.
 _gos_detect_json_args() {
-  local arg
+  local arg skip="false"
   for arg in "$@"; do
-    if [ "$arg" = "--json" ]; then GOS_OUTPUT_JSON=1; fi
+    if [ "$skip" = "true" ]; then
+      skip="false"
+      continue
+    fi
+    case "$arg" in
+      --) break ;;
+      --from-file | --sha256) skip="true" ;;
+      --json) GOS_OUTPUT_JSON=1 ;;
+    esac
   done
 }
 
@@ -2129,15 +2173,23 @@ _gos_is_root() {
 _gos_run_capturing_stderr() {
   local rc=0 err_parent="${TMPDIR:-/tmp}"
   _GOS_CAPTURED_STDERR="" _GOS_CAPTURED="false"
+  _GOS_LOCK_ERR_FILE=""
   if _gos_is_root; then
     if ! err_parent=$(_gos_root_only_dir "$err_parent"); then
       err_parent=$(_gos_root_only_dir /tmp) || err_parent=""
     fi
-  fi
-  if [ -n "$err_parent" ]; then
-    _GOS_LOCK_ERR_FILE=$(mktemp "${err_parent%/}/gos.XXXXXX" 2>/dev/null) || _GOS_LOCK_ERR_FILE=""
+    if [ -n "$err_parent" ]; then
+      _GOS_LOCK_ERR_FILE=$(mktemp "${err_parent%/}/gos.XXXXXX" 2>/dev/null) || _GOS_LOCK_ERR_FILE=""
+    fi
   else
-    _GOS_LOCK_ERR_FILE=""
+    case "$err_parent" in
+      /*) ;;
+      *) err_parent="./${err_parent}" ;;
+    esac
+    _GOS_LOCK_ERR_FILE=$(mktemp "${err_parent%/}/gos.XXXXXX" 2>/dev/null) || _GOS_LOCK_ERR_FILE=""
+    if [ -z "$_GOS_LOCK_ERR_FILE" ] && [ "${err_parent%/}" != "/tmp" ]; then
+      _GOS_LOCK_ERR_FILE=$(mktemp "/tmp/gos.XXXXXX" 2>/dev/null) || _GOS_LOCK_ERR_FILE=""
+    fi
   fi
   "$@" 2>"${_GOS_LOCK_ERR_FILE:-/dev/null}" || rc=$?
   if [ -n "$_GOS_LOCK_ERR_FILE" ] && [ -r "$_GOS_LOCK_ERR_FILE" ]; then
@@ -2150,7 +2202,7 @@ _gos_run_capturing_stderr() {
 
 # Classify a failed lock or lock-parent creation using captured stderr.
 _gos_fail_unwritable() {
-  local path="$1" prefix="$2" line ran="" said="" first="" detail="" permission="false"
+  local path="$1" prefix="$2" line ran="" said="" first="" detail="" permission="false" has_sudo="true"
   while IFS= read -r line || [ -n "$line" ]; do
     [ -n "$line" ] || continue
     [ -n "$first" ] || first="$line"
@@ -2166,15 +2218,18 @@ _gos_fail_unwritable() {
   else
     detail="${said:-$first}"
     if _gos_needs_sudo "$path"; then
-      command -v sudo &>/dev/null || detail="sudo is not installed"
-      if [ "$_GOS_CAPTURED" = "true" ] && [ ! -e "$path" ] && [ ! -L "$path" ]; then
+      if ! command -v sudo &>/dev/null; then
+        has_sudo="false"
+        detail="sudo is not installed"
+      fi
+      if { [ "$_GOS_CAPTURED" = "true" ] || [ "$has_sudo" = "false" ]; } && [ ! -e "$path" ] && [ ! -L "$path" ]; then
         permission="true"
       fi
     fi
   fi
   detail="${detail%$'\r'}"
   detail="${detail%.}"
-  [ -z "$detail" ] || detail=$(_gos_printable "$(_gos_cut_text "$detail")")
+  [ -z "$detail" ] || detail=$(_gos_printable "$(_gos_utf8_clean "$(_gos_cut_text "$detail")")")
   if [ "$permission" = "true" ]; then
     local suffix=""
     [ -z "$detail" ] || suffix=" (${detail})"
@@ -10912,7 +10967,10 @@ _gos_run_activation() {
   fi
   exec 9>&1 1>&2
   _GOS_JSON_FD=9
+  local rc=0
   "$@"
+  rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
   local ver prev changed="false" ver_json="null" prev_json="null" dir_json doc
   ver=$(_gos_slot_version)
   if [ "$_GOS_RESULT_ACTION" = "unchanged" ]; then

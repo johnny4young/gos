@@ -271,6 +271,23 @@ case_dir="${test_root}/install-extra-arg"
 run_gos "$case_dir" bash "$script" install 1.21.6 --bogus
 [ "$status" -ne 0 ] || fail "install with trailing argument should fail"
 assert_contains "$output" "unexpected argument for gos install" "install trailing argument"
+# --json as the value of --from-file/--sha256 or after -- must not flip JSON mode.
+run_gos "$case_dir" bash "$script" install 1.21.6 --from-file --json
+assert_status 2 "$status" "install --from-file --json status" "$output"
+assert_contains "$output" "--from-file: --json is not a file." "install --from-file --json message"
+assert_not_contains "$output" '{"error":' "install --from-file --json stays plain text"
+run_gos "$case_dir" bash "$script" install 1.21.6 --sha256 --json
+assert_status 2 "$status" "install --sha256 --json status" "$output"
+assert_contains "$output" "--sha256 must be a 64-character hex digest" "install --sha256 --json message"
+assert_not_contains "$output" '{"error":' "install --sha256 --json stays plain text"
+GOS_TEST_STDERR_FILE="${case_dir}/from-file-json-stderr" \
+  run_gos "$case_dir" bash "$script" install 1.21.6 --from-file --json --json
+assert_status 2 "$status" "install --from-file --json --json status" "$output"
+assert_json "$output" "install --from-file --json --json emits JSON"
+assert_contains "$output" '"code":"usage"' "install --from-file --json --json code"
+run_gos "$case_dir" bash "$script" install 1.21.6 -- --json
+assert_status 2 "$status" "install -- --json status" "$output"
+assert_not_contains "$output" '{"error":' "install -- --json stays plain text"
 pass "install rejects trailing arguments instead of ignoring them"
 
 case_dir="${test_root}/unknown-command-suggestions"

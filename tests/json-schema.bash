@@ -475,13 +475,14 @@ for rb_args in "rollback --dry-run --json" "--json rollback --dry-run"; do
   assert_contains "$output" "gos status --json" "${rb_args} hints status"
 done
 
-# errexit inside a wrapped activation command still emits one error JSON document on stdout.
+# errexit inside a wrapped activation command still aborts mid-function and emits one error JSON document on stdout.
 # shellcheck disable=SC2016 # Variables expand inside the child shell.
 GOS_TEST_STDERR_FILE="${err_case}/errexit-stderr" run_gos "$err_case" bash -c '
   . "$1"
   _gos_boom() {
     echo "progress before boom"
     false
+    echo "should not run after boom"
   }
   GOS_OUTPUT_JSON=1
   _gos_run_activation _gos_boom
@@ -490,6 +491,25 @@ assert_status 1 "$status" "activation errexit error document" "$output"
 assert_schema error "$output" "activation errexit error"
 assert_contains "$output" '"code":"failure"' "activation errexit error code"
 assert_contains "$(cat "${err_case}/errexit-stderr")" "progress before boom" "activation errexit keeps progress on stderr"
+assert_not_contains "$(cat "${err_case}/errexit-stderr")" "should not run after boom" "activation keeps errexit active inside command"
+
+# Even when the caller suppresses errexit, a failing activation command must not emit false-success JSON.
+# shellcheck disable=SC2016 # Variables expand inside the child shell.
+GOS_TEST_STDERR_FILE="${err_case}/suppressed-errexit-stderr" run_gos "$err_case" bash -c '
+  . "$1"
+  _gos_fail_rc() {
+    echo "progress before return"
+    return 1
+  }
+  GOS_OUTPUT_JSON=1
+  rc=0
+  _gos_run_activation _gos_fail_rc || rc=$?
+  printf "rc=%s emitted=%s\n" "$rc" "$GOS_JSON_REPORT_EMITTED" >&2
+  exit 0
+' bash "$sourceable_script"
+assert_status 0 "$status" "suppressed errexit wrapper probe" "$output"
+[ -z "$output" ] || fail "suppressed errexit emitted false-success JSON on stdout: ${output}"
+assert_contains "$(cat "${err_case}/suppressed-errexit-stderr")" "rc=1 emitted=0" "suppressed errexit propagates failure without setting emitted"
 pass "activation --json commands, side-by-side paths, fd-9 isolation, and error documents validate"
 
 # The validator itself must reject drift, or the suite proves nothing.

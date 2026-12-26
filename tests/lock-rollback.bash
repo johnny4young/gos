@@ -614,6 +614,75 @@ LOG_SUDO
     assert_contains "$(cat "${perm_case}/sudo-askpass.log")" "askpass=/fake/askpass" "SUDO_ASKPASS reaches sudo"
     assert_tmpdir_clean "$perm_tmp" "sudo askpass check"
 
+    # Stale/missing TMPDIR and dash-prefixed TMPDIR still classify exit 6.
+    printf '#!/usr/bin/env bash\necho "sudo: a password is required" >&2\nexit 1\n' >"${perm_bin}/sudo"
+    chmod +x "${perm_bin}/sudo"
+    missing_tmp="${perm_case}/no-such-tmpdir"
+    GOS_TEST_INSTALL_DIR="${ro_parent}/go" \
+      run_gos "$perm_case" env TMPDIR="$missing_tmp" PATH="$no_sudo_path" bash "$script" install 1.21.6
+    assert_status 6 "$status" "missing TMPDIR and missing sudo" "$output"
+    assert_contains "$output" "sudo is not installed" "missing TMPDIR and missing sudo detail"
+
+    # Even if mktemp fails completely, missing sudo still classifies exit 6.
+    no_mktemp_bin="${perm_case}/no-mktemp-bin"
+    mkdir -p "$no_mktemp_bin"
+    printf '#!/usr/bin/env bash\nexit 1\n' >"${no_mktemp_bin}/mktemp"
+    chmod +x "${no_mktemp_bin}/mktemp"
+    GOS_TEST_INSTALL_DIR="${ro_parent}/go" \
+      run_gos "$perm_case" env TMPDIR="$perm_tmp" PATH="${no_mktemp_bin}:${no_sudo_path}" bash "$script" install 1.21.6
+    assert_status 6 "$status" "failing mktemp and missing sudo" "$output"
+    assert_contains "$output" "sudo is not installed" "failing mktemp and missing sudo detail"
+
+    GOS_TEST_INSTALL_DIR="${ro_parent}/go" GOS_TEST_STDERR_FILE="${perm_case}/missing-tmp-json-stderr" \
+      run_gos "$perm_case" env TMPDIR="$missing_tmp" PATH="${perm_bin}:${fake_bin}:${original_path}" bash "$script" install 1.21.6 --json
+    assert_status 6 "$status" "missing TMPDIR refusing sudo --json" "$output"
+    assert_json "$output" "missing TMPDIR refusing sudo --json"
+    assert_contains "$output" '"code":"permission"' "missing TMPDIR refusing sudo --json code"
+    assert_contains "$output" "sudo: a password is required" "missing TMPDIR refusing sudo --json detail"
+
+    dash_cwd="${perm_case}/dash-cwd"
+    mkdir -p "$dash_cwd"
+    (
+      cd "$dash_cwd"
+      GOS_TEST_INSTALL_DIR="${ro_parent}/go" \
+        run_gos "$perm_case" env TMPDIR="-d" PATH="${perm_bin}:${fake_bin}:${original_path}" bash "$script" install 1.21.6
+      assert_status 6 "$status" "dash-prefixed TMPDIR refusing sudo" "$output"
+      assert_contains "$output" "(sudo: a password is required)" "dash-prefixed TMPDIR detail"
+    ) || exit 1
+    [ -z "$(ls -A "$dash_cwd")" ] || fail "TMPDIR=-d created unexpected entry in cwd: $(ls -A "$dash_cwd")"
+
+    # Non-UTF-8 bytes in sudo stderr are sanitized so --json stays valid UTF-8,
+    # while valid UTF-8 diagnostics pass through intact.
+    printf '#!/usr/bin/env bash\nprintf '\''sudo: contrase\\361a requerida\\n'\'' >&2\nexit 1\n' >"${perm_bin}/sudo"
+    chmod +x "${perm_bin}/sudo"
+    GOS_TEST_INSTALL_DIR="${ro_parent}/go" GOS_TEST_STDERR_FILE="${perm_case}/latin1-stderr" \
+      run_gos "$perm_case" env TMPDIR="$perm_tmp" PATH="${perm_bin}:${fake_bin}:${original_path}" bash "$script" install 1.21.6 --json
+    assert_status 6 "$status" "Latin-1 sudo stderr --json" "$output"
+    if ! printf '%s\n' "$output" | python3 -c '
+import json, sys
+doc = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+assert doc["error"]["code"] == "permission", doc
+assert "contrase?a requerida" in doc["error"]["message"], doc
+'; then
+      fail "Latin-1 sudo stderr did not produce valid UTF-8 permission JSON: ${output}"
+    fi
+    assert_tmpdir_clean "$perm_tmp" "Latin-1 sudo stderr --json"
+
+    printf '#!/usr/bin/env bash\nprintf '\''sudo: contrase\\303\\261a requerida\\n'\'' >&2\nexit 1\n' >"${perm_bin}/sudo"
+    chmod +x "${perm_bin}/sudo"
+    GOS_TEST_INSTALL_DIR="${ro_parent}/go" GOS_TEST_STDERR_FILE="${perm_case}/utf8-stderr" \
+      run_gos "$perm_case" env TMPDIR="$perm_tmp" PATH="${perm_bin}:${fake_bin}:${original_path}" bash "$script" install 1.21.6 --json
+    assert_status 6 "$status" "UTF-8 sudo stderr --json" "$output"
+    if ! printf '%s\n' "$output" | python3 -c '
+import json, sys
+doc = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+assert doc["error"]["code"] == "permission", doc
+assert "contrase\u00f1a requerida" in doc["error"]["message"], doc
+'; then
+      fail "valid UTF-8 sudo stderr was corrupted in permission JSON: ${output}"
+    fi
+    assert_tmpdir_clean "$perm_tmp" "UTF-8 sudo stderr --json"
+
     # Passwordless working sudo succeeds cleanly.
     cat >"${perm_bin}/sudo" <<'PASS_SUDO'
 #!/usr/bin/env bash
