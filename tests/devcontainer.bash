@@ -53,7 +53,7 @@ ruby -rjson -e '
 sh -n "$feature_install" || fail "install.sh failed POSIX sh -n syntax check"
 pass "devcontainer-feature.json metadata and POSIX syntax valid"
 
-tmp_dir="$(mktemp -d)"
+tmp_dir="$(cd -P "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
 # Build a clean symlinked PATH with basic POSIX utilities plus configurable fakes.
@@ -66,6 +66,17 @@ make_clean_bin() {
     [ -n "$resolved" ] || continue
     ln -sf "$resolved" "${dir}/${tool}"
   done
+}
+
+# Create a relocated copy of install.sh whose host system paths stay inside tmp_dir.
+make_sandboxed_install() {
+  local dest="$1" bin_dir="$2" default_home="$3" profile_d="$4"
+  sed \
+    -e "s|^GOS_BIN_DIR=\"/usr/local/bin\"|GOS_BIN_DIR=\"${bin_dir}\"|" \
+    -e "s|^DEFAULT_GOS_HOME=\"/usr/local/gos\"|DEFAULT_GOS_HOME=\"${default_home}\"|" \
+    -e "s|/etc/profile\.d|${profile_d}|g" \
+    "$feature_install" >"$dest"
+  chmod +x "$dest"
 }
 
 # Input rejections must fail before root, tool, network, or filesystem actions.
@@ -91,11 +102,18 @@ assert_input_rejected "GOVERSION=../1.25" "invalid goVersion" GOVERSION=../1.25
 assert_input_rejected "GOSHOME=relative" "absolute path" GOSHOME=relative
 assert_input_rejected "GOSHOME=///" "filesystem root" GOSHOME=///
 assert_input_rejected "GOSHOME=/etc" "dedicated subdirectory" GOSHOME=/etc
+assert_input_rejected "GOSHOME=/etc/profile.d" "dedicated subdirectory" GOSHOME=/etc/profile.d
 assert_input_rejected "GOSHOME=/usr/local" "dedicated subdirectory" GOSHOME=/usr/local
+assert_input_rejected "GOSHOME=/usr/local/etc" "dedicated subdirectory" GOSHOME=/usr/local/etc
+assert_input_rejected "GOSHOME=/usr/local/gos/custom" "must not be nested inside" GOSHOME=/usr/local/gos/custom
+assert_input_rejected "GOSHOME=/usr/local/gos/a/b" "must not be nested inside" GOSHOME=/usr/local/gos/a/b
 assert_input_rejected "GOSHOME=/opt/gos:evil" "must not contain ':'" GOSHOME=/opt/gos:evil
 assert_input_rejected "GOSHOME=/tmp/../opt/gos" "must not contain . or .." GOSHOME=/tmp/../opt/gos
 assert_input_rejected "GOSHOME with newline" "control characters" GOSHOME=$'/opt/gos\nevil'
 assert_input_rejected "REQUIREATTESTATION=yes" "requireAttestation must be 'true' or 'false'" REQUIREATTESTATION=yes
+assert_input_rejected "_REMOTE_USER=-a" "invalid _REMOTE_USER" _REMOTE_USER=-a
+assert_input_rejected "_REMOTE_USER whitespace" "invalid _REMOTE_USER" _REMOTE_USER="foo bar"
+assert_input_rejected "_REMOTE_USER semicolon" "invalid _REMOTE_USER" _REMOTE_USER="foo;id"
 
 # Non-root invocation must fail cleanly after input validation.
 nonroot_bin="${tmp_dir}/nonroot-bin"
@@ -166,10 +184,35 @@ mkdir -p "$symlink_target"
 ln -s "$symlink_target" "$symlink_home"
 assert_fs_rejected "symlinked GOSHOME" "must not be a symlink" "$symlink_home"
 
+ancestor_link="${tmp_dir}/link-to-usr-local"
+ln -s /usr/local "$ancestor_link"
+assert_fs_rejected "symlinked ancestor GOSHOME" "symlink" "${ancestor_link}/bin"
+
 foreign_home="${tmp_dir}/foreign-gos-home"
 mkdir -p "$foreign_home"
 printf 'unrelated\n' >"${foreign_home}/README.txt"
 assert_fs_rejected "non-empty foreign GOSHOME" "non-gos entry" "$foreign_home"
+
+# Simulated existing real DEFAULT_GOS_HOME must still check foreign target entries first.
+existing_default_home="${tmp_dir}/existing-default-gos"
+mkdir -p "$existing_default_home"
+sandbox_order_install="${tmp_dir}/install-order.sh"
+make_sandboxed_install "$sandbox_order_install" "${tmp_dir}/order-bin" "$existing_default_home" "${tmp_dir}/order-profile.d"
+: >"$stub_log"
+set +e
+order_foreign_out="$(env -i PATH="$stub_bin" GOS_TEST_STUB_LOG="$stub_log" GOSHOME="$foreign_home" sh "$sandbox_order_install" 2>&1)"
+order_foreign_status=$?
+set -e
+assert_nonzero_status "$order_foreign_status" "foreign GOSHOME beats existing DEFAULT_GOS_HOME" "$order_foreign_out"
+assert_contains "$order_foreign_out" "non-gos entry" "foreign GOSHOME beats existing DEFAULT_GOS_HOME"
+[ ! -s "$stub_log" ] || fail "foreign GOSHOME check must not invoke stubs; log: $(cat "$stub_log")"
+
+set +e
+order_clean_out="$(env -i PATH="$stub_bin" GOS_TEST_STUB_LOG="$stub_log" GOSHOME="${tmp_dir}/clean-custom-gos" sh "$sandbox_order_install" 2>&1)"
+order_clean_status=$?
+set -e
+assert_nonzero_status "$order_clean_status" "existing real DEFAULT_GOS_HOME blocks clean custom GOSHOME" "$order_clean_out"
+assert_contains "$order_clean_out" "already exists and is not a symlink" "existing real DEFAULT_GOS_HOME blocks clean custom GOSHOME"
 pass "filesystem safety checks reject unsafe gosHome targets before mutations"
 
 # requireAttestation=true with missing gh must fail closed before network or pkg mgr.
@@ -296,26 +339,342 @@ chmod +x "${fail_gh_bin}/curl"
 : >"$curl_log"
 : >"$gh_log"
 rm -f "$sentinel"
+if [ -e /usr/local/gos ] && [ ! -L /usr/local/gos ]; then
+  skip_assertion "custom-GOSHOME attestation test skipped because /usr/local/gos exists on host"
+else
+  set +e
+  fail_gh_out="$(
+    env -i PATH="$fail_gh_bin" \
+      GOS_TEST_CURL_LOG="$curl_log" \
+      GOS_TEST_GH_LOG="$gh_log" \
+      GOS_TEST_SENTINEL="$sentinel" \
+      REQUIREATTESTATION=true \
+      VERSION=latest \
+      GOSHOME="${tmp_dir}/att-gos-home" \
+      sh "$feature_install" 2>&1
+  )"
+  fail_gh_status=$?
+  set -e
+  assert_nonzero_status "$fail_gh_status" "requireAttestation failing gh" "$fail_gh_out"
+  assert_file_contains "$curl_log" "https://github.com/johnny4young/gos/releases/latest"
+  assert_file_contains "$curl_log" "https://github.com/johnny4young/gos/releases/download/v1.14.0/install.sh"
+  assert_file_contains "$curl_log" "https://github.com/johnny4young/gos/releases/download/v1.14.0/gos-assets.sigstore.json"
+  assert_file_contains "$gh_log" "GH_HOST=github.com attestation verify --bundle"
+  assert_file_contains "$gh_log" "--source-ref refs/tags/v1.14.0"
+  [ ! -e "$sentinel" ] || fail "install.sh must NOT execute when gh attestation verify fails"
+  pass "requireAttestation fails closed before executing unverified install.sh"
+fi
+
+# Cross-asset substitution (gos.sh served at install.sh URL) must fail even when gh succeeds.
+cross_bin="${tmp_dir}/cross-bin"
+cross_sentinel="${tmp_dir}/cross-ran.sentinel"
+make_clean_bin "$cross_bin"
+rm -f "${cross_bin}/id" "${cross_bin}/gh" "${cross_bin}/curl"
+cat >"${cross_bin}/id" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-u" ]; then
+  printf '0\n'
+  exit 0
+fi
+printf 'uid=0(root) gid=0(root)\n'
+EOF
+chmod +x "${cross_bin}/id"
+for tool in sha256sum gzip; do
+  if [ ! -e "${cross_bin}/${tool}" ]; then
+    printf '#!/bin/sh\nexit 0\n' >"${cross_bin}/${tool}"
+    chmod +x "${cross_bin}/${tool}"
+  fi
+done
+cat >"${cross_bin}/gh" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "${cross_bin}/gh"
+cat >"${cross_bin}/curl" <<'EOF'
+#!/bin/sh
+out=""
+url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -w) shift 2 ;;
+    http://*|https://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+case "$url" in
+  */install.sh)
+    cat >"$out" <<INST
+#!/usr/bin/env bash
+GOS_VERSION="1.14.0"
+printf 'ran\n' >"\$GOS_TEST_SENTINEL"
+INST
+    exit 0
+    ;;
+  */gos-assets.sigstore.json)
+    printf '{"mediaType":"application/vnd.dev.sigstore.bundle+json;version=0.3"}\n' >"$out"
+    exit 0
+    ;;
+  *) exit 22 ;;
+esac
+EOF
+chmod +x "${cross_bin}/curl"
+
+sandbox_cross_install="${tmp_dir}/install-cross.sh"
+make_sandboxed_install "$sandbox_cross_install" "${tmp_dir}/cross-out-bin" "${tmp_dir}/cross-default-gos" "${tmp_dir}/cross-profile.d"
+rm -f "$cross_sentinel"
 set +e
-fail_gh_out="$(
-  env -i PATH="$fail_gh_bin" \
-    GOS_TEST_CURL_LOG="$curl_log" \
-    GOS_TEST_GH_LOG="$gh_log" \
-    GOS_TEST_SENTINEL="$sentinel" \
+cross_out="$(
+  env -i PATH="$cross_bin" \
+    GOS_TEST_SENTINEL="$cross_sentinel" \
     REQUIREATTESTATION=true \
-    VERSION=latest \
-    GOSHOME="${tmp_dir}/att-gos-home" \
-    sh "$feature_install" 2>&1
+    VERSION=1.14.0 \
+    GOSHOME="${tmp_dir}/cross-gos-home" \
+    sh "$sandbox_cross_install" 2>&1
 )"
-fail_gh_status=$?
+cross_status=$?
 set -e
-assert_nonzero_status "$fail_gh_status" "requireAttestation failing gh" "$fail_gh_out"
-assert_file_contains "$curl_log" "https://github.com/johnny4young/gos/releases/latest"
-assert_file_contains "$curl_log" "https://github.com/johnny4young/gos/releases/download/v1.14.0/install.sh"
-assert_file_contains "$curl_log" "https://github.com/johnny4young/gos/releases/download/v1.14.0/gos-assets.sigstore.json"
-assert_file_contains "$gh_log" "GH_HOST=github.com attestation verify --bundle"
-[ ! -e "$sentinel" ] || fail "install.sh must NOT execute when gh attestation verify fails"
-pass "requireAttestation fails closed before executing unverified install.sh"
+assert_nonzero_status "$cross_status" "cross-asset gos.sh-as-install.sh rejected" "$cross_out"
+assert_contains "$cross_out" "expected release tag v1.14.0" "cross-asset gos.sh-as-install.sh rejected"
+[ ! -e "$cross_sentinel" ] || fail "cross-asset substituted install.sh must NOT execute"
+
+# With GH_TOKEN set, requireAttestation=true must still verify installed gos via verify_bundle and GOS_VERSION.
+tok_bin="${tmp_dir}/tok-bin"
+tok_out_bin="${tmp_dir}/tok-out-bin"
+tok_gh_log="${tmp_dir}/tok-gh.log"
+mkdir -p "$tok_out_bin"
+make_clean_bin "$tok_bin"
+rm -f "${tok_bin}/id" "${tok_bin}/gh" "${tok_bin}/curl" "${tok_bin}/chown"
+cat >"${tok_bin}/id" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-u" ]; then
+  printf '0\n'
+  exit 0
+fi
+printf 'uid=0(root) gid=0(root)\n'
+EOF
+cat >"${tok_bin}/chown" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "${tok_bin}/id" "${tok_bin}/chown"
+for tool in sha256sum gzip; do
+  if [ ! -e "${tok_bin}/${tool}" ]; then
+    printf '#!/bin/sh\nexit 0\n' >"${tok_bin}/${tool}"
+    chmod +x "${tok_bin}/${tool}"
+  fi
+done
+cat >"${tok_bin}/gh" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$GOS_TEST_GH_LOG"
+target=""
+for arg in "$@"; do
+  target="$arg"
+done
+if [ "${GOS_TEST_FAIL_GOS_VERIFY:-0}" = "1" ] && [ "${target##*/}" = "gos" ]; then
+  echo "Error: tampered gos binary" >&2
+  exit 1
+fi
+exit 0
+EOF
+chmod +x "${tok_bin}/gh"
+cat >"${tok_bin}/curl" <<'EOF'
+#!/bin/sh
+out=""
+url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -w) shift 2 ;;
+    http://*|https://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+case "$url" in
+  */install.sh)
+    cat >"$out" <<'INST'
+#!/usr/bin/env bash
+GOS_RELEASE_TAG="v1.14.0"
+mkdir -p "$GOS_BIN_DIR"
+cat >"${GOS_BIN_DIR}/gos" <<GOS
+#!/usr/bin/env bash
+GOS_VERSION="${GOS_TEST_INSTALLED_VER:-1.14.0}"
+GOS
+chmod 0755 "${GOS_BIN_DIR}/gos"
+INST
+    exit 0
+    ;;
+  */gos-assets.sigstore.json)
+    printf '{"mediaType":"application/vnd.dev.sigstore.bundle+json;version=0.3"}\n' >"$out"
+    exit 0
+    ;;
+  *) exit 22 ;;
+esac
+EOF
+chmod +x "${tok_bin}/curl"
+
+sandbox_tok_install="${tmp_dir}/install-tok.sh"
+make_sandboxed_install "$sandbox_tok_install" "$tok_out_bin" "${tmp_dir}/tok-default-gos" "${tmp_dir}/tok-profile.d"
+: >"$tok_gh_log"
+set +e
+tok_fail_out="$(
+  env -i PATH="$tok_bin" \
+    GH_TOKEN="dummy-token" \
+    GOS_TEST_GH_LOG="$tok_gh_log" \
+    GOS_TEST_FAIL_GOS_VERIFY=1 \
+    REQUIREATTESTATION=true \
+    VERSION=1.14.0 \
+    GOSHOME="${tmp_dir}/tok-default-gos" \
+    sh "$sandbox_tok_install" 2>&1
+)"
+tok_fail_status=$?
+set -e
+assert_nonzero_status "$tok_fail_status" "GH_TOKEN still verifies installed gos" "$tok_fail_out"
+assert_file_contains "$tok_gh_log" "--source-ref refs/tags/v1.14.0"
+assert_file_contains "$tok_gh_log" "${tok_out_bin}/gos"
+[ ! -e "${tok_out_bin}/gos" ] || fail "failed post-install gos verification must remove ${tok_out_bin}/gos"
+
+: >"$tok_gh_log"
+set +e
+tok_badver_out="$(
+  env -i PATH="$tok_bin" \
+    GH_TOKEN="dummy-token" \
+    GOS_TEST_GH_LOG="$tok_gh_log" \
+    GOS_TEST_INSTALLED_VER="1.13.0" \
+    REQUIREATTESTATION=true \
+    VERSION=1.14.0 \
+    GOSHOME="${tmp_dir}/tok-default-gos" \
+    sh "$sandbox_tok_install" 2>&1
+)"
+tok_badver_status=$?
+set -e
+assert_nonzero_status "$tok_badver_status" "installed gos version mismatch rejected" "$tok_badver_out"
+assert_contains "$tok_badver_out" "does not match expected version 1.14.0" "installed gos version mismatch rejected"
+[ ! -e "${tok_out_bin}/gos" ] || fail "version-mismatched gos must be removed"
+pass "requireAttestation enforces --source-ref, cross-asset check, and post-install verification with GH_TOKEN"
+
+# _REMOTE_USER="0" takes root branch; non-root _REMOTE_USER writes root-safe /etc/profile.d/gos.sh.
+user_bin="${tmp_dir}/user-bin"
+user_out_bin="${tmp_dir}/user-out-bin"
+user_profile_root="${tmp_dir}/profile-root"
+user_profile_nonroot="${tmp_dir}/profile-nonroot"
+user_group_log="${tmp_dir}/user-group.log"
+mkdir -p "$user_out_bin"
+make_clean_bin "$user_bin"
+rm -f "${user_bin}/id" "${user_bin}/curl" "${user_bin}/chown" "${user_bin}/groupadd" "${user_bin}/usermod" "${user_bin}/addgroup"
+cat >"${user_bin}/id" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+  -u)
+    case "${2:-}" in
+      "" | root | 0) printf '0\n'; exit 0 ;;
+      vscode | 1000) printf '1000\n'; exit 0 ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  -un)
+    case "${2:-}" in
+      "" | root | 0) printf 'root\n'; exit 0 ;;
+      vscode | 1000) printf 'vscode\n'; exit 0 ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  -Gn)
+    printf '%s\n' "${2:-root}"
+    exit 0
+    ;;
+  *)
+    case "${1:-}" in
+      "" | root | 0) printf 'uid=0(root) gid=0(root)\n'; exit 0 ;;
+      vscode | 1000) printf 'uid=1000(vscode) gid=1000(vscode)\n'; exit 0 ;;
+      *) exit 1 ;;
+    esac
+    ;;
+esac
+EOF
+cat >"${user_bin}/chown" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+for gtool in groupadd usermod addgroup; do
+  cat >"${user_bin}/${gtool}" <<EOF
+#!/bin/sh
+printf '%s %s\n' '${gtool}' "\$*" >>"\$GOS_TEST_GROUP_LOG"
+exit 0
+EOF
+  chmod +x "${user_bin}/${gtool}"
+done
+chmod +x "${user_bin}/id" "${user_bin}/chown"
+for tool in sha256sum gzip; do
+  if [ ! -e "${user_bin}/${tool}" ]; then
+    printf '#!/bin/sh\nexit 0\n' >"${user_bin}/${tool}"
+    chmod +x "${user_bin}/${tool}"
+  fi
+done
+cat >"${user_bin}/curl" <<'EOF'
+#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -w) shift 2 ;;
+    *) shift ;;
+  esac
+done
+cat >"$out" <<'INST'
+#!/usr/bin/env bash
+mkdir -p "$GOS_BIN_DIR"
+printf '#!/usr/bin/env bash\nGOS_VERSION="1.14.0"\n' >"${GOS_BIN_DIR}/gos"
+chmod 0755 "${GOS_BIN_DIR}/gos"
+INST
+exit 0
+EOF
+chmod +x "${user_bin}/curl"
+
+sandbox_uid0_install="${tmp_dir}/install-uid0.sh"
+make_sandboxed_install "$sandbox_uid0_install" "$user_out_bin" "${tmp_dir}/uid0-gos" "$user_profile_root"
+: >"$user_group_log"
+env -i PATH="$user_bin" GOS_TEST_GROUP_LOG="$user_group_log" _REMOTE_USER="0" GOSHOME="${tmp_dir}/uid0-gos" sh "$sandbox_uid0_install" \
+  || fail "_REMOTE_USER=0 should succeed on root branch"
+[ ! -s "$user_group_log" ] || fail "_REMOTE_USER=0 must not create/modify gos group; log: $(cat "$user_group_log")"
+
+# Unresolvable numeric UID must fail cleanly.
+set +e
+bad_uid_out="$(env -i PATH="$user_bin" GOS_TEST_GROUP_LOG="$user_group_log" _REMOTE_USER="99999" GOSHOME="${tmp_dir}/uid0-gos" sh "$sandbox_uid0_install" 2>&1)"
+bad_uid_status=$?
+set -e
+assert_nonzero_status "$bad_uid_status" "unresolvable numeric _REMOTE_USER" "$bad_uid_out"
+assert_contains "$bad_uid_out" "cannot resolve numeric _REMOTE_USER" "unresolvable numeric _REMOTE_USER"
+
+# Non-root _REMOTE_USER=1000 resolves to login name 'vscode' and profile.d appends for UID 0.
+sandbox_nonroot_install="${tmp_dir}/install-nonroot.sh"
+make_sandboxed_install "$sandbox_nonroot_install" "$user_out_bin" "${tmp_dir}/nonroot-gos" "$user_profile_nonroot"
+: >"$user_group_log"
+env -i PATH="$user_bin" GOS_TEST_GROUP_LOG="$user_group_log" _REMOTE_USER="1000" GOSHOME="${tmp_dir}/nonroot-gos" sh "$sandbox_nonroot_install" \
+  || fail "_REMOTE_USER=1000 should resolve to vscode and succeed"
+assert_file_contains "$user_group_log" "usermod -aG gos vscode"
+sh -n "${user_profile_nonroot}/gos.sh" || fail "generated profile.d/gos.sh failed POSIX sh -n"
+
+# Verify profile.d/gos.sh does not prepend non-root-owned GOS_HOME ahead of /usr/bin for UID 0.
+prof_root_bin="${tmp_dir}/prof-root-bin"
+prof_user_bin="${tmp_dir}/prof-user-bin"
+mkdir -p "$prof_root_bin" "$prof_user_bin"
+printf '#!/bin/sh\nprintf "0\\n"\n' >"${prof_root_bin}/id"
+printf '#!/bin/sh\nprintf "1000\\n"\n' >"${prof_user_bin}/id"
+chmod +x "${prof_root_bin}/id" "${prof_user_bin}/id"
+
+root_prof_path="$(env -i PATH="${prof_root_bin}:/usr/local/bin:/usr/bin:/bin" sh -c ". '${user_profile_nonroot}/gos.sh' && printf '%s' \"\$PATH\"")"
+case "$root_prof_path" in
+  *"/usr/bin:"*"${tmp_dir}/nonroot-gos/go/bin") ;;
+  *) fail "root profile.d PATH must append non-root GOS_HOME after /usr/bin (got: ${root_prof_path})" ;;
+esac
+
+user_prof_path="$(env -i PATH="${prof_user_bin}:/usr/local/bin:/usr/bin:/bin" sh -c ". '${user_profile_nonroot}/gos.sh' && printf '%s' \"\$PATH\"")"
+case "$user_prof_path" in
+  "${tmp_dir}/nonroot-gos/go/bin:"*"/usr/bin:"*) ;;
+  *) fail "non-root profile.d PATH must prepend GOS_HOME ahead of /usr/bin (got: ${user_prof_path})" ;;
+esac
+pass "_REMOTE_USER handling and root-safe profile.d PATH verified"
 
 # Static security and portability invariants on install.sh.
 assert_file_not_contains "$feature_install" "raw.githubusercontent.com"

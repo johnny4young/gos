@@ -25,6 +25,57 @@ has_control_chars() {
   [ "$ctrl_count" -ne 0 ]
 }
 
+validate_username() {
+  if has_control_chars "$1"; then
+    return 1
+  fi
+  case "$1" in
+    "" | . | .. | -* | *[!A-Za-z0-9._-]*)
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+check_gos_home_path() {
+  check_path="$1"
+  orig_path="$2"
+
+  case "$check_path" in
+    /*/*) ;;
+    *) fail "gosHome='${orig_path}' must be a dedicated subdirectory (not a system root)." ;;
+  esac
+  case "$check_path" in
+    "${DEFAULT_GOS_HOME}/"*)
+      fail "gosHome='${orig_path}' must not be nested inside ${DEFAULT_GOS_HOME}."
+      ;;
+  esac
+  case "$check_path" in
+    / | /usr | /usr/local | /home | /var | /var/tmp | /opt | /tmp | /root | /run | /var/run | \
+      /etc | /etc/* | \
+      /bin | /bin/* | \
+      /sbin | /sbin/* | \
+      /lib | /lib/* | \
+      /lib64 | /lib64/* | \
+      /usr/bin | /usr/bin/* | \
+      /usr/sbin | /usr/sbin/* | \
+      /usr/lib | /usr/lib/* | \
+      /usr/lib64 | /usr/lib64/* | \
+      /usr/include | /usr/include/* | \
+      /usr/local/bin | /usr/local/bin/* | \
+      /usr/local/sbin | /usr/local/sbin/* | \
+      /usr/local/etc | /usr/local/etc/* | \
+      /usr/local/lib | /usr/local/lib/* | \
+      /usr/local/lib64 | /usr/local/lib64/* | \
+      /usr/local/include | /usr/local/include/* | \
+      /proc | /proc/* | \
+      /sys | /sys/* | \
+      /dev | /dev/*)
+      fail "gosHome='${orig_path}' must be a dedicated subdirectory (not a system root)."
+      ;;
+  esac
+}
+
 is_semver_num() {
   case "$1" in
     0) return 0 ;;
@@ -174,15 +225,14 @@ validate_inputs() {
     target_gos_home="${target_gos_home%/}"
   done
 
-  case "$target_gos_home" in
-    /*/*) ;;
-    *) fail "gosHome='${target_gos_home}' must be a dedicated subdirectory (not a system root)." ;;
-  esac
-  case "$target_gos_home" in
-    / | /usr | /usr/local | /usr/bin | /usr/sbin | /usr/local/bin | /usr/local/sbin | /etc | /home | /var | /bin | /sbin | /lib | /opt | /tmp | /root | /sys | /proc | /dev)
-      fail "gosHome='${target_gos_home}' must be a dedicated subdirectory (not a system root)."
-      ;;
-  esac
+  check_gos_home_path "$target_gos_home" "$target_gos_home"
+
+  if [ -z "$remote_user" ]; then
+    remote_user="root"
+  fi
+  if ! validate_username "$remote_user"; then
+    fail "invalid _REMOTE_USER '${remote_user}'."
+  fi
 }
 
 validate_filesystem() {
@@ -192,9 +242,43 @@ validate_filesystem() {
   if [ -e "$target_gos_home" ] && [ ! -d "$target_gos_home" ]; then
     fail "gosHome='${target_gos_home}' already exists and is not a directory."
   fi
-  if [ "$target_gos_home" != "$DEFAULT_GOS_HOME" ] && [ -e "$DEFAULT_GOS_HOME" ] && [ ! -L "$DEFAULT_GOS_HOME" ]; then
-    fail "${DEFAULT_GOS_HOME} already exists and is not a symlink; cannot link custom gosHome='${target_gos_home}'."
+
+  walk_path="$target_gos_home"
+  while [ "$walk_path" != "/" ]; do
+    parent_path=$(dirname "$walk_path")
+    if [ "$parent_path" != "/" ]; then
+      if [ -L "$parent_path" ]; then
+        fail "gosHome='${target_gos_home}' must not traverse symlinked ancestor '${parent_path}'."
+      fi
+      if [ -e "$parent_path" ] && [ ! -d "$parent_path" ]; then
+        fail "gosHome='${target_gos_home}' has non-directory ancestor '${parent_path}'."
+      fi
+    fi
+    walk_path="$parent_path"
+  done
+
+  existing_ancestor="$target_gos_home"
+  rel_suffix=""
+  while [ ! -e "$existing_ancestor" ] && [ "$existing_ancestor" != "/" ]; do
+    comp="${existing_ancestor##*/}"
+    rel_suffix="/${comp}${rel_suffix}"
+    existing_ancestor=$(dirname "$existing_ancestor")
+  done
+  if [ -L "$existing_ancestor" ]; then
+    fail "gosHome='${target_gos_home}' must not traverse symlinked ancestor '${existing_ancestor}'."
   fi
+  if [ ! -d "$existing_ancestor" ]; then
+    fail "gosHome='${target_gos_home}' has non-directory ancestor '${existing_ancestor}'."
+  fi
+  canonical_ancestor=$(cd -P "$existing_ancestor" && pwd -P) \
+    || fail "failed to resolve canonical path for gosHome='${target_gos_home}'."
+  if [ "$canonical_ancestor" = "/" ]; then
+    canonical_target="${rel_suffix:-/}"
+  else
+    canonical_target="${canonical_ancestor}${rel_suffix}"
+  fi
+  check_gos_home_path "$canonical_target" "$target_gos_home"
+
   if [ -d "$target_gos_home" ]; then
     for entry in "$target_gos_home"/* "$target_gos_home"/.[!.]* "$target_gos_home"/..?*; do
       [ -e "$entry" ] || [ -L "$entry" ] || continue
@@ -206,6 +290,9 @@ validate_filesystem() {
           ;;
       esac
     done
+  fi
+  if [ "$target_gos_home" != "$DEFAULT_GOS_HOME" ] && [ -e "$DEFAULT_GOS_HOME" ] && [ ! -L "$DEFAULT_GOS_HOME" ]; then
+    fail "${DEFAULT_GOS_HOME} already exists and is not a symlink; cannot link custom gosHome='${target_gos_home}'."
   fi
 }
 
@@ -286,8 +373,64 @@ verify_bundle() {
     --bundle "${tmp_dir}/gos-assets.sigstore.json" \
     --repo "$GOS_REPO" \
     --signer-workflow "$GOS_SIGNER_WORKFLOW" \
+    --source-ref "refs/tags/v${expected_ver}" \
     --deny-self-hosted-runners \
     -- "$1" </dev/null
+}
+
+resolve_remote_user() {
+  remote_login=""
+  remote_uid=0
+  non_root_owner=0
+
+  case "$remote_user" in
+    *[!0-9]*)
+      if [ "$remote_user" = "root" ]; then
+        return 0
+      fi
+      if resolved_uid=$(id -u "$remote_user" 2>/dev/null) \
+        && resolved_name=$(id -un "$remote_user" 2>/dev/null); then
+        if ! validate_username "$resolved_name"; then
+          fail "resolved _REMOTE_USER '${resolved_name}' contains invalid characters."
+        fi
+        if [ "$resolved_uid" -ne 0 ]; then
+          remote_uid="$resolved_uid"
+          remote_login="$resolved_name"
+          non_root_owner=1
+        fi
+      fi
+      ;;
+    *)
+      if [ "$remote_user" -eq 0 ]; then
+        return 0
+      fi
+      resolved_name=$(id -un "$remote_user" 2>/dev/null || true)
+      if [ -z "$resolved_name" ] && [ -r /etc/passwd ]; then
+        while IFS=: read -r pw_name _ pw_uid _; do
+          case "$pw_uid" in
+            "" | *[!0-9]*) continue ;;
+          esac
+          if [ "$pw_uid" -eq "$remote_user" ]; then
+            resolved_name="$pw_name"
+            break
+          fi
+        done </etc/passwd
+      fi
+      if [ -z "$resolved_name" ]; then
+        fail "cannot resolve numeric _REMOTE_USER '${remote_user}' to a login name."
+      fi
+      if ! validate_username "$resolved_name"; then
+        fail "resolved _REMOTE_USER '${resolved_name}' contains invalid characters."
+      fi
+      resolved_uid=$(id -u "$resolved_name" 2>/dev/null) \
+        || fail "resolved _REMOTE_USER '${resolved_name}' is not a valid user."
+      if [ "$resolved_uid" -ne 0 ]; then
+        remote_uid="$resolved_uid"
+        remote_login="$resolved_name"
+        non_root_owner=1
+      fi
+      ;;
+  esac
 }
 
 ensure_gos_group_for_user() {
@@ -328,6 +471,7 @@ if [ "$require_attestation" = "true" ] && ! command -v gh >/dev/null 2>&1; then
 fi
 
 validate_filesystem
+resolve_remote_user
 ensure_prerequisites
 
 tmp_dir=$(mktemp -d) || fail "failed to create temporary directory."
@@ -337,8 +481,10 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 bundle_url=""
+expected_ver=""
 if [ -n "$pinned_version" ]; then
-  release_base="https://github.com/${GOS_REPO}/releases/download/v${pinned_version}"
+  expected_ver="$pinned_version"
+  release_base="https://github.com/${GOS_REPO}/releases/download/v${expected_ver}"
   install_url="${release_base}/install.sh"
   bundle_url="${release_base}/gos-assets.sigstore.json"
 elif [ "$require_attestation" = "true" ]; then
@@ -357,7 +503,8 @@ elif [ "$require_attestation" = "true" ]; then
   esac
   parse_and_check_version "$resolved_tag" 1 14 0 \
     "latest release '${resolved_tag}' does not support requireAttestation=true; gos >= 1.14.0 is required."
-  release_base="https://github.com/${GOS_REPO}/releases/download/v${parsed_semver}"
+  expected_ver="$parsed_semver"
+  release_base="https://github.com/${GOS_REPO}/releases/download/v${expected_ver}"
   install_url="${release_base}/install.sh"
   bundle_url="${release_base}/gos-assets.sigstore.json"
 else
@@ -373,6 +520,8 @@ if [ "$require_attestation" = "true" ]; then
     || fail "failed to download Sigstore attestation bundle from ${bundle_url}."
   verify_bundle "${tmp_dir}/install.sh" \
     || fail "attestation verification failed for downloaded install.sh."
+  grep -Fqx "GOS_RELEASE_TAG=\"v${expected_ver}\"" "${tmp_dir}/install.sh" \
+    || fail "downloaded installer does not match expected release tag v${expected_ver}."
   if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
     req_att=1
   fi
@@ -384,10 +533,14 @@ GOS_BIN_DIR="$GOS_BIN_DIR" \
   bash "${tmp_dir}/install.sh" \
   || fail "gos installer failed."
 
-if [ "$require_attestation" = "true" ] && [ "$req_att" -eq 0 ]; then
-  if ! verify_bundle "${GOS_BIN_DIR}/gos"; then
+if [ "$require_attestation" = "true" ]; then
+  if [ ! -f "${GOS_BIN_DIR}/gos" ] || ! verify_bundle "${GOS_BIN_DIR}/gos"; then
     rm -f "${GOS_BIN_DIR}/gos"
     fail "attestation verification failed for installed ${GOS_BIN_DIR}/gos."
+  fi
+  if ! grep -Fqx "GOS_VERSION=\"${expected_ver}\"" "${GOS_BIN_DIR}/gos"; then
+    rm -f "${GOS_BIN_DIR}/gos"
+    fail "installed ${GOS_BIN_DIR}/gos does not match expected version ${expected_ver}."
   fi
 fi
 
@@ -398,15 +551,33 @@ mkdir -p "$target_gos_home"
 chmod 0755 "$target_gos_home"
 
 # Login shells (notably Alpine /etc/profile) reset PATH before sourcing profile.d.
+# Append for UID 0 when gosHome is non-root-writable so non-root cannot shadow /usr/bin.
 escaped_gos_home=$(printf '%s' "$target_gos_home" | sed "s/'/'\\\\''/g")
 mkdir -p /etc/profile.d
-cat >/etc/profile.d/gos.sh <<EOF
+if [ "$non_root_owner" -eq 1 ]; then
+  cat >/etc/profile.d/gos.sh <<EOF
+export GOS_HOME='${escaped_gos_home}'
+if [ "\$(id -u)" -eq 0 ]; then
+  case ":\${PATH}:" in
+    *":\${GOS_HOME}/go/bin:"*) ;;
+    *) export PATH="\${PATH:+\${PATH}:}\${GOS_HOME}/go/bin" ;;
+  esac
+else
+  case "\${PATH}:" in
+    "\${GOS_HOME}/go/bin:"*) ;;
+    *) export PATH="\${GOS_HOME}/go/bin\${PATH:+:\${PATH}}" ;;
+  esac
+fi
+EOF
+else
+  cat >/etc/profile.d/gos.sh <<EOF
 export GOS_HOME='${escaped_gos_home}'
 case "\${PATH}:" in
   "\${GOS_HOME}/go/bin:"*) ;;
   *) export PATH="\${GOS_HOME}/go/bin\${PATH:+:\${PATH}}" ;;
 esac
 EOF
+fi
 chmod 0644 /etc/profile.d/gos.sh
 
 if [ "$target_gos_home" != "$DEFAULT_GOS_HOME" ]; then
@@ -430,9 +601,8 @@ fi
 
 # Non-root containers use a shared setgid 'gos' group so updateRemoteUserUID
 # remapping keeps gos install/use/uninstall/prune writable without sudo.
-if [ -n "$remote_user" ] && [ "$remote_user" != "root" ] && id "$remote_user" >/dev/null 2>&1; then
-  remote_uid=$(id -u "$remote_user")
-  ensure_gos_group_for_user "$remote_user"
+if [ "$non_root_owner" -eq 1 ] && [ "$remote_uid" -ne 0 ]; then
+  ensure_gos_group_for_user "$remote_login"
   chown -Rh "${remote_uid}:gos" "$target_gos_home"
   find "$target_gos_home" ! -type l -exec chmod a-s,u+rwX,g+rwX,o+rX,o-w {} +
   find "$target_gos_home" -type d -exec chmod g+s {} +

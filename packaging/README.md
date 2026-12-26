@@ -58,6 +58,13 @@ there is no review queue):
 - **Version-lock trade-off**: OCI feature versions are immutable once published.
   Because the feature version tracks `GOS_VERSION`, shipping a fix to the
   feature's own `install.sh` requires cutting a `gos` patch release.
+- **`PATH` ordering trade-off**: `containerEnv.PATH` prepends
+  `/usr/local/gos/go/bin` so non-root devcontainer shells override any distro
+  `/usr/bin/go` (matching official Dev Container Go features). When `gosHome`
+  is owned by a non-root `_REMOTE_USER` (`<uid>:gos`), `/etc/profile.d/gos.sh`
+  appends `${GOS_HOME}/go/bin` for UID `0` login shells instead of prepending
+  it ahead of `/usr/bin`, preventing non-root shadowing of system binaries for
+  `root` login shells.
 - **One-time post-first-release maintainer steps**:
   1. In GitHub Packages, switch `ghcr.io/johnny4young/gos/gos` visibility from
      Private to **Public** and verify an unauthenticated OCI pull.

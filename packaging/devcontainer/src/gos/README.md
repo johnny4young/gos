@@ -40,7 +40,7 @@ Installs [`gos`](https://github.com/johnny4young/gos), a single-script Go versio
 }
 ```
 
-When `gosHome` is customized (for example `"/opt/gos"`), the installer symlinks `/usr/local/gos` to the custom directory and writes `/etc/profile.d/gos.sh` exporting `GOS_HOME` and prepending `${GOS_HOME}/go/bin` to `PATH`. Non-login processes (`postCreateCommand`, `docker exec`) resolve `go` immediately via `/usr/local/gos/go/bin`, while login shells (`bash -lc`, `sh -lc`) export the exact custom `GOS_HOME` value.
+When `gosHome` is customized (for example `"/opt/gos"`), the installer symlinks `/usr/local/gos` to the custom directory and writes `/etc/profile.d/gos.sh` exporting `GOS_HOME` and adding `${GOS_HOME}/go/bin` to `PATH` (prepended for non-root users and root-owned installs; appended after `/usr/bin` for `root` login shells when `gosHome` is writable by a non-root user). Non-login processes (`postCreateCommand`, `docker exec`) resolve `go` immediately via `/usr/local/gos/go/bin`, while login shells (`bash -lc`, `sh -lc`) export the exact custom `GOS_HOME` value.
 
 ## Verification & Permissions
 
