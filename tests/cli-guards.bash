@@ -288,6 +288,11 @@ assert_contains "$output" '"code":"usage"' "install --from-file --json --json co
 run_gos "$case_dir" bash "$script" install 1.21.6 -- --json
 assert_status 2 "$status" "install -- --json status" "$output"
 assert_not_contains "$output" '{"error":' "install -- --json stays plain text"
+GOS_TEST_STDERR_FILE="${case_dir}/status-from-file-json-stderr" \
+  run_gos "$case_dir" bash "$script" status --from-file --json
+assert_status 2 "$status" "status --from-file --json status" "$output"
+assert_json "$output" "status --from-file --json emits JSON"
+assert_contains "$output" '"code":"usage"' "status --from-file --json code"
 pass "install rejects trailing arguments instead of ignoring them"
 
 case_dir="${test_root}/unknown-command-suggestions"

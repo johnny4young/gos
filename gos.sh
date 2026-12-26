@@ -812,6 +812,8 @@ _gos_warning() {
 
 # Recognize output mode without validating or consuming the arguments.
 _gos_detect_json_args() {
+  local cmd="$1"
+  shift
   local arg skip="false"
   for arg in "$@"; do
     if [ "$skip" = "true" ]; then
@@ -820,7 +822,9 @@ _gos_detect_json_args() {
     fi
     case "$arg" in
       --) break ;;
-      --from-file | --sha256) skip="true" ;;
+      --from-file | --sha256)
+        [ "$cmd" = "install" ] && skip="true"
+        ;;
       --json) GOS_OUTPUT_JSON=1 ;;
     esac
   done
@@ -11054,10 +11058,10 @@ main() {
   # argument can fail. Never scan run/each: their remaining arguments belong
   # to the child command, whose --json must pass through unchanged.
   case "$cmd" in
-    --version | -V | -v) _gos_detect_json_args "$@" ;;
+    --version | -V | -v) _gos_detect_json_args "$cmd" "$@" ;;
     *)
       case "$GOS_JSON_COMMANDS" in
-        *" ${cmd} "*) _gos_detect_json_args "$@" ;;
+        *" ${cmd} "*) _gos_detect_json_args "$cmd" "$@" ;;
       esac
       ;;
   esac

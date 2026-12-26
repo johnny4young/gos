@@ -658,13 +658,20 @@ LOG_SUDO
     GOS_TEST_INSTALL_DIR="${ro_parent}/go" GOS_TEST_STDERR_FILE="${perm_case}/latin1-stderr" \
       run_gos "$perm_case" env TMPDIR="$perm_tmp" PATH="${perm_bin}:${fake_bin}:${original_path}" bash "$script" install 1.21.6 --json
     assert_status 6 "$status" "Latin-1 sudo stderr --json" "$output"
-    if ! printf '%s\n' "$output" | python3 -c '
+    assert_json "$output" "Latin-1 sudo stderr --json is valid JSON"
+    assert_contains "$output" '"code":"permission"' "Latin-1 sudo stderr --json code"
+    assert_contains "$output" "contrase?a requerida" "Latin-1 sudo stderr --json sanitized detail"
+    if command -v python3 >/dev/null 2>&1; then
+      if ! printf '%s\n' "$output" | python3 -c '
 import json, sys
 doc = json.loads(sys.stdin.buffer.read().decode("utf-8"))
 assert doc["error"]["code"] == "permission", doc
 assert "contrase?a requerida" in doc["error"]["message"], doc
 '; then
-      fail "Latin-1 sudo stderr did not produce valid UTF-8 permission JSON: ${output}"
+        fail "Latin-1 sudo stderr did not produce valid UTF-8 permission JSON: ${output}"
+      fi
+    else
+      skip_assertion "Latin-1 sudo stderr strict UTF-8 decode requires python3"
     fi
     assert_tmpdir_clean "$perm_tmp" "Latin-1 sudo stderr --json"
 
@@ -673,13 +680,20 @@ assert "contrase?a requerida" in doc["error"]["message"], doc
     GOS_TEST_INSTALL_DIR="${ro_parent}/go" GOS_TEST_STDERR_FILE="${perm_case}/utf8-stderr" \
       run_gos "$perm_case" env TMPDIR="$perm_tmp" PATH="${perm_bin}:${fake_bin}:${original_path}" bash "$script" install 1.21.6 --json
     assert_status 6 "$status" "UTF-8 sudo stderr --json" "$output"
-    if ! printf '%s\n' "$output" | python3 -c '
+    assert_json "$output" "UTF-8 sudo stderr --json is valid JSON"
+    assert_contains "$output" '"code":"permission"' "UTF-8 sudo stderr --json code"
+    assert_contains "$output" "$(printf 'contrase\303\261a requerida')" "UTF-8 sudo stderr --json detail"
+    if command -v python3 >/dev/null 2>&1; then
+      if ! printf '%s\n' "$output" | python3 -c '
 import json, sys
 doc = json.loads(sys.stdin.buffer.read().decode("utf-8"))
 assert doc["error"]["code"] == "permission", doc
 assert "contrase\u00f1a requerida" in doc["error"]["message"], doc
 '; then
-      fail "valid UTF-8 sudo stderr was corrupted in permission JSON: ${output}"
+        fail "valid UTF-8 sudo stderr was corrupted in permission JSON: ${output}"
+      fi
+    else
+      skip_assertion "UTF-8 sudo stderr strict UTF-8 decode requires python3"
     fi
     assert_tmpdir_clean "$perm_tmp" "UTF-8 sudo stderr --json"
 
