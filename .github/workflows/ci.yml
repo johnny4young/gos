@@ -99,7 +99,7 @@ jobs:
       - name: Install completion shells
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update || echo '::warning title=apt-get update::A package source failed to refresh; continuing with the indexes that did update.'
+          sudo apt-get -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=1 update || echo '::warning title=apt-get update::A package source failed to refresh; continuing with the indexes that did update.'
           sudo apt-get install -y zsh fish
 
       # Every tracked shell file, derived from git so a new script can never be
