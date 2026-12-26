@@ -133,6 +133,9 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .B GOS_LOCK_WAIT
 \&Non-negative integer seconds mutating commands wait for each held mutation lock (per lock, not per command) before failing with exit 5. Set to 0 (default) to fail fast; stale and foreign-host locks always fail fast. Invalid values fail with exit 2 and are reported by gos doctor. Default: 0.
 .TP
+.B GOS_AUTO_SWITCH
+\&Set to 0 to pause the gos env \-\-auto hook in this shell and the shells it starts: at the next prompt the project's Go leaves PATH, and the version activated with gos use applies. Unset it, or set it to 1, to resume. Default: unset.
+.TP
 .B GOS_NO_COLOR
 \&Set to 1 to disable interactive color and symbol styling. Default: unset.
 .TP

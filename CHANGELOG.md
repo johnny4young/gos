@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- `GOS_AUTO_SWITCH=0` pauses the `gos env --auto` hook (Bash, Zsh, and Fish): at the next prompt the hook removes its injected project version from `PATH` so `gos use <version>` applies inside a pinned project, and stops running until `GOS_AUTO_SWITCH` is unset or set to `1`. `gos status` reports when auto-switching is paused (and adds `auto_switch_paused` to `gos status --json`).
+
 ### Changed
 
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.

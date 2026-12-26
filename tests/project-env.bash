@@ -10,6 +10,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 script="${repo_root}/gos.sh"
 # shellcheck source=tests/lib-features.bash
 . "${repo_root}/tests/lib-features.bash"
+unset GOS_AUTO_SWITCH GOS_AUTO_PWD GOS_AUTO_MANIFEST GOS_AUTO_INSTALLED GOS_AUTO_STATE GOS_AUTO_BIN GOS_AUTO_HINTED
 
 # `gos env` output is meant to be run with `eval "$(gos env)"`, so a path
 # carrying shell metacharacters must be single-quoted, never interpolated raw,
@@ -1276,3 +1277,216 @@ for locale in C en_US.UTF-8; do
   done
 done
 pass "ordinary manifests and UTF-8 paths are unaffected by masking"
+
+# GOS_AUTO_SWITCH=0 pauses the auto-switch hook, strips any previously injected
+# version bin once, and resumes on unset or GOS_AUTO_SWITCH=1.
+case_dir="${test_root}/auto-switch-opt-out"
+mkdir -p "${case_dir}/project" "${case_dir}/missing" "${case_dir}/neutral" \
+  "${case_dir}/versions/go1.21.6/bin" "${case_dir}/bin" "${case_dir}/count-bin"
+printf '1.21.6\n' >"${case_dir}/project/.go-version"
+printf '1.99.0\n' >"${case_dir}/missing/.go-version"
+cat >"${case_dir}/versions/go1.21.6/bin/go" <<'OPT_OUT_GO'
+#!/usr/bin/env bash
+echo "go version go1.21.6 darwin/arm64"
+OPT_OUT_GO
+chmod +x "${case_dir}/versions/go1.21.6/bin/go"
+ln -s "$script" "${case_dir}/bin/gos"
+cat >"${case_dir}/count-bin/gos" <<COUNT_GOS
+#!/usr/bin/env bash
+printf 'call\n' >>"${case_dir}/gos-calls"
+exec bash "${script}" "\$@"
+COUNT_GOS
+chmod +x "${case_dir}/count-bin/gos"
+run_gos "$case_dir" bash "$script" env --auto
+assert_status 0 "$status" "env --auto for opt-out" "$output"
+printf '%s\n' "$output" >"${case_dir}/hook.sh"
+
+for hook_shell in bash zsh; do
+  if ! command -v "$hook_shell" >/dev/null 2>&1; then
+    skip_assertion "${hook_shell} auto-switch opt-out checks skipped: ${hook_shell} unavailable"
+    continue
+  fi
+  hook_flags=(-c)
+  [ "$hook_shell" != zsh ] || hook_flags=(-fc)
+
+  # a. Paused before entering project and missing: PATH unchanged, no hint, state paused.
+  # shellcheck disable=SC2016 # Expanded inside the child shell.
+  opt_out_err=$(
+    PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+      GOS_INSTALL_DIR="${case_dir}/go" \
+      GOS_VERSIONS_DIR="${case_dir}/versions" \
+      "$hook_shell" "${hook_flags[@]}" '
+        set -eu
+        source "$1"
+        before_path="$PATH"
+        GOS_AUTO_SWITCH=0
+        cd "$2"
+        __gos_auto_switch
+        [ "$PATH" = "$before_path" ] || exit 11
+        [ "${GOS_AUTO_STATE:-}" = "paused" ] || exit 12
+        cd "$3"
+        __gos_auto_switch
+        [ "$PATH" = "$before_path" ] || exit 13
+        [ "${GOS_AUTO_STATE:-}" = "paused" ] || exit 14
+      ' "$hook_shell" "${case_dir}/hook.sh" "${case_dir}/project" "${case_dir}/missing" 2>&1
+  ) || fail "${hook_shell} paused before entering project/missing failed (exit $?): ${opt_out_err}"
+  [ -z "$opt_out_err" ] || fail "${hook_shell} paused hook wrote to stderr: ${opt_out_err}"
+
+  # b & c. Pause while switched strips injected dir and preserves user PATH edits;
+  # unset GOS_AUTO_SWITCH and GOS_AUTO_SWITCH=1 both resume in the same directory.
+  # shellcheck disable=SC2016 # Expanded inside the child shell.
+  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="${case_dir}/go" \
+    GOS_VERSIONS_DIR="${case_dir}/versions" \
+    "$hook_shell" "${hook_flags[@]}" '
+      set -eu
+      source "$1"
+      cd "$2"
+      __gos_auto_switch
+      [ "${GOS_AUTO_BIN:-}" = "$3" ] || exit 21
+      export PATH="/custom/venv/bin:$PATH"
+      GOS_AUTO_SWITCH=0
+      __gos_auto_switch
+      case ":$PATH:" in *":$3:"*) exit 22 ;; esac
+      case ":$PATH:" in *":/custom/venv/bin:"*) ;; *) exit 23 ;; esac
+      [ -z "${GOS_AUTO_BIN+x}" ] || exit 24
+      [ -z "${GOS_AUTO_PWD+x}" ] || exit 25
+      [ "${GOS_AUTO_STATE:-}" = "paused" ] || exit 26
+      unset GOS_AUTO_SWITCH
+      __gos_auto_switch
+      [ "${GOS_AUTO_BIN:-}" = "$3" ] || exit 27
+      [ "${GOS_AUTO_STATE:-}" = "switched" ] || exit 28
+      GOS_AUTO_SWITCH=0
+      __gos_auto_switch
+      [ "${GOS_AUTO_STATE:-}" = "paused" ] || exit 29
+      GOS_AUTO_SWITCH=1
+      __gos_auto_switch
+      [ "${GOS_AUTO_BIN:-}" = "$3" ] || exit 30
+      [ "${GOS_AUTO_STATE:-}" = "switched" ] || exit 31
+    ' "$hook_shell" "${case_dir}/hook.sh" "${case_dir}/project" "${case_dir}/versions/go1.21.6/bin" \
+    || fail "${hook_shell} pause/resume cycle failed (exit $?)"
+
+  # d. Exported GOS_AUTO_SWITCH=0 before sourcing makes zero gos calls across dirs.
+  rm -f "${case_dir}/gos-calls"
+  # shellcheck disable=SC2016 # Expanded inside the child shell.
+  PATH="${case_dir}/count-bin:${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="${case_dir}/go" \
+    GOS_VERSIONS_DIR="${case_dir}/versions" \
+    GOS_AUTO_SWITCH=0 \
+    "$hook_shell" "${hook_flags[@]}" '
+      set -eu
+      source "$1"
+      for d in "$2" "$3" "$4"; do
+        cd "$d"
+        __gos_auto_switch
+      done
+    ' "$hook_shell" "${case_dir}/hook.sh" "${case_dir}/project" "${case_dir}/missing" "${case_dir}/neutral" \
+    || fail "${hook_shell} zero-call paused check failed (exit $?)"
+  [ ! -s "${case_dir}/gos-calls" ] \
+    || fail "${hook_shell} paused hook invoked gos: $(cat "${case_dir}/gos-calls")"
+
+  # f. Child shell inheriting GOS_AUTO_SWITCH=0, GOS_AUTO_BIN, and that dir on PATH
+  # strips the inherited dir when it loads the hook.
+  # shellcheck disable=SC2016 # Expanded inside the child shell.
+  PATH="${case_dir}/versions/go1.21.6/bin:${case_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="${case_dir}/go" \
+    GOS_VERSIONS_DIR="${case_dir}/versions" \
+    GOS_AUTO_SWITCH=0 \
+    GOS_AUTO_BIN="${case_dir}/versions/go1.21.6/bin" \
+    GOS_AUTO_STATE="switched" \
+    "$hook_shell" "${hook_flags[@]}" '
+      set -eu
+      cd "$2"
+      source "$1"
+      case ":$PATH:" in *":$3:"*) exit 41 ;; esac
+      [ -z "${GOS_AUTO_BIN+x}" ] || exit 42
+      [ "${GOS_AUTO_STATE:-}" = "paused" ] || exit 43
+    ' "$hook_shell" "${case_dir}/hook.sh" "${case_dir}/project" "${case_dir}/versions/go1.21.6/bin" \
+    || fail "${hook_shell} child shell inheriting paused hook failed (exit $?)"
+done
+
+# e. Bash PROMPT_COMMAND with set -eu and ERR trap preserves $? on the unswitch
+# prompt and the following paused prompt without firing errexit or ERR traps.
+# shellcheck disable=SC2016 # Expanded inside the child shell.
+PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_INSTALL_DIR="${case_dir}/go" \
+  GOS_VERSIONS_DIR="${case_dir}/versions" \
+  bash -c '
+    set -eu
+    trap "exit 99" ERR
+    seen=0
+    capture() { seen=$?; }
+    PROMPT_COMMAND=capture
+    source "$1"
+    cd "$2"
+    eval "$PROMPT_COMMAND"
+    [ "${GOS_AUTO_BIN:-}" = "$3" ] || exit 51
+    GOS_AUTO_SWITCH=0
+    (exit 7) && :
+    eval "$PROMPT_COMMAND"
+    [ "$seen" -eq 7 ] || exit 52
+    [ "${GOS_AUTO_STATE:-}" = "paused" ] || exit 53
+    [ -z "${GOS_AUTO_BIN+x}" ] || exit 54
+    (exit 9) && :
+    eval "$PROMPT_COMMAND"
+    [ "$seen" -eq 9 ] || exit 55
+    [ "${GOS_AUTO_STATE:-}" = "paused" ] || exit 56
+  ' bash "${case_dir}/hook.sh" "${case_dir}/project" "${case_dir}/versions/go1.21.6/bin" \
+  || fail "bash PROMPT_COMMAND under set -eu and ERR trap failed while pausing (exit $?)"
+
+# Fish opt-out: a, b, and c.
+run_gos "$case_dir" bash "$script" env --auto --fish
+assert_status 0 "$status" "env --auto --fish for opt-out" "$output"
+assert_contains "$output" 'GOS_AUTO_SWITCH' "env auto fish checks GOS_AUTO_SWITCH"
+assert_contains "$output" '__gos_auto_unswitch' "env auto fish defines __gos_auto_unswitch"
+if command -v fish >/dev/null 2>&1; then
+  fish_opt_out="${case_dir}/hook.fish"
+  printf '%s\n' "$output" >"$fish_opt_out"
+  fish --no-config --no-execute "$fish_opt_out" \
+    || fail "env --auto --fish opt-out output is not valid fish syntax"
+  # shellcheck disable=SC2016 # Fish expands $argv/$PATH/$GOS_AUTO_*, not Bash.
+  fish_opt_err=$(
+    PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+      GOS_INSTALL_DIR="${case_dir}/go" \
+      GOS_VERSIONS_DIR="${case_dir}/versions" \
+      fish --no-config -c '
+        source "$argv[1]"
+        set -l before_path (string join : -- $PATH)
+        set -gx GOS_AUTO_SWITCH 0
+        cd "$argv[2]"
+        __gos_auto_switch
+        test (string join : -- $PATH) = "$before_path"; or exit 61
+        test "$GOS_AUTO_STATE" = paused; or exit 62
+        cd "$argv[3]"
+        __gos_auto_switch
+        test (string join : -- $PATH) = "$before_path"; or exit 63
+        test "$GOS_AUTO_STATE" = paused; or exit 64
+        set -e GOS_AUTO_SWITCH
+        cd "$argv[2]"
+        __gos_auto_switch
+        test "$GOS_AUTO_BIN" = "$argv[4]"; or exit 65
+        set -gx PATH /custom/venv/bin $PATH
+        set -gx GOS_AUTO_SWITCH 0
+        __gos_auto_switch
+        not contains -- "$argv[4]" $PATH; or exit 66
+        contains -- /custom/venv/bin $PATH; or exit 67
+        not set -q GOS_AUTO_BIN; or exit 68
+        not set -q GOS_AUTO_PWD; or exit 69
+        test "$GOS_AUTO_STATE" = paused; or exit 70
+        set -e GOS_AUTO_SWITCH
+        __gos_auto_switch
+        test "$GOS_AUTO_BIN" = "$argv[4]"; or exit 71
+        set -gx GOS_AUTO_SWITCH 0
+        __gos_auto_switch
+        test "$GOS_AUTO_STATE" = paused; or exit 72
+        set -gx GOS_AUTO_SWITCH 1
+        __gos_auto_switch
+        test "$GOS_AUTO_BIN" = "$argv[4]"; or exit 73
+      ' "$fish_opt_out" "${case_dir}/project" "${case_dir}/missing" \
+      "${case_dir}/versions/go1.21.6/bin" 2>&1
+  ) || fail "fish env --auto opt-out failed (exit $?): ${fish_opt_err}"
+  [ -z "$fish_opt_err" ] || fail "fish paused hook wrote to stderr: ${fish_opt_err}"
+else
+  skip_assertion "env --auto --fish opt-out check skipped: fish unavailable"
+fi
+pass "GOS_AUTO_SWITCH=0 pauses the auto-switch hook and resumes cleanly"

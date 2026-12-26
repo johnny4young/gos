@@ -128,6 +128,13 @@ run_json platforms --json
 assert_schema platforms "$output" "platforms"
 run_json status --json
 assert_schema status "$output" "status (flat)"
+assert_contains "$output" '"auto_switch_paused":false' "status auto_switch_paused default"
+GOS_TEST_AUTO_SWITCH=0 run_json status --json
+assert_schema status "$output" "status (auto-switch paused)"
+assert_contains "$output" '"auto_switch_paused":true' "status auto_switch_paused=0"
+GOS_TEST_AUTO_SWITCH=1 run_json status --json
+assert_schema status "$output" "status (auto-switch active)"
+assert_contains "$output" '"auto_switch_paused":false' "status auto_switch_paused=1"
 run_json which --json
 assert_schema which "$output" "which"
 run_json verify --json

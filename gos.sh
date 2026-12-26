@@ -5174,7 +5174,7 @@ _gos_predict_path_go() {
     return 1
   fi
 
-  if [ -n "${GOS_AUTO_STATE:-}" ] && _gos_versions_mode; then
+  if [ "${GOS_AUTO_SWITCH:-}" != "0" ] && [ -n "${GOS_AUTO_STATE:-}" ] && _gos_versions_mode; then
     _gos_path_pin=$(cmd___project_version "$PWD" 2>/dev/null) || _gos_path_pin=""
     pinned_go="${GOS_VERSIONS_DIR}/go${_gos_path_pin}/bin/go"
     if [ -n "$_gos_path_pin" ] && [ -x "$pinned_go" ]; then
@@ -7284,8 +7284,10 @@ cmd_status() {
   local versions_lock_dir="" versions_lock_raw versions_lock_rest versions_lock_pid="" versions_lock_host="" versions_lock_state="none"
   local supported_minors="" active_support="unknown" active_supported_json="null" project_support="unknown"
   local support_newest="" support_older="" active_minor="" project_minor=""
+  local auto_paused="false"
 
   _gos_set_json_from_args "$@" || return 1
+  [ "${GOS_AUTO_SWITCH:-}" != "0" ] || auto_paused="true"
 
   active=$(_gos_current)
   go_path=$(_gos_active_go_path 2>/dev/null) || go_path=""
@@ -7429,7 +7431,7 @@ cmd_status() {
     _gos_json_lock "$lock_state" "$lock_pid"
     printf ',"versions_lock":'
     _gos_json_lock "$versions_lock_state" "$versions_lock_pid"
-    printf ',"orphaned_staging":%s,"gos_version":' "$orphaned_staging"
+    printf ',"orphaned_staging":%s,"auto_switch_paused":%s,"gos_version":' "$orphaned_staging" "$auto_paused"
     _gos_json_string "$GOS_VERSION"
     printf '}\n'
     return 0
@@ -7477,6 +7479,9 @@ cmd_status() {
     fi
   else
     _gos_print_unusable_project 'Project:      ' "$project_status" "$resolved"
+  fi
+  if [ "$auto_paused" = "true" ]; then
+    _gos_print_styled_value 33 'Auto-switch:  ' 'paused' ' (GOS_AUTO_SWITCH=0)'
   fi
   if [ "$rollback_available" = "true" ] && [ -n "$rollback_version" ]; then
     printf 'Rollback:     available (go%s)\n' "$rollback_version"
@@ -7850,7 +7855,36 @@ _gos_shquote_fish() {
 
 _gos_env_auto_posix() {
   cat <<'GOS_ENV_AUTO_POSIX'
+__gos_auto_unswitch() {
+  local gos_p
+  # Strip only the leftmost (hook-injected) GOS_AUTO_BIN entry so PATH edits
+  # made inside a project (venv, nvm, direnv, custom exports) are preserved.
+  if [ -n "${GOS_AUTO_BIN:-}" ]; then
+    gos_p=":${PATH:-}:"
+    case "$gos_p" in
+      *":${GOS_AUTO_BIN}:"*)
+        gos_p="${gos_p%%":${GOS_AUTO_BIN}:"*}:${gos_p#*":${GOS_AUTO_BIN}:"}"
+        ;;
+    esac
+    gos_p="${gos_p#:}"
+    PATH="${gos_p%:}"
+    export PATH
+    unset GOS_AUTO_BIN
+  fi
+}
+
 __gos_auto_switch_run() {
+  # Paused: drop the injected entry once, and forget PWD so resuming switches again.
+  if [ "${GOS_AUTO_SWITCH:-}" = "0" ]; then
+    if [ -n "${GOS_AUTO_PWD:-}${GOS_AUTO_BIN:-}" ] || [ "${GOS_AUTO_STATE:-}" != "paused" ]; then
+      __gos_auto_unswitch
+      unset GOS_AUTO_PWD
+      GOS_AUTO_STATE="paused"
+      export GOS_AUTO_STATE
+    fi
+    return 0
+  fi
+
   local gos_versions_dir=""
   if [ "${GOS_VERSIONS_DIR+x}" = "x" ]; then
     gos_versions_dir="$GOS_VERSIONS_DIR"
@@ -7875,7 +7909,7 @@ __gos_auto_switch_run() {
   # Git branch switch, or changing GOWORK still invalidates the cached PATH.
   local gos_version gos_bin gos_key gos_manifest="" gos_manifest_line gos_trimmed
   local gos_dir="$PWD" gos_candidate gos_installed="$gos_versions_dir"
-  local gos_has_pin gos_pin_found gos_p
+  local gos_has_pin gos_pin_found
   local gos_gowork="" gos_gowork_file="" gos_gowork_is_auto=false gos_wdir gos_decl
   # Only an exported GOWORK reaches gos and go; the fork runs only when it is set.
   if [ -n "${GOWORK+x}" ]; then
@@ -8011,20 +8045,7 @@ __gos_auto_switch_run() {
   GOS_AUTO_STATE="none"
   export GOS_AUTO_PWD GOS_AUTO_STATE
 
-  # Strip only the leftmost (hook-injected) GOS_AUTO_BIN entry so PATH edits
-  # made inside a project (venv, nvm, direnv, custom exports) are preserved.
-  if [ -n "${GOS_AUTO_BIN:-}" ]; then
-    gos_p=":${PATH}:"
-    case "$gos_p" in
-      *":${GOS_AUTO_BIN}:"*)
-        gos_p="${gos_p%%":${GOS_AUTO_BIN}:"*}:${gos_p#*":${GOS_AUTO_BIN}:"}"
-        ;;
-    esac
-    gos_p="${gos_p#:}"
-    PATH="${gos_p%:}"
-    export PATH
-    unset GOS_AUTO_BIN
-  fi
+  __gos_auto_unswitch
 
   gos_version=$(gos __project-version 2>/dev/null || true)
   if [ -n "$gos_version" ]; then
@@ -8089,7 +8110,25 @@ GOS_ENV_AUTO_POSIX
 
 _gos_env_auto_fish() {
   cat <<'GOS_ENV_AUTO_FISH'
+function __gos_auto_unswitch
+  if set -q GOS_AUTO_BIN
+    if set -l idx (contains -i -- "$GOS_AUTO_BIN" $PATH)
+      set -e PATH[$idx]
+    end
+    set -e GOS_AUTO_BIN
+  end
+end
+
 function __gos_auto_switch --on-variable PWD --on-event fish_prompt
+  if test "$GOS_AUTO_SWITCH" = 0
+    if test -n "$GOS_AUTO_PWD$GOS_AUTO_BIN"; or test "$GOS_AUTO_STATE" != paused
+      __gos_auto_unswitch
+      set -e GOS_AUTO_PWD
+      set -gx GOS_AUTO_STATE paused
+    end
+    return 0
+  end
+
   set -l gos_versions_dir ""
   if set -q GOS_VERSIONS_DIR
     set gos_versions_dir "$GOS_VERSIONS_DIR"
@@ -8215,12 +8254,7 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
   set -g GOS_AUTO_INSTALLED "$gos_installed"
   set -gx GOS_AUTO_STATE none
 
-  if set -q GOS_AUTO_BIN
-    if set -l idx (contains -i -- "$GOS_AUTO_BIN" $PATH)
-      set -e PATH[$idx]
-    end
-    set -e GOS_AUTO_BIN
-  end
+  __gos_auto_unswitch
 
   set -l gos_version (gos __project-version 2>/dev/null)
   if test -n "$gos_version"
@@ -10405,6 +10439,7 @@ GOS_ALLOW_UNSUPPORTED_OS|gos|unset|Set to 1 to bypass macOS minimum-version chec
 GOS_REQUIRE_ATTESTATION|gos,install.sh,install.ps1|unset|Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update, gos self-verify, and installs with install.sh or install.ps1. When unset or 0, unavailable attestation verification warns during self-update and installs and reports unavailable in self-verify. An explicit verification failure always aborts: gos exits 4, install.sh exits 1, and install.ps1 stops with an error. Setting 1 also makes unpinned installers from main fail, and checks a local install.ps1 package, which is otherwise not checked.
 GOS_FEED_TTL|gos|600|Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata.
 GOS_LOCK_WAIT|gos|0|Non-negative integer seconds mutating commands wait for each held mutation lock (per lock, not per command) before failing with exit 5. Set to 0 (default) to fail fast; stale and foreign-host locks always fail fast. Invalid values fail with exit 2 and are reported by gos doctor.
+GOS_AUTO_SWITCH|gos|unset|Set to 0 to pause the gos env --auto hook in this shell and the shells it starts: at the next prompt the project's Go leaves PATH, and the version activated with gos use applies. Unset it, or set it to 1, to resume.
 GOS_NO_COLOR|gos|unset|Set to 1 to disable interactive color and symbol styling.
 NO_COLOR|gos|unset|The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS_NO_COLOR=1).
 TERM|gos|from the terminal|TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json.
