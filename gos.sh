@@ -7126,6 +7126,57 @@ _gos_verify_release_attestation() {
   return 0
 }
 
+# Isolate gh's Sigstore cache when running as root so sudo does not leave
+# root-owned files under the invoking user's HOME.
+_gos_verify_release_attestation_safe() {
+  local target_file="$1" gh_parent="" gh_tmp=""
+  local had_cache="false" old_cache="" had_state="false" old_state=""
+
+  if ! _gos_is_root || ! command -v gh &>/dev/null; then
+    _gos_verify_release_attestation "$target_file"
+    return $?
+  fi
+
+  if [ -n "${TMPDIR:-}" ]; then
+    gh_parent=$(_gos_root_only_dir "$TMPDIR") || gh_parent=""
+  fi
+  if [ -z "$gh_parent" ]; then
+    gh_parent=$(_gos_root_only_dir /tmp) || gh_parent=""
+  fi
+  if [ -n "$gh_parent" ]; then
+    gh_tmp=$(mktemp -d "${gh_parent%/}/gos-gh.XXXXXX" 2>/dev/null) || gh_tmp=""
+  fi
+  if [ -z "$gh_tmp" ]; then
+    _GOS_ATTESTATION_STATE="unavailable"
+    _GOS_ATTESTATION_DETAIL="could not create an isolated temporary directory for gh"
+    return 0
+  fi
+
+  if [ "${XDG_CACHE_HOME+x}" = "x" ]; then
+    had_cache="true"
+    old_cache="$XDG_CACHE_HOME"
+  fi
+  if [ "${XDG_STATE_HOME+x}" = "x" ]; then
+    had_state="true"
+    old_state="$XDG_STATE_HOME"
+  fi
+  mkdir -p "${gh_tmp}/cache" "${gh_tmp}/state" 2>/dev/null || true
+  export XDG_CACHE_HOME="${gh_tmp}/cache" XDG_STATE_HOME="${gh_tmp}/state"
+  _gos_verify_release_attestation "$target_file"
+  if [ "$had_cache" = "true" ]; then
+    export XDG_CACHE_HOME="$old_cache"
+  else
+    unset XDG_CACHE_HOME
+  fi
+  if [ "$had_state" = "true" ]; then
+    export XDG_STATE_HOME="$old_state"
+  else
+    unset XDG_STATE_HOME
+  fi
+  rm -rf "$gh_tmp"
+  return 0
+}
+
 # Verify the running script against the checksums published with its own
 # release, and, when the GitHub CLI can do it, against the release's build
 # attestation pinned to the release workflow. A checksum mismatch or a failed
@@ -7194,7 +7245,7 @@ cmd_self_verify() {
 
   # Provenance: only meaningful once the bytes are the released ones.
   if [ "$checksum_state" = "match" ]; then
-    _gos_verify_release_attestation "$script_path"
+    _gos_verify_release_attestation_safe "$script_path"
     attestation="$_GOS_ATTESTATION_STATE"
     attestation_detail="$_GOS_ATTESTATION_DETAIL"
     if [ "$attestation" = "failed" ]; then
@@ -8513,7 +8564,7 @@ cmd_self_update() {
 
   # Verify the release build attestation pinned to the release workflow so
   # self-update does not rely solely on checksums.txt from the same release.
-  _gos_verify_release_attestation "$new_script"
+  _gos_verify_release_attestation_safe "$new_script"
   case "$_GOS_ATTESTATION_STATE" in
     verified)
       echo "Attestation verified (${GOS_RELEASE_SIGNER_WORKFLOW})."

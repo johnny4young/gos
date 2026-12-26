@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Fixed
+
+- `gos self-update` and `gos self-verify` now isolate `gh`'s Sigstore cache (`XDG_CACHE_HOME` and `XDG_STATE_HOME`) to a root-only temporary directory when running as root, so `sudo gos self-update` does not leave root-owned files under the invoking user's `HOME`.
+
 ### Changed
 
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.
