@@ -151,6 +151,63 @@ FEED_SELECTION_OUTPUT
   || fail "unordered feed selection failed. Output: ${feed_selection_output}"
 pass "latest and bare-minor resolution are independent of feed ordering"
 
+newest_in_minor_output="$(
+  PATH="${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="${test_root}/newest-in-minor/go" \
+    GOS_CACHE_DIR="${test_root}/newest-in-minor/cache" \
+    GOS_TEST_REAL_MV="$real_mv" \
+    bash -c '
+      set -euo pipefail
+      . "$1"
+      json=$(cat <<"JSON"
+[
+  {"version":"go1.20.14"},
+  {"version":"go1.2.1"},
+  {"version":"go1.2"},
+  {"version":"go1.2.2"},
+  {"version":"go1.21.4"},
+  {"version":"go1.21.10"},
+  {"version":"go1.21.6"},
+  {"version":"go1.22rc1"}
+]
+JSON
+)
+      printf "m1.2=%s\n" "$(_gos_newest_in_minor "$json" 1.2)"
+      printf "m1.20=%s\n" "$(_gos_newest_in_minor "$json" 1.20)"
+      printf "m1.21=%s\n" "$(_gos_newest_in_minor "$json" 1.21)"
+      if _gos_newest_in_minor "$json" 1.22 >/dev/null 2>&1; then
+        printf "m1.22=unexpected\n"
+      else
+        printf "m1.22=none\n"
+      fi
+      printf "m1.22pre=%s\n" "$(_gos_newest_in_minor "$json" 1.22 true)"
+      if _gos_newest_in_minor "$json" 1.99 >/dev/null 2>&1; then
+        printf "m1.99=unexpected\n"
+      else
+        printf "m1.99=none\n"
+      fi
+      if _gos_newest_in_minor "$json" "1.2.0" >/dev/null 2>&1; then
+        printf "bad=unexpected\n"
+      else
+        printf "bad=rejected\n"
+      fi
+    ' bash "$sourceable_script"
+)"
+expected_newest_in_minor="$(
+  cat <<'NEWEST_IN_MINOR_OUTPUT'
+m1.2=1.2.2
+m1.20=1.20.14
+m1.21=1.21.10
+m1.22=none
+m1.22pre=1.22rc1
+m1.99=none
+bad=rejected
+NEWEST_IN_MINOR_OUTPUT
+)"
+[ "$newest_in_minor_output" = "$expected_newest_in_minor" ] \
+  || fail "_gos_newest_in_minor failed. Output: ${newest_in_minor_output}"
+pass "_gos_newest_in_minor handles unordered feeds, 1.2 vs 1.20, pre-releases, and misses"
+
 # The helper must honor the same output routing as all install progress,
 # including when it is called from a recovery path.
 case_dir="${test_root}/restore-progress"

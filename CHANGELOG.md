@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- GitHub Action (`action.yml`) now warns when a `go X.Y.Z` directive in `go.mod` or `go.work` keeps the job on an older patch of a supported minor, adds the opt-in `latest-patch` input (default `false`) to install the newest patch of that minor without affecting `go-version`, `toolchain`, `.go-version`, or `.tool-versions` pins, and exposes the `patch-behind` output (`true`, `false`, or `unknown`).
+- `gos check --json` now includes `latest_patch` and `patch_behind` from the go.dev default feed (`null` when no Go is active or the feed lists no stable release of the active minor), and `gos use --print --json` now includes `directive` (`"go"`, `"toolchain"`, or `null`).
+
 ### Changed
 
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.

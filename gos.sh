@@ -1491,6 +1491,32 @@ EOF_VERSIONS
   _gos_resolved_latest_from_all="$use_all"
 }
 
+# Print the semantic maximum version of minor X.Y from feed JSON, or return 1
+# when none matches.
+_gos_newest_in_minor() {
+  local LC_ALL=C json="$1" minor="$2" include_pre="${3:-false}"
+  local minor_re='^[0-9]+\.[0-9]+$' escaped pattern resolved
+
+  [ -n "$json" ] || return 1
+  [[ "$minor" =~ $minor_re ]] || return 1
+
+  escaped=${minor//./\\.}
+  if [ "$include_pre" = "true" ]; then
+    pattern="^${escaped}(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$"
+  else
+    pattern="^${escaped}(\.[0-9]+)?$"
+  fi
+  resolved=$(
+    _gos_feed_versions "$json" \
+      | grep -E "$pattern" \
+      | _gos_sort_versions \
+      | tail -1
+  ) || resolved=""
+
+  [ -n "$resolved" ] || return 1
+  printf '%s\n' "$resolved"
+}
+
 # Resolve a bare X.Y version to the newest matching release in the feed.
 # Since Go 1.21 the first release of every minor ships as X.Y.0, so `gos
 # install 1.22` (or a go.mod `go 1.22` directive) has no matching archive.
@@ -1499,7 +1525,7 @@ EOF_VERSIONS
 # Prints the input unchanged when it already has a patch or pre-release
 # component, or when the feed is unavailable.
 _gos_resolve_bare_minor() {
-  local version="$1" include_pre="${2:-false}" json resolved escaped pattern
+  local version="$1" include_pre="${2:-false}" json resolved
 
   if ! _gos_version_is_bare_minor "$version"; then
     printf '%s\n' "$version"
@@ -1513,18 +1539,7 @@ _gos_resolve_bare_minor() {
     printf '%s\n' "$version"
     return 0
   }
-  escaped=${version//./\\.}
-  if [ "$include_pre" = "true" ]; then
-    pattern="^${escaped}(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$"
-  else
-    pattern="^${escaped}(\.[0-9]+)?$"
-  fi
-  resolved=$(
-    _gos_feed_versions "$json" \
-      | grep -E "$pattern" \
-      | _gos_sort_versions \
-      | tail -1
-  ) || resolved=""
+  resolved=$(_gos_newest_in_minor "$json" "$version" "$include_pre") || resolved=""
 
   if [ -n "$resolved" ]; then
     printf '%s\n' "$resolved"
@@ -4775,7 +4790,8 @@ _gos_go_line_outranks_toolchain() {
 # Resolve the Go version requested by a go.mod or go.work file. Like the Go
 # toolchain itself, use the newer of the `toolchain goX.Y.Z` and `go X.Y`
 # directives; only the first `go` directive is considered. Handles inline `//` comments, optional quotes, and CRLF endings.
-# When $2 is "go-only", ignore `toolchain` and return only the `go` directive.
+# When $2 is "go-only", ignore `toolchain` and return only the `go` directive;
+# when "directive", print which directive won ("go" or "toolchain").
 _gos_read_go_mod_version() {
   local file="$1" mode="${2:-default}" directives go_version toolchain
   # In a UTF-8 locale the macOS awk stops at an invalid byte and quotes the raw line.
@@ -4807,9 +4823,17 @@ _gos_read_go_mod_version() {
   toolchain="${directives#* }"
 
   if [ -z "$toolchain" ] || { [ -n "$go_version" ] && _gos_go_line_outranks_toolchain "$go_version" "$toolchain"; }; then
-    printf '%s\n' "$go_version"
+    if [ "$mode" = "directive" ]; then
+      printf 'go\n'
+    else
+      printf '%s\n' "$go_version"
+    fi
   else
-    printf '%s\n' "$toolchain"
+    if [ "$mode" = "directive" ]; then
+      printf 'toolchain\n'
+    else
+      printf '%s\n' "$toolchain"
+    fi
   fi
 }
 
@@ -5490,6 +5514,7 @@ cmd_latest() {
 cmd_check() {
   local latest current up_to_date ahead_of_latest="false" gos_latest="" gos_up_to_date="null"
   local supported_minors="" support_status="unknown" supported_json="null" support_newest="" support_older="" support_minor=""
+  local latest_patch="" patch_behind="null" current_minor=""
   local installed
   _gos_set_json_from_args "$@" || return 1
   _gos_validate_feed_ttl || return 1
@@ -5515,6 +5540,16 @@ cmd_check() {
     supported_minors=$(_gos_supported_minors) || supported_minors=""
     support_status=$(_gos_version_support "$current" "$supported_minors")
     supported_json=$(_gos_support_json_value "$support_status")
+    current_minor=$(_gos_version_minor_line "$current")
+    if latest_patch=$(_gos_newest_in_minor "${GOS_FEED_JSON_DEFAULT:-}" "$current_minor" false); then
+      if _gos_go_version_is_newer "$latest_patch" "$current"; then
+        patch_behind="true"
+      else
+        patch_behind="false"
+      fi
+    else
+      latest_patch=""
+    fi
   fi
 
   gos_latest=$(_gos_fetch_latest_gos_release 2>/dev/null) || gos_latest=""
@@ -5535,7 +5570,13 @@ cmd_check() {
     fi
     printf ',"latest":'
     _gos_json_string "go${latest}"
-    printf ',"up_to_date":%s,"supported":%s,"gos":{"current":' "$up_to_date" "$supported_json"
+    printf ',"up_to_date":%s,"supported":%s,"latest_patch":' "$up_to_date" "$supported_json"
+    if [ -n "$latest_patch" ]; then
+      _gos_json_string "go${latest_patch}"
+    else
+      printf 'null'
+    fi
+    printf ',"patch_behind":%s,"gos":{"current":' "$patch_behind"
     _gos_json_string "v${GOS_VERSION}"
     printf ',"latest":'
     if [ -n "$gos_latest" ]; then
@@ -7606,10 +7647,21 @@ cmd_use() {
   # for scripts and CI. Bare go<version> on stdout keeps it composable.
   if [ "$print_only" = "true" ]; then
     if _gos_json_enabled; then
+      local directive=""
+      case "$source" in
+        */.go-version | */.tool-versions | .go-version | .tool-versions) ;;
+        *) directive=$(_gos_read_go_mod_version "$source" directive) || directive="" ;;
+      esac
       printf '{"version":'
       _gos_json_string "go${version}"
       printf ',"source":'
       _gos_json_string "$source"
+      printf ',"directive":'
+      if [ -n "$directive" ]; then
+        _gos_json_string "$directive"
+      else
+        printf 'null'
+      fi
       printf '}\n'
     else
       printf 'go%s\n' "$version"
