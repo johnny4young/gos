@@ -64,7 +64,7 @@ jobs:
       # Lets the job prove its identity to the Claude API (WIF).
       id-token: write
     steps:
-      - uses: centinela-dev/centinela@cfab8984be85cb5d7d9125c71ca54a07c45f8355 # v1.14.0
+      - uses: centinela-dev/centinela@edb97b18099071dcc23789ecc1c799f8ea08f986 # v1.16.2
         with:
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
           app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
@@ -89,7 +89,7 @@ jobs:
       statuses: write
       id-token: write
     steps:
-      - uses: centinela-dev/centinela@cfab8984be85cb5d7d9125c71ca54a07c45f8355 # v1.14.0
+      - uses: centinela-dev/centinela@edb97b18099071dcc23789ecc1c799f8ea08f986 # v1.16.2
         with:
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
           allow-learning-prs: 'true'
