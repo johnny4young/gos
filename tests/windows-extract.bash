@@ -594,11 +594,13 @@ TILES
     ' bash "${test_root}/gos-lib.sh" "$known_dir" 2>&1
   )" || status=$?
   assert_status 0 "$status" "production sumdb note helper" "$raw_tiles"
-  if command -v cygpath >/dev/null 2>&1; then
+  if "$py_path" -I -c 'import os, sys; sys.exit(0 if os.linesep == "\r\n" else 1)' >/dev/null 2>&1 </dev/null; then
     case "$raw_tiles" in
       *$'\r'*) ;;
       *) fail "expected Windows python3 to emit CRLF in _gos_sumdb_note_helper output" ;;
     esac
+  elif [ -n "${GITHUB_ACTIONS:-}" ] && command -v cygpath >/dev/null 2>&1; then
+    fail "expected Windows CI python3 (${py_path}) to use CRLF line endings"
   fi
   [ "${raw_tiles//$'\r'/}" = "$(cat "${known_dir}/expected-tiles")" ] \
     || fail "production sumdb note helper tiles mismatch: ${raw_tiles}"
