@@ -629,6 +629,23 @@ canary_pre_run = canary_pre_step["run"].to_s
 ].each do |fragment|
   assert(canary_pre_run.include?(fragment), "canary pre-release step must include #{fragment}")
 end
+canary_sumdb_step = step_named(canary_steps, "Verify toolchain against sumdb")
+assert(canary_sumdb_step, "canary must define a sumdb verification step")
+assert(!canary_sumdb_step.key?("if"), "canary sumdb step must run on every OS in the matrix")
+assert(canary_sumdb_step.dig("env", "GOS_REQUIRE_CHECKSUM") == "feed", "canary sumdb step must require feed checksums")
+assert(canary_sumdb_step.dig("env", "GOS_VERIFY") == "sumdb", "canary sumdb step must enable sumdb verification")
+assert(canary_sumdb_step.dig("env", "GOS_REQUIRE_SUMDB_SIGNATURE") == "1", "canary sumdb step must require sumdb signature verification")
+canary_sumdb_run = canary_sumdb_step["run"].to_s
+[
+  "canary-sumdb-go",
+  "./gos.sh latest",
+  "./gos.sh verify --json",
+  '"sumdb":"verified"',
+  '"sumdb_signature":"verified"',
+  '"ok":true'
+].each do |fragment|
+  assert(canary_sumdb_run.include?(fragment), "canary sumdb step must include #{fragment}")
+end
 assert(canary.dig("jobs", "live-feed", "permissions", "issues") == "write", "canary job must be allowed to open its tracking issue")
 canary_failure_step = canary.dig("jobs", "live-feed", "steps").find { |step| step["if"].to_s == "failure()" }
 assert(canary_failure_step, "canary must open or update a tracking issue when it fails")

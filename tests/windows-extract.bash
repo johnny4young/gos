@@ -527,17 +527,169 @@ output=$(PATH="$case_bin" GOS_INSTALL_DIR="$install_dir" GOS_CACHE_DIR="${case_d
 assert_contains "$output" '"ok":true' "Windows verify snapshot"
 pass "Windows verification reads private cache snapshots and reports JSON success"
 
-# tests/sumdb.bash does not run on Windows, so check here that Git Bash can run
-# the python3 path that the sumdb signature check resolves.
+# tests/sumdb.bash does not run on Windows, so exercise _gos_sumdb_python,
+# _gos_sumdb_note_helper and _gos_sumdb_authenticate here with real python3.
 if (cd / && python3 -I -c 'import hashlib') >/dev/null 2>&1 </dev/null; then
   sed '$d' "$script" >"${test_root}/gos-lib.sh"
+
   status=0
   # shellcheck disable=SC2016
-  output=$(bash -c '. "$1"; python=$(_gos_sumdb_python) && "$python" -I -c "print(\"ran\")"' \
-    bash "${test_root}/gos-lib.sh" 2>&1) || status=$?
+  output="$(
+    bash -c '
+      . "$1"
+      python=$(_gos_sumdb_python) || exit 1
+      printf "path=%s\n" "$python"
+      "$python" -I -c "print(\"ran\")"
+    ' bash "${test_root}/gos-lib.sh" 2>&1
+  )" || status=$?
   assert_status 0 "$status" "resolved python3" "$output"
-  [ "${output%$'\r'}" = "ran" ] || fail "resolved python3 did not run: ${output}"
+  py_path_line="${output%%$'\n'*}"
+  py_path="${py_path_line#path=}"
+  py_ran="${output#*$'\n'}"
+  [ "$py_path_line" != "$output" ] || fail "resolved python3 output missing path marker: ${output}"
+  if command -v cygpath >/dev/null 2>&1; then
+    case "$py_path" in
+      /*) ;;
+      *) fail "expected cygpath -u POSIX path for python3, got: ${py_path}" ;;
+    esac
+  fi
+  [ "${py_ran%$'\r'}" = "ran" ] || fail "resolved python3 did not run: ${output}"
   pass "the python3 resolved for the sumdb signature can run"
+
+  # Production-key check on a recorded sum.golang.org lookup plus an unknown
+  # second signature (matching dual-signed notes), in a directory with spaces.
+  known_dir="${test_root}/sumdb auth dir"
+  mkdir -p "$known_dir"
+  cat >"${known_dir}/recorded" <<'LOOKUP'
+49871717
+golang.org/toolchain v0.0.1-go1.26.0.linux-amd64 h1:1p2G5COR51f8Q3EQ4HLJQDDL2ytLEqfL/yTawB0Jr8w=
+golang.org/toolchain v0.0.1-go1.26.0.linux-amd64/go.mod h1:8wlg68NqwW7eMnI1aABk/C2pDYXj8mrMY4TyRfiLeS0=
+
+go.sum database tree
+74774998
+/0QxR7I4JhZOnUJttoJPC3NFFZ0w1zy+rTfjp3xR7j0=
+
+— sum.golang.org Az3grkYv27ZNgRhzZOf7NfWUIT0VAVX7bkOyoRMjousPMzcRMIv/i5J/lw20FTQCAWvVNle5dS6u8H8R5MoL8xrIigw=
+— sum.golang.org yYdAfwUFBQUFBQUFBQUFBQUFBQU=
+LOOKUP
+  cat >"${known_dir}/expected-tiles" <<'TILES'
+tile/8/3/000.p/4
+tile/8/2/002
+tile/8/1/760
+tile/8/0/x194/811
+tile/8/2/004.p/116
+tile/8/1/x001/140.p/249
+tile/8/0/x292/089.p/214
+ok
+TILES
+  cp "${known_dir}/recorded" "${known_dir}/sumdb-lookup"
+  status=0
+  # shellcheck disable=SC2016
+  raw_tiles="$(
+    bash -c '
+      . "$1"
+      CDPATH="" cd -- "$2"
+      python=$(_gos_sumdb_python)
+      _gos_sumdb_note_helper "$python" tiles
+    ' bash "${test_root}/gos-lib.sh" "$known_dir" 2>&1
+  )" || status=$?
+  assert_status 0 "$status" "production sumdb note helper" "$raw_tiles"
+  if command -v cygpath >/dev/null 2>&1; then
+    case "$raw_tiles" in
+      *$'\r'*) ;;
+      *) fail "expected Windows python3 to emit CRLF in _gos_sumdb_note_helper output" ;;
+    esac
+  fi
+  [ "${raw_tiles//$'\r'/}" = "$(cat "${known_dir}/expected-tiles")" ] \
+    || fail "production sumdb note helper tiles mismatch: ${raw_tiles}"
+
+  sed 's/^74774998$/74774999/' "${known_dir}/recorded" >"${known_dir}/sumdb-lookup"
+  status=0
+  # shellcheck disable=SC2016
+  bad_sig_out="$(
+    bash -c '
+      . "$1"
+      CDPATH="" cd -- "$2"
+      python=$(_gos_sumdb_python)
+      _gos_sumdb_note_helper "$python" tiles
+    ' bash "${test_root}/gos-lib.sh" "$known_dir" 2>&1
+  )" || status=$?
+  [ "$status" -ne 0 ] || fail "tampered production sumdb note must fail"
+  [ "${bad_sig_out//$'\r'/}" = "signature" ] \
+    || fail "tampered production sumdb note reason: ${bad_sig_out}"
+  pass "the production key verifies a dual-signed sum.golang.org note and rejects tampering"
+
+  # 2-record vector signed with the tests/sumdb.bash test key: record 0 is
+  # go1.24.0.windows-amd64, tile/8/0/000.p/2 holds [leaf0|leaf1], root is node(leaf0, leaf1).
+  auth_dir="${test_root}/sumdb auth roundtrip"
+  mkdir -p "$auth_dir"
+  cat >"${auth_dir}/recorded" <<'LOOKUP'
+0
+golang.org/toolchain v0.0.1-go1.24.0.windows-amd64 h1:3Pq4MkdmsP+OJ9fMYl7UkmKBjORjaTJ/nzTt2s+Br+g=
+golang.org/toolchain v0.0.1-go1.24.0.windows-amd64/go.mod h1:8wlg68NqwW7eMnI1aABk/C2pDYXj8mrMY4TyRfiLeS0=
+
+go.sum database tree
+2
+rABDxAqVWcQTTvcYAmk2O51k/S7zePaoe5qRbBe0Xws=
+
+— sum.golang.org EWTJt1I6bWV70CKK6OWTuS8ErAOI8cOEVNOUFLKUAVkR9Nbe4AB5Ots5Lkl23/SVRrn+aHGgR932WLxn6gbgNJwJBwA=
+— sum.golang.org yYdAfwUFBQUFBQUFBQUFBQUFBQU=
+LOOKUP
+  test_sumdb_key='sum.golang.org+1164c9b7+AYqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29c'
+  good_tile_b64='wjBihCI648HHHRZvxjfKfvT1g7dnUjh14YrlPAeQJT2AztKL+e6pNFZXu74zdB0kU7lIIaDBZ4bIti0ufxu4Lw=='
+  # Mutate sibling bytes at offset >= 32 (record 0 hashes its own leaf locally).
+  bad_tile_b64='wjBihCI648HHHRZvxjfKfvT1g7dnUjh14YrlPAeQJT2AztKL+e6pNFZXu74zdB0kU7lIIaDBZ4bIti0uAAAALw=='
+  sumdb_url_log="${test_root}/sumdb-urls.log"
+
+  run_sumdb_auth() {
+    local tile_b64="$1"
+    : >"$sumdb_url_log"
+    status=0
+    # shellcheck disable=SC2016
+    auth_out="$(
+      bash -c '
+        . "$1"
+        _GOS_SUMDB_KEY="$3"
+        python=$(_gos_sumdb_python)
+        url_log="$4"
+        tile_b64="$5"
+        _gos_sumdb_download() {
+          printf "%s\n" "$1" >>"$url_log"
+          if [ "$1" != "https://sum.golang.org/tile/8/0/000.p/2" ]; then
+            return 2
+          fi
+          "$python" -I -c "import base64, sys; sys.stdout.buffer.write(base64.b64decode(sys.argv[1]))" \
+            "$tile_b64" >"$2"
+        }
+        rc=0
+        _gos_sumdb_authenticate "$2" "https://sum.golang.org" "no-netrc" \
+          "golang.org/toolchain@v0.0.1-go1.24.0.windows-amd64" true "$python" || rc=$?
+        printf "rc=%s\nerr=%s\n" "$rc" "${_GOS_SUMDB_ERROR:-}"
+      ' bash "${test_root}/gos-lib.sh" "$auth_dir" "$test_sumdb_key" "$sumdb_url_log" "$tile_b64" 2>&1
+    )" || status=$?
+    assert_status 0 "$status" "sumdb authenticate child" "$auth_out"
+    auth_rc="${auth_out%%$'\n'*}"
+    auth_err="${auth_out#*$'\n'}"
+  }
+
+  cp "${auth_dir}/recorded" "${auth_dir}/sumdb-lookup"
+  run_sumdb_auth "$good_tile_b64"
+  [ "$auth_rc" = "rc=0" ] || fail "_gos_sumdb_authenticate happy path failed (${auth_rc}): ${auth_err}"
+  [ "$auth_err" = "err=" ] || fail "_gos_sumdb_authenticate happy path recorded error: ${auth_err}"
+  [ "$(cat "$sumdb_url_log")" = "https://sum.golang.org/tile/8/0/000.p/2" ] \
+    || fail "_gos_sumdb_authenticate fetched unexpected tile URLs: $(cat "$sumdb_url_log")"
+
+  run_sumdb_auth "$bad_tile_b64"
+  [ "$auth_rc" != "rc=0" ] || fail "_gos_sumdb_authenticate must reject tampered sibling hash"
+  assert_contains "$auth_err" "(inclusion)" "tampered proof tile error"
+
+  sed 's/^2$/3/' "${auth_dir}/recorded" >"${auth_dir}/sumdb-lookup"
+  run_sumdb_auth "$good_tile_b64"
+  [ "$auth_rc" != "rc=0" ] || fail "_gos_sumdb_authenticate must reject tampered signature"
+  assert_contains "$auth_err" "(signature)" "tampered signature error"
+  [ ! -s "$sumdb_url_log" ] \
+    || fail "_gos_sumdb_authenticate must not fetch tiles after signature failure: $(cat "$sumdb_url_log")"
+  pass "_gos_sumdb_authenticate verifies dual-signed proofs and fails closed on tampering"
 else
   skip_assertion "the resolved python3 check needs a working python3"
 fi
