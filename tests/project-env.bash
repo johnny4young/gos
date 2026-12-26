@@ -1276,3 +1276,100 @@ for locale in C en_US.UTF-8; do
   done
 done
 pass "ordinary manifests and UTF-8 paths are unaffected by masking"
+
+# SemVer pre-releases in .go-version, .tool-versions, pin, and use.
+case_dir="${test_root}/semver-prerelease-project"
+semver_versions="${case_dir}/versions"
+mkdir -p "${semver_versions}/go1.22rc1/bin"
+printf '#!/usr/bin/env bash\necho "go version go1.22rc1 darwin/arm64"\n' >"${semver_versions}/go1.22rc1/bin/go"
+chmod +x "${semver_versions}/go1.22rc1/bin/go"
+
+semver_idx=0
+for spec in \
+  ".go-version|1.22.0-rc.1" \
+  ".go-version|go1.22.0-rc.1" \
+  ".tool-versions|go 1.22.0-rc.1" \
+  ".tool-versions|go go1.22.0-rc.1" \
+  ".tool-versions|golang 1.22.0-rc.1" \
+  ".tool-versions|golang go1.22.0-rc.1"; do
+  semver_idx=$((semver_idx + 1))
+  manifest="${spec%%|*}"
+  content="${spec#*|}"
+  proj="${case_dir}/proj-${semver_idx}"
+  mkdir -p "$proj"
+  printf '%s\n' "$content" >"${proj}/${manifest}"
+
+  run_in "$proj" use --print
+  assert_status 0 "$status" "use --print for ${manifest} (${content})" "$output"
+  [ "$output" = "go1.22rc1" ] || fail "use --print for ${manifest} (${content}): got '${output}'"
+
+  run_in "$proj" use --print --json
+  assert_status 0 "$status" "use --print --json for ${manifest} (${content})" "$output"
+  assert_contains "$output" '"version":"go1.22rc1"' "use --print --json canonical version (${manifest})"
+
+  run_in "$proj" __project-version
+  assert_status 0 "$status" "__project-version for ${manifest} (${content})" "$output"
+  [ "$output" = "1.22rc1" ] || fail "__project-version for ${manifest} (${content}): got '${output}'"
+
+  run_in "$proj" status --json
+  assert_status 0 "$status" "status --json for ${manifest} (${content})" "$output"
+  assert_contains "$output" '"version":"go1.22rc1"' "status --json canonical project version (${manifest})"
+
+  GOS_TEST_VERSIONS_DIR="$semver_versions" run_in "$proj" run -- go version
+  assert_status 0 "$status" "run -- for ${manifest} (${content})" "$output"
+  assert_contains "$output" "go version go1.22rc1 darwin/arm64" "run -- runs canonical go1.22rc1 (${manifest})"
+done
+
+run_in "${case_dir}/proj-1" doctor
+assert_contains "$output" "project requests go1.22rc1" "doctor accepts .go-version 1.22.0-rc.1"
+
+pin_dir="${case_dir}/pin-semver"
+mkdir -p "$pin_dir"
+run_in "$pin_dir" pin 1.22.0-rc.1
+assert_status 0 "$status" "pin 1.22.0-rc.1" "$output"
+[ "$(cat "${pin_dir}/.go-version")" = "1.22rc1" ] || fail "pin 1.22.0-rc.1 wrote '$(cat "${pin_dir}/.go-version")'"
+
+run_in "$pin_dir" use --print 1.22.0-rc.1
+assert_status 2 "$status" "use --print rejects explicit SemVer pre-release" "$output"
+assert_contains "$output" "resolves a project directory, not an explicit version" "use --print explicit SemVer message"
+
+for bad_pre in 1.22.1-rc.1 1.22.0-alpha.1 1.22.0-RC.1; do
+  run_in "$pin_dir" use "$bad_pre"
+  assert_status 2 "$status" "use rejects ${bad_pre} with exit 2" "$output"
+  assert_contains "$output" "'${bad_pre}'" "use error names ${bad_pre}"
+  run_in "$pin_dir" use --print "$bad_pre"
+  assert_status 2 "$status" "use --print rejects ${bad_pre} with exit 2" "$output"
+  assert_contains "$output" "'${bad_pre}'" "use --print error names ${bad_pre}"
+done
+
+# Guards: existing directory named like a SemVer pre-release, go.mod/go.work
+# syntax, missing paths, and double-go prefix in run.
+dir_named_pre="${case_dir}/dir-named-pre"
+mkdir -p "${dir_named_pre}/1.22.0-rc.1"
+printf '1.21.6\n' >"${dir_named_pre}/1.22.0-rc.1/.go-version"
+run_in "$dir_named_pre" use --print 1.22.0-rc.1
+assert_status 0 "$status" "existing directory 1.22.0-rc.1 still resolves as directory" "$output"
+[ "$output" = "go1.21.6" ] || fail "existing directory 1.22.0-rc.1 resolved to '${output}'"
+
+for modfile in go.mod go.work; do
+  mod_dir="${case_dir}/mod-${modfile}"
+  mkdir -p "$mod_dir"
+  if [ "$modfile" = "go.mod" ]; then
+    printf 'module example.com/app\n\ngo 1.22.0-rc.1\n' >"${mod_dir}/${modfile}"
+  else
+    printf 'go 1.22.0-rc.1\n' >"${mod_dir}/${modfile}"
+  fi
+  run_in "$mod_dir" use --print
+  assert_status 2 "$status" "${modfile} still rejects SemVer pre-release" "$output"
+done
+
+for missing_path in nosuchdir 1.26-app/sub; do
+  run_in "$pin_dir" use "$missing_path"
+  assert_status 1 "$status" "use missing path ${missing_path} exits 1" "$output"
+  assert_contains "$output" "no .go-version, .tool-versions, go.work, or go.mod found" "use missing path ${missing_path} message"
+done
+
+GOS_TEST_VERSIONS_DIR="$semver_versions" run_in "$pin_dir" run gogo1.21.6 go version
+assert_status 2 "$status" "run gogo1.21.6 exits 2" "$output"
+assert_contains "$output" "invalid version format 'go1.21.6'" "run strips only one leading go"
+pass "SemVer pre-releases work in project files, pin, and use while keeping existing guards"

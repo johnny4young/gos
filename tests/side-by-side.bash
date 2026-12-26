@@ -295,6 +295,93 @@ CHILD
   [ -d "${versions_dir}/go1.20.0" ] || fail "single uninstall dry-run must not delete the version"
   pass "side-by-side mode installs, switches instantly, lists, and uninstalls versions"
 
+  # Every version-taking command treats SemVer pre-releases identically to Go's
+  # native spelling (same output, same exit status, never "invalid version format").
+  semver_case="${test_root}/semver-prerelease"
+  semver_versions="${semver_case}/versions"
+  run_semver_cmd() {
+    local subcmd="$1" ver="$2"
+    rm -rf "$semver_case"
+    mkdir -p "$semver_case"
+    case "$subcmd" in
+      install)
+        GOS_TEST_VERSIONS_DIR="$semver_versions" run_gos "$semver_case" bash "$script" install "$ver"
+        ;;
+      use)
+        GOS_TEST_VERSIONS_DIR="$semver_versions" run_gos "$semver_case" bash "$script" use "$ver"
+        ;;
+      pin)
+        mkdir -p "${semver_case}/work"
+        pushd "${semver_case}/work" >/dev/null
+        GOS_TEST_VERSIONS_DIR="$semver_versions" run_gos "$semver_case" bash "$script" pin "$ver"
+        popd >/dev/null
+        ;;
+      run)
+        GOS_TEST_VERSIONS_DIR="$semver_versions" run_gos "$semver_case" bash "$script" run "$ver" -- go version
+        ;;
+      each)
+        GOS_TEST_VERSIONS_DIR="$semver_versions" run_gos "$semver_case" bash "$script" each "1.20.0,${ver}" -- go version
+        ;;
+      bisect)
+        local bv
+        for bv in 1.20.0 1.21rc1 1.21.6 1.22rc1; do
+          mkdir -p "${semver_versions}/go${bv}/bin"
+          printf '#!/usr/bin/env bash\necho "go version go%s darwin/arm64"\n' "$bv" >"${semver_versions}/go${bv}/bin/go"
+          chmod +x "${semver_versions}/go${bv}/bin/go"
+        done
+        cat >"${semver_case}/probe.sh" <<'SEMVER_PROBE'
+#!/usr/bin/env bash
+case "$(go version)" in
+  *go1.20.0* | *go1.21rc1*) exit 0 ;;
+  *) exit 1 ;;
+esac
+SEMVER_PROBE
+        chmod +x "${semver_case}/probe.sh"
+        GOS_TEST_VERSIONS_DIR="$semver_versions" run_gos "$semver_case" bash "$script" bisect --good 1.20.0 --bad "$ver" --pre -- "${semver_case}/probe.sh"
+        ;;
+      platforms)
+        GOS_TEST_VERSIONS_DIR="$semver_versions" run_gos "$semver_case" bash "$script" platforms "$ver"
+        ;;
+      which | verify | uninstall)
+        GOS_TEST_VERSIONS_DIR="$semver_versions" run_gos "$semver_case" bash "$script" run 1.22rc1 true
+        assert_status 0 "$status" "seed 1.22rc1 before ${subcmd}" "$output"
+        GOS_TEST_VERSIONS_DIR="$semver_versions" run_gos "$semver_case" bash "$script" "$subcmd" "$ver"
+        ;;
+    esac
+  }
+  for subcmd in install use pin run each bisect platforms which verify uninstall; do
+    run_semver_cmd "$subcmd" "1.22rc1"
+    native_status="$status"
+    native_output="$output"
+    assert_status 0 "$native_status" "native 1.22rc1 for ${subcmd}" "$native_output"
+    run_semver_cmd "$subcmd" "1.22.0-rc.1"
+    semver_status="$status"
+    semver_output="$output"
+    assert_status "$native_status" "$semver_status" "SemVer 1.22.0-rc.1 status matches native for ${subcmd}" "$semver_output"
+    [ "$semver_output" = "$native_output" ] \
+      || fail "SemVer 1.22.0-rc.1 output differed from native for ${subcmd}.
+Native:
+${native_output}
+SemVer:
+${semver_output}"
+    case "$semver_output" in
+      *'invalid version format'*) fail "SemVer 1.22.0-rc.1 reported invalid version format for ${subcmd}" ;;
+    esac
+  done
+
+  # With multiple pre-releases installed, 1.22.0-rc.1 selects go1.22rc1 rather
+  # than drifting into bare-minor selection.
+  rm -rf "$semver_case"
+  for bv in 1.22rc1 1.22rc2; do
+    mkdir -p "${semver_versions}/go${bv}/bin"
+    printf '#!/usr/bin/env bash\necho "go version go%s darwin/arm64"\n' "$bv" >"${semver_versions}/go${bv}/bin/go"
+    chmod +x "${semver_versions}/go${bv}/bin/go"
+  done
+  GOS_TEST_VERSIONS_DIR="$semver_versions" run_gos "$semver_case" bash "$script" run 1.22.0-rc.1 -- go version
+  assert_status 0 "$status" "run 1.22.0-rc.1 with both rc1 and rc2 installed" "$output"
+  assert_contains "$output" "go version go1.22rc1 darwin/arm64" "run 1.22.0-rc.1 picks go1.22rc1"
+  pass "all version-taking commands accept SemVer pre-releases identically to native Go spelling"
+
 else
   rm -f "$symlink_probe"
   skip_assertion "side-by-side mode tests skipped (filesystem lacks symlink support)"

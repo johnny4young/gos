@@ -788,6 +788,23 @@ _gos_version_syntax_is_valid() {
   [[ "$version" =~ $pattern ]]
 }
 
+# Assign to $1 the Go release name for $2: drop a leading "go" and rewrite
+# SemVer pre-releases (1.28.0-rc.1) to Go's 1.28rc1; keep anything else as is.
+_gos_normalize_version() {
+  local _gos_version="${2#go}" LC_ALL=C
+  local _gos_pattern='^([0-9]+\.[0-9]+)(\.0)?-(rc|beta)\.?([0-9]+)$'
+  if [[ "$_gos_version" =~ $_gos_pattern ]]; then
+    _gos_version="${BASH_REMATCH[1]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+  fi
+  printf -v "$1" '%s' "$_gos_version"
+}
+
+# True for a version with a "-suffix" (1.22.1-rc.1), but not for a path.
+_gos_version_looks_like_prerelease() {
+  local LC_ALL=C pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?-[^/]*$'
+  [[ "$1" =~ $pattern ]]
+}
+
 # Validate version string to prevent path traversal and URL injection.
 # Accepts: 1.22, 1.22.0, 1.23rc1, 1.23beta2. $2 names the file it came from.
 _gos_validate_version() {
@@ -4714,7 +4731,7 @@ _gos_read_go_version_file() {
     line="${line#"${line%%[![:space:]]*}"}"
     line="${line%"${line##*[![:space:]]}"}"
     [ -z "$line" ] && continue
-    line="${line#go}"
+    _gos_normalize_version line "$line"
     printf '%s\n' "$line"
     return 0
   done 2>/dev/null <"$file"
@@ -4739,7 +4756,7 @@ _gos_read_tool_versions_file() {
     version="${version%%[[:space:]]*}"
     case "$tool" in
       go | golang)
-        version="${version#go}"
+        _gos_normalize_version version "$version"
         if [ -z "$version" ]; then
           incomplete="$tool"
           break
@@ -5670,8 +5687,7 @@ cmd_install() {
     return
   fi
 
-  # Strip leading 'go' prefix if provided e.g. go1.26.1 -> 1.26.1
-  version="${version#go}"
+  _gos_normalize_version version "$version"
 
   _gos_validate_version "$version" || return 1
   _gos_validate_platform_policy || return 1
@@ -5937,16 +5953,15 @@ cmd_run() {
     project_source="${project_resolved#*|}"
     version="${version#go}"
     _gos_progress "Using Go ${version} from ${project_source}"
-  elif [ "${1:-}" = "--" ]; then
-    shift
+  else
+    _gos_normalize_version version "$version"
+    [ "${1:-}" != "--" ] || shift
   fi
   if [ "$#" -eq 0 ]; then
     _gos_fail usage "gos run requires a command."
     _gos_usage run
     return 1
   fi
-
-  version="${version#go}"
 
   _gos_require_versions_mode "gos run" "$GOS_VERSIONS_MODE_EXAMPLE" || return 1
   _gos_validate_versions_dir || return 1
@@ -6029,16 +6044,18 @@ cmd_each() {
   # inside a command substitution always disables itself); the summary is
   # styled at top level below.
   local -a result_label=() result_ok=()
-  local -a requested=()
+  local -a raw_versions=() requested=()
   case ",${versions_arg}," in
     *,,* | *$'\n'* | *$'\r'*)
       _gos_fail usage "gos each requires a nonempty comma-separated list of versions."
       return 1
       ;;
   esac
-  IFS=',' read -r -a requested <<<"$versions_arg"
-  for raw_version in "${requested[@]}"; do
-    _gos_validate_version "${raw_version#go}" || return 1
+  IFS=',' read -r -a raw_versions <<<"$versions_arg"
+  for raw_version in "${raw_versions[@]}"; do
+    _gos_normalize_version version "$raw_version"
+    _gos_validate_version "$version" || return 1
+    requested+=("$version")
   done
 
   _gos_resolve_toolchain_policy each "$toolchain_arg"
@@ -6046,8 +6063,7 @@ cmd_each() {
   # Vet every install before the first command runs. Versions below the minimum
   # are never used.
   local -a usable=()
-  for raw_version in "${requested[@]}"; do
-    version="${raw_version#go}"
+  for version in "${requested[@]}"; do
     # Check the minimum first, so a skipped minor never reads the feed, and again
     # once the minor resolves to a patch.
     if [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "$version"; then
@@ -6066,8 +6082,7 @@ cmd_each() {
   done
   _gos_check_versions_arch each ${usable[@]+"${usable[@]}"} || return 1
 
-  for raw_version in "${requested[@]}"; do
-    version="${raw_version#go}"
+  for version in "${requested[@]}"; do
     total=$((total + 1))
     _gos_print_styled_value 36 '' "=== go${version} ==="
     # Check before installing, then again once a bare minor resolves to a patch.
@@ -6227,7 +6242,9 @@ cmd_bisect() {
   _gos_validate_versions_dir || return 1
   _gos_validate_feed_ttl || return 1
 
-  local good="${good_arg#go}" bad="${bad_arg#go}"
+  local good bad
+  _gos_normalize_version good "$good_arg"
+  _gos_normalize_version bad "$bad_arg"
   _gos_validate_version "$good" || return 1
   _gos_validate_version "$bad" || return 1
 
@@ -6694,7 +6711,7 @@ cmd_platforms() {
           _gos_usage platforms
           return 1
         fi
-        version="${arg#go}"
+        _gos_normalize_version version "$arg"
         ;;
     esac
   done
@@ -6750,7 +6767,7 @@ cmd_which() {
         ;;
       *)
         if [ -z "$version" ]; then
-          version="${arg#go}"
+          _gos_normalize_version version "$arg"
         else
           _gos_fail usage "unexpected argument for gos which: ${arg}"
           _gos_usage which
@@ -6819,7 +6836,7 @@ cmd_verify() {
         ;;
       *)
         if [ -z "$version" ]; then
-          version="${arg#go}"
+          _gos_normalize_version version "$arg"
         else
           _gos_fail usage "unexpected argument for gos verify: ${arg}"
           _gos_usage verify
@@ -7550,7 +7567,9 @@ cmd_use() {
   # A non-directory argument matching a Go version or "latest" switches
   # directly; --print only resolves project manifests and rejects versions.
   if [ -n "$target" ] && [ ! -d "$target" ]; then
-    if [ "$target" = "latest" ] || _gos_version_syntax_is_valid "${target#go}"; then
+    local requested_ver="" resolved_local=""
+    _gos_normalize_version requested_ver "$target"
+    if [ "$target" = "latest" ] || _gos_version_syntax_is_valid "$requested_ver"; then
       if [ "$print_only" = "true" ]; then
         _gos_fail usage "gos use --print resolves a project directory, not an explicit version."
         _gos_usage use
@@ -7560,7 +7579,6 @@ cmd_use() {
         cmd_latest
         return
       fi
-      local requested_ver="${target#go}" resolved_local=""
       if _gos_versions_mode && _gos_version_is_bare_minor "$requested_ver"; then
         if resolved_local=$(_gos_newest_installed_patch "$requested_ver"); then
           _gos_validate_platform_policy && _gos_acquire_lock && _gos_install_exact "$resolved_local"
@@ -7569,6 +7587,10 @@ cmd_use() {
       fi
       cmd_install "$requested_ver"
       return
+    fi
+    # A rejected pre-release such as 1.22.1-rc.1 is a bad version, not a path.
+    if _gos_version_looks_like_prerelease "$requested_ver"; then
+      _gos_validate_version "$requested_ver" || return 1
     fi
   fi
 
@@ -7641,7 +7663,7 @@ cmd_pin() {
     echo "Pinning the active Go ${version}."
   fi
 
-  version="${version#go}"
+  _gos_normalize_version version "$version"
   _gos_validate_version "$version" || return 1
   printf '%s\n' "$version" >.go-version
   echo "Pinned Go ${version} in .go-version"
@@ -7778,7 +7800,7 @@ cmd_uninstall() {
     return
   fi
 
-  version="${version#go}"
+  _gos_normalize_version version "$version"
   _gos_validate_version "$version" || return 1
 
   # A bare X.Y resolves to the matching installed patch release, mirroring

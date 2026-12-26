@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- CLI commands (`install`, `use`, `pin`, `run`, `each`, `bisect`, `platforms`, `which`, `verify`, `uninstall`), `.go-version`, `.tool-versions`, and the GitHub Action `go-version` input now accept SemVer pre-release spellings (`1.28.0-rc.1`, `1.28-rc.1`, `1.28.0-rc1`, `1.28.0-beta.2`, with or without a leading `go`) and normalize them to Go's canonical spelling (`1.28rc1`, `1.28beta2`); `go.mod` and `go.work` keep Go's own version syntax, and rejected pre-release spellings passed to `gos use` (such as `1.22.1-rc.1`) now exit `2` as invalid versions instead of being treated as missing directories.
+
 ### Changed
 
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.

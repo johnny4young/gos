@@ -344,7 +344,7 @@ steps:
 
 | Input | Default | What it does |
 |---|---|---|
-| `go-version` | *(project file)* | Exact version (`1.26.1`), a minor (`1.26` installs its newest patch), or `latest`. |
+| `go-version` | *(project file)* | Exact version (`1.26.1`, `1.28rc1`, or `1.28.0-rc.1`), a minor (`1.26` installs its newest patch), or `latest`. |
 | `project-dir` | `.` | Where `.go-version`, `.tool-versions`, `go.work`, or `go.mod` is read when `go-version` is empty. |
 | `install-dir` | `~/.gos/go` | Installation directory (GOROOT); its basename must contain `go`. |
 | `cache` | `true` | Cache the verified archive in `~/.cache/gos` with `actions/cache`, keyed by version, OS, and architecture. |
@@ -579,6 +579,12 @@ upward using the following precedence:
 
 An explicit Go entry with a missing or invalid version fails instead of silently
 selecting a different toolchain.
+
+CLI commands, the GitHub Action `go-version` input, `.go-version`, and
+`.tool-versions` accept both Go's native pre-release spelling (`1.28rc1`,
+`1.28beta1`) and SemVer forms (`1.28.0-rc.1`, `1.28-rc.1`, `1.28.0-beta.1`),
+storing and reporting them in canonical Go form (`1.28rc1`); `go.mod` and
+`go.work` keep Go's own version syntax.
 
 **`GOWORK` handling** matches `go` workspace discovery:
 
