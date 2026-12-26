@@ -203,6 +203,68 @@ after_duplicate_hash="$(metadata_hash "$duplicate_repo" after-duplicate)"
 [ "$before_duplicate_hash" = "$after_duplicate_hash" ] \
   || fail "duplicate update-packaging patterns must not partially mutate package metadata"
 
+# Inject stage and late replacement failures into update-packaging.bash; all
+# three manifests must roll back cleanly with no leftover transaction files.
+pkg_tx_repo="${tmp_dir}/pkg-tx-repo"
+mkdir -p "$pkg_tx_repo"
+cp -R LICENSE gos.sh packaging scripts "$pkg_tx_repo/"
+pkg_tx_before_hash="$(metadata_hash "$pkg_tx_repo" before-pkg-tx)"
+pkg_real_ruby="$(command -v ruby)"
+pkg_fake_ruby_bin="${tmp_dir}/pkg-fake-ruby-bin"
+mkdir -p "$pkg_fake_ruby_bin"
+cat >"${pkg_fake_ruby_bin}/ruby" <<'FAKE_PKG_RUBY'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "${GOS_TEST_PKG_FAILURE:-}" = "" ]; then
+  exec "$GOS_TEST_REAL_RUBY" "$@"
+fi
+
+{
+  cat <<'RUBY_PRELUDE'
+class << File
+  alias gos_original_rename rename
+  def rename(source, target)
+    if ENV['GOS_TEST_PKG_FAILURE'] == 'replace' &&
+       File.basename(target) == 'johnny4young.gos.yaml' && source.include?('.gos-new.')
+      raise IOError, 'simulated winget manifest replacement failure'
+    end
+    gos_original_rename(source, target)
+  end
+end
+class File
+  alias gos_original_fsync fsync
+  def fsync
+    if ENV['GOS_TEST_PKG_FAILURE'] == 'stage' && path.include?('johnny4young.gos.yaml.gos-new.')
+      raise IOError, 'simulated staged package manifest flush failure'
+    end
+    gos_original_fsync
+  end
+end
+RUBY_PRELUDE
+  cat
+} | "$GOS_TEST_REAL_RUBY" "$@"
+FAKE_PKG_RUBY
+chmod +x "${pkg_fake_ruby_bin}/ruby"
+for pkg_failure in stage replace; do
+  set +e
+  pkg_tx_output="$(
+    cd "$pkg_tx_repo" \
+      && PATH="${pkg_fake_ruby_bin}:$PATH" \
+        GOS_TEST_REAL_RUBY="$pkg_real_ruby" \
+        GOS_TEST_PKG_FAILURE="$pkg_failure" \
+        bash scripts/update-packaging.bash 9.8.8 "$test_sha" 2>&1
+  )"
+  pkg_tx_status=$?
+  set -e
+  [ "$pkg_tx_status" -ne 0 ] || fail "update-packaging should fail on injected ${pkg_failure} failure"
+  assert_contains "$pkg_tx_output" "could not update package metadata transactionally" "update-packaging transactional failure"
+  [ "$(metadata_hash "$pkg_tx_repo" "after-pkg-tx-${pkg_failure}")" = "$pkg_tx_before_hash" ] \
+    || fail "update-packaging did not roll back all manifests after ${pkg_failure} failure"
+  pkg_tx_residue="$(find "${pkg_tx_repo}/packaging" \( -name '*.gos-new.*' -o -name '*.gos-old.*' \) -print)"
+  [ -z "$pkg_tx_residue" ] || fail "update-packaging left transaction files behind: ${pkg_tx_residue}"
+done
+
 pass "Windows package asset and package metadata automation work"
 
 # The AUR PKGBUILD and its generated .SRCINFO must agree, point at a real
