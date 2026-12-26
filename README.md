@@ -601,23 +601,18 @@ gos use          # installs/switches to that version
 
 ### Agent-ready CLI
 
-Coding agents (Claude Code, Codex, and custom automation) can drive `gos` directly through its `--json` contract without running a daemon, installing plugins, or configuring a separate MCP server. All 13 JSON-capable public commands — plus `gos __commands --json` and `gos __env --json` for surface discovery — emit a single JSON document validated in CI against strict [JSON Schemas](docs/schema/README.md), with typed [exit codes](#exit-codes) (`0`–`5`) and structured `{"error":{"code":"...","message":"..."}}` output on stdout whenever a command fails.
-
-```bash
-# 1. Inspect local state and project pin offline, without mutating toolchains
-gos status --json
-gos use --print --json
-gos doctor --json
-
-# 2. Check for Go updates and security-support status without installing
-gos check --json
-
-# 3. Run commands against the project's pinned version (or a matrix) without changing the active Go
-gos run -- go test ./...
-gos each 1.24,1.25 -- go test ./...
-```
+Coding agents (Claude Code, Codex, and custom automation) can drive `gos` directly through its `--json` contract without running a daemon, requiring a plugin, or configuring a separate MCP server. All 13 JSON-capable public commands — plus `gos __commands --json` and `gos __env --json` for surface discovery — emit a single JSON document validated in CI against strict [JSON Schemas](docs/schema/README.md), with typed [exit codes](#exit-codes) (`0`–`5`) and structured `{"error":{"code":"...","message":"..."}}` output on stdout whenever a command fails.
 
 Read-only commands (`status`, `current`, `which`, `use --print`, `list`, `platforms`, `check`, `doctor`, `verify`, `self-verify`, `env`, `version`, and `prune --dry-run`) never modify your active toolchain; mutating commands (`install`, `latest`, `use`, `rollback`, `uninstall`, `prune`) take `.gos-lock` so concurrent agents fail fast with exit `5` (`"code":"lock"`) instead of racing.
+
+Step-by-step agent usage lives in [skills/gos/SKILL.md](skills/gos/SKILL.md) for any coding agent. For Claude Code, you can optionally install that guide as a skill:
+
+```text
+/plugin marketplace add johnny4young/gos
+/plugin install gos@gos
+```
+
+The plugin adds only that guide: no hook, no pre-approved permissions, and it does not install `gos`.
 
 ---
 

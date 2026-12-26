@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- Optional Claude Code plugin and reusable agent skill in `skills/gos/SKILL.md` (`.claude-plugin/marketplace.json`) teaching coding agents to inspect, run, and switch Go versions with an installed `gos` (no hook, no pre-approved permissions).
+
 ### Changed
 
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.

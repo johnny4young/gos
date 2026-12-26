@@ -1,0 +1,16 @@
+{
+  "name": "gos",
+  "description": "The gos skill for Claude Code",
+  "owner": { "name": "johnny4young", "url": "https://github.com/johnny4young" },
+  "plugins": [
+    {
+      "name": "gos",
+      "source": "./skills/gos",
+      "description": "Teaches Claude Code to inspect, run and switch Go versions with the installed gos",
+      "author": { "name": "johnny4young", "url": "https://github.com/johnny4young" },
+      "homepage": "https://github.com/johnny4young/gos#agent-ready-cli",
+      "repository": "https://github.com/johnny4young/gos",
+      "license": "MIT"
+    }
+  ]
+}
