@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- Updated the draft WinGet manifest schema (`packaging/winget/johnny4young.gos.yaml`) from `1.6.0` to `1.28.0` and added `python`, `unzip`, and `github-cli` to the draft AUR `optdepends` (`packaging/aur/PKGBUILD`, `packaging/aur/.SRCINFO`).
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.
 
 ## [1.14.0] - 2026-12-25
