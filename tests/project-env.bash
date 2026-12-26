@@ -541,6 +541,22 @@ assert_contains "$output" '"version":"go1.26.2"' "explicit GOWORK version"
 assert_contains "$output" "\"source\":\"${case_dir}/external/other.work\"" "explicit GOWORK source"
 assert_contains "$output" '"directive":"go"' "explicit GOWORK directive"
 
+# Explicit GOWORK whose basename happens to be .go-version or .tool-versions
+# is still parsed as a go.work file and must report its winning directive.
+printf 'go 1.26.3\n' >"${case_dir}/external/.go-version"
+GOWORK="${case_dir}/external/.go-version" run_gos "$case_dir" bash "$script" use --print --json
+assert_status 0 "$status" "use --print --json with GOWORK named .go-version" "$output"
+assert_contains "$output" '"version":"go1.26.3"' "GOWORK .go-version version"
+assert_contains "$output" "\"source\":\"${case_dir}/external/.go-version\"" "GOWORK .go-version source"
+assert_contains "$output" '"directive":"go"' "GOWORK .go-version directive"
+
+printf 'go 1.26.0\ntoolchain go1.26.4\n' >"${case_dir}/external/.tool-versions"
+GOWORK="${case_dir}/external/.tool-versions" run_gos "$case_dir" bash "$script" use --print --json
+assert_status 0 "$status" "use --print --json with GOWORK named .tool-versions" "$output"
+assert_contains "$output" '"version":"go1.26.4"' "GOWORK .tool-versions version"
+assert_contains "$output" "\"source\":\"${case_dir}/external/.tool-versions\"" "GOWORK .tool-versions source"
+assert_contains "$output" '"directive":"toolchain"' "GOWORK .tool-versions directive"
+
 GOWORK="${case_dir}/external/other.work" run_gos "$case_dir" bash "$script" doctor --json
 assert_status 0 "$status" "doctor --json with explicit GOWORK" "$output"
 assert_contains "$output" 'project requests go1.26.2 (from '"${case_dir}/external/other.work"')' "doctor --json with explicit GOWORK"

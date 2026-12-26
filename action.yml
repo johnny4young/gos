@@ -131,6 +131,7 @@ runs:
             elif command -v python3 >/dev/null 2>&1; then
               manifest_file=$(printf '%s\n' "$manifest_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("source") or "")' 2>/dev/null) || manifest_file=""
             fi
+            manifest_file="${manifest_file%$'\r'}"
           fi
           if [ -n "$manifest_file" ] && [ -n "${GITHUB_WORKSPACE:-}" ]; then
             ws="$GITHUB_WORKSPACE"
@@ -169,6 +170,19 @@ runs:
         stable_versions() {
           bash "$gos" list --minor | grep -E '^go[0-9]+\.[0-9]+(\.[0-9]+)?$'
         }
+        decimal_is_greater() {
+          local a="$1" b="$2" LC_ALL=C
+          a="${a#"${a%%[!0]*}"}"
+          [ -n "$a" ] || a="0"
+          b="${b#"${b%%[!0]*}"}"
+          [ -n "$b" ] || b="0"
+          if [ "${#a}" -ne "${#b}" ]; then
+            [ "${#a}" -gt "${#b}" ]
+            return
+          fi
+          # shellcheck disable=SC2071
+          [[ "$a" > "$b" ]]
+        }
         case "$requested" in
           latest) exact=$(stable_versions | tail -1 || true) ;;
           *.*.* | *rc* | *beta*)
@@ -177,7 +191,7 @@ runs:
               minor="${requested%.*}"
               newest=$(stable_versions | grep -E "^go${minor//./\\.}\.[0-9]+$" | tail -1 || true)
               if [ -n "$newest" ]; then
-                if [ "${newest##*.}" -gt "${requested##*.}" ]; then
+                if decimal_is_greater "${newest##*.}" "${requested##*.}"; then
                   exact="$newest"
                 fi
               else

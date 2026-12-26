@@ -379,6 +379,30 @@ if grep -Fq "::warning" "$test_root/log"; then
   fail "no-downgrade case must not warn: $(cat "$test_root/log")"
 fi
 
+# go 1.26.9223372036854775808 (> int64 max) with latest-patch=true: no integer overflow.
+INPUT_LATEST_PATCH="true" GOS_TEST_USE_VERSION="1.26.9223372036854775808" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="go" resolve
+assert_status 0 "$status" "resolve huge patch latest-patch=true" "$(cat "$test_root/log")"
+grep -Fxq "version=1.26.9223372036854775808" "$GITHUB_OUTPUT" || fail "latest-patch mishandled huge patch: $(cat "$GITHUB_OUTPUT")"
+if grep -Fq "integer expression expected" "$test_root/log" || grep -Fq "::warning" "$test_root/log"; then
+  fail "huge patch comparison emitted unexpected output: $(cat "$test_root/log")"
+fi
+
+# Multi-digit and leading-zero patch comparison (10 > 02) uses canonical decimal order.
+INPUT_LATEST_PATCH="true" GOS_TEST_LIST_OUTPUT="go1.26.10" GOS_TEST_USE_VERSION="1.26.02" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="go" resolve
+assert_status 0 "$status" "resolve leading-zero patch latest-patch=true" "$(cat "$test_root/log")"
+grep -Fxq "version=1.26.10" "$GITHUB_OUTPUT" || fail "latest-patch failed canonical decimal comparison (10 vs 02): $(cat "$GITHUB_OUTPUT")"
+
+# CRLF-emitting jq (as on native Windows) must not clear manifest-file.
+mkdir -p "$test_root/crlf-jq-bin"
+cat >"$test_root/crlf-jq-bin/jq" <<CRLF_JQ
+#!/usr/bin/env bash
+printf '%s/project/go.mod\r\n' "$test_root"
+CRLF_JQ
+chmod +x "$test_root/crlf-jq-bin/jq"
+PATH="$test_root/crlf-jq-bin:$PATH" INPUT_LATEST_PATCH="false" GOS_TEST_USE_VERSION="1.26.0" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="go" resolve
+assert_status 0 "$status" "resolve with CRLF jq output" "$(cat "$test_root/log")"
+grep -Fxq "manifest-file=project/go.mod" "$GITHUB_OUTPUT" || fail "CRLF jq output cleared manifest-file: $(cat "$GITHUB_OUTPUT")"
+
 # go 1.27rc1: exact and silent in both modes (not a patch line).
 for lp_mode in false true; do
   INPUT_LATEST_PATCH="$lp_mode" GOS_TEST_USE_VERSION="1.27rc1" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="go" resolve

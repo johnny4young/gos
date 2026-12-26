@@ -208,6 +208,28 @@ NEWEST_IN_MINOR_OUTPUT
   || fail "_gos_newest_in_minor failed. Output: ${newest_in_minor_output}"
 pass "_gos_newest_in_minor handles unordered feeds, 1.2 vs 1.20, pre-releases, and misses"
 
+# Native Windows jq/python3 emit CRLF; _gos_feed_versions / _gos_newest_in_minor must strip CR.
+mkdir -p "${test_root}/crlf-jq-bin"
+cat >"${test_root}/crlf-jq-bin/jq" <<'CRLF_FEED_JQ'
+#!/usr/bin/env bash
+printf 'go1.26.0\r\ngo1.26.12\r\ngo1.26.2\r\n'
+CRLF_FEED_JQ
+chmod +x "${test_root}/crlf-jq-bin/jq"
+crlf_newest_output="$(
+  PATH="${test_root}/crlf-jq-bin:${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="${test_root}/newest-in-minor-crlf/go" \
+    GOS_CACHE_DIR="${test_root}/newest-in-minor-crlf/cache" \
+    GOS_TEST_REAL_MV="$real_mv" \
+    bash -c '
+      set -euo pipefail
+      . "$1"
+      _gos_newest_in_minor "[{\"version\":\"go1.26.12\"}]" 1.26 || true
+    ' bash "$sourceable_script"
+)"
+[ "$crlf_newest_output" = "1.26.12" ] \
+  || fail "_gos_newest_in_minor failed with CRLF jq output: $(printf '%q' "$crlf_newest_output")"
+pass "_gos_newest_in_minor strips CR from CRLF feed parser output"
+
 # The helper must honor the same output routing as all install progress,
 # including when it is called from a recovery path.
 case_dir="${test_root}/restore-progress"
