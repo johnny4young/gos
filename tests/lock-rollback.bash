@@ -433,6 +433,209 @@ if ln -s "$script" "$shared_symlink_probe" 2>/dev/null && [ -L "$shared_symlink_
     [ -L "${root_b}.gos-rollback" ] || fail "prune --rollback removed the rollback before failing on the versions lock"
     pass "a read-only shared tree allows switching without the versions lock; tree writers still take it"
 
+    # Permission class (exit 6) when writing the lock needs sudo and sudo fails
+    # or is absent, plus classifier edge cases and TMPDIR cleanup.
+    perm_case="${test_root}/lock-permission-class"
+    ro_parent="${perm_case}/ro-parent"
+    perm_tmp="${perm_case}/tmp"
+    perm_bin="${perm_case}/bin"
+    mkdir -p "$ro_parent" "$perm_tmp" "$perm_bin" "${perm_case}/versions"
+    assert_tmpdir_clean() {
+      local dir="$1" label="$2" leftover=""
+      leftover=$(find "$dir" -maxdepth 1 -name 'gos.*' 2>/dev/null || true)
+      [ -z "$leftover" ] || fail "${label}: leftover temp file(s) in TMPDIR: ${leftover}"
+    }
+    count_error_lines() {
+      printf '%s\n' "$1" | grep -c '^Error:' || true
+    }
+
+    # Refusing fake sudo for the class test across mutating commands.
+    printf '#!/usr/bin/env bash\necho "sudo: a password is required" >&2\nexit 1\n' >"${perm_bin}/sudo"
+    chmod +x "${perm_bin}/sudo"
+    chmod 555 "$ro_parent"
+    for cmd_args in "latest" "install 1.21.6" "use 1.21.6" "rollback" "uninstall 1.20.0" "prune --rollback"; do
+      # shellcheck disable=SC2086 # Intentional word splitting for subcommand arguments.
+      GOS_TEST_INSTALL_DIR="${ro_parent}/go" GOS_TEST_VERSIONS_DIR="${perm_case}/versions" \
+        run_gos "$perm_case" env TMPDIR="$perm_tmp" PATH="${perm_bin}:${fake_bin}:${original_path}" bash "$script" $cmd_args
+      assert_status 6 "$status" "refused sudo permission class for ${cmd_args}" "$output"
+      [ "$(count_error_lines "$output")" -eq 1 ] || fail "${cmd_args}: expected exactly one Error: line, got: ${output}"
+      assert_contains "$output" "export GOS_HOME=\"\$HOME/.gos\"" "${cmd_args} names GOS_HOME way out"
+      assert_contains "$output" "terminal where sudo can ask for your password" "${cmd_args} names terminal way out"
+      [ ! -e "${ro_parent}/go.gos-lock" ] || fail "${cmd_args} left lock behind"
+      assert_tmpdir_clean "$perm_tmp" "refused sudo ${cmd_args}"
+    done
+    # Missing parent directory under a read-only ancestor.
+    GOS_TEST_INSTALL_DIR="${ro_parent}/sub/go" \
+      run_gos "$perm_case" env TMPDIR="$perm_tmp" PATH="${perm_bin}:${fake_bin}:${original_path}" bash "$script" install 1.21.6
+    assert_status 6 "$status" "refused sudo missing parent" "$output"
+    [ "$(count_error_lines "$output")" -eq 1 ] || fail "missing parent: expected exactly one Error: line, got: ${output}"
+    assert_contains "$output" "export GOS_HOME=\"\$HOME/.gos\"" "missing parent names GOS_HOME way out"
+    assert_contains "$output" "terminal where sudo can ask for your password" "missing parent names terminal way out"
+    [ ! -e "${ro_parent}/sub" ] || fail "missing parent was created unexpectedly"
+    assert_tmpdir_clean "$perm_tmp" "refused sudo missing parent"
+
+    # With --json where supported, stdout gets one error document with code permission.
+    for cmd_args in "latest --json" "install 1.21.6 --json" "use 1.21.6 --json" "rollback --json" "prune --rollback --json"; do
+      # shellcheck disable=SC2086 # Intentional word splitting for subcommand arguments.
+      GOS_TEST_INSTALL_DIR="${ro_parent}/go" GOS_TEST_STDERR_FILE="${perm_case}/json-stderr" \
+        run_gos "$perm_case" env TMPDIR="$perm_tmp" PATH="${perm_bin}:${fake_bin}:${original_path}" bash "$script" $cmd_args
+      assert_status 6 "$status" "refused sudo JSON ${cmd_args}" "$output"
+      assert_json "$output" "refused sudo JSON ${cmd_args}"
+      assert_contains "$output" '"code":"permission"' "refused sudo JSON ${cmd_args} code"
+      assert_contains "$output" 'GOS_HOME' "refused sudo JSON ${cmd_args} mentions GOS_HOME"
+      assert_tmpdir_clean "$perm_tmp" "refused sudo JSON ${cmd_args}"
+    done
+    GOS_TEST_INSTALL_DIR="${ro_parent}/sub/go" GOS_TEST_STDERR_FILE="${perm_case}/json-stderr" \
+      run_gos "$perm_case" env TMPDIR="$perm_tmp" PATH="${perm_bin}:${fake_bin}:${original_path}" bash "$script" install 1.21.6 --json
+    assert_status 6 "$status" "refused sudo JSON missing parent" "$output"
+    assert_json "$output" "refused sudo JSON missing parent"
+    assert_contains "$output" '"code":"permission"' "refused sudo JSON missing parent code"
+    assert_tmpdir_clean "$perm_tmp" "refused sudo JSON missing parent"
+
+    # self-update on a read-only script directory outside git also classifies exit 6.
+    mkdir -p "${perm_case}/ro-app"
+    cp "$script" "${perm_case}/ro-app/gos"
+    chmod +x "${perm_case}/ro-app/gos"
+    chmod 555 "${perm_case}/ro-app"
+    run_gos "$perm_case" env TMPDIR="$perm_tmp" PATH="${perm_bin}:${fake_bin}:${original_path}" bash "${perm_case}/ro-app/gos" self-update
+    su_status="$status" su_output="$output"
+    chmod 755 "${perm_case}/ro-app"
+    assert_status 6 "$su_status" "refused sudo self-update" "$su_output"
+    [ "$(count_error_lines "$su_output")" -eq 1 ] || fail "self-update: expected exactly one Error: line, got: ${su_output}"
+    assert_contains "$su_output" "export GOS_HOME=\"\$HOME/.gos\"" "self-update names GOS_HOME way out"
+    assert_contains "$su_output" "terminal where sudo can ask for your password" "self-update names terminal way out"
+    [ ! -e "${perm_case}/ro-app/gos.gos-lock" ] || fail "self-update left lock behind"
+    assert_tmpdir_clean "$perm_tmp" "refused sudo self-update"
+
+    # No sudo installed: restricted PATH without sudo.
+    no_sudo_path="${fake_bin}:${tools_bin}"
+    if PATH="$no_sudo_path" command -v sudo >/dev/null 2>&1; then
+      fail "no_sudo_path unexpectedly contains sudo"
+    fi
+    GOS_TEST_INSTALL_DIR="${ro_parent}/go" \
+      run_gos "$perm_case" env TMPDIR="$perm_tmp" PATH="$no_sudo_path" bash "$script" install 1.21.6
+    assert_status 6 "$status" "missing sudo permission class" "$output"
+    assert_contains "$output" "sudo is not installed" "missing sudo detail"
+    assert_tmpdir_clean "$perm_tmp" "missing sudo"
+
+    # Resolve-host warning followed by sudo refusal keeps the refusal line.
+    cat >"${perm_bin}/sudo" <<'RESOLVE_REFUSE'
+#!/usr/bin/env bash
+echo "sudo: unable to resolve host box" >&2
+echo "sudo: a password is required" >&2
+exit 1
+RESOLVE_REFUSE
+    chmod +x "${perm_bin}/sudo"
+    GOS_TEST_INSTALL_DIR="${ro_parent}/go" \
+      run_gos "$perm_case" env TMPDIR="$perm_tmp" PATH="${perm_bin}:${fake_bin}:${original_path}" bash "$script" install 1.21.6
+    assert_status 6 "$status" "resolve-host plus sudo refusal" "$output"
+    assert_contains "$output" "(sudo: a password is required)" "keeps last sudo refusal line"
+    assert_not_contains "$output" "unable to resolve host" "drops earlier resolve-host warning"
+    assert_tmpdir_clean "$perm_tmp" "resolve-host plus refusal"
+
+    # Resolve-host warning followed by mkdir Read-only file system stays exit 1.
+    cat >"${perm_bin}/sudo" <<'RESOLVE_ROFS'
+#!/usr/bin/env bash
+echo "sudo: unable to resolve host box" >&2
+echo "mkdir: cannot create directory '${GOS_TEST_RO_LOCK}': Read-only file system" >&2
+exit 1
+RESOLVE_ROFS
+    chmod +x "${perm_bin}/sudo"
+    GOS_TEST_INSTALL_DIR="${ro_parent}/go" \
+      run_gos "$perm_case" env TMPDIR="$perm_tmp" GOS_TEST_RO_LOCK="${ro_parent}/go.gos-lock" \
+      PATH="${perm_bin}:${fake_bin}:${original_path}" bash "$script" install 1.21.6
+    assert_status 1 "$status" "sudo ran mkdir on read-only fs" "$output"
+    assert_contains "$output" "mkdir: cannot create directory" "quotes mkdir diagnostic"
+    assert_not_contains "$output" "unable to resolve host" "drops sudo warning when mkdir ran"
+    assert_tmpdir_clean "$perm_tmp" "resolve-host plus mkdir"
+
+    # Root with refusing fake sudo + fake id -u 0: stays exit 1, no sudo text, TMPDIR clean.
+    root_bin="${perm_case}/root-bin"
+    mkdir -p "$root_bin"
+    printf '#!/usr/bin/env bash\necho "sudo: a password is required" >&2\nexit 1\n' >"${root_bin}/sudo"
+    cat >"${root_bin}/id" <<FAKE_ID
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-u" ]; then echo 0; else exec "$(command -v id)" "\$@"; fi
+FAKE_ID
+    chmod +x "${root_bin}/sudo" "${root_bin}/id"
+    GOS_TEST_INSTALL_DIR="${ro_parent}/go" \
+      run_gos "$perm_case" env TMPDIR="$perm_tmp" PATH="${root_bin}:${fake_bin}:${original_path}" bash "$script" install 1.21.6
+    assert_status 1 "$status" "root lock failure stays exit 1" "$output"
+    assert_not_contains "$output" "sudo" "root lock failure omits sudo text"
+    assert_tmpdir_clean "$perm_tmp" "root lock failure"
+
+    # Lock taken concurrently by another gos during escalated mkdir: exit 5.
+    cat >"${perm_bin}/sudo" <<'TAKEN_SUDO'
+#!/usr/bin/env bash
+"$GOS_TEST_REAL_CHMOD" u+w "$GOS_TEST_RO_PARENT"
+mkdir -p "${GOS_TEST_RO_PARENT}/go.gos-lock"
+printf '%s\n' "$GOS_TEST_LOCK_PID" >"${GOS_TEST_RO_PARENT}/go.gos-lock/pid"
+"$GOS_TEST_REAL_CHMOD" u-w "$GOS_TEST_RO_PARENT"
+exit 1
+TAKEN_SUDO
+    chmod +x "${perm_bin}/sudo"
+    GOS_TEST_INSTALL_DIR="${ro_parent}/go" \
+      run_gos "$perm_case" env TMPDIR="$perm_tmp" GOS_TEST_REAL_CHMOD="$real_chmod" \
+      GOS_TEST_RO_PARENT="$ro_parent" GOS_TEST_LOCK_PID="$$" \
+      PATH="${perm_bin}:${fake_bin}:${original_path}" bash "$script" install 1.21.6
+    taken_status="$status" taken_output="$output"
+    chmod 755 "$ro_parent"
+    rm -rf "${ro_parent}/go.gos-lock"
+    chmod 555 "$ro_parent"
+    assert_status 5 "$taken_status" "lock taken during escalated mkdir" "$taken_output"
+    assert_tmpdir_clean "$perm_tmp" "lock taken during escalated mkdir"
+
+    # sudo receives no -n, with and without SUDO_ASKPASS, and SUDO_ASKPASS reaches it.
+    cat >"${perm_bin}/sudo" <<'LOG_SUDO'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GOS_TEST_SUDO_ARGS_LOG"
+printf 'askpass=%s\n' "${SUDO_ASKPASS:-}" >>"$GOS_TEST_SUDO_ASKPASS_LOG"
+echo "sudo: a password is required" >&2
+exit 1
+LOG_SUDO
+    chmod +x "${perm_bin}/sudo"
+    : >"${perm_case}/sudo-args.log"
+    : >"${perm_case}/sudo-askpass.log"
+    GOS_TEST_INSTALL_DIR="${ro_parent}/go" \
+      run_gos "$perm_case" env -u SUDO_ASKPASS TMPDIR="$perm_tmp" \
+      GOS_TEST_SUDO_ARGS_LOG="${perm_case}/sudo-args.log" \
+      GOS_TEST_SUDO_ASKPASS_LOG="${perm_case}/sudo-askpass.log" \
+      PATH="${perm_bin}:${fake_bin}:${original_path}" bash "$script" install 1.21.6
+    assert_status 6 "$status" "sudo without SUDO_ASKPASS" "$output"
+    GOS_TEST_INSTALL_DIR="${ro_parent}/go" \
+      run_gos "$perm_case" env SUDO_ASKPASS="/fake/askpass" TMPDIR="$perm_tmp" \
+      GOS_TEST_SUDO_ARGS_LOG="${perm_case}/sudo-args.log" \
+      GOS_TEST_SUDO_ASKPASS_LOG="${perm_case}/sudo-askpass.log" \
+      PATH="${perm_bin}:${fake_bin}:${original_path}" bash "$script" install 1.21.6
+    assert_status 6 "$status" "sudo with SUDO_ASKPASS" "$output"
+    if grep -Eq '(^|[[:space:]])-n([[:space:]]|$)' "${perm_case}/sudo-args.log"; then
+      fail "gos must not pass -n to sudo: $(cat "${perm_case}/sudo-args.log")"
+    fi
+    assert_contains "$(cat "${perm_case}/sudo-askpass.log")" "askpass=/fake/askpass" "SUDO_ASKPASS reaches sudo"
+    assert_tmpdir_clean "$perm_tmp" "sudo askpass check"
+
+    # Passwordless working sudo succeeds cleanly.
+    cat >"${perm_bin}/sudo" <<'PASS_SUDO'
+#!/usr/bin/env bash
+"$GOS_TEST_REAL_CHMOD" u+w "$GOS_TEST_RO_PARENT"
+"$@"
+rc=$?
+"$GOS_TEST_REAL_CHMOD" u-w "$GOS_TEST_RO_PARENT"
+exit "$rc"
+PASS_SUDO
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${perm_bin}/chown"
+    chmod +x "${perm_bin}/sudo" "${perm_bin}/chown"
+    GOS_TEST_INSTALL_DIR="${ro_parent}/go" \
+      run_gos "$perm_case" env TMPDIR="$perm_tmp" GOS_TEST_REAL_CHMOD="$real_chmod" \
+      GOS_TEST_RO_PARENT="$ro_parent" \
+      PATH="${perm_bin}:${fake_bin}:${original_path}" bash "$script" install 1.21.6
+    ok_sudo_status="$status" ok_sudo_output="$output"
+    chmod 755 "$ro_parent"
+    assert_status 0 "$ok_sudo_status" "passwordless sudo install succeeds" "$ok_sudo_output"
+    [ "$(<"${ro_parent}/go/VERSION_MARKER")" = "new-1.21.6" ] || fail "passwordless sudo did not install Go"
+    assert_tmpdir_clean "$perm_tmp" "passwordless sudo install"
+    pass "permission class (exit 6), sudo diagnostics, root/race/askpass/working-sudo cases, and TMPDIR cleanup work"
+
     # A missing tree under a read-only parent: commands that write nothing into
     # the tree neither create it nor ask for sudo.
     missing_versions="${case_dir}/ro-parent/versions"

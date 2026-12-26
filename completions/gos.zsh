@@ -45,7 +45,7 @@ _gos() {
     args)
       case "${line[1]}" in
         latest)
-          _arguments '--pre[Include pre-release (rc/beta) versions]'
+          _arguments '--pre[Include pre-release (rc/beta) versions]' '--json[Output machine-readable JSON]'
           ;;
         prune)
           _arguments '--rollback[Also remove the rollback installation]' '--dry-run[Preview removals without deleting]' '--json[Output machine-readable JSON]'
@@ -71,6 +71,7 @@ _gos() {
           _arguments '--from-file[Install from a local Go archive instead of downloading]:archive:_files' \
             '--sha256[Expected SHA256 digest of the local archive]:digest:' \
             '--pre[With latest, include pre-release (rc/beta) versions]' \
+            '--json[Output machine-readable JSON]' \
             "1:Go version:(${versions[*]})"
           ;;
         run | each)
@@ -153,7 +154,7 @@ _gos() {
           _arguments '--installed[List locally installed versions]' '--minor[Keep only the newest version per minor]' '--json[Output machine-readable JSON]'
           ;;
         rollback)
-          _arguments '--dry-run[Preview the rollback without switching]'
+          _arguments '--dry-run[Preview the rollback without switching]' '--json[Output machine-readable JSON]'
           ;;
         help)
           _describe -t commands 'gos command' commands
