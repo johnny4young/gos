@@ -319,7 +319,10 @@ printf '%s\n' "$@" >"$GOS_TEST_SSH_LOG"
 for arg in "$@"; do
   case "$arg" in
     UserKnownHostsFile=*)
-      cp "${arg#UserKnownHostsFile=}" "$GOS_TEST_KNOWN_HOSTS_COPY"
+      kh="${arg#UserKnownHostsFile=}"
+      kh="${kh#\"}"
+      kh="${kh%\"}"
+      cp "$kh" "$GOS_TEST_KNOWN_HOSTS_COPY"
       ;;
   esac
 done
@@ -402,6 +405,149 @@ pass "successful meta lookup replaces pinned keys and keeps StrictHostKeyCheckin
 
 assert_file_not_contains "$script" "accept-new"
 pass "update-homebrew-tap.sh never uses accept-new host-key checking"
+
+if command -v jq >/dev/null 2>&1; then
+  meta_real_jq_dir="${test_root}/meta-real-jq"
+  meta_real_jq_bin="${meta_real_jq_dir}/bin"
+  meta_real_jq_home="${meta_real_jq_dir}/home"
+  meta_real_jq_xdg="${meta_real_jq_dir}/xdg"
+  mkdir -p "$meta_real_jq_bin" "$meta_real_jq_home" "$meta_real_jq_xdg"
+  cat >"${meta_real_jq_bin}/curl" <<'SH'
+#!/bin/sh
+set -eu
+printf '%s\n' "$GOS_TEST_META_PAYLOAD"
+SH
+  cp "${meta_bin}/ssh" "${meta_real_jq_bin}/ssh"
+  chmod +x "${meta_real_jq_bin}/curl" "${meta_real_jq_bin}/ssh"
+
+  meta_null_ssh_log="${meta_real_jq_dir}/null-ssh.log"
+  meta_null_kh="${meta_real_jq_dir}/null-known-hosts"
+  set +e
+  meta_null_output="$(
+    HOME="$meta_real_jq_home" \
+      XDG_CONFIG_HOME="$meta_real_jq_xdg" \
+      GIT_CONFIG_GLOBAL=/dev/null \
+      GIT_CONFIG_NOSYSTEM=1 \
+      PATH="${meta_real_jq_bin}:${PATH}" \
+      GOS_TAP_REMOTE="" \
+      GOS_TEST_META_PAYLOAD='{"ssh_keys":[null,"","ssh-ed25519 AAAA\nevil.com ssh-ed25519 BBBB",123]}' \
+      GOS_TEST_SSH_LOG="$meta_null_ssh_log" \
+      GOS_TEST_KNOWN_HOSTS_COPY="$meta_null_kh" \
+      TAP_DEPLOY_KEY="test-key" \
+      bash "$script" \
+      --kind formula \
+      --name gos \
+      --version 9.9.9 \
+      --sha256 "$good_sha" \
+      --url "$url" \
+      --template "${repo_root}/packaging/Formula/gos.rb" 2>&1
+  )"
+  meta_null_status=$?
+  set -e
+  [ "$meta_null_status" -ne 0 ] || fail "fake ssh should stop clone when meta returns invalid ssh_keys: ${meta_null_output}"
+  assert_file "$meta_null_kh"
+  assert_contains "$meta_null_output" "using the pinned keys" "invalid meta ssh_keys fallback warning"
+  assert_file_not_contains "$meta_null_kh" "null"
+  assert_file_not_contains "$meta_null_kh" "evil.com"
+  if command -v ssh-keygen >/dev/null 2>&1; then
+    meta_null_fps="$(ssh-keygen -lf "$meta_null_kh")"
+    assert_contains "$meta_null_fps" "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU" "invalid-meta pinned ED25519 host key"
+    assert_contains "$meta_null_fps" "SHA256:p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM" "invalid-meta pinned ECDSA host key"
+    assert_contains "$meta_null_fps" "SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s" "invalid-meta pinned RSA host key"
+  else
+    skip_assertion "invalid-meta pinned host-key fingerprint check skipped (ssh-keygen unavailable)"
+  fi
+
+  meta_valid_ssh_log="${meta_real_jq_dir}/valid-ssh.log"
+  meta_valid_kh="${meta_real_jq_dir}/valid-known-hosts"
+  set +e
+  meta_valid_output="$(
+    HOME="$meta_real_jq_home" \
+      XDG_CONFIG_HOME="$meta_real_jq_xdg" \
+      GIT_CONFIG_GLOBAL=/dev/null \
+      GIT_CONFIG_NOSYSTEM=1 \
+      PATH="${meta_real_jq_bin}:${PATH}" \
+      GOS_TAP_REMOTE="" \
+      GOS_TEST_META_PAYLOAD='{"ssh_keys":["ssh-ed25519 AAAAOTHER",null]}' \
+      GOS_TEST_SSH_LOG="$meta_valid_ssh_log" \
+      GOS_TEST_KNOWN_HOSTS_COPY="$meta_valid_kh" \
+      TAP_DEPLOY_KEY="test-key" \
+      bash "$script" \
+      --kind formula \
+      --name gos \
+      --version 9.9.9 \
+      --sha256 "$good_sha" \
+      --url "$url" \
+      --template "${repo_root}/packaging/Formula/gos.rb" 2>&1
+  )"
+  meta_valid_status=$?
+  set -e
+  [ "$meta_valid_status" -ne 0 ] || fail "fake ssh should stop clone when meta returns valid ssh_keys: ${meta_valid_output}"
+  assert_file "$meta_valid_kh"
+  assert_not_contains "$meta_valid_output" "using the pinned keys" "valid meta ssh_keys warning"
+  [ "$(cat "$meta_valid_kh")" = "github.com ssh-ed25519 AAAAOTHER" ] \
+    || fail "real jq filter should keep only valid ssh_keys entries"
+  pass "invalid meta ssh_keys entries fall back to pinned GitHub SSH host keys"
+else
+  skip_assertion "real jq ssh_keys validation skipped (jq unavailable)"
+fi
+
+ssh_iso_dir="${test_root}/ssh-isolation"
+ssh_iso_bin="${ssh_iso_dir}/bin"
+ssh_iso_home="${ssh_iso_dir}/home"
+ssh_iso_xdg="${ssh_iso_dir}/xdg"
+ssh_iso_tmpdir="${ssh_iso_dir}/tmp with space"
+ssh_iso_log="${ssh_iso_dir}/ssh.log"
+ssh_iso_kh="${ssh_iso_dir}/known-hosts"
+ssh_iso_bypass="${ssh_iso_dir}/core-ssh-bypassed"
+ssh_iso_bypass_script="${ssh_iso_dir}/bypass-ssh.sh"
+ssh_iso_gitconfig="${ssh_iso_dir}/gitconfig"
+mkdir -p "$ssh_iso_bin" "$ssh_iso_home" "$ssh_iso_xdg" "$ssh_iso_tmpdir"
+cat >"$ssh_iso_bypass_script" <<'SH'
+#!/bin/sh
+: >"$GOS_TEST_CORE_SSH_BYPASS"
+exit 1
+SH
+cp "${meta_bin}/ssh" "${ssh_iso_bin}/ssh"
+chmod +x "$ssh_iso_bypass_script" "${ssh_iso_bin}/ssh"
+printf '[core]\n  sshCommand = "%s"\n' "$ssh_iso_bypass_script" >"$ssh_iso_gitconfig"
+
+set +e
+ssh_iso_output="$(
+  HOME="$ssh_iso_home" \
+    XDG_CONFIG_HOME="$ssh_iso_xdg" \
+    GIT_CONFIG_GLOBAL="$ssh_iso_gitconfig" \
+    GIT_CONFIG_NOSYSTEM=1 \
+    TMPDIR="$ssh_iso_tmpdir" \
+    PATH="${ssh_iso_bin}:${PATH}" \
+    GOS_TAP_REMOTE="git@example.invalid:tap.git" \
+    GOS_TEST_CORE_SSH_BYPASS="$ssh_iso_bypass" \
+    GOS_TEST_SSH_LOG="$ssh_iso_log" \
+    GOS_TEST_KNOWN_HOSTS_COPY="$ssh_iso_kh" \
+    TAP_DEPLOY_KEY="test-key" \
+    bash "$script" \
+    --kind formula \
+    --name gos \
+    --version 9.9.9 \
+    --sha256 "$good_sha" \
+    --url "$url" \
+    --template "${repo_root}/packaging/Formula/gos.rb" 2>&1
+)"
+ssh_iso_status=$?
+set -e
+[ "$ssh_iso_status" -ne 0 ] || fail "fake ssh should stop isolated SSH clone: ${ssh_iso_output}"
+[ ! -e "$ssh_iso_bypass" ] || fail "core.sshCommand must not bypass the SSH wrapper"
+assert_file "$ssh_iso_log"
+awk 'prev == "-F" && $0 == "/dev/null" { found = 1 } { prev = $0 } END { exit !found }' "$ssh_iso_log" \
+  || fail "SSH wrapper must pass -F /dev/null"
+assert_file_contains "$ssh_iso_log" "GlobalKnownHostsFile=/dev/null"
+assert_file_contains "$ssh_iso_log" "StrictHostKeyChecking=yes"
+assert_file_contains "$ssh_iso_log" "IdentitiesOnly=yes"
+grep -Eq '^UserKnownHostsFile=".*tmp with space.*"$' "$ssh_iso_log" \
+  || fail "SSH wrapper must quote UserKnownHostsFile for OpenSSH paths with spaces"
+assert_file "$ssh_iso_kh"
+assert_file_contains "$ssh_iso_kh" "github.com ssh-ed25519"
+pass "SSH wrapper overrides core.sshCommand, isolates SSH config, and quotes UserKnownHostsFile"
 
 race_dir="${test_root}/push-race"
 race_remote="${race_dir}/tap.git"
@@ -495,6 +641,51 @@ assert_contains "$output" "1.0.0-rc1" "prerelease downgrade requested version"
   || fail "prerelease after stable must not downgrade tap main"
 assert_tap_clone_cleaned "$output"
 pass "stable releases outrank prereleases in the downgrade guard"
+
+run_tap --kind formula --name gos-semver --version 1.0.0-alpha.1 --sha256 "$good_sha" \
+  --url "$url" --template packaging/Formula/gos.rb
+[ "$status" -eq 0 ] || fail "initial gos-semver publish failed: ${output}"
+run_tap --kind formula --name gos-semver --version 1.0.0-alpha.beta --sha256 "$good_sha" \
+  --url "$url" --template packaging/Formula/gos.rb
+[ "$status" -eq 0 ] || fail "prerelease numeric-to-alpha upgrade failed: ${output}"
+assert_contains "$output" "Updated johnny4young/homebrew-tap" "1.0.0-alpha.beta outranks 1.0.0-alpha.1"
+semver_beta_rev="$(git --git-dir="$tap_remote" rev-parse main)"
+run_tap --kind formula --name gos-semver --version 1.0.0-alpha.1 --sha256 "$good_sha" \
+  --url "$url" --template packaging/Formula/gos.rb
+[ "$status" -eq 0 ] || fail "prerelease alpha-to-numeric downgrade should warn and exit 0: ${output}"
+assert_contains "$output" "::warning::" "prerelease alpha-to-numeric downgrade warning"
+assert_contains "$output" "1.0.0-alpha.beta" "prerelease downgrade current version"
+assert_contains "$output" "1.0.0-alpha.1" "prerelease downgrade requested version"
+[ "$(git --git-dir="$tap_remote" rev-parse main)" = "$semver_beta_rev" ] \
+  || fail "1.0.0-alpha.1 must not downgrade 1.0.0-alpha.beta"
+assert_tap_clone_cleaned "$output"
+
+run_tap --kind formula --name gos-semver-len --version 1.0.0-alpha.0 --sha256 "$good_sha" \
+  --url "$url" --template packaging/Formula/gos.rb
+[ "$status" -eq 0 ] || fail "initial gos-semver-len publish failed: ${output}"
+semver_len_rev="$(git --git-dir="$tap_remote" rev-parse main)"
+run_tap --kind formula --name gos-semver-len --version 1.0.0-alpha --sha256 "$good_sha" \
+  --url "$url" --template packaging/Formula/gos.rb
+[ "$status" -eq 0 ] || fail "shorter prerelease downgrade should warn and exit 0: ${output}"
+assert_contains "$output" "::warning::" "shorter prerelease downgrade warning"
+assert_contains "$output" "1.0.0-alpha.0" "shorter prerelease current version"
+assert_contains "$output" "1.0.0-alpha" "shorter prerelease requested version"
+[ "$(git --git-dir="$tap_remote" rev-parse main)" = "$semver_len_rev" ] \
+  || fail "1.0.0-alpha must not downgrade 1.0.0-alpha.0"
+assert_tap_clone_cleaned "$output"
+
+run_tap --kind formula --name gos-semver-len --version 2.0.0-a-b --sha256 "$good_sha" \
+  --url "$url" --template packaging/Formula/gos.rb
+[ "$status" -eq 0 ] || fail "hyphenated prerelease publish failed: ${output}"
+semver_dash_rev="$(git --git-dir="$tap_remote" rev-parse main)"
+run_tap --kind formula --name gos-semver-len --version 2.0.0-a.z --sha256 "$good_sha" \
+  --url "$url" --template packaging/Formula/gos.rb
+[ "$status" -eq 0 ] || fail "hyphenated prerelease downgrade should warn and exit 0: ${output}"
+assert_contains "$output" "::warning::" "hyphenated prerelease downgrade warning"
+[ "$(git --git-dir="$tap_remote" rev-parse main)" = "$semver_dash_rev" ] \
+  || fail "2.0.0-a.z must not downgrade 2.0.0-a-b"
+assert_tap_clone_cleaned "$output"
+pass "SemVer 2.0.0 prerelease precedence governs the downgrade guard"
 
 bad_clone="${test_root}/bad-clone"
 git clone -q "$tap_remote" "$bad_clone"

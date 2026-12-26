@@ -159,13 +159,15 @@ if ! is_valid_sha256 "$sha256"; then
 fi
 
 # --- resolve the deploy key (fork-friendly: warn + skip when absent) -------------
+tap_tmpdir="${TMPDIR:-/tmp}"
+tap_tmpdir="${tap_tmpdir%/}"
 cleanup_key=""
 if [ -z "$key_file" ]; then
   if [ -z "${TAP_DEPLOY_KEY:-}" ]; then
     echo "::warning::TAP_DEPLOY_KEY is not configured; update ${tap_repo} manually (RELEASING.md)."
     exit 0
   fi
-  key_file="$(mktemp)"
+  key_file="$(mktemp "${tap_tmpdir}/gos-tap-key.XXXXXX")"
   cleanup_key="1"
   printf '%s\n' "$TAP_DEPLOY_KEY" >"$key_file"
   chmod 600 "$key_file"
@@ -184,7 +186,7 @@ trap cleanup EXIT
 # --- pin GitHub's SSH host keys ---------------------------------------------------
 # Seed known_hosts with GitHub's published keys so SSH stays pinned when the
 # meta API is unreachable, replacing them over TLS when the API responds.
-known_hosts_file="$(mktemp)"
+known_hosts_file="$(mktemp "${tap_tmpdir}/gos-tap-known-hosts.XXXXXX")"
 cat >"$known_hosts_file" <<'KNOWN_HOSTS'
 github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
 github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
@@ -198,7 +200,7 @@ else
     fetched="$(
       curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
         --connect-timeout 5 --max-time 15 --retry 1 https://api.github.com/meta 2>/dev/null \
-        | jq -r '.ssh_keys[] | "github.com \(.)"' 2>/dev/null
+        | jq -r '(.ssh_keys | if type == "array" then .[] else empty end) | select(type == "string" and test("\\A(ssh-|ecdsa-sha2-|sk-)[A-Za-z0-9@._-]+ [A-Za-z0-9+/=]+\\z")) | "github.com \(.)"' 2>/dev/null
     )" || fetched=""
   fi
   if [ -n "$fetched" ]; then
@@ -212,25 +214,31 @@ fi
 # GOS_TAP_REMOTE is a test hook: the suite points it at a local bare repo so the
 # publish flow can run without network or SSH.
 tap_remote="${GOS_TAP_REMOTE:-git@github.com:${tap_repo}.git}"
-ssh_wrapper="$(mktemp)"
+ssh_wrapper="$(mktemp "${tap_tmpdir}/gos-tap-ssh.XXXXXX")"
 cat >"$ssh_wrapper" <<'SH'
 #!/bin/sh
 set -eu
 
 exec ssh \
+  -F /dev/null \
   -i "$GOS_TAP_SSH_KEY_FILE" \
   -o IdentitiesOnly=yes \
-  -o "UserKnownHostsFile=$GOS_TAP_SSH_KNOWN_HOSTS_FILE" \
+  -o GlobalKnownHostsFile=/dev/null \
+  -o "UserKnownHostsFile=\"$GOS_TAP_SSH_KNOWN_HOSTS_FILE\"" \
   -o StrictHostKeyChecking=yes \
   "$@"
 SH
 chmod 700 "$ssh_wrapper"
 export GOS_TAP_SSH_KEY_FILE="$key_file"
 export GOS_TAP_SSH_KNOWN_HOSTS_FILE="$known_hosts_file"
-export GIT_SSH="$ssh_wrapper"
+export GOS_TAP_SSH_WRAPPER="$ssh_wrapper"
+# Defer expansion until git runs GIT_SSH_COMMAND through sh -c so spaces in
+# TMPDIR stay intact and GIT_SSH_COMMAND still outranks core.sshCommand.
+# shellcheck disable=SC2016
+export GIT_SSH_COMMAND='"$GOS_TAP_SSH_WRAPPER"'
 export GIT_SSH_VARIANT="ssh"
-unset GIT_SSH_COMMAND
-tap_dir="$(mktemp -d)"
+unset GIT_SSH
+tap_dir="$(mktemp -d "${tap_tmpdir}/gos-tap-clone.XXXXXX")"
 git clone --depth 1 "$tap_remote" "$tap_dir"
 
 # --- regenerate the tap file from the in-repo template ---------------------------
@@ -242,14 +250,43 @@ tap_file="${tap_dir}/${subdir}/${name}.rb"
 newer_version=""
 if [ -e "$tap_file" ]; then
   newer_version="$(ruby -EUTF-8 -e '
-    semver = /\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?\z/
+    semver = /\A([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*))?\z/
+    parse = lambda do |v|
+      m = semver.match(v)
+      return nil unless m
+      [[m[1].to_i, m[2].to_i, m[3].to_i], m[4] ? m[4].split(".") : nil]
+    end
+    cmp = lambda do |a, b|
+      c = a[0] <=> b[0]
+      return c unless c == 0
+      pa, pb = a[1], b[1]
+      return 0 if pa.nil? && pb.nil?
+      return 1 if pa.nil?
+      return -1 if pb.nil?
+      [pa.length, pb.length].min.times do |i|
+        ia, ib = pa[i], pb[i]
+        next if ia == ib
+        na = ia =~ /\A[0-9]+\z/
+        nb = ib =~ /\A[0-9]+\z/
+        if na && nb
+          c = ia.to_i <=> ib.to_i
+          return c unless c == 0
+        elsif na || nb
+          return na ? -1 : 1
+        else
+          return ia <=> ib
+        end
+      end
+      pa.length <=> pb.length
+    end
     found = File.read(ARGV[0]).scan(/^  version "(.*)"$/).flatten
-    unless found.length == 1 && found[0] =~ semver
+    cur = found.length == 1 ? parse.call(found[0]) : nil
+    unless cur
       warn "::error::cannot read the version published in #{ARGV[0]}"
       exit 1
     end
-    puts found[0] if Gem::Version.new(found[0]) > Gem::Version.new(ARGV[1])
-  ' "$tap_file" "$version")"
+    puts found[0] if cmp.call(cur, parse.call(ARGV[1])) > 0
+  ' -- "$tap_file" "$version")"
 fi
 if [ -n "$newer_version" ]; then
   echo "::warning::${tap_repo} already serves ${name} ${newer_version}, newer than ${version}; nothing published."
