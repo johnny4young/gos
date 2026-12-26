@@ -255,7 +255,7 @@ runs:
             # gos install exited early on an already-installed toolchain; verify it
             # before exposing paths or outputs.
             status=0
-            verify_json=$(bash "$gos" verify --json) || status=$?
+            verify_json=$(bash "$gos" verify --json "$GOS_VERSION_TO_INSTALL") || status=$?
             if [ -n "$verify_json" ]; then
               printf '%s\n' "$verify_json"
             fi
@@ -273,6 +273,10 @@ runs:
             esac
             sumdb_ran="true"
             installation_verified="true"
+          fi
+          if [ "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" = "1" ] && [ "$sumdb_signature" != "verified" ]; then
+            echo "::error::sumdb signature verification was required, but signature status was '${sumdb_signature}'"
+            exit 4
           fi
         fi
         # Later steps get go and gos on PATH; GOS_INSTALL_DIR keeps gos

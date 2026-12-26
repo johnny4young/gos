@@ -465,21 +465,36 @@ grep -Fxq "sumdb-ran=true" "$GITHUB_OUTPUT" || fail "expected sumdb-ran=true wit
 grep -Fxq "installation-verified=false" "$GITHUB_OUTPUT" || fail "expected installation-verified=false with ambient GOS_VERIFY=sumdb"
 grep -Fxq "sumdb-signature=unchecked" "$GITHUB_OUTPUT" || fail "expected sumdb-signature=unchecked with ambient GOS_VERIFY=sumdb"
 
-# Already-installed no-op: falls back to gos verify --json inside install.
+# Already-installed no-op: falls back to gos verify --json "$GOS_VERSION_TO_INSTALL" inside install.
 run_install_step INPUT_VERIFY_SUMDB=true INPUT_REQUIRE_SUMDB_SIGNATURE=false GOS_TEST_INSTALL_NOOP=1 GOS_TEST_VERIFY_SIG=verified
 assert_status 0 "$status" "install no-op fallback runs gos verify --json" "$(cat "$test_root/log")"
-grep -Fq "verify --json|GOS_VERIFY=sumdb|GOS_REQUIRE_SUMDB_SIGNATURE=<unset>" "$test_root/env.log" \
-  || fail "no-op install did not run verify --json with GOS_VERIFY=sumdb: $(cat "$test_root/env.log")"
+grep -Fq "verify --json 1.25.7|GOS_VERIFY=sumdb|GOS_REQUIRE_SUMDB_SIGNATURE=<unset>" "$test_root/env.log" \
+  || fail "no-op install did not pin version in verify --json with GOS_VERIFY=sumdb: $(cat "$test_root/env.log")"
 grep -Fxq "sumdb-ran=true" "$GITHUB_OUTPUT" || fail "no-op fallback did not emit sumdb-ran=true"
 grep -Fxq "installation-verified=true" "$GITHUB_OUTPUT" || fail "no-op fallback did not emit installation-verified=true"
 grep -Fxq "sumdb-signature=verified" "$GITHUB_OUTPUT" || fail "no-op fallback did not emit sumdb-signature=verified"
 
-run_install_step GOS_VERIFY=sumdb GOS_REQUIRE_SUMDB_SIGNATURE=1 INPUT_VERIFY_SUMDB=false INPUT_REQUIRE_SUMDB_SIGNATURE=false GOS_TEST_INSTALL_NOOP=1 GOS_TEST_VERIFY_SIG=unchecked
+run_install_step GOS_VERIFY=sumdb GOS_REQUIRE_SUMDB_SIGNATURE=1 INPUT_VERIFY_SUMDB=false INPUT_REQUIRE_SUMDB_SIGNATURE=false GOS_TEST_INSTALL_NOOP=1 GOS_TEST_VERIFY_SIG=verified
 assert_status 0 "$status" "install no-op fallback with ambient GOS_VERIFY=sumdb and GOS_REQUIRE_SUMDB_SIGNATURE=1" "$(cat "$test_root/log")"
-grep -Fq "verify --json|GOS_VERIFY=sumdb|GOS_REQUIRE_SUMDB_SIGNATURE=1" "$test_root/env.log" \
+grep -Fq "verify --json 1.25.7|GOS_VERIFY=sumdb|GOS_REQUIRE_SUMDB_SIGNATURE=1" "$test_root/env.log" \
   || fail "no-op install lost ambient GOS_REQUIRE_SUMDB_SIGNATURE=1: $(cat "$test_root/env.log")"
 grep -Fxq "installation-verified=true" "$GITHUB_OUTPUT" || fail "ambient no-op fallback did not emit installation-verified=true"
-grep -Fxq "sumdb-signature=unchecked" "$GITHUB_OUTPUT" || fail "ambient no-op fallback did not emit sumdb-signature=unchecked"
+grep -Fxq "sumdb-signature=verified" "$GITHUB_OUTPUT" || fail "ambient no-op fallback did not emit sumdb-signature=verified"
+
+# Defense-in-depth: fail closed with exit 4 if GOS_REQUIRE_SUMDB_SIGNATURE=1 sees unchecked.
+run_install_step INPUT_VERIFY_SUMDB=true INPUT_REQUIRE_SUMDB_SIGNATURE=true GOS_TEST_INSTALL_SIG=unchecked
+assert_status 4 "$status" "install fails closed when required signature is unchecked" "$(cat "$test_root/log")"
+grep -Fq "::error::sumdb signature verification was required, but signature status was 'unchecked'" "$test_root/log" \
+  || fail "unchecked strict install did not emit ::error:: annotation: $(cat "$test_root/log")"
+[ ! -s "$GITHUB_OUTPUT" ] && [ ! -s "$GITHUB_ENV" ] && [ ! -s "$GITHUB_PATH" ] \
+  || fail "unchecked strict install mutated runner files"
+
+run_install_step GOS_VERIFY=sumdb GOS_REQUIRE_SUMDB_SIGNATURE=1 INPUT_VERIFY_SUMDB=false INPUT_REQUIRE_SUMDB_SIGNATURE=false GOS_TEST_INSTALL_NOOP=1 GOS_TEST_VERIFY_SIG=unchecked
+assert_status 4 "$status" "no-op verify fails closed when required signature is unchecked" "$(cat "$test_root/log")"
+grep -Fq "::error::sumdb signature verification was required, but signature status was 'unchecked'" "$test_root/log" \
+  || fail "unchecked strict no-op verify did not emit ::error:: annotation: $(cat "$test_root/log")"
+[ ! -s "$GITHUB_OUTPUT" ] && [ ! -s "$GITHUB_ENV" ] && [ ! -s "$GITHUB_PATH" ] \
+  || fail "unchecked strict no-op verify mutated runner files"
 
 # No-op fallback failure: prints JSON + error, propagates exit code, does not touch runner files.
 run_install_step INPUT_VERIFY_SUMDB=true INPUT_REQUIRE_SUMDB_SIGNATURE=false GOS_TEST_INSTALL_NOOP=1 \
