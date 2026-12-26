@@ -6,8 +6,8 @@ Every `--json` output of gos is described by a [JSON Schema](https://json-schema
 |---|---|
 | `gos check --json` | [check.schema.json](check.schema.json) |
 | `gos current --json` | [current.schema.json](current.schema.json) |
-| `gos list [--minor] --json` | [list.schema.json](list.schema.json) |
-| `gos list --installed [--minor] --json` | [list-installed.schema.json](list-installed.schema.json) |
+| `gos list [--minor] [--supported] --json` | [list.schema.json](list.schema.json) |
+| `gos list --installed [--minor] [--supported] --json` | [list-installed.schema.json](list-installed.schema.json) |
 | `gos platforms [version] --json` | [platforms.schema.json](platforms.schema.json) |
 | `gos status --json` | [status.schema.json](status.schema.json) |
 | `gos which [version] --json` | [which.schema.json](which.schema.json) |

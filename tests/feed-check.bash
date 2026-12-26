@@ -193,7 +193,22 @@ assert_single_json() {
 
 case_dir="${test_root}/contract-regressions"
 mkdir -p "$case_dir"
-for args in 'list' 'list --minor' 'list --json' '--json list' 'list --minor --json' '--json list --minor'; do
+for args in \
+  'list' \
+  'list --minor' \
+  'list --supported' \
+  'list --supported --minor' \
+  'list --json' \
+  '--json list' \
+  'list --minor --json' \
+  '--json list --minor' \
+  'list --supported --json' \
+  '--json list --supported' \
+  'list --supported --minor --json' \
+  '--json list --supported --minor' \
+  'list --installed --supported' \
+  'list --installed --supported --json' \
+  '--json list --installed --supported'; do
   # Intentional word splitting: all fixture arguments are fixed literal flags.
   # shellcheck disable=SC2086
   GOS_TEST_STDERR_FILE="${case_dir}/stderr" GOS_TEST_DOWNLOAD_MODE=fail-all run_gos "$case_dir" bash "$script" $args
@@ -609,3 +624,244 @@ run_gos "$case_dir" bash "$script" install --pre 1.21.6
 assert_status 2 "$status" "install --pre rejects explicit version" "$output"
 assert_contains "$output" "--pre only applies" "install --pre explicit version error"
 pass "gos latest --pre and gos install --pre latest install the newest pre-release"
+
+case_dir="${test_root}/list-supported"
+mkdir -p "$case_dir"
+supported_feed_all="${case_dir}/feed-all.json"
+supported_feed_default="${case_dir}/feed-default.json"
+cat >"$supported_feed_all" <<'JSON'
+[
+  {"version": "go1.22rc1", "files": []},
+  {"version": "go1.21.6", "files": []},
+  {"version": "go1.21.0", "files": []},
+  {"version": "go1.21rc1", "files": []},
+  {"version": "go1.21beta1", "files": []},
+  {"version": "go1.20.14", "files": []},
+  {"version": "go1.20", "files": []},
+  {"version": "go1.19.13", "files": []},
+  {"version": "go1.2", "files": []}
+]
+JSON
+cat >"$supported_feed_default" <<'JSON'
+[
+  {"version": "go1.22rc1", "files": []},
+  {"version": "go1.21.6", "files": []},
+  {"version": "go1.20.14", "files": []}
+]
+JSON
+
+GOS_TEST_FEED_ALL_FILE="$supported_feed_all" run_gos "$case_dir" bash "$script" list --supported
+assert_status 0 "$status" "list --supported" "$output"
+expected_supported="$(
+  cat <<'EXPECTED'
+Fetching available Go versions...
+go1.20
+go1.20.14
+go1.21.0
+go1.21.6
+EXPECTED
+)"
+[ "$output" = "$expected_supported" ] || fail "list --supported output mismatch: ${output}"
+
+GOS_TEST_FEED_ALL_FILE="$supported_feed_all" run_gos "$case_dir" bash "$script" list --supported --json
+assert_status 0 "$status" "list --supported --json" "$output"
+assert_single_json "list --supported --json"
+[ "$output" = '{"versions":["go1.20","go1.20.14","go1.21.0","go1.21.6"]}' ] \
+  || fail "list --supported --json mismatch: ${output}"
+
+for flag_order in '--supported --minor' '--minor --supported'; do
+  # shellcheck disable=SC2086 # fixed literal flag pairs
+  GOS_TEST_FEED_ALL_FILE="$supported_feed_all" run_gos "$case_dir" bash "$script" list $flag_order --json
+  assert_status 0 "$status" "list ${flag_order} --json" "$output"
+  assert_single_json "list ${flag_order} --json"
+  [ "$output" = '{"versions":["go1.20.14","go1.21.6"]}' ] \
+    || fail "list ${flag_order} --json mismatch: ${output}"
+done
+
+GOS_TEST_FEED_ALL_FILE="$supported_feed_all" run_gos "$case_dir" bash "$script" list --supported --minor
+assert_status 0 "$status" "list --supported --minor plain" "$output"
+expected_supported_minor="$(
+  cat <<'EXPECTED'
+Fetching available Go versions...
+go1.20.14
+go1.21.6
+EXPECTED
+)"
+[ "$output" = "$expected_supported_minor" ] || fail "list --supported --minor plain mismatch: ${output}"
+
+# Installed versions across EOL, bare minor, pre-releases, prefix collision, and supported lines.
+sbs_dir="${case_dir}/versions"
+for v in 1.2 1.19.13 1.20 1.20.14 1.21beta1 1.21rc1 1.21.0 1.21.6 1.22rc1; do
+  create_old_install "${sbs_dir}/go${v}" "$v" "v-${v}"
+done
+mkdir -p "${case_dir}/cache"
+rm -f "${case_dir}/cache/feed-all.json" "${case_dir}/cache/feed-default.json"
+cp "$supported_feed_default" "${case_dir}/cache/feed-default.json"
+
+# Fresh feed-default.json: offline, zero network calls, no "Fetching" banner.
+GOS_TEST_VERSIONS_DIR="$sbs_dir" GOS_TEST_GO_VERSION="1.21.6" GOS_TEST_DOWNLOAD_MODE="fail-all" \
+  run_gos "$case_dir" bash "$script" list --installed --supported
+assert_status 0 "$status" "list --installed --supported with fresh default cache" "$output"
+expected_installed_supported="$(
+  cat <<'EXPECTED'
+go1.20
+go1.20.14
+go1.21.0
+go1.21.6
+EXPECTED
+)"
+[ "$output" = "$expected_installed_supported" ] \
+  || fail "list --installed --supported output mismatch: ${output}"
+assert_not_contains "$output" "Fetching available Go versions" "list --installed --supported stays quiet"
+[ ! -s "${case_dir}/urls.log" ] || fail "fresh default cache must avoid network: $(cat "${case_dir}/urls.log")"
+
+GOS_TEST_VERSIONS_DIR="$sbs_dir" GOS_TEST_GO_VERSION="1.21.6" GOS_TEST_DOWNLOAD_MODE="fail-all" \
+  run_gos "$case_dir" bash "$script" list --installed --supported --minor --json
+assert_status 0 "$status" "list --installed --supported --minor --json" "$output"
+assert_single_json "list --installed --supported --minor --json"
+[ "$output" = '{"installed":["go1.20.14","go1.21.6"],"active":"go1.21.6"}' ] \
+  || fail "list --installed --supported --minor --json mismatch: ${output}"
+
+# Parser matrix across jq, python3, and grep scrape (none).
+for parsers in jq python3 none; do
+  if [ "$parsers" != none ] && [ ! -x "${test_root}/parser-${parsers}/${parsers}" ]; then
+    continue
+  fi
+  GOS_TEST_PARSERS="$parsers" GOS_TEST_FEED_TTL=0 GOS_TEST_FEED_ALL_FILE="$supported_feed_all" \
+    run_gos "$case_dir" bash "$script" list --supported --json
+  assert_status 0 "$status" "list --supported --json (${parsers})" "$output"
+  [ "$output" = '{"versions":["go1.20","go1.20.14","go1.21.0","go1.21.6"]}' ] \
+    || fail "list --supported --json (${parsers}) mismatch: ${output}"
+
+  GOS_TEST_PARSERS="$parsers" GOS_TEST_FEED_TTL=0 GOS_TEST_FEED_ALL_FILE="$supported_feed_all" \
+    run_gos "$case_dir" bash "$script" list --supported --minor --json
+  assert_status 0 "$status" "list --supported --minor --json (${parsers})" "$output"
+  [ "$output" = '{"versions":["go1.20.14","go1.21.6"]}' ] \
+    || fail "list --supported --minor --json (${parsers}) mismatch: ${output}"
+
+  GOS_TEST_PARSERS="$parsers" GOS_TEST_VERSIONS_DIR="$sbs_dir" GOS_TEST_GO_VERSION="1.21.6" \
+    GOS_TEST_DOWNLOAD_MODE="fail-all" run_gos "$case_dir" bash "$script" list --installed --supported --json
+  assert_status 0 "$status" "list --installed --supported --json (${parsers})" "$output"
+  [ "$output" = '{"installed":["go1.20","go1.20.14","go1.21.0","go1.21.6"],"active":"go1.21.6"}' ] \
+    || fail "list --installed --supported --json (${parsers}) mismatch: ${output}"
+done
+
+# Fresh feed-all.json alone (no feed-default.json): zero network calls.
+rm -f "${case_dir}/cache/feed-default.json"
+cp "$supported_feed_all" "${case_dir}/cache/feed-all.json"
+GOS_TEST_VERSIONS_DIR="$sbs_dir" GOS_TEST_GO_VERSION="1.21.6" GOS_TEST_DOWNLOAD_MODE="fail-all" \
+  run_gos "$case_dir" bash "$script" list --installed --supported --json
+assert_status 0 "$status" "list --installed --supported with fresh feed-all cache" "$output"
+[ "$output" = '{"installed":["go1.20","go1.20.14","go1.21.0","go1.21.6"],"active":"go1.21.6"}' ] \
+  || fail "fresh feed-all cache mismatch: ${output}"
+[ ! -s "${case_dir}/urls.log" ] || fail "fresh feed-all cache must avoid network"
+
+# Stale feed-default.json (older window) + fresh feed-all.json: reuses fresh feed-all.json offline.
+printf '[{"version":"go1.19.13"},{"version":"go1.18.10"}]\n' >"${case_dir}/cache/feed-default.json"
+touch -t 202001010000 "${case_dir}/cache/feed-default.json"
+GOS_TEST_VERSIONS_DIR="$sbs_dir" GOS_TEST_GO_VERSION="1.21.6" GOS_TEST_DOWNLOAD_MODE="fail-all" \
+  run_gos "$case_dir" bash "$script" list --installed --supported --json
+assert_status 0 "$status" "list --installed --supported prefers fresh feed-all over stale feed-default" "$output"
+[ "$output" = '{"installed":["go1.20","go1.20.14","go1.21.0","go1.21.6"],"active":"go1.21.6"}' ] \
+  || fail "stale-default + fresh-all mismatch: ${output}"
+[ ! -s "${case_dir}/urls.log" ] || fail "stale-default + fresh-all must avoid network"
+
+# Stale feed-default.json alone: offline fails with exit 3; online refreshes default feed only.
+rm -f "${case_dir}/cache/feed-all.json"
+GOS_TEST_STDERR_FILE="${case_dir}/stderr" GOS_TEST_VERSIONS_DIR="$sbs_dir" GOS_TEST_DOWNLOAD_MODE="fail-all" \
+  run_gos "$case_dir" bash "$script" list --installed --supported --json
+assert_status 3 "$status" "stale cache offline list --installed --supported" "$output"
+assert_single_json "stale cache offline list --installed --supported"
+assert_contains "$output" '"code":"network"' "stale cache offline classification"
+
+GOS_TEST_VERSIONS_DIR="$sbs_dir" GOS_TEST_GO_VERSION="1.21.6" GOS_TEST_FEED_DEFAULT_FILE="$supported_feed_default" \
+  run_gos "$case_dir" bash "$script" list --installed --supported --json
+assert_status 0 "$status" "stale cache online refresh" "$output"
+[ "$output" = '{"installed":["go1.20","go1.20.14","go1.21.0","go1.21.6"],"active":"go1.21.6"}' ] \
+  || fail "stale cache online refresh mismatch: ${output}"
+grep -q '^https://go\.dev/dl/?mode=json$' "${case_dir}/urls.log" \
+  || fail "stale refresh should fetch default feed: $(cat "${case_dir}/urls.log")"
+if grep -q 'include=all' "${case_dir}/urls.log"; then
+  fail "list --installed --supported must not fetch include=all: $(cat "${case_dir}/urls.log")"
+fi
+
+# GOS_FEED_TTL=0 skips fresh disk cache; offline fails with exit 3, online fetches default feed only.
+GOS_TEST_STDERR_FILE="${case_dir}/stderr" GOS_TEST_FEED_TTL=0 GOS_TEST_VERSIONS_DIR="$sbs_dir" \
+  GOS_TEST_DOWNLOAD_MODE="fail-all" run_gos "$case_dir" bash "$script" list --installed --supported --json
+assert_status 3 "$status" "GOS_FEED_TTL=0 offline list --installed --supported" "$output"
+assert_single_json "GOS_FEED_TTL=0 offline list --installed --supported"
+assert_contains "$output" '"code":"network"' "GOS_FEED_TTL=0 offline classification"
+
+GOS_TEST_FEED_TTL=0 GOS_TEST_VERSIONS_DIR="$sbs_dir" GOS_TEST_GO_VERSION="1.21.6" \
+  GOS_TEST_FEED_DEFAULT_FILE="$supported_feed_default" run_gos "$case_dir" bash "$script" list --installed --supported --json
+assert_status 0 "$status" "GOS_FEED_TTL=0 online list --installed --supported" "$output"
+grep -q '^https://go\.dev/dl/?mode=json$' "${case_dir}/urls.log" \
+  || fail "GOS_FEED_TTL=0 should fetch default feed: $(cat "${case_dir}/urls.log")"
+if grep -q 'include=all' "${case_dir}/urls.log"; then
+  fail "GOS_FEED_TTL=0 list --installed --supported must not fetch include=all"
+fi
+
+# Invalid GOS_FEED_TTL fails with exit 2 and zero network calls.
+GOS_TEST_STDERR_FILE="${case_dir}/stderr" GOS_TEST_FEED_TTL=forever GOS_TEST_VERSIONS_DIR="$sbs_dir" \
+  run_gos "$case_dir" bash "$script" list --installed --supported --json
+assert_status 2 "$status" "invalid GOS_FEED_TTL list --installed --supported" "$output"
+assert_single_json "invalid GOS_FEED_TTL list --installed --supported"
+assert_contains "$output" '"code":"usage"' "invalid GOS_FEED_TTL classification"
+[ ! -s "${case_dir}/urls.log" ] || fail "invalid GOS_FEED_TTL must not hit network"
+
+# Only EOL versions installed (flat and side-by-side): empty JSON array (never ["go"]) and clear message.
+eol_sbs_dir="${case_dir}/eol-versions"
+create_old_install "${eol_sbs_dir}/go1.19.13" "1.19.13" "eol"
+GOS_TEST_VERSIONS_DIR="$eol_sbs_dir" GOS_TEST_GO_VERSION="1.19.13" GOS_TEST_DOWNLOAD_MODE="fail-all" \
+  run_gos "$case_dir" bash "$script" list --installed --supported
+assert_status 0 "$status" "only-EOL plain list --installed --supported" "$output"
+[ "$output" = "No supported Go versions installed." ] \
+  || fail "only-EOL plain message mismatch: ${output}"
+
+GOS_TEST_VERSIONS_DIR="$eol_sbs_dir" GOS_TEST_GO_VERSION="1.19.13" GOS_TEST_DOWNLOAD_MODE="fail-all" \
+  run_gos "$case_dir" bash "$script" list --installed --supported --json
+assert_status 0 "$status" "only-EOL json list --installed --supported" "$output"
+assert_single_json "only-EOL json list --installed --supported"
+[ "$output" = '{"installed":[],"active":"go1.19.13"}' ] \
+  || fail "only-EOL json mismatch: ${output}"
+
+# Flat layout with active EOL version and with active supported version.
+create_old_install "${case_dir}/go" "1.19.13" "flat-eol"
+GOS_TEST_GO_VERSION="1.19.13" GOS_TEST_DOWNLOAD_MODE="fail-all" \
+  run_gos "$case_dir" bash "$script" list --installed --supported --json
+assert_status 0 "$status" "flat EOL json list --installed --supported" "$output"
+[ "$output" = '{"installed":[],"active":"go1.19.13"}' ] \
+  || fail "flat EOL json mismatch: ${output}"
+
+create_old_install "${case_dir}/go" "1.21.6" "flat-supported"
+GOS_TEST_GO_VERSION="1.21.6" GOS_TEST_DOWNLOAD_MODE="fail-all" \
+  run_gos "$case_dir" bash "$script" list --installed --supported
+assert_status 0 "$status" "flat supported plain list --installed --supported" "$output"
+[ "$output" = "go1.21.6" ] || fail "flat supported plain mismatch: ${output}"
+GOS_TEST_GO_VERSION="1.21.6" GOS_TEST_DOWNLOAD_MODE="fail-all" \
+  run_gos "$case_dir" bash "$script" list --installed --supported --json
+assert_status 0 "$status" "flat supported json list --installed --supported" "$output"
+[ "$output" = '{"installed":["go1.21.6"],"active":"go1.21.6"}' ] \
+  || fail "flat supported json mismatch: ${output}"
+
+# Single-minor or corrupt feed fails closed with exit 3 (never silently empty exit 0).
+single_minor_feed="${case_dir}/single-minor.json"
+corrupt_feed="${case_dir}/corrupt.json"
+printf '[{"version":"go1.21.6"}]\n' >"$single_minor_feed"
+printf 'not json\n' >"$corrupt_feed"
+for bad_feed in "$single_minor_feed" "$corrupt_feed"; do
+  GOS_TEST_STDERR_FILE="${case_dir}/stderr" GOS_TEST_FEED_TTL=0 GOS_TEST_FEED_ALL_FILE="$bad_feed" \
+    run_gos "$case_dir" bash "$script" list --supported --json
+  assert_status 3 "$status" "bad remote feed (${bad_feed##*/})" "$output"
+  assert_single_json "bad remote feed (${bad_feed##*/})"
+  assert_contains "$output" '"code":"network"' "bad remote feed classification"
+  assert_contains "$(cat "${case_dir}/stderr")" "could not determine supported Go versions" "bad remote feed diagnostic"
+
+  GOS_TEST_STDERR_FILE="${case_dir}/stderr" GOS_TEST_FEED_TTL=0 GOS_TEST_FEED_DEFAULT_FILE="$bad_feed" \
+    GOS_TEST_VERSIONS_DIR="$sbs_dir" run_gos "$case_dir" bash "$script" list --installed --supported --json
+  assert_status 3 "$status" "bad default feed (${bad_feed##*/})" "$output"
+  assert_single_json "bad default feed (${bad_feed##*/})"
+  assert_contains "$output" '"code":"network"' "bad default feed classification"
+  assert_contains "$(cat "${case_dir}/stderr")" "could not determine supported Go versions" "bad default feed diagnostic"
+done
+pass "gos list --supported filters remote and installed versions across parsers and cache states"

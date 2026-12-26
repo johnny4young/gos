@@ -1,14 +1,14 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://raw.githubusercontent.com/johnny4young/gos/main/docs/schema/list-installed.schema.json",
-  "title": "gos list --installed --json (with or without --minor)",
+  "title": "gos list --installed --json (with or without --minor / --supported)",
   "description": "Locally installed Go versions.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
     "installed": {
       "type": "array",
-      "description": "Installed versions, go-prefixed, sorted ascending.",
+      "description": "Installed versions, go-prefixed, sorted ascending; --minor keeps the newest per minor, --supported limits to security-supported lines.",
       "items": {
         "type": "string",
         "pattern": "^go[0-9]+\\.[0-9]+(\\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$"

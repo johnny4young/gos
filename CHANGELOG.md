@@ -6,9 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- `gos list --supported` filters remote or locally `--installed` Go versions to stable releases within Go's two security-supported `major.minor` release lines, composing with `--minor` and `--json`. With `--installed`, it reuses a fresh local feed cache offline and otherwise fetches the default `go.dev` feed (failing closed with exit `3` when offline or unparseable).
+
 ### Changed
 
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.
+
+### Fixed
+
+- Offline support-window lookups (`gos status`, `gos current`, `gos doctor`, and `gos list --installed --supported`) now prefer a fresh `feed-all.json` cache over a stale `feed-default.json` cache instead of treating the window as stale.
 
 ## [1.14.0] - 2026-12-25
 
