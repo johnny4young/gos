@@ -789,7 +789,7 @@ assert(workflow_validation_runs.include?("bash tests/workflows.bash"), "workflow
 assert(workflow_validation_runs.include?("git diff --check \"$(git hash-object -t tree /dev/null)\" HEAD"), "workflow-validation job must check every tracked file for whitespace errors and conflict markers")
 
 shellcheck_runs = ci_jobs.dig("shellcheck", "steps").map { |step| step["run"].to_s }.join("\n")
-assert(shellcheck_runs.include?("shellcheck gos.sh install.sh completions/gos.bash scripts/*.bash scripts/*.sh tests/*.bash"), "ShellCheck job must cover scripts and tests")
+assert(shellcheck_runs.include?("shellcheck gos.sh") && shellcheck_runs.include?("install.sh completions/gos.bash scripts/*.bash scripts/*.sh tests/*.bash"), "ShellCheck job must cover gos.sh, scripts, completions, and tests")
 assert(ci_jobs.dig("shellcheck", "env", "SHELLCHECK_VERSION").to_s.match?(/\Av\d+\.\d+\.\d+\z/), "ShellCheck job must pin an exact koalaman/shellcheck release")
 assert(ci_jobs.dig("shellcheck", "env", "SHELLCHECK_SHA256").to_s.match?(/\A[0-9a-f]{64}\z/), "ShellCheck job must pin a SHA-256 checksum")
 assert(shellcheck_runs.include?("koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"), "ShellCheck job must install the pinned release binary")
@@ -813,10 +813,16 @@ assert(!matrix_os.include?("macos-latest"), "smoke matrix must not consume share
 
 smoke_runs = ci_jobs.dig("smoke", "steps").map { |step| step["run"].to_s }.join("\n")
 smoke_steps = ci_jobs.dig("smoke", "steps")
+bash32_cache = step_named(smoke_steps, "Cache Bash 3.2")
 bash32_build = step_named(smoke_steps, "Build Bash 3.2")
-assert(bash32_build && bash32_build["if"] == "runner.os == 'Linux'", "smoke job must build Bash 3.2 on Linux")
-assert(bash32_build.dig("env", "BASH32_VERSION").to_s.match?(/\A3\.2\.\d+\z/), "the Bash 3.2 build must pin a 3.2 release")
-assert(bash32_build.dig("env", "BASH32_SHA256").to_s.match?(/\A[0-9a-f]{64}\z/), "the Bash 3.2 build must pin a SHA-256 checksum")
+assert(bash32_cache && bash32_cache["if"] == "runner.os == 'Linux'" && bash32_cache["uses"].to_s.start_with?("actions/cache@"), "smoke job must cache the compiled Bash 3.2 binary on Linux")
+assert(bash32_cache.dig("with", "path") == "${{ runner.temp }}/bash32", "Bash 3.2 cache must target ${RUNNER_TEMP}/bash32")
+assert(bash32_build && bash32_build["if"] == "runner.os == 'Linux' && steps.bash32-cache.outputs.cache-hit != 'true'", "smoke job must build Bash 3.2 on Linux when the cache misses")
+bash32_version = bash32_build.dig("env", "BASH32_VERSION").to_s
+bash32_sha256 = bash32_build.dig("env", "BASH32_SHA256").to_s
+assert(bash32_version.match?(/\A3\.2\.\d+\z/), "the Bash 3.2 build must pin a 3.2 release")
+assert(bash32_sha256.match?(/\A[0-9a-f]{64}\z/), "the Bash 3.2 build must pin a SHA-256 checksum")
+assert(bash32_cache.dig("with", "key").to_s.include?(bash32_version) && bash32_cache.dig("with", "key").to_s.include?(bash32_sha256), "Bash 3.2 cache key must pin the Bash version and tarball SHA-256")
 bash32_suites = step_named(smoke_steps, "Bash 3.2 compatibility")
 assert(bash32_suites && bash32_suites["if"] == "runner.os == 'Linux'", "smoke job must run the suites under Bash 3.2 on Linux")
 bash32_build_run = bash32_build["run"].to_s
@@ -830,7 +836,7 @@ assert(bash32_suites["run"].to_s.lines.map(&:strip) == [
   'export PATH="${RUNNER_TEMP}/bash32:${PATH}"',
   %q{bash -c 'echo "$BASH_VERSION"; [ "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}" = 3.2 ]'},
   "git ls-files -z '*.sh' '*.bash' | xargs -0 -n 1 bash -n --",
-  'bash scripts/run-tests.bash --jobs 2 --summary "${RUNNER_TEMP}/test-summary-bash32.json"',
+  'bash scripts/run-tests.bash --jobs auto --summary "${RUNNER_TEMP}/test-summary-bash32.json"',
 ], "the Bash 3.2 step must put the built Bash first on PATH, assert its version, then check the syntax and run every suite, with no failure ignored")
 parser_dependencies = step_named(smoke_steps, "Require feed parser matrix dependencies")
 assert(parser_dependencies, "smoke job must require jq and python3 for the feed parser matrix")
@@ -884,7 +890,7 @@ summary_upload = step_named(smoke_steps, "Upload suite observations")
 assert(summary_upload && summary_upload["if"] == "always()", "suite summaries must survive failed suites")
 assert(summary_upload.dig("with", "name") == "suite-observations-${{ matrix.os }}", "summary artifact names must distinguish OS jobs")
 assert(summary_upload.dig("with", "path") == "${{ runner.temp }}/test-summary-*.json", "both current Bash and Bash 3.2 summaries must be retained")
-assert(smoke_runs.include?('bash scripts/run-tests.bash --jobs 2 --summary "${RUNNER_TEMP}/test-summary-current.json"'), "ordinary suite runs must collect comparable observations")
+assert(smoke_runs.include?('bash scripts/run-tests.bash --jobs auto --summary "${RUNNER_TEMP}/test-summary-current.json"'), "ordinary suite runs must collect comparable observations")
 assert(!smoke_runs.match?(%r{bash tests/}), "smoke job must run suites through scripts/run-tests.bash, not hand-listed bash tests/ commands")
 assert(smoke_runs.include?("packaging/chocolatey/tools/chocolateyInstall.ps1"), "smoke job must parse the Chocolatey PowerShell installer")
 assert(smoke_runs.include?("packaging/chocolatey/tools/chocolateyUninstall.ps1"), "smoke job must parse the Chocolatey PowerShell uninstaller")

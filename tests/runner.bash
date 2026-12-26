@@ -107,6 +107,44 @@ for mode in 1 2; do
 done
 pass 'runner preserves child status, all logs, stdin isolation, skips and literal names in serial and parallel modes'
 
+# Dynamic worker pool: a slow suite in slot 1 must not stall slot 2 behind a
+# wave barrier, and every suite runs once with deterministic output ordering.
+pool_dir="${test_root}/pool"
+mkdir -p "$pool_dir"
+cat >"${fixture}/tests/pool-slow.bash" <<'SUITE'
+#!/usr/bin/env bash
+printf 'slow\n' >>"${GOS_TEST_POOL_LOG}"
+for ((i = 0; i < 200; i++)); do
+  [ -f "${GOS_TEST_POOL_DONE}" ] && break
+  sleep 0.05
+done
+[ -f "${GOS_TEST_POOL_DONE}" ] || { echo 'fast suites stalled behind slow suite' >&2; exit 1; }
+SUITE
+cat >"${fixture}/tests/pool-fast-1.bash" <<'SUITE'
+#!/usr/bin/env bash
+printf 'fast-1\n' >>"${GOS_TEST_POOL_LOG}"
+SUITE
+cat >"${fixture}/tests/pool-fast-2.bash" <<'SUITE'
+#!/usr/bin/env bash
+printf 'fast-2\n' >>"${GOS_TEST_POOL_LOG}"
+SUITE
+cat >"${fixture}/tests/pool-fast-3.bash" <<'SUITE'
+#!/usr/bin/env bash
+printf 'fast-3\n' >>"${GOS_TEST_POOL_LOG}"
+: >"${GOS_TEST_POOL_DONE}"
+SUITE
+git -C "$fixture" add tests/pool-slow.bash tests/pool-fast-1.bash tests/pool-fast-2.bash tests/pool-fast-3.bash
+GOS_TEST_POOL_LOG="${pool_dir}/order.log" GOS_TEST_POOL_DONE="${pool_dir}/done" \
+  run_runner --jobs 2 pool-slow pool-fast-1 pool-fast-2 pool-fast-3
+assert_status 0 "$status" 'dynamic worker pool avoids wave stalls' "$output"
+[ "$(wc -l <"${pool_dir}/order.log" | tr -d ' ')" -eq 4 ] || fail 'every suite must execute exactly once in worker pool'
+# Reported output preserves deterministic selection order even though fast suites finish first.
+pool_headers="$(printf '%s\n' "$output" | grep '^=== tests/pool-')"
+expected_headers=$'=== tests/pool-slow.bash (ok) ===\n=== tests/pool-fast-1.bash (ok) ===\n=== tests/pool-fast-2.bash (ok) ===\n=== tests/pool-fast-3.bash (ok) ==='
+[ "$pool_headers" = "$expected_headers" ] || fail "worker pool output order drifted: ${pool_headers}"
+git -C "$fixture" rm -qf tests/pool-slow.bash tests/pool-fast-1.bash tests/pool-fast-2.bash tests/pool-fast-3.bash
+pass 'runner schedules suites with a dynamic worker pool without wave stalls'
+
 # Missing status/log data must not be masked by a successful child status.
 mkdir -p "${test_root}/tools"
 cat >"${test_root}/tools/cat" <<'TOOL'

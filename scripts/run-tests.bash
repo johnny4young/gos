@@ -239,7 +239,7 @@ trap 'rm -rf "$log_dir"' EXIT
 log_dir="$(cd "$log_dir" && pwd)"
 
 # Opt-in measurements use Bash's portable elapsed-seconds clock. Whole-second
-# resolution is explicit; this observes the existing waves, not a new scheduler.
+# resolution is explicit; each worker claims suites atomically without wave stalls.
 summary_count=0
 summary_paths=()
 summary_states=()
@@ -439,26 +439,30 @@ if [ "$jobs" -eq 1 ]; then
     tally_suite "$path"
   done
 else
-  # Waves of $jobs suites: bash 3.2 has no `wait -n`, and a wave that is
-  # bounded by its slowest suite is still several times faster than serial.
-  wave=()
-  flush_wave() {
-    local path
-    [ "${#wave[@]}" -gt 0 ] || return 0
-    for path in "${wave[@]}"; do
-      run_suite "$path" &
+  # Fixed worker pool claiming suites atomically via mkdir: bash 3.2 has no
+  # `wait -n`, and atomic claims keep every slot busy without wave stalls.
+  run_worker() {
+    local idx=0
+    while [ "$idx" -lt "${#to_run[@]}" ]; do
+      if mkdir "${log_dir}/claim.${idx}" 2>/dev/null; then
+        run_suite "${to_run[idx]}"
+      fi
+      idx=$((idx + 1))
     done
-    wait
-    for path in "${wave[@]}"; do
-      tally_suite "$path"
-    done
-    wave=()
   }
-  for path in ${to_run[@]:+"${to_run[@]}"}; do
-    wave=(${wave[@]:+"${wave[@]}"} "$path")
-    [ "${#wave[@]}" -lt "$jobs" ] || flush_wave
+  worker_count="$jobs"
+  if [ "${#to_run[@]}" -lt "$worker_count" ]; then
+    worker_count="${#to_run[@]}"
+  fi
+  worker_idx=0
+  while [ "$worker_idx" -lt "$worker_count" ]; do
+    run_worker &
+    worker_idx=$((worker_idx + 1))
   done
-  flush_wave
+  wait
+  for path in ${to_run[@]:+"${to_run[@]}"}; do
+    tally_suite "$path"
+  done
 fi
 
 summary_written=1
