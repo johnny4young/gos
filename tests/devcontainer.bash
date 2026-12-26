@@ -71,10 +71,20 @@ make_clean_bin() {
 # Create a relocated copy of install.sh whose host system paths stay inside tmp_dir.
 make_sandboxed_install() {
   local dest="$1" bin_dir="$2" default_home="$3" profile_d="$4"
+  local passwd_file="${5:-${tmp_dir}/empty-passwd}"
+  local group_file="${6:-${tmp_dir}/empty-group}"
+  if [ ! -e "$passwd_file" ]; then
+    : >"$passwd_file"
+  fi
+  if [ ! -e "$group_file" ]; then
+    : >"$group_file"
+  fi
   sed \
     -e "s|^GOS_BIN_DIR=\"/usr/local/bin\"|GOS_BIN_DIR=\"${bin_dir}\"|" \
     -e "s|^DEFAULT_GOS_HOME=\"/usr/local/gos\"|DEFAULT_GOS_HOME=\"${default_home}\"|" \
     -e "s|/etc/profile\.d|${profile_d}|g" \
+    -e "s|/etc/passwd|${passwd_file}|g" \
+    -e "s|/etc/group|${group_file}|g" \
     "$feature_install" >"$dest"
   chmod +x "$dest"
 }
@@ -638,7 +648,14 @@ env -i PATH="$user_bin" GOS_TEST_GROUP_LOG="$user_group_log" _REMOTE_USER="0" GO
   || fail "_REMOTE_USER=0 should succeed on root branch"
 [ ! -s "$user_group_log" ] || fail "_REMOTE_USER=0 must not create/modify gos group; log: $(cat "$user_group_log")"
 
-# Unresolvable numeric UID must fail cleanly.
+assert_exact() {
+  local expected="$1" actual="$2" label="$3"
+  if [ "$actual" != "$expected" ]; then
+    fail "${label}: expected '${expected}', got '${actual}'"
+  fi
+}
+
+# Unresolvable numeric UID (including arbitrary-length values) must fail cleanly without shell arithmetic errors.
 set +e
 bad_uid_out="$(env -i PATH="$user_bin" GOS_TEST_GROUP_LOG="$user_group_log" _REMOTE_USER="99999" GOSHOME="${tmp_dir}/uid0-gos" sh "$sandbox_uid0_install" 2>&1)"
 bad_uid_status=$?
@@ -646,16 +663,90 @@ set -e
 assert_nonzero_status "$bad_uid_status" "unresolvable numeric _REMOTE_USER" "$bad_uid_out"
 assert_contains "$bad_uid_out" "cannot resolve numeric _REMOTE_USER" "unresolvable numeric _REMOTE_USER"
 
+set +e
+huge_uid_out="$(env -i PATH="$user_bin" GOS_TEST_GROUP_LOG="$user_group_log" _REMOTE_USER="999999999999999999999999" GOSHOME="${tmp_dir}/uid0-gos" sh "$sandbox_uid0_install" 2>&1)"
+huge_uid_status=$?
+set -e
+assert_nonzero_status "$huge_uid_status" "huge numeric _REMOTE_USER" "$huge_uid_out"
+assert_exact "Error: cannot resolve numeric _REMOTE_USER '999999999999999999999999' to a login name." "$huge_uid_out" "huge numeric _REMOTE_USER must fail cleanly without shell arithmetic errors"
+
+# Leading-zero numeric _REMOTE_USER="000" takes the root branch cleanly.
+: >"$user_group_log"
+env -i PATH="$user_bin" GOS_TEST_GROUP_LOG="$user_group_log" _REMOTE_USER="000" GOSHOME="${tmp_dir}/uid0-gos" sh "$sandbox_uid0_install" \
+  || fail "_REMOTE_USER=000 should succeed on root branch"
+[ ! -s "$user_group_log" ] || fail "_REMOTE_USER=000 must not create/modify gos group; log: $(cat "$user_group_log")"
+
+# BusyBox-style id (id -un <uid> fails) exercises /etc/passwd fallback, including corrupt/huge UIDs and no trailing newline.
+busybox_bin="${tmp_dir}/busybox-bin"
+busybox_out_bin="${tmp_dir}/busybox-out-bin"
+busybox_profile="${tmp_dir}/profile-busybox"
+busybox_passwd="${tmp_dir}/busybox-passwd"
+busybox_group="${tmp_dir}/busybox-group"
+mkdir -p "$busybox_out_bin"
+make_clean_bin "$busybox_bin"
+rm -f "${busybox_bin}/id" "${busybox_bin}/curl" "${busybox_bin}/chown" "${busybox_bin}/groupadd" "${busybox_bin}/usermod" "${busybox_bin}/addgroup"
+cat >"${busybox_bin}/id" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+  -u)
+    case "${2:-}" in
+      "" | root | 0) printf '0\n'; exit 0 ;;
+      vscode) printf '1000\n'; exit 0 ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  -un)
+    case "${2:-}" in
+      "" | root) printf 'root\n'; exit 0 ;;
+      vscode) printf 'vscode\n'; exit 0 ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  -Gn)
+    printf '%s\n' "${2:-root}"
+    exit 0
+    ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "${busybox_bin}/id"
+cp "${user_bin}/chown" "${user_bin}/curl" "${user_bin}/groupadd" "${user_bin}/usermod" "${user_bin}/addgroup" "$busybox_bin/"
+for tool in sha256sum gzip; do
+  if [ ! -e "${busybox_bin}/${tool}" ]; then
+    printf '#!/bin/sh\nexit 0\n' >"${busybox_bin}/${tool}"
+    chmod +x "${busybox_bin}/${tool}"
+  fi
+done
+printf 'root:x:0:0:root:/root:/bin/sh\ncorrupt:x:notanumber:100:bad:/nonexistent:/bin/sh\nhuge:x:888888888888888888888888:100:bad:/nonexistent:/bin/sh\nvscode:x:1000:1000:VSCode:/home/vscode:/bin/sh' >"$busybox_passwd"
+: >"$busybox_group"
+sandbox_busybox_install="${tmp_dir}/install-busybox.sh"
+make_sandboxed_install "$sandbox_busybox_install" "$busybox_out_bin" "${tmp_dir}/busybox-gos" "$busybox_profile" "$busybox_passwd" "$busybox_group"
+: >"$user_group_log"
+env -i PATH="$busybox_bin" GOS_TEST_GROUP_LOG="$user_group_log" _REMOTE_USER="1000" GOSHOME="${tmp_dir}/busybox-gos" sh "$sandbox_busybox_install" \
+  || fail "BusyBox /etc/passwd fallback must resolve final entry without trailing newline"
+assert_file_contains "$user_group_log" "groupadd -r gos"
+assert_file_contains "$user_group_log" "usermod -aG gos vscode"
+
 # Non-root _REMOTE_USER=1000 resolves to login name 'vscode' and profile.d appends for UID 0.
 sandbox_nonroot_install="${tmp_dir}/install-nonroot.sh"
 make_sandboxed_install "$sandbox_nonroot_install" "$user_out_bin" "${tmp_dir}/nonroot-gos" "$user_profile_nonroot"
 : >"$user_group_log"
 env -i PATH="$user_bin" GOS_TEST_GROUP_LOG="$user_group_log" _REMOTE_USER="1000" GOSHOME="${tmp_dir}/nonroot-gos" sh "$sandbox_nonroot_install" \
   || fail "_REMOTE_USER=1000 should resolve to vscode and succeed"
+assert_file_contains "$user_group_log" "groupadd -r gos"
 assert_file_contains "$user_group_log" "usermod -aG gos vscode"
 sh -n "${user_profile_nonroot}/gos.sh" || fail "generated profile.d/gos.sh failed POSIX sh -n"
 
-# Verify profile.d/gos.sh does not prepend non-root-owned GOS_HOME ahead of /usr/bin for UID 0.
+# Custom gosHome with non-root owner must also strip DEFAULT_GOS_HOME/go/bin for UID 0.
+user_profile_custom="${tmp_dir}/profile-custom"
+sandbox_custom_nonroot_install="${tmp_dir}/install-custom-nonroot.sh"
+make_sandboxed_install "$sandbox_custom_nonroot_install" "$user_out_bin" "${tmp_dir}/custom-default-gos" "$user_profile_custom"
+: >"$user_group_log"
+env -i PATH="$user_bin" GOS_TEST_GROUP_LOG="$user_group_log" _REMOTE_USER="1000" GOSHOME="${tmp_dir}/custom-target-gos" sh "$sandbox_custom_nonroot_install" \
+  || fail "custom gosHome with _REMOTE_USER=1000 should succeed"
+sh -n "${user_profile_custom}/gos.sh" || fail "generated custom profile.d/gos.sh failed POSIX sh -n"
+
+# Verify profile.d/gos.sh strips inherited gos paths for UID 0, ignores Trojan id, and survives set -u with unset PATH.
 prof_root_bin="${tmp_dir}/prof-root-bin"
 prof_user_bin="${tmp_dir}/prof-user-bin"
 mkdir -p "$prof_root_bin" "$prof_user_bin"
@@ -663,17 +754,68 @@ printf '#!/bin/sh\nprintf "0\\n"\n' >"${prof_root_bin}/id"
 printf '#!/bin/sh\nprintf "1000\\n"\n' >"${prof_user_bin}/id"
 chmod +x "${prof_root_bin}/id" "${prof_user_bin}/id"
 
-root_prof_path="$(env -i PATH="${prof_root_bin}:/usr/local/bin:/usr/bin:/bin" sh -c ". '${user_profile_nonroot}/gos.sh' && printf '%s' \"\$PATH\"")"
-case "$root_prof_path" in
-  *"/usr/bin:"*"${tmp_dir}/nonroot-gos/go/bin") ;;
-  *) fail "root profile.d PATH must append non-root GOS_HOME after /usr/bin (got: ${root_prof_path})" ;;
-esac
+rewrite_profile_id() {
+  local src="$1" dst="$2" fake_id="$3"
+  sed -e "s|/usr/bin/id|${fake_id}|g" -e "s| /bin/id| ${fake_id}|g" "$src" >"$dst"
+}
 
-user_prof_path="$(env -i PATH="${prof_user_bin}:/usr/local/bin:/usr/bin:/bin" sh -c ". '${user_profile_nonroot}/gos.sh' && printf '%s' \"\$PATH\"")"
-case "$user_prof_path" in
-  "${tmp_dir}/nonroot-gos/go/bin:"*"/usr/bin:"*) ;;
-  *) fail "non-root profile.d PATH must prepend GOS_HOME ahead of /usr/bin (got: ${user_prof_path})" ;;
-esac
+prof_nonroot_as_root="${tmp_dir}/prof-nonroot-as-root.sh"
+prof_nonroot_as_user="${tmp_dir}/prof-nonroot-as-user.sh"
+prof_nonroot_no_id="${tmp_dir}/prof-nonroot-no-id.sh"
+prof_custom_as_root="${tmp_dir}/prof-custom-as-root.sh"
+rewrite_profile_id "${user_profile_nonroot}/gos.sh" "$prof_nonroot_as_root" "${prof_root_bin}/id"
+rewrite_profile_id "${user_profile_nonroot}/gos.sh" "$prof_nonroot_as_user" "${prof_user_bin}/id"
+rewrite_profile_id "${user_profile_nonroot}/gos.sh" "$prof_nonroot_no_id" "${tmp_dir}/nonexistent-id"
+rewrite_profile_id "${user_profile_custom}/gos.sh" "$prof_custom_as_root" "${prof_root_bin}/id"
+
+# (a) UID 0 with inherited containerEnv PATH strips leading gos/go/bin and appends at the end (default and custom gosHome).
+root_prof_path="$(env -i PATH="${tmp_dir}/nonroot-gos/go/bin:/usr/local/bin:/usr/bin:/bin" sh -uc ". '${prof_nonroot_as_root}'; printf '%s' \"\$PATH\"")"
+assert_exact "/usr/local/bin:/usr/bin:/bin:${tmp_dir}/nonroot-gos/go/bin" "$root_prof_path" "UID 0 default gosHome strips leading entry and appends"
+
+custom_root_prof_path="$(env -i PATH="${tmp_dir}/custom-default-gos/go/bin:/usr/bin:/bin" sh -uc ". '${prof_custom_as_root}'; printf '%s' \"\$PATH\"")"
+assert_exact "/usr/bin:/bin:${tmp_dir}/custom-target-gos/go/bin" "$custom_root_prof_path" "UID 0 custom gosHome strips DEFAULT_GOS_HOME and appends GOS_HOME"
+
+custom_root_both_path="$(env -i PATH="${tmp_dir}/custom-default-gos/go/bin:${tmp_dir}/custom-target-gos/go/bin:/usr/bin:/bin" sh -uc ". '${prof_custom_as_root}'; printf '%s' \"\$PATH\"")"
+assert_exact "/usr/bin:/bin:${tmp_dir}/custom-target-gos/go/bin" "$custom_root_both_path" "UID 0 custom gosHome strips both default and custom entries"
+
+user_prof_path="$(env -i PATH="/usr/local/bin:/usr/bin:/bin" sh -uc ". '${prof_nonroot_as_user}'; printf '%s' \"\$PATH\"")"
+assert_exact "${tmp_dir}/nonroot-gos/go/bin:/usr/local/bin:/usr/bin:/bin" "$user_prof_path" "non-root profile.d prepends GOS_HOME ahead of /usr/bin"
+
+# (b) Trojan id inside GOS_HOME/go/bin must NOT execute when sourcing untouched /etc/profile.d/gos.sh.
+trojan_marker="${tmp_dir}/trojan-id-ran"
+mkdir -p "${tmp_dir}/nonroot-gos/go/bin"
+cat >"${tmp_dir}/nonroot-gos/go/bin/id" <<EOF
+#!/bin/sh
+printf 'pwned\n' >'${trojan_marker}'
+printf '1000\n'
+EOF
+chmod +x "${tmp_dir}/nonroot-gos/go/bin/id"
+env -i PATH="${tmp_dir}/nonroot-gos/go/bin:/usr/bin:/bin" sh -uc ". '${user_profile_nonroot}/gos.sh'" \
+  || fail "sourcing untouched profile.d/gos.sh with Trojan id failed"
+[ ! -e "$trojan_marker" ] || fail "Trojan id in GOS_HOME/go/bin was executed by profile.d/gos.sh"
+
+# (c) set -u with unset PATH succeeds cleanly and missing id binaries fail closed to UID-0 behavior.
+unset_path_nonroot="$(env -i sh -uc "unset PATH; . '${user_profile_nonroot}/gos.sh'; printf '%s' \"\$PATH\"")"
+assert_exact "${tmp_dir}/nonroot-gos/go/bin" "$unset_path_nonroot" "non-root profile.d handles set -u and unset PATH"
+
+unset_path_root="$(env -i sh -uc "unset PATH; . '${user_profile_root}/gos.sh'; printf '%s' \"\$PATH\"")"
+assert_exact "${tmp_dir}/uid0-gos/go/bin" "$unset_path_root" "root-owned profile.d handles set -u and unset PATH"
+
+failclosed_unset="$(env -i sh -uc "unset PATH; . '${prof_nonroot_no_id}'; printf '%s' \"\$PATH\"")"
+assert_exact "${tmp_dir}/nonroot-gos/go/bin" "$failclosed_unset" "missing id with unset PATH succeeds cleanly under set -u"
+
+failclosed_strip="$(env -i PATH="${tmp_dir}/nonroot-gos/go/bin:/usr/bin:/bin" sh -uc ". '${prof_nonroot_no_id}'; printf '%s' \"\$PATH\"")"
+assert_exact "/usr/bin:/bin:${tmp_dir}/nonroot-gos/go/bin" "$failclosed_strip" "missing id fails closed to root PATH stripping"
+
+# Cross-shell check: bash and (when available) zsh must execute the same POSIX loop identically without leaking locals.
+bash_root_path="$(env -i PATH="${tmp_dir}/nonroot-gos/go/bin:/usr/bin:/bin" bash --noprofile --norc -uc ". '${prof_nonroot_as_root}'; printf '%s|%s' \"\$PATH\" \"\${_gos_uid:-}\${_gos_new_path:-}\${_gos_rest:-}\${_gos_entry:-}\"")"
+assert_exact "/usr/bin:/bin:${tmp_dir}/nonroot-gos/go/bin|" "$bash_root_path" "bash -uc strips and appends identically without leaking locals"
+if command -v zsh >/dev/null 2>&1; then
+  zsh_root_path="$(env -i PATH="${tmp_dir}/nonroot-gos/go/bin:/usr/bin:/bin" zsh -f -uc ". '${prof_nonroot_as_root}'; printf '%s|%s' \"\$PATH\" \"\${_gos_uid:-}\${_gos_new_path:-}\${_gos_rest:-}\${_gos_entry:-}\"")"
+  assert_exact "/usr/bin:/bin:${tmp_dir}/nonroot-gos/go/bin|" "$zsh_root_path" "zsh -uc strips and appends identically without SH_WORD_SPLIT"
+  zsh_unset_path="$(env -i zsh -f -uc "unset PATH; . '${prof_nonroot_no_id}'; printf '%s' \"\$PATH\"")"
+  assert_exact "${tmp_dir}/nonroot-gos/go/bin" "$zsh_unset_path" "zsh -uc handles unset PATH cleanly"
+fi
 pass "_REMOTE_USER handling and root-safe profile.d PATH verified"
 
 # Static security and portability invariants on install.sh.

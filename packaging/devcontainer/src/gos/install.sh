@@ -25,6 +25,19 @@ has_control_chars() {
   [ "$ctrl_count" -ne 0 ]
 }
 
+normalize_uint() {
+  normalized_uint="$1"
+  case "$normalized_uint" in
+    "" | *[!0-9]*) return 1 ;;
+  esac
+  while [ "${#normalized_uint}" -gt 1 ]; do
+    case "$normalized_uint" in
+      0*) normalized_uint="${normalized_uint#0}" ;;
+      *) break ;;
+    esac
+  done
+}
+
 validate_username() {
   if has_control_chars "$1"; then
     return 1
@@ -380,7 +393,7 @@ verify_bundle() {
 
 resolve_remote_user() {
   remote_login=""
-  remote_uid=0
+  remote_uid="0"
   non_root_owner=0
 
   case "$remote_user" in
@@ -393,24 +406,27 @@ resolve_remote_user() {
         if ! validate_username "$resolved_name"; then
           fail "resolved _REMOTE_USER '${resolved_name}' contains invalid characters."
         fi
-        if [ "$resolved_uid" -ne 0 ]; then
-          remote_uid="$resolved_uid"
+        normalize_uint "$resolved_uid" \
+          || fail "resolved UID '${resolved_uid}' for _REMOTE_USER '${resolved_name}' is invalid."
+        if [ "$normalized_uint" != "0" ]; then
+          remote_uid="$normalized_uint"
           remote_login="$resolved_name"
           non_root_owner=1
         fi
       fi
       ;;
     *)
-      if [ "$remote_user" -eq 0 ]; then
+      normalize_uint "$remote_user" \
+        || fail "invalid numeric _REMOTE_USER '${remote_user}'."
+      target_uid="$normalized_uint"
+      if [ "$target_uid" = "0" ]; then
         return 0
       fi
       resolved_name=$(id -un "$remote_user" 2>/dev/null || true)
       if [ -z "$resolved_name" ] && [ -r /etc/passwd ]; then
-        while IFS=: read -r pw_name _ pw_uid _; do
-          case "$pw_uid" in
-            "" | *[!0-9]*) continue ;;
-          esac
-          if [ "$pw_uid" -eq "$remote_user" ]; then
+        while IFS=: read -r pw_name _ pw_uid _ || [ -n "${pw_name:-}" ]; do
+          normalize_uint "$pw_uid" || continue
+          if [ "$normalized_uint" = "$target_uid" ]; then
             resolved_name="$pw_name"
             break
           fi
@@ -424,8 +440,10 @@ resolve_remote_user() {
       fi
       resolved_uid=$(id -u "$resolved_name" 2>/dev/null) \
         || fail "resolved _REMOTE_USER '${resolved_name}' is not a valid user."
-      if [ "$resolved_uid" -ne 0 ]; then
-        remote_uid="$resolved_uid"
+      normalize_uint "$resolved_uid" \
+        || fail "resolved UID '${resolved_uid}' for _REMOTE_USER '${resolved_name}' is invalid."
+      if [ "$normalized_uint" != "0" ]; then
+        remote_uid="$normalized_uint"
         remote_login="$resolved_name"
         non_root_owner=1
       fi
@@ -551,28 +569,50 @@ mkdir -p "$target_gos_home"
 chmod 0755 "$target_gos_home"
 
 # Login shells (notably Alpine /etc/profile) reset PATH before sourcing profile.d.
-# Append for UID 0 when gosHome is non-root-writable so non-root cannot shadow /usr/bin.
+# Strip any inherited gos entries and append for UID 0 when gosHome is non-root-writable.
 escaped_gos_home=$(printf '%s' "$target_gos_home" | sed "s/'/'\\\\''/g")
+escaped_default_gos_home=$(printf '%s' "$DEFAULT_GOS_HOME" | sed "s/'/'\\\\''/g")
 mkdir -p /etc/profile.d
 if [ "$non_root_owner" -eq 1 ]; then
   cat >/etc/profile.d/gos.sh <<EOF
 export GOS_HOME='${escaped_gos_home}'
-if [ "\$(id -u)" -eq 0 ]; then
-  case ":\${PATH}:" in
-    *":\${GOS_HOME}/go/bin:"*) ;;
-    *) export PATH="\${PATH:+\${PATH}:}\${GOS_HOME}/go/bin" ;;
-  esac
-else
-  case "\${PATH}:" in
-    "\${GOS_HOME}/go/bin:"*) ;;
-    *) export PATH="\${GOS_HOME}/go/bin\${PATH:+:\${PATH}}" ;;
-  esac
-fi
+_gos_uid=\$(/usr/bin/id -u 2>/dev/null || /bin/id -u 2>/dev/null || :)
+case "\${_gos_uid:-}" in
+  0 | "" | *[!0-9]*)
+    _gos_new_path=""
+    if [ -n "\${PATH:-}" ]; then
+      _gos_rest="\${PATH}:"
+      while [ -n "\$_gos_rest" ]; do
+        _gos_entry="\${_gos_rest%%:*}"
+        _gos_rest="\${_gos_rest#*:}"
+        case "\$_gos_entry" in
+          "" | "\${GOS_HOME}/go/bin" | "\${GOS_HOME}/go/bin/" | '${escaped_default_gos_home}/go/bin' | '${escaped_default_gos_home}/go/bin/') ;;
+          *)
+            if [ -n "\$_gos_new_path" ]; then
+              _gos_new_path="\${_gos_new_path}:\${_gos_entry}"
+            else
+              _gos_new_path="\$_gos_entry"
+            fi
+            ;;
+        esac
+      done
+    fi
+    export PATH="\${_gos_new_path:+\${_gos_new_path}:}\${GOS_HOME}/go/bin"
+    unset _gos_new_path _gos_rest _gos_entry
+    ;;
+  *)
+    case "\${PATH:-}:" in
+      "\${GOS_HOME}/go/bin:"*) ;;
+      *) export PATH="\${GOS_HOME}/go/bin\${PATH:+:\${PATH}}" ;;
+    esac
+    ;;
+esac
+unset _gos_uid
 EOF
 else
   cat >/etc/profile.d/gos.sh <<EOF
 export GOS_HOME='${escaped_gos_home}'
-case "\${PATH}:" in
+case "\${PATH:-}:" in
   "\${GOS_HOME}/go/bin:"*) ;;
   *) export PATH="\${GOS_HOME}/go/bin\${PATH:+:\${PATH}}" ;;
 esac
@@ -601,7 +641,7 @@ fi
 
 # Non-root containers use a shared setgid 'gos' group so updateRemoteUserUID
 # remapping keeps gos install/use/uninstall/prune writable without sudo.
-if [ "$non_root_owner" -eq 1 ] && [ "$remote_uid" -ne 0 ]; then
+if [ "$non_root_owner" -eq 1 ] && [ "$remote_uid" != "0" ]; then
   ensure_gos_group_for_user "$remote_login"
   chown -Rh "${remote_uid}:gos" "$target_gos_home"
   find "$target_gos_home" ! -type l -exec chmod a-s,u+rwX,g+rwX,o+rX,o-w {} +
