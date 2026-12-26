@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- `gos env --direnv` emits a self-contained `use_gos` helper for direnv (`~/.config/direnv/lib/gos.sh` or `~/.config/direnv/direnvrc`) so projects can add `use gos` to `.envrc` for offline per-project Go switching without a shell prompt hook.
+
 ### Changed
 
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.

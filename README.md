@@ -468,7 +468,7 @@ Bare `gos` prints a three-line status (active Go, project version or no manifest
 | `gos verify [version] [--json]` | Re-verify an installed Go file by file against the official go.dev archive and its checksum |
 | `gos prune [--rollback] [--dry-run] [--json]` | Remove cached Go archives; `--rollback` also removes the rollback copy, `--dry-run` only previews |
 | `gos doctor [--fix] [--json]` | Diagnose gos, Go, PATH, and local tool dependencies; `--fix` creates safe missing directories and prints the shell setup line |
-| `gos env [--fish] [--auto] [--json]` | Print the PATH setup line or an opt-in per-shell auto-switch hook |
+| `gos env [--fish] [--auto] [--direnv] [--json]` | Print the PATH setup line, per-shell auto-switch hook, or direnv helper |
 | `gos completions <shell> [--install]` | Print a Bash, Zsh, or Fish completion script (or install it with `--install`) |
 | `gos self-update` | Update gos itself to the latest verified release |
 | `gos self-verify [--json]` | Verify the running gos script against its release checksums and build attestation |
@@ -725,6 +725,15 @@ an rc or beta when no stable patch is installed. An installed release with exact
 that name, such as `go1.20`, comes first. If the version is missing, it prints a one-line
 hint to run `gos use`; it never edits shell startup files or repoints the
 global `GOS_INSTALL_DIR` symlink.
+
+If you use [direnv](https://direnv.net/), install the `use_gos` helper instead of the prompt hook:
+
+```bash
+mkdir -p ~/.config/direnv/lib
+gos env --direnv > ~/.config/direnv/lib/gos.sh
+```
+
+Or add `eval "$(gos env --direnv)"` to `~/.config/direnv/direnvrc`, then put `use gos` in a project's `.envrc` and run `direnv allow`. Like `--auto`, `use_gos` stays offline, watches `.go-version`, `.tool-versions`, `go.work` (including explicit `GOWORK`), and `go.mod`, adds the installed version under `GOS_VERSIONS_DIR` (or `$GOS_HOME/versions`) via `PATH_add`, and hints to run `gos use` when the version is missing.
 
 > **Note:** For safety, `GOS_INSTALL_DIR` must have at least 2 path components and the basename must contain "go" (e.g. `mygo`, `golang`, `.go` all work). System-critical paths like `/usr` or `/etc` are rejected.
 

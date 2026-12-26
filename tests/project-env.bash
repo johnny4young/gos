@@ -1276,3 +1276,283 @@ for locale in C en_US.UTF-8; do
   done
 done
 pass "ordinary manifests and UTF-8 paths are unaffected by masking"
+
+# `gos env --direnv` emits a self-contained use_gos() helper for direnvrc / lib.
+case_dir="${test_root}/env-direnv"
+mkdir -p \
+  "${case_dir}/bin" \
+  "${case_dir}/versions/go1.21.6/bin" \
+  "${case_dir}/versions/go1.24.2/bin" \
+  "${case_dir}/versions/go1.24.5/bin" \
+  "${case_dir}/proj-exact" \
+  "${case_dir}/proj-minor" \
+  "${case_dir}/proj-missing" \
+  "${case_dir}/proj-empty" \
+  "${case_dir}/parent-ws/child" \
+  "${case_dir}/external"
+for fixture_version in 1.21.6 1.24.2 1.24.5; do
+  printf '#!/usr/bin/env bash\necho "go version go%s darwin/arm64"\n' "$fixture_version" \
+    >"${case_dir}/versions/go${fixture_version}/bin/go"
+  chmod +x "${case_dir}/versions/go${fixture_version}/bin/go"
+done
+ln -s "$script" "${case_dir}/bin/gos"
+printf '1.21.6\n' >"${case_dir}/proj-exact/.go-version"
+printf 'module example.com/minor\n\ngo 1.24\n' >"${case_dir}/proj-minor/go.mod"
+printf '1.99.0\n' >"${case_dir}/proj-missing/.go-version"
+printf '1.21.6\n' >"${case_dir}/parent-ws/.go-version"
+printf 'module example.com/child\n\ngo 1.21.6\n' >"${case_dir}/parent-ws/child/go.mod"
+printf 'go 1.24.5\n' >"${case_dir}/external/custom.work"
+
+run_gos "$case_dir" bash "$script" env --direnv
+assert_status 0 "$status" "env --direnv exits 0" "$output"
+assert_contains "$output" "use_gos()" "env --direnv defines use_gos"
+assert_not_contains "$output" "export PATH=" "env --direnv must not emit global export PATH"
+[ ! -s "${case_dir}/urls.log" ] || fail "env --direnv must be offline"
+[ ! -e "${case_dir}/go" ] || fail "env --direnv must not create or mutate GOS_INSTALL_DIR"
+
+direnv_snippet="${case_dir}/gos-direnv.sh"
+printf '%s\n' "$output" >"$direnv_snippet"
+bash -n "$direnv_snippet" || fail "env --direnv output failed bash -n"
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck "$direnv_snippet" || fail "env --direnv output failed default shellcheck"
+  shellcheck -s bash "$direnv_snippet" || fail "env --direnv output failed shellcheck -s bash"
+else
+  skip_assertion "env --direnv shellcheck skipped: shellcheck unavailable"
+fi
+
+# Sourcing the snippet must only define use_gos without executing anything.
+source_only_log="${case_dir}/source-only.log"
+: >"$source_only_log"
+bash -c '
+  set -euo pipefail
+  watch_file() { printf "watch:%s\n" "$1" >>"$2"; }
+  PATH_add() { printf "path:%s\n" "$1" >>"$2"; }
+  source "$1"
+  declare -F use_gos >/dev/null
+' bash "$direnv_snippet" "$source_only_log" \
+  || fail "sourcing env --direnv snippet failed"
+[ ! -s "$source_only_log" ] || fail "env --direnv must not invoke use_gos at top level: $(cat "$source_only_log")"
+
+# Reject mutually exclusive flags in every argument order, including leading --json.
+for bad_combo in \
+  "env --direnv --fish" \
+  "env --fish --direnv" \
+  "env --direnv --auto" \
+  "env --auto --direnv" \
+  "env --direnv --fish --auto"; do
+  # shellcheck disable=SC2086 # intentional word splitting for CLI args
+  run_gos "$case_dir" bash "$script" $bad_combo
+  assert_status 2 "$status" "${bad_combo} rejected with usage exit 2" "$output"
+done
+
+for bad_json_combo in "env --direnv --json" "--json env --direnv"; do
+  # shellcheck disable=SC2086 # intentional word splitting for CLI args
+  GOS_TEST_STDERR_FILE="${case_dir}/direnv-json.err" run_gos "$case_dir" bash "$script" $bad_json_combo
+  assert_status 2 "$status" "${bad_json_combo} rejected with usage exit 2" "$output"
+  assert_json "$output" "${bad_json_combo} stdout JSON error"
+  assert_contains "$output" '"code":"usage"' "${bad_json_combo} reports usage error code"
+done
+pass "env --direnv emits a valid standalone helper and rejects incompatible flags"
+
+run_use_gos_case() {
+  local work_dir="$1" log_prefix="$2" use_args="${3:-}"
+  shift 3
+  : >"${log_prefix}.watch"
+  : >"${log_prefix}.path"
+  : >"${log_prefix}.err"
+  set +e
+  env "$@" \
+    bash -c '
+      set -euo pipefail
+      watch_log="$1"
+      path_log="$2"
+      work_dir="$3"
+      snippet="$4"
+      use_args="$5"
+      watch_file() { printf "%s\n" "$1" >>"$watch_log"; }
+      PATH_add() { printf "%s\n" "$1" >>"$path_log"; }
+      source "$snippet"
+      cd "$work_dir"
+      if [ -n "$use_args" ]; then
+        # shellcheck disable=SC2086
+        use_gos $use_args
+      else
+        use_gos
+      fi
+    ' bash "${log_prefix}.watch" "${log_prefix}.path" "$work_dir" "$direnv_snippet" "$use_args" \
+    2>"${log_prefix}.err"
+  status=$?
+  set -e
+}
+
+# Exact installed version: watches all 4 manifests, calls PATH_add, stays offline.
+run_use_gos_case "${case_dir}/proj-exact" "${case_dir}/exact" "" \
+  -u GOS_HOME -u GOWORK \
+  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_INSTALL_DIR="${case_dir}/go" \
+  GOS_VERSIONS_DIR="${case_dir}/versions" \
+  GOS_TEST_URL_LOG="${case_dir}/urls.log"
+assert_status 0 "$status" "use_gos exact version" "$(cat "${case_dir}/exact.err")"
+[ "$(cat "${case_dir}/exact.path")" = "${case_dir}/versions/go1.21.6/bin" ] \
+  || fail "use_gos exact PATH_add mismatch: $(cat "${case_dir}/exact.path")"
+[ ! -s "${case_dir}/exact.err" ] || fail "use_gos exact unexpected stderr: $(cat "${case_dir}/exact.err")"
+[ "$(cat "${case_dir}/exact.watch")" = $'.go-version\n.tool-versions\ngo.work\ngo.mod' ] \
+  || fail "use_gos exact watched unexpected files: $(cat "${case_dir}/exact.watch")"
+[ ! -s "${case_dir}/urls.log" ] || fail "use_gos exact must stay offline"
+[ ! -e "${case_dir}/go" ] || fail "use_gos exact must not touch GOS_INSTALL_DIR"
+
+# Bare minor resolution selects newest installed patch offline.
+run_use_gos_case "${case_dir}/proj-minor" "${case_dir}/minor" "" \
+  -u GOS_HOME -u GOWORK \
+  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_INSTALL_DIR="${case_dir}/go" \
+  GOS_VERSIONS_DIR="${case_dir}/versions" \
+  GOS_TEST_URL_LOG="${case_dir}/urls.log"
+assert_status 0 "$status" "use_gos bare minor" "$(cat "${case_dir}/minor.err")"
+[ "$(cat "${case_dir}/minor.path")" = "${case_dir}/versions/go1.24.5/bin" ] \
+  || fail "use_gos bare minor PATH_add mismatch: $(cat "${case_dir}/minor.path")"
+[ ! -s "${case_dir}/minor.err" ] || fail "use_gos bare minor unexpected stderr: $(cat "${case_dir}/minor.err")"
+
+# Missing version prints a single hint, returns 0, does not call PATH_add, still watches manifests.
+run_use_gos_case "${case_dir}/proj-missing" "${case_dir}/missing" "" \
+  -u GOS_HOME -u GOWORK \
+  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_INSTALL_DIR="${case_dir}/go" \
+  GOS_VERSIONS_DIR="${case_dir}/versions"
+assert_status 0 "$status" "use_gos missing version" "$(cat "${case_dir}/missing.err")"
+[ ! -s "${case_dir}/missing.path" ] || fail "use_gos missing should not call PATH_add"
+[ "$(cat "${case_dir}/missing.err")" = "gos: go1.99.0 is not installed; run: gos use" ] \
+  || fail "use_gos missing hint mismatch: $(cat "${case_dir}/missing.err")"
+[ "$(cat "${case_dir}/missing.watch")" = $'.go-version\n.tool-versions\ngo.work\ngo.mod' ] \
+  || fail "use_gos missing must still watch all 4 manifests"
+
+# No manifest: silent return 0, no PATH_add, still watches all 4 manifests.
+run_use_gos_case "${case_dir}/proj-empty" "${case_dir}/empty" "" \
+  -u GOS_HOME -u GOWORK \
+  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_INSTALL_DIR="${case_dir}/go" \
+  GOS_VERSIONS_DIR="${case_dir}/versions"
+assert_status 0 "$status" "use_gos without manifest" "$(cat "${case_dir}/empty.err")"
+[ ! -s "${case_dir}/empty.path" ] || fail "use_gos without manifest should not call PATH_add"
+[ ! -s "${case_dir}/empty.err" ] || fail "use_gos without manifest should be silent: $(cat "${case_dir}/empty.err")"
+[ "$(cat "${case_dir}/empty.watch")" = $'.go-version\n.tool-versions\ngo.work\ngo.mod' ] \
+  || fail "use_gos without manifest must watch all 4 manifests"
+
+# GOS_HOME derivation (with trailing slashes) when GOS_VERSIONS_DIR is unset.
+mkdir -p "${case_dir}/home-root/versions/go1.21.6/bin"
+cp "${case_dir}/versions/go1.21.6/bin/go" "${case_dir}/home-root/versions/go1.21.6/bin/go"
+run_use_gos_case "${case_dir}/proj-exact" "${case_dir}/goshome" "" \
+  -u GOS_VERSIONS_DIR -u GOS_INSTALL_DIR -u GOWORK \
+  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_HOME="${case_dir}/home-root///"
+assert_status 0 "$status" "use_gos with GOS_HOME" "$(cat "${case_dir}/goshome.err")"
+[ "$(cat "${case_dir}/goshome.path")" = "${case_dir}/home-root/versions/go1.21.6/bin" ] \
+  || fail "use_gos GOS_HOME PATH_add mismatch: $(cat "${case_dir}/goshome.path")"
+
+# Explicit empty GOS_VERSIONS_DIR disables side-by-side even if GOS_HOME is set.
+run_use_gos_case "${case_dir}/proj-exact" "${case_dir}/empty-vdir" "" \
+  -u GOWORK \
+  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_HOME="${case_dir}/home-root" \
+  GOS_VERSIONS_DIR=""
+assert_status 0 "$status" "use_gos explicit empty GOS_VERSIONS_DIR" "$(cat "${case_dir}/empty-vdir.err")"
+[ ! -s "${case_dir}/empty-vdir.path" ] || fail "use_gos explicit empty GOS_VERSIONS_DIR should not call PATH_add"
+assert_contains "$(cat "${case_dir}/empty-vdir.err")" "gos: set GOS_HOME or GOS_VERSIONS_DIR for per-project switching" \
+  "use_gos explicit empty GOS_VERSIONS_DIR hint"
+
+# Flat mode (both GOS_VERSIONS_DIR and GOS_HOME unset) prints hint and returns 0.
+run_use_gos_case "${case_dir}/proj-exact" "${case_dir}/flat" "" \
+  -u GOS_VERSIONS_DIR -u GOS_HOME -u GOWORK \
+  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_INSTALL_DIR="${case_dir}/go"
+assert_status 0 "$status" "use_gos flat mode" "$(cat "${case_dir}/flat.err")"
+[ ! -s "${case_dir}/flat.path" ] || fail "use_gos flat mode should not call PATH_add"
+assert_contains "$(cat "${case_dir}/flat.err")" "gos: set GOS_HOME or GOS_VERSIONS_DIR for per-project switching" \
+  "use_gos flat mode hint"
+
+# Explicit GOWORK + find_up stub watches ancestor manifest and GOWORK without duplicating $PWD.
+: >"${case_dir}/findup.watch"
+: >"${case_dir}/findup.path"
+: >"${case_dir}/findup.err"
+env -u GOS_HOME \
+  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_INSTALL_DIR="${case_dir}/go" \
+  GOS_VERSIONS_DIR="${case_dir}/versions" \
+  GOWORK="${case_dir}/external/custom.work" \
+  bash -c '
+    set -euo pipefail
+    watch_log="$1"
+    path_log="$2"
+    work_dir="$3"
+    snippet="$4"
+    watch_file() { printf "%s\n" "$1" >>"$watch_log"; }
+    PATH_add() { printf "%s\n" "$1" >>"$path_log"; }
+    find_up() {
+      local d="$PWD"
+      while true; do
+        if [ -e "${d%/}/$1" ]; then
+          printf "%s\n" "${d%/}/$1"
+          return 0
+        fi
+        [ "$d" = "/" ] && return 1
+        d="${d%/*}"
+        [ -n "$d" ] || d="/"
+      done
+    }
+    source "$snippet"
+    cd "$work_dir"
+    use_gos
+  ' bash "${case_dir}/findup.watch" "${case_dir}/findup.path" "${case_dir}/parent-ws/child" "$direnv_snippet" \
+  2>"${case_dir}/findup.err" \
+  || fail "use_gos with find_up and GOWORK failed: $(cat "${case_dir}/findup.err")"
+assert_file_contains "${case_dir}/findup.watch" "${case_dir}/parent-ws/.go-version"
+assert_file_not_contains "${case_dir}/findup.watch" "${case_dir}/parent-ws/child/go.mod"
+assert_file_contains "${case_dir}/findup.watch" "${case_dir}/external/custom.work"
+[ "$(cat "${case_dir}/findup.path")" = "${case_dir}/versions/go1.24.5/bin" ] \
+  || fail "use_gos with GOWORK PATH_add mismatch: $(cat "${case_dir}/findup.path")"
+
+# Missing gos on PATH prints a clear hint and returns 0.
+run_use_gos_case "${case_dir}/proj-exact" "${case_dir}/nogos" "" \
+  -u GOS_HOME -u GOWORK \
+  PATH="${tools_bin}" \
+  GOS_VERSIONS_DIR="${case_dir}/versions"
+assert_status 0 "$status" "use_gos without gos on PATH" "$(cat "${case_dir}/nogos.err")"
+[ ! -s "${case_dir}/nogos.path" ] || fail "use_gos without gos should not call PATH_add"
+[ "$(cat "${case_dir}/nogos.err")" = "gos: command not found" ] \
+  || fail "use_gos missing gos message mismatch: $(cat "${case_dir}/nogos.err")"
+
+# Hostile GOS_VERSIONS_DIR preserves exact path with zero command injection.
+hostile_versions="${case_dir}/dir space/it's \$x;touch ${case_dir}/direnv-pwned;v"
+mkdir -p "${hostile_versions}/go1.21.6/bin"
+cp "${case_dir}/versions/go1.21.6/bin/go" "${hostile_versions}/go1.21.6/bin/go"
+rm -f "${case_dir}/direnv-pwned"
+: >"${case_dir}/hostile.path"
+env -u GOS_HOME -u GOWORK \
+  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_INSTALL_DIR="${case_dir}/go" \
+  GOS_VERSIONS_DIR="$hostile_versions" \
+  bash -c '
+    set -euo pipefail
+    path_log="$1"
+    work_dir="$2"
+    watch_file() { :; }
+    PATH_add() { printf "%s\n" "$1" >>"$path_log"; }
+    eval "$(gos env --direnv)"
+    cd "$work_dir"
+    use_gos
+  ' bash "${case_dir}/hostile.path" "${case_dir}/proj-exact" \
+  || fail "use_gos with hostile GOS_VERSIONS_DIR failed"
+[ ! -e "${case_dir}/direnv-pwned" ] || fail "use_gos executed injected command from GOS_VERSIONS_DIR"
+[ "$(cat "${case_dir}/hostile.path")" = "${hostile_versions}/go1.21.6/bin" ] \
+  || fail "use_gos mangled hostile GOS_VERSIONS_DIR: $(cat "${case_dir}/hostile.path")"
+
+# Unexpected positional arguments fail non-zero without calling PATH_add.
+run_use_gos_case "${case_dir}/proj-exact" "${case_dir}/badarg" "1.21.6" \
+  -u GOS_HOME -u GOWORK \
+  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_INSTALL_DIR="${case_dir}/go" \
+  GOS_VERSIONS_DIR="${case_dir}/versions"
+assert_status 1 "$status" "use_gos rejects positional arguments" "$(cat "${case_dir}/badarg.err")"
+[ ! -s "${case_dir}/badarg.path" ] || fail "use_gos with unexpected arg should not call PATH_add"
+assert_contains "$(cat "${case_dir}/badarg.err")" "use_gos does not take arguments" "use_gos unexpected arg error"
+pass "use_gos resolves versions, watches manifests, handles edge cases, and rejects args"

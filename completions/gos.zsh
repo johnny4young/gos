@@ -26,7 +26,7 @@ _gos() {
     'verify:Re-verify an installed Go file by file against the official go.dev archive and its checksum'
     'prune:Remove cached Go archives; --rollback also removes the rollback copy, --dry-run only previews'
     'doctor:Diagnose gos, Go, PATH, and local tool dependencies; --fix creates safe missing directories and prints the shell setup line'
-    'env:Print the PATH setup line or an opt-in per-shell auto-switch hook'
+    'env:Print the PATH setup line, per-shell auto-switch hook, or direnv helper'
     'completions:Print a Bash, Zsh, or Fish completion script (or install it with --install)'
     'self-update:Update gos itself to the latest verified release'
     'self-verify:Verify the running gos script against its release checksums and build attestation'
@@ -159,7 +159,7 @@ _gos() {
           _describe -t commands 'gos command' commands
           ;;
         env)
-          _arguments '--fish[Emit fish shell syntax]' '--auto[Emit opt-in auto-switch hook]' '--json[Output machine-readable JSON]'
+          _arguments '--fish[Emit fish shell syntax]' '--auto[Emit opt-in auto-switch hook]' '--direnv[Emit direnv use_gos helper]' '--json[Output machine-readable JSON]'
           ;;
         completions)
           _arguments '--install[Write the completion to the standard per-user directory]' '*:shell:(bash zsh fish)'

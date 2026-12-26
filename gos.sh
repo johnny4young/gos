@@ -8245,6 +8245,78 @@ __gos_auto_switch
 GOS_ENV_AUTO_FISH
 }
 
+_gos_env_direnv() {
+  cat <<'GOS_ENV_DIRENV'
+# shellcheck shell=bash
+# gos direnv helper — add to ~/.config/direnv/direnvrc or ~/.config/direnv/lib/gos.sh,
+# then put `use gos` in a project's .envrc.
+use_gos() {
+  if [ "$#" -gt 0 ]; then
+    echo "gos: use_gos does not take arguments; set the version in .go-version, .tool-versions, go.work, or go.mod" >&2
+    return 1
+  fi
+
+  local gos_versions_dir="" gos_home="" gos_file="" gos_found="" gos_version="" gos_bin=""
+  if [ "${GOS_VERSIONS_DIR+x}" = "x" ]; then
+    gos_versions_dir="$GOS_VERSIONS_DIR"
+  elif [ -n "${GOS_HOME:-}" ]; then
+    case "$GOS_HOME" in
+      [A-Za-z]:\\* | [A-Za-z]:/* | \\\\*) ;;
+      *)
+        case "${OSTYPE:-}" in
+          msys* | mingw* | cygwin*) ;;
+          *)
+            gos_home="$GOS_HOME"
+            while [ "$gos_home" != "/" ] && [ "$gos_home" != "${gos_home%/}" ]; do
+              gos_home="${gos_home%/}"
+            done
+            gos_versions_dir="${gos_home%/}/versions"
+            ;;
+        esac
+        ;;
+    esac
+  fi
+
+  while [ -n "$gos_versions_dir" ] && [ "$gos_versions_dir" != "/" ] && [ "$gos_versions_dir" != "${gos_versions_dir%/}" ]; do
+    gos_versions_dir="${gos_versions_dir%/}"
+  done
+
+  if [ -z "$gos_versions_dir" ]; then
+    echo "gos: set GOS_HOME or GOS_VERSIONS_DIR for per-project switching" >&2
+    return 0
+  fi
+
+  for gos_file in .go-version .tool-versions go.work go.mod; do
+    watch_file "$gos_file"
+    if command -v find_up >/dev/null 2>&1; then
+      gos_found="$(find_up "$gos_file" 2>/dev/null || true)"
+      if [ -n "$gos_found" ] && [ "$gos_found" != "${PWD%/}/${gos_file}" ]; then
+        watch_file "$gos_found"
+      fi
+    fi
+  done
+  case "${GOWORK:-}" in
+    /*) watch_file "$GOWORK" ;;
+  esac
+
+  if ! command -v gos >/dev/null 2>&1; then
+    echo "gos: command not found" >&2
+    return 0
+  fi
+
+  gos_version="$(gos __project-version 2>/dev/null || true)"
+  [ -n "$gos_version" ] || return 0
+
+  gos_bin="${gos_versions_dir%/}/go${gos_version}/bin"
+  if [ -x "${gos_bin}/go" ]; then
+    PATH_add "$gos_bin"
+  else
+    echo "gos: go${gos_version} is not installed; run: gos use" >&2
+  fi
+}
+GOS_ENV_DIRENV
+}
+
 # Print the line that puts the managed Go on PATH, for posix shells or fish.
 # "move" makes fish reorder a directory that PATH already lists.
 _gos_path_setup_line() {
@@ -8262,13 +8334,14 @@ _gos_path_setup_line() {
 # Print the shell configuration needed to put the managed Go on PATH.
 # Usage: eval "$(gos env)"    or    gos env --fish | source
 cmd_env() {
-  local arg shell_kind="posix" go_bin auto="false"
+  local arg shell_kind="posix" go_bin auto="false" direnv="false"
 
   for arg in "$@"; do
     case "$arg" in
       --json) GOS_OUTPUT_JSON=1 ;;
       --fish) shell_kind="fish" ;;
       --auto) auto="true" ;;
+      --direnv) direnv="true" ;;
       *)
         _gos_fail usage "unknown option for gos env: ${arg}"
         _gos_usage env
@@ -8276,6 +8349,26 @@ cmd_env() {
         ;;
     esac
   done
+
+  if [ "$direnv" = "true" ]; then
+    if [ "$shell_kind" = "fish" ]; then
+      _gos_fail usage "gos env --direnv cannot be combined with --fish."
+      _gos_usage env
+      return 1
+    fi
+    if [ "$auto" = "true" ]; then
+      _gos_fail usage "gos env --direnv cannot be combined with --auto."
+      _gos_usage env
+      return 1
+    fi
+    if _gos_json_enabled; then
+      _gos_fail usage "gos env --direnv cannot be combined with --json."
+      _gos_usage env
+      return 1
+    fi
+    _gos_env_direnv
+    return 0
+  fi
 
   go_bin="${GOS_INSTALL_DIR}/bin"
 
@@ -9844,7 +9937,7 @@ _gos_completions() {
         words="$commands"
         ;;
       env)
-        words="--fish --auto --json"
+        words="--fish --auto --direnv --json"
         ;;
       completions)
         words="bash zsh fish --install"
@@ -9914,7 +10007,7 @@ _gos() {
     'verify:Re-verify an installed Go file by file against the official go.dev archive and its checksum'
     'prune:Remove cached Go archives; --rollback also removes the rollback copy, --dry-run only previews'
     'doctor:Diagnose gos, Go, PATH, and local tool dependencies; --fix creates safe missing directories and prints the shell setup line'
-    'env:Print the PATH setup line or an opt-in per-shell auto-switch hook'
+    'env:Print the PATH setup line, per-shell auto-switch hook, or direnv helper'
     'completions:Print a Bash, Zsh, or Fish completion script (or install it with --install)'
     'self-update:Update gos itself to the latest verified release'
     'self-verify:Verify the running gos script against its release checksums and build attestation'
@@ -10047,7 +10140,7 @@ _gos() {
           _describe -t commands 'gos command' commands
           ;;
         env)
-          _arguments '--fish[Emit fish shell syntax]' '--auto[Emit opt-in auto-switch hook]' '--json[Output machine-readable JSON]'
+          _arguments '--fish[Emit fish shell syntax]' '--auto[Emit opt-in auto-switch hook]' '--direnv[Emit direnv use_gos helper]' '--json[Output machine-readable JSON]'
           ;;
         completions)
           _arguments '--install[Write the completion to the standard per-user directory]' '*:shell:(bash zsh fish)'
@@ -10197,7 +10290,7 @@ complete -c gos -n '__gos_needs_command' -a 'which' -d 'Show the active or side-
 complete -c gos -n '__gos_needs_command' -a 'verify' -d 'Re-verify an installed Go file by file against the official go.dev archive and its checksum'
 complete -c gos -n '__gos_needs_command' -a 'prune' -d 'Remove cached Go archives; --rollback also removes the rollback copy, --dry-run only previews'
 complete -c gos -n '__gos_needs_command' -a 'doctor' -d 'Diagnose gos, Go, PATH, and local tool dependencies; --fix creates safe missing directories and prints the shell setup line'
-complete -c gos -n '__gos_needs_command' -a 'env' -d 'Print the PATH setup line or an opt-in per-shell auto-switch hook'
+complete -c gos -n '__gos_needs_command' -a 'env' -d 'Print the PATH setup line, per-shell auto-switch hook, or direnv helper'
 complete -c gos -n '__gos_needs_command' -a 'completions' -d 'Print a Bash, Zsh, or Fish completion script (or install it with --install)'
 complete -c gos -n '__gos_needs_command' -a 'self-update' -d 'Update gos itself to the latest verified release'
 complete -c gos -n '__gos_needs_command' -a 'self-verify' -d 'Verify the running gos script against its release checksums and build attestation'
@@ -10240,6 +10333,7 @@ complete -c gos -n '__gos_using_command uninstall' -l inactive -d 'Remove all in
 complete -c gos -n '__gos_using_command uninstall' -l dry-run -d 'Preview removals without deleting'
 complete -c gos -n '__gos_using_command env' -l fish -d 'Emit fish shell syntax'
 complete -c gos -n '__gos_using_command env' -l auto -d 'Emit opt-in auto-switch hook'
+complete -c gos -n '__gos_using_command env' -l direnv -d 'Emit direnv use_gos helper'
 complete -c gos -n '__gos_using_command use' -a '(__fish_complete_directories)' -d 'Project directory'
 complete -c gos -n '__gos_using_command completions' -a 'bash zsh fish' -d 'Shell'
 complete -c gos -n '__gos_using_command completions' -l install -d 'Write the completion to the standard per-user directory'
@@ -10352,7 +10446,7 @@ which|which [version]|Show the active or side-by-side Go binary path|Inspect
 verify|verify [version]|Re-verify an installed Go file by file against the official go.dev archive and its checksum|Inspect
 prune|prune [--rollback] [--dry-run]|Remove cached Go archives; --rollback also removes the rollback copy, --dry-run only previews|Maintain
 doctor|doctor [--fix]|Diagnose gos, Go, PATH, and local tool dependencies; --fix creates safe missing directories and prints the shell setup line|Maintain
-env|env [--fish] [--auto]|Print the PATH setup line or an opt-in per-shell auto-switch hook|Maintain
+env|env [--fish] [--auto] [--direnv]|Print the PATH setup line, per-shell auto-switch hook, or direnv helper|Maintain
 completions|completions <shell> [--install]|Print a Bash, Zsh, or Fish completion script (or install it with --install)|Maintain
 self-update|self-update|Update gos itself to the latest verified release|Maintain
 self-verify|self-verify|Verify the running gos script against its release checksums and build attestation|Maintain
