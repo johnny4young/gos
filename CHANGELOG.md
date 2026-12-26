@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- Official Dev Container Feature under `packaging/devcontainer/src/gos/` (`ghcr.io/johnny4young/gos/gos:1`, published to GHCR on stable releases) with checksum-verified release downloads, optional `gh` Sigstore bundle attestation (`requireAttestation`), optional Go pre-installation (`goVersion`), customizable `gosHome` with non-root group permissions, and automated `@devcontainers/cli` CI tests on Debian, Ubuntu, and Alpine containers.
+
 ### Changed
 
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.

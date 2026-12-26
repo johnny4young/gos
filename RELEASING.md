@@ -134,8 +134,9 @@ To go back to `GITHUB_TOKEN`, delete the variable.
      the tag already exists, or changelog notes cannot be resolved from
      `Unreleased` bullets or fallback git commit subjects.
    - `version-bump` updates `gos.sh`, promotes `Unreleased` notes into the
-     release section, updates Chocolatey and Winget metadata, pushes
-     `release/vX.Y.Z`, and opens the `release: vX.Y.Z` PR against `main`.
+     release section, updates Chocolatey, Winget, and Dev Container Feature
+     (`packaging/devcontainer/src/gos/devcontainer-feature.json`) metadata,
+     pushes `release/vX.Y.Z`, and opens the `release: vX.Y.Z` PR against `main`.
 6. On that PR, wait for the required checks and merge it. Without the
    [Release App](#release-app-optional), select **Approve workflows to run**
    first. If `main` moves first, or the `CHANGELOG.md` date is no longer today,
@@ -161,6 +162,8 @@ git fetch origin main && git tag vX.Y.Z "$(gh pr view release/vX.Y.Z --json merg
      over `TAP_DEPLOY_KEY` via `scripts/update-homebrew-tap.sh`.
    - `update-aur` opens the `chore/aur-vX.Y.Z` PR updating `PKGBUILD`/`.SRCINFO`;
      merge once green, approving its workflows first if CI has not started.
+   - `publish-devcontainer-feature` publishes the Dev Container Feature to GHCR
+     (`ghcr.io/johnny4young/gos/gos:1`) on stable releases.
 
 Do not manually create the tag before merging the `release: vX.Y.Z` PR. That
 bypasses the version-bump PR that keeps `gos.sh`, `CHANGELOG.md`, and package
@@ -249,9 +252,18 @@ scripts/update-aur.bash X.Y.Z
 bash tests/packaging.bash
 git commit -am "chore(aur): point the package at vX.Y.Z"
 ```
-10. Confirm README install commands still match published channels and do not
-   advertise unreleased package-manager commands.
-11. Confirm the `[Unreleased]` compare link in `CHANGELOG.md` points from the new
+10. Confirm the published Dev Container Feature (`ghcr.io/johnny4young/gos/gos:1`)
+    is publicly pullable without credentials (on the first release, switch the
+    GHCR package visibility to Public first, verify an unauthenticated pull,
+    and then add the `### Dev Containers` snippet to `README.md`):
+
+```bash
+oras manifest fetch ghcr.io/johnny4young/gos/gos:1 >/dev/null
+```
+
+11. Confirm README install commands still match published channels and do not
+    advertise unreleased package-manager commands.
+12. Confirm the `[Unreleased]` compare link in `CHANGELOG.md` points from the new
     tag to `HEAD`.
 
 ## Recovery Notes

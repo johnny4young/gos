@@ -220,7 +220,7 @@ jobs:
           BRANCH="release/${TAG}"
           REMOTE_SHA=$(bash scripts/guard-workflow-branch.bash "$BRANCH")
           git checkout -B "$BRANCH"
-          git add gos.sh CHANGELOG.md packaging/chocolatey/gos.nuspec packaging/chocolatey/tools/chocolateyInstall.ps1 packaging/winget/johnny4young.gos.yaml
+          git add gos.sh CHANGELOG.md packaging/chocolatey/gos.nuspec packaging/chocolatey/tools/chocolateyInstall.ps1 packaging/winget/johnny4young.gos.yaml packaging/devcontainer/src/gos/devcontainer-feature.json
           git commit -m "release: ${TAG}"
           git push --force-with-lease="refs/heads/${BRANCH}:${REMOTE_SHA}" origin "HEAD:refs/heads/${BRANCH}"
 
@@ -340,6 +340,7 @@ jobs:
           grep -F "PackageVersion: ${VERSION}" packaging/winget/johnny4young.gos.yaml
           grep -F "InstallerUrl: ${WINDOWS_URL}" packaging/winget/johnny4young.gos.yaml
           grep -F "InstallerSha256: ${WINDOWS_SHA}" packaging/winget/johnny4young.gos.yaml
+          grep -F "  \"version\": \"${VERSION}\"," packaging/devcontainer/src/gos/devcontainer-feature.json
 
       - name: Generate SHA256 checksums
         run: |
@@ -571,3 +572,37 @@ jobs:
             gh pr create --base main --head "$BRANCH" --title "chore(aur): point the package at ${TAG}" --body "$PR_BODY"
           fi
           echo "::notice::Opened AUR metadata PR for ${TAG}; merge once CI is green (approve its workflows if it has not started) and publish from a checkout of ssh://aur@aur.archlinux.org/gos.git (packaging/README.md)."
+
+  publish-devcontainer-feature:
+    name: Publish Dev Container Feature
+    needs: [validate-release-ref, release]
+    # Publish only stable releases so pre-releases never move the :1 OCI tag.
+    if: ${{ !cancelled() && needs.validate-release-ref.result == 'success' && needs.release.result == 'success' && needs.validate-release-ref.outputs.is_prerelease != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout the released gos source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Verify Dev Container Feature version matches release
+        env:
+          TAG: ${{ needs.validate-release-ref.outputs.tag }}
+        run: |
+          : "${TAG:?missing release tag}"
+          VERSION="${TAG#v}"
+          grep -F "  \"version\": \"${VERSION}\"," packaging/devcontainer/src/gos/devcontainer-feature.json
+
+      - name: Publish Dev Container Feature to GHCR
+        uses: devcontainers/action@bef2cf2d1a019b00b45e184f83035e01bd1972f3 # v1.4.4
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          publish-features: "true"
+          base-path-to-features: "./packaging/devcontainer/src"
+          oci-registry: "ghcr.io"
+          disable-repo-tagging: "true"
+          generate-docs: "false"
+          devcontainer-cli-version: "0.93.0"

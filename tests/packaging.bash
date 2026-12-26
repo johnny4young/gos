@@ -17,6 +17,7 @@ metadata_hash() {
     "${repo}/packaging/chocolatey/gos.nuspec" \
     "${repo}/packaging/chocolatey/tools/chocolateyInstall.ps1" \
     "${repo}/packaging/winget/johnny4young.gos.yaml" \
+    "${repo}/packaging/devcontainer/src/gos/devcontainer-feature.json" \
     >"$snapshot"
   sha256_file "$snapshot"
 }
@@ -128,6 +129,7 @@ assert_file_contains "$tmp_repo/packaging/chocolatey/tools/chocolateyInstall.ps1
 assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "PackageVersion: 9.8.7"
 assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "InstallerUrl: ${windows_url}"
 assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "InstallerSha256: ${test_sha}"
+assert_file_contains "$tmp_repo/packaging/devcontainer/src/gos/devcontainer-feature.json" '  "version": "9.8.7",'
 
 invalid_repo="${tmp_dir}/invalid-repo"
 mkdir -p "$invalid_repo"

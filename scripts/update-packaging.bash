@@ -89,6 +89,13 @@ replace!(
   "    InstallerSha256: #{windows_sha}"
 )
 
+replace!(
+  updates,
+  "packaging/devcontainer/src/gos/devcontainer-feature.json",
+  /^  "version": "[^"]*",$/,
+  "  \"version\": \"#{version}\","
+)
+
 updates.each do |path, updated|
   File.write(path, updated)
 end
