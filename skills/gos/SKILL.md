@@ -33,8 +33,9 @@ side-by-side mode. If `layout` is not `side-by-side`, set `GOS_HOME="$HOME/.gos"
 
 Only when the user asks. `gos use` follows the project; `gos install <version>` takes an explicit one.
 
-- If `install_dir` is not writable, gos calls `sudo`, which cannot ask for a password without a terminal. Use
-  `GOS_HOME` as above or ask the user to run the command.
+- If `install_dir` is not writable, gos calls `sudo`, which cannot ask for a password without a terminal. Ask the
+  user to run the command, or to switch to a user-owned `GOS_HOME` (export `GOS_HOME`, unset any overriding
+  `GOS_INSTALL_DIR`, and put `gos env` ahead of the existing `go` on `PATH`).
 - Exit 5 means another gos holds the lock: wait and retry, never delete the lock.
 - Exit 4 means a download could not be verified: stop and report it. Never set `GOS_ALLOW_UNVERIFIED`.
 - `GOS_REQUIRE_CHECKSUM=feed` makes verification stricter.
