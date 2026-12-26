@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- GitHub Action (`action.yml`) inputs `verify-sumdb` and `require-sumdb-signature` and output `sumdb-signature` (`verified`, `unchecked`, or `skipped`), running sumdb verification once during install instead of duplicating it in `verify: 'true'` (including with ambient `GOS_VERIFY=sumdb`) and verifying already-installed toolchains before exposing runner paths.
+
 ### Changed
 
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.

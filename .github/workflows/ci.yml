@@ -256,6 +256,8 @@ jobs:
           project-dir: ${{ runner.temp }}/project
           install-dir: ${{ runner.temp }}/gos custom
           verify: 'true'
+          verify-sumdb: 'true'
+          require-sumdb-signature: ${{ runner.os != 'Windows' && 'true' || 'false' }}
           cache-go: 'true'
 
       - name: Check the toolchain the action installed
@@ -268,6 +270,7 @@ jobs:
           GO_ENV_VERSION: ${{ steps.setup.outputs.go-env-version }}
           GO_TOOLCHAIN: ${{ steps.setup.outputs.go-toolchain }}
           SUPPORTED: ${{ steps.setup.outputs.supported }}
+          SUMDB_SIGNATURE: ${{ steps.setup.outputs.sumdb-signature }}
         run: |
           case "$INSTALLED" in
             1.25.*) ;;
@@ -315,6 +318,51 @@ jobs:
           gos status
           gos verify --json | grep -F '"ok":true'
           gos which
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            case "$SUMDB_SIGNATURE" in
+              verified | unchecked) ;;
+              *)
+                echo "expected sumdb-signature verified or unchecked on Windows, got '${SUMDB_SIGNATURE}'" >&2
+                exit 1
+                ;;
+            esac
+          else
+            if [ "$SUMDB_SIGNATURE" != "verified" ]; then
+              echo "expected sumdb-signature verified on ${RUNNER_OS:-unknown}, got '${SUMDB_SIGNATURE}'" >&2
+              exit 1
+            fi
+            : >"${GOS_INSTALL_DIR}/.gos-noop-marker"
+          fi
+          if [ -n "${GOS_VERIFY:-}" ] || [ -n "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" ]; then
+            echo "sumdb policy leaked into GITHUB_ENV" >&2
+            exit 1
+          fi
+
+      - name: Re-run the action on the already-installed toolchain
+        id: setup-noop
+        if: runner.os != 'Windows'
+        uses: ./
+        with:
+          project-dir: ${{ runner.temp }}/project
+          install-dir: ${{ runner.temp }}/gos custom
+          cache: 'false'
+          verify: 'true'
+          verify-sumdb: 'true'
+          require-sumdb-signature: 'true'
+
+      - name: Check the already-installed no-op sumdb verification
+        if: runner.os != 'Windows'
+        env:
+          NOOP_SUMDB_SIGNATURE: ${{ steps.setup-noop.outputs.sumdb-signature }}
+        run: |
+          if [ "$NOOP_SUMDB_SIGNATURE" != "verified" ]; then
+            echo "expected noop sumdb-signature verified, got '${NOOP_SUMDB_SIGNATURE}'" >&2
+            exit 1
+          fi
+          if [ ! -f "${GOS_INSTALL_DIR}/.gos-noop-marker" ]; then
+            echo "expected .gos-noop-marker to survive; second action run reinstalled instead of taking the no-op path" >&2
+            exit 1
+          fi
 
       - name: Check Windows PowerShell launcher and GOROOT
         if: runner.os == 'Windows'

@@ -353,6 +353,8 @@ steps:
 | `verify` | `false` | Run `gos verify` after installing: every file the official archive ships is compared with the installed copy. |
 | `require-checksum` | `feed` | `GOS_REQUIRE_CHECKSUM` policy; `feed` refuses to install anything the go.dev feed cannot vouch for. |
 | `fail-on-unsupported` | `false` | Fail the job when the installed Go minor no longer receives security patches (outside the two newest stable release lines). |
+| `verify-sumdb` | `false` | Verify the installed Go toolchain (Go 1.21+) against `sum.golang.org` and `proxy.golang.org` (`GOS_VERIFY=sumdb`). |
+| `require-sumdb-signature` | `false` | Fail with exit `4` when `python3` cannot verify the sumdb Ed25519 signature and Merkle inclusion proof (`GOS_REQUIRE_SUMDB_SIGNATURE=1`); requires `verify-sumdb: 'true'` or ambient `GOS_VERIFY=sumdb`. |
 
 | Output | What it contains |
 |---|---|
@@ -365,6 +367,9 @@ steps:
 | `go-env-version` | `GOVERSION` reported by the installed toolchain (`GOTOOLCHAIN=local`, for example `go1.26.1`); empty when unavailable (Go < 1.16). |
 | `go-toolchain` | `GOTOOLCHAIN` setting reported by `go env` without triggering a download or resolving against `go.mod` (for example `auto` or `local`); empty when unavailable (Go < 1.21). |
 | `supported` | Whether the installed Go minor still receives security patches: `true`, `false`, or `unknown`. |
+| `sumdb-signature` | Sumdb Ed25519 signature and Merkle inclusion-proof verification status: `verified`, `unchecked`, or `skipped`. |
+
+When `verify-sumdb: 'true'` (or ambient `GOS_VERIFY=sumdb`) is combined with `verify: 'true'`, sumdb verification runs once during install and is skipped during the post-install `gos verify` archive check. When the requested version is already installed, `verify-sumdb: 'true'` runs `gos verify` once to verify the existing tree before exposing paths or outputs.
 
 A `go env` query that fails (for example a relative `GOPATH`) leaves its output empty and adds a `::warning::` annotation; only `cache-go: 'true'` turns a failed `GOMODCACHE` or `GOCACHE` query into a job failure. Values containing a line break always fail the step.
 

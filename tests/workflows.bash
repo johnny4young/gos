@@ -1234,9 +1234,17 @@ assert(action_steps.none? { |step| step["id"] == "go-cache-paths" }, "action.yml
 cache_go_step = action_steps.find { |step| step["name"] == "Restore Go build and module caches" }
 assert(cache_go_step && cache_go_step.dig("with", "path").to_s.include?("steps.go-env.outputs.go-mod-cache") && cache_go_step.dig("with", "path").to_s.include?("steps.go-env.outputs.go-cache"), "action.yml cache-go step must reuse steps.go-env outputs")
 assert(cache_go_step["if"].to_s.include?("inputs.cache-go == 'true'") && go_env_step.dig("env", "INPUT_CACHE_GO") == "${{ inputs.cache-go == 'true' }}", "action.yml go-env must fail on missing cache paths only when cache-go is true")
-%w[go-version go-root cache-hit go-path go-mod-cache go-cache go-env-version go-toolchain].each do |name|
+%w[go-version go-root cache-hit go-path go-mod-cache go-cache go-env-version go-toolchain sumdb-signature].each do |name|
   assert(action.fetch("outputs").key?(name), "action.yml must declare the #{name} output")
 end
+assert(action.dig("inputs", "verify-sumdb", "default") == "false", "action.yml verify-sumdb must default to false")
+assert(action.dig("inputs", "require-sumdb-signature", "default") == "false", "action.yml require-sumdb-signature must default to false")
+assert(action.dig("outputs", "sumdb-signature", "value") == "${{ steps.install.outputs.sumdb-signature }}", "action.yml must expose the sumdb-signature output from install")
+verify_step = action_steps.find { |step| step["id"] == "verify" }
+assert(verify_step, "action.yml verify step must declare id: verify")
+assert(verify_step["if"].to_s.include?("inputs.verify == 'true'") && verify_step["if"].to_s.include?("steps.install.outputs.installation-verified != 'true'"), "action.yml verify step must skip when install already ran full verify")
+assert(verify_step.dig("env", "INSTALL_SUMDB_RAN") == "${{ steps.install.outputs.sumdb-ran }}", "action.yml verify step must receive INSTALL_SUMDB_RAN from install")
+assert(verify_step["run"].to_s.include?("unset GOS_VERIFY GOS_REQUIRE_SUMDB_SIGNATURE"), "action.yml verify step must unset both GOS_VERIFY and GOS_REQUIRE_SUMDB_SIGNATURE when sumdb already ran")
 support_step = action_steps.find { |step| step["id"] == "support" }
 assert(support_step && support_step["run"].include?("check --json") && support_step["run"].include?("INPUT_FAIL_ON_UNSUPPORTED"), "action.yml must check Go support status and honor fail-on-unsupported")
 assert(action.dig("inputs", "fail-on-unsupported", "default") == "false", "action.yml fail-on-unsupported must default to false")
@@ -1252,12 +1260,15 @@ assert(readme.include?("uses: johnny4young/gos@v1"), "README must show the actio
 ci_action_job = ci_jobs.fetch("action") { fail!("ci.yml must exercise the action") }
 assert(ci_action_job.dig("strategy", "matrix", "os") == ci_jobs.fetch("smoke").dig("strategy", "matrix", "os"), "the action job must run on the same OS matrix as the smoke job")
 assert(ci_action_job.dig("strategy", "fail-fast") == false, "the action job must not fail fast")
-assert((ci_action_job["steps"] || []).any? { |step| step["uses"] == "./" && step.dig("with", "verify") == "true" }, "the action job must use the local action with verify enabled")
+assert((ci_action_job["steps"] || []).any? { |step| step["uses"] == "./" && step.dig("with", "verify") == "true" && step.dig("with", "verify-sumdb") == "true" }, "the action job must use the local action with verify and verify-sumdb enabled")
 assert((ci_action_job["steps"] || []).any? { |step| step["uses"] == "./" && step.dig("with", "install-dir").to_s.include?("runner.temp") }, "action CI must exercise a custom native runner path")
 ci_action_env = (ci_action_job["steps"] || []).flat_map { |step| (step["env"] || {}).values.map(&:to_s) }.join("\n")
-%w[go-path go-mod-cache go-cache go-env-version go-toolchain].each do |name|
+%w[go-path go-mod-cache go-cache go-env-version go-toolchain sumdb-signature].each do |name|
   assert(ci_action_env.include?("steps.setup.outputs.#{name}"), "action CI must verify the #{name} output")
 end
+ci_noop_step = (ci_action_job["steps"] || []).find { |step| step["id"] == "setup-noop" }
+assert(ci_noop_step && ci_noop_step["uses"] == "./" && ci_noop_step.dig("with", "verify-sumdb") == "true", "action CI must exercise the already-installed no-op sumdb re-run")
+assert(ci_action_env.include?("steps.setup-noop.outputs.sumdb-signature"), "action CI must verify the no-op re-run sumdb-signature output")
 %w[pwsh cmd].each do |shell|
   assert((ci_action_job["steps"] || []).any? { |step| step["shell"] == shell && step["run"].to_s.include?("gos version") }, "Windows action CI must exercise gos from #{shell}")
 end
