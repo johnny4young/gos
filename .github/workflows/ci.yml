@@ -47,7 +47,7 @@ jobs:
           gos_pid=$!
           rc=0
           printf '%s\0' install.sh completions/gos.bash scripts/*.bash scripts/*.sh tests/*.bash \
-            | xargs -0 -P "$(nproc)" -n 4 shellcheck || rc=$?
+            | xargs -0 -P "$(nproc)" -n 4 shellcheck -x || rc=$?
           wait "$gos_pid" || rc=$?
           exit "$rc"
 
