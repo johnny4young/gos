@@ -43,7 +43,7 @@ body:
     id: gos-version
     attributes:
       label: gos version
-      placeholder: gos v1.10.0
+      placeholder: gos v1.14.0
     validations:
       required: true
   - type: input
@@ -58,6 +58,7 @@ body:
       options:
         - macOS
         - Linux
+        - BSD (FreeBSD / OpenBSD / NetBSD / DragonFly)
         - Windows Git Bash
         - Windows WSL
         - Other
@@ -76,6 +77,7 @@ body:
         - curl | bash
         - Homebrew
         - PowerShell
+        - GitHub Actions (johnny4young/gos@v1)
         - git clone
         - Other
     validations:
@@ -83,8 +85,8 @@ body:
   - type: textarea
     id: diagnostics
     attributes:
-      label: gos doctor
-      description: Paste `gos doctor` output if available.
+      label: gos doctor / gos status
+      description: Paste `gos doctor` and `gos status` output if available.
       render: shell
   - type: checkboxes
     id: safety
