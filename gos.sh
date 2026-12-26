@@ -8256,7 +8256,7 @@ use_gos() {
     return 1
   fi
 
-  local gos_versions_dir="" gos_home="" gos_file="" gos_found="" gos_version="" gos_bin=""
+  local gos_versions_dir="" gos_home="" gos_file="" gos_found="" gos_dir="" gos_version="" gos_bin=""
   if [ "${GOS_VERSIONS_DIR+x}" = "x" ]; then
     gos_versions_dir="$GOS_VERSIONS_DIR"
   elif [ -n "${GOS_HOME:-}" ]; then
@@ -8288,23 +8288,34 @@ use_gos() {
 
   for gos_file in .go-version .tool-versions go.work go.mod; do
     watch_file "$gos_file"
-    if command -v find_up >/dev/null 2>&1; then
+    if [ "$gos_file" != ".tool-versions" ] && command -v find_up >/dev/null 2>&1; then
       gos_found="$(find_up "$gos_file" 2>/dev/null || true)"
       if [ -n "$gos_found" ] && [ "$gos_found" != "${PWD%/}/${gos_file}" ]; then
         watch_file "$gos_found"
       fi
     fi
   done
+  if command -v find_up >/dev/null 2>&1; then
+    gos_dir="$PWD"
+    while [ "$gos_dir" != "/" ]; do
+      gos_dir="${gos_dir%/*}"
+      [ -n "$gos_dir" ] || gos_dir="/"
+      if [ -e "${gos_dir%/}/.tool-versions" ]; then
+        watch_file "${gos_dir%/}/.tool-versions"
+      fi
+    done
+  fi
   case "${GOWORK:-}" in
     /*) watch_file "$GOWORK" ;;
   esac
+  watch_file "$gos_versions_dir"
 
   if ! command -v gos >/dev/null 2>&1; then
     echo "gos: command not found" >&2
     return 0
   fi
 
-  gos_version="$(gos __project-version 2>/dev/null || true)"
+  gos_version="$(GOS_VERSIONS_DIR="$gos_versions_dir" gos __project-version 2>/dev/null || true)"
   [ -n "$gos_version" ] || return 0
 
   gos_bin="${gos_versions_dir%/}/go${gos_version}/bin"

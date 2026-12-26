@@ -1396,7 +1396,7 @@ assert_status 0 "$status" "use_gos exact version" "$(cat "${case_dir}/exact.err"
 [ "$(cat "${case_dir}/exact.path")" = "${case_dir}/versions/go1.21.6/bin" ] \
   || fail "use_gos exact PATH_add mismatch: $(cat "${case_dir}/exact.path")"
 [ ! -s "${case_dir}/exact.err" ] || fail "use_gos exact unexpected stderr: $(cat "${case_dir}/exact.err")"
-[ "$(cat "${case_dir}/exact.watch")" = $'.go-version\n.tool-versions\ngo.work\ngo.mod' ] \
+[ "$(cat "${case_dir}/exact.watch")" = "$(printf '.go-version\n.tool-versions\ngo.work\ngo.mod\n%s' "${case_dir}/versions")" ] \
   || fail "use_gos exact watched unexpected files: $(cat "${case_dir}/exact.watch")"
 [ ! -s "${case_dir}/urls.log" ] || fail "use_gos exact must stay offline"
 [ ! -e "${case_dir}/go" ] || fail "use_gos exact must not touch GOS_INSTALL_DIR"
@@ -1423,8 +1423,8 @@ assert_status 0 "$status" "use_gos missing version" "$(cat "${case_dir}/missing.
 [ ! -s "${case_dir}/missing.path" ] || fail "use_gos missing should not call PATH_add"
 [ "$(cat "${case_dir}/missing.err")" = "gos: go1.99.0 is not installed; run: gos use" ] \
   || fail "use_gos missing hint mismatch: $(cat "${case_dir}/missing.err")"
-[ "$(cat "${case_dir}/missing.watch")" = $'.go-version\n.tool-versions\ngo.work\ngo.mod' ] \
-  || fail "use_gos missing must still watch all 4 manifests"
+[ "$(cat "${case_dir}/missing.watch")" = "$(printf '.go-version\n.tool-versions\ngo.work\ngo.mod\n%s' "${case_dir}/versions")" ] \
+  || fail "use_gos missing must still watch all 4 manifests and versions dir"
 
 # No manifest: silent return 0, no PATH_add, still watches all 4 manifests.
 run_use_gos_case "${case_dir}/proj-empty" "${case_dir}/empty" "" \
@@ -1435,8 +1435,8 @@ run_use_gos_case "${case_dir}/proj-empty" "${case_dir}/empty" "" \
 assert_status 0 "$status" "use_gos without manifest" "$(cat "${case_dir}/empty.err")"
 [ ! -s "${case_dir}/empty.path" ] || fail "use_gos without manifest should not call PATH_add"
 [ ! -s "${case_dir}/empty.err" ] || fail "use_gos without manifest should be silent: $(cat "${case_dir}/empty.err")"
-[ "$(cat "${case_dir}/empty.watch")" = $'.go-version\n.tool-versions\ngo.work\ngo.mod' ] \
-  || fail "use_gos without manifest must watch all 4 manifests"
+[ "$(cat "${case_dir}/empty.watch")" = "$(printf '.go-version\n.tool-versions\ngo.work\ngo.mod\n%s' "${case_dir}/versions")" ] \
+  || fail "use_gos without manifest must watch all 4 manifests and versions dir"
 
 # GOS_HOME derivation (with trailing slashes) when GOS_VERSIONS_DIR is unset.
 mkdir -p "${case_dir}/home-root/versions/go1.21.6/bin"
@@ -1510,6 +1510,61 @@ assert_file_not_contains "${case_dir}/findup.watch" "${case_dir}/parent-ws/child
 assert_file_contains "${case_dir}/findup.watch" "${case_dir}/external/custom.work"
 [ "$(cat "${case_dir}/findup.path")" = "${case_dir}/versions/go1.24.5/bin" ] \
   || fail "use_gos with GOWORK PATH_add mismatch: $(cat "${case_dir}/findup.path")"
+assert_file_contains "${case_dir}/findup.watch" "${case_dir}/versions"
+
+# Unexported GOS_VERSIONS_DIR still resolves bare minors via gos __project-version.
+: >"${case_dir}/unexported.path"
+: >"${case_dir}/unexported.err"
+env -u GOS_HOME -u GOS_VERSIONS_DIR -u GOWORK \
+  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_INSTALL_DIR="${case_dir}/go" \
+  bash -c '
+    set -euo pipefail
+    path_log="$1"
+    work_dir="$2"
+    snippet="$3"
+    vdir="$4"
+    watch_file() { :; }
+    PATH_add() { printf "%s\n" "$1" >>"$path_log"; }
+    source "$snippet"
+    GOS_VERSIONS_DIR="$vdir"
+    cd "$work_dir"
+    use_gos
+  ' bash "${case_dir}/unexported.path" "${case_dir}/proj-minor" "$direnv_snippet" "${case_dir}/versions" \
+  2>"${case_dir}/unexported.err" \
+  || fail "use_gos with unexported GOS_VERSIONS_DIR failed: $(cat "${case_dir}/unexported.err")"
+[ "$(cat "${case_dir}/unexported.path")" = "${case_dir}/versions/go1.24.5/bin" ] \
+  || fail "use_gos unexported GOS_VERSIONS_DIR PATH_add mismatch: $(cat "${case_dir}/unexported.path")"
+
+# Ancestor .tool-versions with go is watched even when child .tool-versions has no go entry.
+mkdir -p "${case_dir}/tv-parent/app"
+printf 'go 1.24.5\n' >"${case_dir}/tv-parent/.tool-versions"
+printf 'nodejs 20.0.0\n' >"${case_dir}/tv-parent/app/.tool-versions"
+: >"${case_dir}/tv.watch"
+: >"${case_dir}/tv.path"
+: >"${case_dir}/tv.err"
+env -u GOS_HOME -u GOWORK \
+  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_INSTALL_DIR="${case_dir}/go" \
+  GOS_VERSIONS_DIR="${case_dir}/versions" \
+  bash -c '
+    set -euo pipefail
+    watch_log="$1"
+    path_log="$2"
+    work_dir="$3"
+    snippet="$4"
+    watch_file() { printf "%s\n" "$1" >>"$watch_log"; }
+    PATH_add() { printf "%s\n" "$1" >>"$path_log"; }
+    find_up() { return 1; }
+    source "$snippet"
+    cd "$work_dir"
+    use_gos
+  ' bash "${case_dir}/tv.watch" "${case_dir}/tv.path" "${case_dir}/tv-parent/app" "$direnv_snippet" \
+  2>"${case_dir}/tv.err" \
+  || fail "use_gos nested .tool-versions failed: $(cat "${case_dir}/tv.err")"
+assert_file_contains "${case_dir}/tv.watch" "${case_dir}/tv-parent/.tool-versions"
+[ "$(cat "${case_dir}/tv.path")" = "${case_dir}/versions/go1.24.5/bin" ] \
+  || fail "use_gos nested .tool-versions PATH_add mismatch: $(cat "${case_dir}/tv.path")"
 
 # Missing gos on PATH prints a clear hint and returns 0.
 run_use_gos_case "${case_dir}/proj-exact" "${case_dir}/nogos" "" \
