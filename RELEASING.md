@@ -158,7 +158,11 @@ git fetch origin main && git tag vX.Y.Z "$(gh pr view release/vX.Y.Z --json merg
      publishes the immutable GitHub Release, and moves the `v1` major tag.
    - `update-formula` regenerates `Formula/gos.rb` from the in-repo template
      (`packaging/Formula/gos.rb`) and pushes it to `johnny4young/homebrew-tap`
-     over `TAP_DEPLOY_KEY` via `scripts/update-homebrew-tap.sh`.
+     over `TAP_DEPLOY_KEY` via `scripts/update-homebrew-tap.sh`. It skips with a
+     warning when the tap already serves a newer version (edit the tap by hand
+     to roll back on purpose). Tags `v1.14.0` and earlier run the old script
+     without that guard, so do not rerun their `update-formula` job once a newer
+     version is published.
    - `update-aur` opens the `chore/aur-vX.Y.Z` PR updating `PKGBUILD`/`.SRCINFO`;
      merge once green, approving its workflows first if CI has not started.
 
@@ -283,7 +287,9 @@ git commit -am "chore(aur): point the package at vX.Y.Z"
   `scripts/update-packaging.bash`.
 - If the Homebrew update fails after the GitHub release is published, rerun only
   the repaired Homebrew update path or patch the tap with the same release
-  archive URL and SHA256.
+  archive URL and SHA256. Tags `v1.14.0` and earlier run the old tap script
+  without a downgrade guard, so do not rerun their `update-formula` job once a
+  newer version is published.
 - If `Create release App token` fails, check `RELEASE_APP_PRIVATE_KEY`,
   `RELEASE_APP_CLIENT_ID`, and the App's installation and permissions, then
   rerun the failed job. In `update-aur` this happens after the release is

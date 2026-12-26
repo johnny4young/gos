@@ -2,12 +2,10 @@
 #
 # Publish a Homebrew cask/formula bump to a central tap from a released artifact.
 #
-# This is the reusable core of the "each app repo bumps its own entry in the shared
-# tap on release" pattern (CS-063). It regenerates the tap's cask (or formula) from
-# the in-repo source template with the published version + checksum, validates the
-# result, and pushes it to the tap over a write-enabled SSH deploy key. The logic is
-# deliberately app-agnostic so a sibling repo (gos, …) can vendor this script verbatim
-# and only change the arguments.
+# Regenerates the tap's cask (or formula) from the in-repo source template with
+# the published version + checksum, validates the result, and pushes it to the
+# tap over a write-enabled SSH deploy key. Sibling repos keep their own copies
+# of this script, so fixes here must be ported by hand.
 #
 # Usage:
 #   scripts/update-homebrew-tap.sh \
@@ -184,23 +182,30 @@ cleanup() {
 trap cleanup EXIT
 
 # --- pin GitHub's SSH host keys ---------------------------------------------------
-# accept-new is trust-on-first-use, and every hosted runner is a first use. The
-# GitHub meta API serves the current host keys over TLS (CA-validated — an
-# independent trust channel from the SSH connection it protects), so build a
-# known_hosts from it and require a match. If the API is unreachable, fall back
-# to accept-new with a warning rather than failing the release.
+# Seed known_hosts with GitHub's published keys so SSH stays pinned when the
+# meta API is unreachable, replacing them over TLS when the API responds.
 known_hosts_file="$(mktemp)"
-host_key_policy="accept-new"
+cat >"$known_hosts_file" <<'KNOWN_HOSTS'
+github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
+github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=
+KNOWN_HOSTS
 if [ -n "${GOS_TAP_REMOTE:-}" ]; then
   : # local test remote: SSH is never used, skip the host-key fetch
-elif command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 \
-  && curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
-    --connect-timeout 5 --max-time 15 --retry 1 https://api.github.com/meta 2>/dev/null \
-  | jq -r '.ssh_keys[] | "github.com \(.)"' >"$known_hosts_file" 2>/dev/null \
-  && [ -s "$known_hosts_file" ]; then
-  host_key_policy="yes"
 else
-  echo "::warning::could not fetch GitHub SSH host keys from the meta API; falling back to accept-new."
+  fetched=""
+  if command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+    fetched="$(
+      curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        --connect-timeout 5 --max-time 15 --retry 1 https://api.github.com/meta 2>/dev/null \
+        | jq -r '.ssh_keys[] | "github.com \(.)"' 2>/dev/null
+    )" || fetched=""
+  fi
+  if [ -n "$fetched" ]; then
+    printf '%s\n' "$fetched" >"$known_hosts_file"
+  else
+    echo "::warning::could not fetch GitHub SSH host keys from the meta API; using the pinned keys."
+  fi
 fi
 
 # --- clone the tap ---------------------------------------------------------------
@@ -216,13 +221,12 @@ exec ssh \
   -i "$GOS_TAP_SSH_KEY_FILE" \
   -o IdentitiesOnly=yes \
   -o "UserKnownHostsFile=$GOS_TAP_SSH_KNOWN_HOSTS_FILE" \
-  -o "StrictHostKeyChecking=$GOS_TAP_SSH_HOST_KEY_POLICY" \
+  -o StrictHostKeyChecking=yes \
   "$@"
 SH
 chmod 700 "$ssh_wrapper"
 export GOS_TAP_SSH_KEY_FILE="$key_file"
 export GOS_TAP_SSH_KNOWN_HOSTS_FILE="$known_hosts_file"
-export GOS_TAP_SSH_HOST_KEY_POLICY="$host_key_policy"
 export GIT_SSH="$ssh_wrapper"
 export GIT_SSH_VARIANT="ssh"
 unset GIT_SSH_COMMAND
@@ -235,6 +239,22 @@ git clone --depth 1 "$tap_remote" "$tap_dir"
 # the argument values as data rather than sed replacement syntax, and it verifies each
 # metadata stanza occurs exactly once before writing the generated file.
 tap_file="${tap_dir}/${subdir}/${name}.rb"
+newer_version=""
+if [ -e "$tap_file" ]; then
+  newer_version="$(ruby -EUTF-8 -e '
+    semver = /\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?\z/
+    found = File.read(ARGV[0]).scan(/^  version "(.*)"$/).flatten
+    unless found.length == 1 && found[0] =~ semver
+      warn "::error::cannot read the version published in #{ARGV[0]}"
+      exit 1
+    end
+    puts found[0] if Gem::Version.new(found[0]) > Gem::Version.new(ARGV[1])
+  ' "$tap_file" "$version")"
+fi
+if [ -n "$newer_version" ]; then
+  echo "::warning::${tap_repo} already serves ${name} ${newer_version}, newer than ${version}; nothing published."
+  exit 0
+fi
 # First-time publish to a tap that never shipped this kind before.
 mkdir -p "${tap_dir}/${subdir}"
 ruby -EUTF-8 - "$kind" "$template" "$tap_file" "$version" "$sha256" "$url" <<'RUBY'

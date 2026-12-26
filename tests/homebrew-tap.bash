@@ -44,8 +44,10 @@ assert_contains "$option_value_output" "--kind requires a value" "option-looking
 pass "options cannot consume the following option as their value"
 
 network_bin="${test_root}/network-bin"
+network_home="${test_root}/network-home"
+network_xdg="${test_root}/network-xdg"
 network_curl_log="${test_root}/network-curl.log"
-mkdir -p "$network_bin"
+mkdir -p "$network_bin" "$network_home" "$network_xdg"
 cat >"${network_bin}/curl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -64,11 +66,20 @@ cat >"${network_bin}/git" <<'SH'
 #!/usr/bin/env bash
 exit 1
 SH
-chmod +x "${network_bin}/curl" "${network_bin}/jq" "${network_bin}/git"
+cat >"${network_bin}/ssh" <<'SH'
+#!/usr/bin/env bash
+exit 1
+SH
+chmod +x "${network_bin}/curl" "${network_bin}/jq" "${network_bin}/git" "${network_bin}/ssh"
 
 set +e
 network_output="$(
-  PATH="${network_bin}:${PATH}" \
+  HOME="$network_home" \
+    XDG_CONFIG_HOME="$network_xdg" \
+    GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_CONFIG_NOSYSTEM=1 \
+    PATH="${network_bin}:${PATH}" \
+    GOS_TAP_REMOTE="" \
     GOS_TEST_CURL_LOG="$network_curl_log" \
     TAP_DEPLOY_KEY="test-key" \
     bash "$script" \
@@ -108,8 +119,10 @@ placeholder_sha="000000000000000000000000000000000000000000000000000000000000000
 url="https://github.com/johnny4young/gos/archive/refs/tags/v9.9.9.tar.gz"
 
 ssh_test_dir="${test_root}/ssh-transport"
+ssh_home="${ssh_test_dir}/home"
+ssh_xdg="${ssh_test_dir}/xdg"
 ssh_log="${ssh_test_dir}/ssh.log"
-mkdir -p "${ssh_test_dir}/bin"
+mkdir -p "${ssh_test_dir}/bin" "$ssh_home" "$ssh_xdg"
 cat >"${ssh_test_dir}/bin/ssh" <<'SH'
 #!/bin/sh
 printf '%s\n' "$@" >"$GOS_TEST_SSH_LOG"
@@ -122,7 +135,11 @@ hostile_key="${ssh_test_dir}/key\$(touch GOS_TAP_INJECTED)"
 set +e
 ssh_output="$({
   cd "$ssh_test_dir" \
-    && PATH="${ssh_test_dir}/bin:${PATH}" \
+    && HOME="$ssh_home" \
+      XDG_CONFIG_HOME="$ssh_xdg" \
+      GIT_CONFIG_GLOBAL=/dev/null \
+      GIT_CONFIG_NOSYSTEM=1 \
+      PATH="${ssh_test_dir}/bin:${PATH}" \
       GOS_TEST_SSH_LOG="$ssh_log" \
       GOS_TAP_REMOTE="git@example.invalid:tap.git" \
       bash "$script" \
@@ -277,3 +294,241 @@ run_tap --kind formula --name gos --version 9.9.10 --sha256 "$good_sha" \
 [ "$status" -ne 0 ] || fail "formula publish without --url should fail"
 assert_contains "$output" "--url is required" "url requirement"
 pass "formula publishes require the versioned source tarball url"
+
+meta_dir="${test_root}/meta-host-keys"
+meta_bin="${meta_dir}/bin"
+meta_home="${meta_dir}/home"
+meta_xdg="${meta_dir}/xdg"
+mkdir -p "$meta_bin" "$meta_home" "$meta_xdg"
+cat >"${meta_bin}/curl" <<'SH'
+#!/bin/sh
+set -eu
+printf '{"ssh_keys":["ssh-ed25519 AAAAOTHER"]}\n'
+exit "${GOS_TEST_CURL_STATUS:-0}"
+SH
+cat >"${meta_bin}/jq" <<'SH'
+#!/bin/sh
+set -eu
+cat >/dev/null
+printf 'github.com ssh-ed25519 AAAAOTHER\n'
+SH
+cat >"${meta_bin}/ssh" <<'SH'
+#!/bin/sh
+set -eu
+printf '%s\n' "$@" >"$GOS_TEST_SSH_LOG"
+for arg in "$@"; do
+  case "$arg" in
+    UserKnownHostsFile=*)
+      cp "${arg#UserKnownHostsFile=}" "$GOS_TEST_KNOWN_HOSTS_COPY"
+      ;;
+  esac
+done
+exit 1
+SH
+chmod +x "${meta_bin}/curl" "${meta_bin}/jq" "${meta_bin}/ssh"
+
+meta_down_ssh_log="${meta_dir}/down-ssh.log"
+meta_down_kh="${meta_dir}/down-known-hosts"
+set +e
+meta_down_output="$(
+  HOME="$meta_home" \
+    XDG_CONFIG_HOME="$meta_xdg" \
+    GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_CONFIG_NOSYSTEM=1 \
+    PATH="${meta_bin}:${PATH}" \
+    GOS_TAP_REMOTE="" \
+    GOS_TEST_CURL_STATUS=22 \
+    GOS_TEST_SSH_LOG="$meta_down_ssh_log" \
+    GOS_TEST_KNOWN_HOSTS_COPY="$meta_down_kh" \
+    TAP_DEPLOY_KEY="test-key" \
+    bash "$script" \
+    --kind formula \
+    --name gos \
+    --version 9.9.9 \
+    --sha256 "$good_sha" \
+    --url "$url" \
+    --template "${repo_root}/packaging/Formula/gos.rb" 2>&1
+)"
+meta_down_status=$?
+set -e
+[ "$meta_down_status" -ne 0 ] || fail "fake ssh should stop clone when meta is down: ${meta_down_output}"
+assert_file "$meta_down_kh"
+assert_file_contains "$meta_down_ssh_log" "StrictHostKeyChecking=yes"
+assert_file_not_contains "$meta_down_ssh_log" "accept-new"
+assert_contains "$meta_down_output" "using the pinned keys" "meta fallback warning"
+if command -v ssh-keygen >/dev/null 2>&1; then
+  meta_down_fps="$(ssh-keygen -lf "$meta_down_kh")"
+  assert_contains "$meta_down_fps" "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU" "pinned ED25519 host key"
+  assert_contains "$meta_down_fps" "SHA256:p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM" "pinned ECDSA host key"
+  assert_contains "$meta_down_fps" "SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s" "pinned RSA host key"
+else
+  skip_assertion "pinned host-key fingerprint check skipped (ssh-keygen unavailable)"
+fi
+assert_file_not_contains "$meta_down_kh" "AAAAOTHER"
+pass "failed meta lookup falls back to pinned GitHub SSH host keys with StrictHostKeyChecking=yes"
+
+meta_up_ssh_log="${meta_dir}/up-ssh.log"
+meta_up_kh="${meta_dir}/up-known-hosts"
+set +e
+meta_up_output="$(
+  HOME="$meta_home" \
+    XDG_CONFIG_HOME="$meta_xdg" \
+    GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_CONFIG_NOSYSTEM=1 \
+    PATH="${meta_bin}:${PATH}" \
+    GOS_TAP_REMOTE="" \
+    GOS_TEST_CURL_STATUS=0 \
+    GOS_TEST_SSH_LOG="$meta_up_ssh_log" \
+    GOS_TEST_KNOWN_HOSTS_COPY="$meta_up_kh" \
+    TAP_DEPLOY_KEY="test-key" \
+    bash "$script" \
+    --kind formula \
+    --name gos \
+    --version 9.9.9 \
+    --sha256 "$good_sha" \
+    --url "$url" \
+    --template "${repo_root}/packaging/Formula/gos.rb" 2>&1
+)"
+meta_up_status=$?
+set -e
+[ "$meta_up_status" -ne 0 ] || fail "fake ssh should stop clone when meta is up: ${meta_up_output}"
+assert_file "$meta_up_kh"
+assert_file_contains "$meta_up_ssh_log" "StrictHostKeyChecking=yes"
+assert_file_not_contains "$meta_up_ssh_log" "accept-new"
+assert_not_contains "$meta_up_output" "using the pinned keys" "meta up warning"
+[ "$(cat "$meta_up_kh")" = "github.com ssh-ed25519 AAAAOTHER" ] \
+  || fail "meta-up known_hosts should contain only the fetched key"
+pass "successful meta lookup replaces pinned keys and keeps StrictHostKeyChecking=yes"
+
+assert_file_not_contains "$script" "accept-new"
+pass "update-homebrew-tap.sh never uses accept-new host-key checking"
+
+race_dir="${test_root}/push-race"
+race_remote="${race_dir}/tap.git"
+race_seed="${race_dir}/seed"
+race_bin="${race_dir}/bin"
+race_flag="${race_dir}/pushed-sibling"
+real_git="$(command -v git)"
+mkdir -p "$race_bin"
+git init -q --bare "$race_remote"
+git -C "$race_remote" symbolic-ref HEAD refs/heads/main
+git init -q "$race_seed"
+git -C "$race_seed" config user.name "test"
+git -C "$race_seed" config user.email "test@example.invalid"
+git -C "$race_seed" commit -q --allow-empty -m "init"
+git -C "$race_seed" branch -M main
+git -C "$race_seed" push -q "$race_remote" main
+mkdir -p "${race_seed}/Formula"
+printf '# sibling\n' >"${race_seed}/Formula/other.rb"
+git -C "$race_seed" add Formula/other.rb
+git -C "$race_seed" commit -q -m "chore(other): sibling bump"
+cat >"${race_bin}/git" <<'SH'
+#!/bin/sh
+set -eu
+if [ "${1:-}" = "push" ] && [ ! -e "$GOS_TEST_RACE_FLAG" ]; then
+  : >"$GOS_TEST_RACE_FLAG"
+  "$GOS_TEST_REAL_GIT" -C "$GOS_TEST_RACE_SEED" push -q "$GOS_TEST_RACE_REMOTE" main
+fi
+exec "$GOS_TEST_REAL_GIT" "$@"
+SH
+chmod +x "${race_bin}/git"
+
+set +e
+race_output="$(
+  cd "$repo_root" \
+    && PATH="${race_bin}:${PATH}" \
+      GOS_TEST_REAL_GIT="$real_git" \
+      GOS_TEST_RACE_FLAG="$race_flag" \
+      GOS_TEST_RACE_SEED="$race_seed" \
+      GOS_TEST_RACE_REMOTE="$race_remote" \
+      GOS_TAP_REMOTE="file://${race_remote}" \
+      TAP_DEPLOY_KEY="dummy-key" \
+      bash "$script" \
+      --kind formula \
+      --name gos \
+      --version 9.9.9 \
+      --sha256 "$good_sha" \
+      --url "$url" \
+      --template packaging/Formula/gos.rb 2>&1
+)"
+race_status=$?
+set -e
+[ "$race_status" -eq 0 ] || fail "concurrent tap push should succeed after rebase retry: ${race_output}"
+assert_contains "$race_output" "[rejected]" "tap push race"
+git --git-dir="$race_remote" cat-file -e main:Formula/gos.rb \
+  || fail "tap push race lost Formula/gos.rb"
+git --git-dir="$race_remote" cat-file -e main:Formula/other.rb \
+  || fail "tap push race lost sibling Formula/other.rb"
+assert_tap_clone_cleaned "$race_output"
+pass "concurrent pushes to the tap rebase and retry cleanly"
+
+run_tap --kind formula --name gos-guard --version 9.9.10 --sha256 "$good_sha" \
+  --url "$url" --template packaging/Formula/gos.rb
+[ "$status" -eq 0 ] || fail "initial gos-guard publish failed: ${output}"
+guard_before_rev="$(git --git-dir="$tap_remote" rev-parse main)"
+run_tap --kind formula --name gos-guard --version 9.9.9 --sha256 "$good_sha" \
+  --url "$url" --template packaging/Formula/gos.rb
+[ "$status" -eq 0 ] || fail "downgrade publish should warn and exit 0: ${output}"
+assert_contains "$output" "::warning::" "downgrade warning"
+assert_contains "$output" "9.9.10" "downgrade current version"
+assert_contains "$output" "9.9.9" "downgrade requested version"
+[ "$(git --git-dir="$tap_remote" rev-parse main)" = "$guard_before_rev" ] \
+  || fail "downgrade publish must not modify tap main"
+assert_tap_clone_cleaned "$output"
+pass "older releases warn and skip instead of downgrading the tap"
+
+run_tap --kind formula --name gos-rc --version 1.0.0-rc1 --sha256 "$good_sha" \
+  --url "$url" --template packaging/Formula/gos.rb
+[ "$status" -eq 0 ] || fail "prerelease gos-rc publish failed: ${output}"
+run_tap --kind formula --name gos-rc --version 1.0.0 --sha256 "$good_sha" \
+  --url "$url" --template packaging/Formula/gos.rb
+[ "$status" -eq 0 ] || fail "stable release after prerelease failed: ${output}"
+assert_contains "$output" "Updated johnny4young/homebrew-tap" "stable after prerelease"
+rc_before_rev="$(git --git-dir="$tap_remote" rev-parse main)"
+run_tap --kind formula --name gos-rc --version 1.0.0-rc1 --sha256 "$good_sha" \
+  --url "$url" --template packaging/Formula/gos.rb
+[ "$status" -eq 0 ] || fail "prerelease after stable should warn and exit 0: ${output}"
+assert_contains "$output" "::warning::" "prerelease downgrade warning"
+assert_contains "$output" "1.0.0" "prerelease downgrade current version"
+assert_contains "$output" "1.0.0-rc1" "prerelease downgrade requested version"
+[ "$(git --git-dir="$tap_remote" rev-parse main)" = "$rc_before_rev" ] \
+  || fail "prerelease after stable must not downgrade tap main"
+assert_tap_clone_cleaned "$output"
+pass "stable releases outrank prereleases in the downgrade guard"
+
+bad_clone="${test_root}/bad-clone"
+git clone -q "$tap_remote" "$bad_clone"
+git -C "$bad_clone" config user.name "test"
+git -C "$bad_clone" config user.email "test@example.invalid"
+mkdir -p "${bad_clone}/Formula"
+for bad_case in empty space trailing-space missing duplicate; do
+  case "$bad_case" in
+    empty)
+      printf 'class GosBad < Formula\n  version ""\nend\n' >"${bad_clone}/Formula/gos-bad.rb"
+      ;;
+    space)
+      printf 'class GosBad < Formula\n  version " "\nend\n' >"${bad_clone}/Formula/gos-bad.rb"
+      ;;
+    trailing-space)
+      printf 'class GosBad < Formula\n  version "1.0 "\nend\n' >"${bad_clone}/Formula/gos-bad.rb"
+      ;;
+    missing)
+      printf 'class GosBad < Formula\nend\n' >"${bad_clone}/Formula/gos-bad.rb"
+      ;;
+    duplicate)
+      printf 'class GosBad < Formula\n  version "1.0.0"\n  version "1.0.1"\nend\n' >"${bad_clone}/Formula/gos-bad.rb"
+      ;;
+  esac
+  git -C "$bad_clone" add Formula/gos-bad.rb
+  git -C "$bad_clone" commit -q -m "test(gos-bad): ${bad_case}"
+  git -C "$bad_clone" push -q origin main
+  bad_before_rev="$(git --git-dir="$tap_remote" rev-parse main)"
+  run_tap --kind formula --name gos-bad --version 9.9.10 --sha256 "$good_sha" \
+    --url "$url" --template packaging/Formula/gos.rb
+  [ "$status" -eq 1 ] || fail "unreadable tap version (${bad_case}) should exit 1: ${output}"
+  assert_contains "$output" "cannot read the version published" "unreadable tap version (${bad_case})"
+  [ "$(git --git-dir="$tap_remote" rev-parse main)" = "$bad_before_rev" ] \
+    || fail "unreadable tap version (${bad_case}) must not modify tap main"
+  assert_tap_clone_cleaned "$output"
+done
+pass "existing tap entries with missing, invalid, or duplicate versions fail closed"
