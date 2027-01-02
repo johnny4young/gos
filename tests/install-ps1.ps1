@@ -402,7 +402,7 @@ try {
   # missing/multiple Location headers, 404 rethrow, truncated-body cleanup, and
   # direct non-HTTPS rejection.
   & {
-    foreach ($block in @(Import-InstallerFunction -Path $installer -Names @('New-HttpRequest', 'Invoke-HttpRequest'))) {
+    foreach ($block in @(Import-InstallerFunction -Path $installer -Names @('Format-SafeUri', 'New-HttpRequest', 'Invoke-HttpRequest'))) {
       . $block
     }
 
@@ -556,19 +556,20 @@ try {
   # Verify HTTPS-only URL validation, redirect policy, query redaction, retry
   # semantics, and end-to-end installer behavior on redirects.
   & {
-    foreach ($block in @(Import-InstallerFunction -Path $installer -Names @('Assert-HttpsUri', 'Invoke-HttpRequest', 'Invoke-Download'))) {
+    foreach ($block in @(Import-InstallerFunction -Path $installer -Names @('Format-SafeUri', 'Assert-HttpsUri', 'Invoke-HttpRequest', 'Invoke-Download'))) {
       . $block
     }
 
     $redirDir = Join-Path $tmpRoot 'redirect-policy'
     New-Item -ItemType Directory -Path $redirDir -Force | Out-Null
-    $redirectMock = @{ Calls = @(); Sleeps = 0; Handler = $null; Package = $zipPath; Payload = $payloadDir }
+    $redirectMock = @{ Calls = @(); Sleeps = 0; Warnings = @(); Handler = $null; Package = $zipPath; Payload = $payloadDir }
     function Start-Sleep {
       param($Seconds)
       $redirectMock.Sleeps++
     }
     function Write-Warning {
       param([string]$Message)
+      $redirectMock.Warnings += $Message
     }
     function Invoke-RedirectMock {
       param([Uri]$Uri, [string]$OutFile, [int]$TimeoutSec)
@@ -585,8 +586,16 @@ try {
       }) -join $separator
 
     try {
-      # Non-HTTPS initial URLs fail immediately with query stripped.
-      foreach ($badUrl in @('http://github.com/a?q=redacted-query', 'ftp://example.com/a', 'file:///C:/a', 'https:///missing-host', 'not-a-uri')) {
+      # Non-HTTPS initial URLs fail immediately with userinfo and query stripped.
+      foreach ($badUrl in @(
+        'http://alice:redacted-cred@github.com/a?q=redacted-query',
+        'ftp://alice:redacted-cred@example.com/a?q=redacted-query',
+        'ssh://alice:redacted-cred@example.com/a?q=redacted-query',
+        'http://alice:redacted-cred@[bad/a?q=redacted-query',
+        'file:///C:/a',
+        'https:///missing-host',
+        'not-a-uri'
+      )) {
         $redirectMock.Calls = @()
         $redirectMock.Sleeps = 0
         $caught = $null
@@ -598,15 +607,21 @@ try {
         if ($null -eq $caught -or $caught -notlike '*Refusing non-HTTPS URL*') {
           Fail "expected non-HTTPS rejection for '$badUrl', got '$caught'"
         }
-        if ($caught -like '*redacted-query*') { Fail "query string leaked in error: $caught" }
+        if ($caught -like '*redacted-query*' -or $caught -like '*redacted-cred*' -or $caught -like '*alice*') {
+          Fail "query or userinfo leaked in error: $caught"
+        }
         if ($redirectMock.Calls.Count -ne 0 -or $redirectMock.Sleeps -ne 0) {
           Fail "non-HTTPS initial URL '$badUrl' attempted calls=$($redirectMock.Calls.Count) sleeps=$($redirectMock.Sleeps)"
         }
       }
 
-      # Redirect downgrades for 301/302/303/307/308 to http/ftp/file fail fast with query stripped.
+      # Redirect downgrades for 301/302/303/307/308 to http/ftp/file fail fast with userinfo and query stripped.
       foreach ($code in @(301, 302, 303, 307, 308)) {
-        foreach ($targetLoc in @('http://downgrade.example/file?q=redacted-target', 'ftp://example.com/a', 'file:///C:/a')) {
+        foreach ($targetLoc in @(
+          'http://bob:redacted-target-cred@downgrade.example/file?q=redacted-target',
+          'ftp://bob:redacted-target-cred@example.com/a?q=redacted-target',
+          'file:///C:/a'
+        )) {
           $redirectMock.Calls = @()
           $redirectMock.Sleeps = 0
           $redirectMock.Handler = {
@@ -615,15 +630,15 @@ try {
           }
           $caught = $null
           try {
-            Invoke-Download -Uri 'https://github.com/a?q=redacted-origin' -OutFile (Join-Path $redirDir 'downgrade.bin')
+            Invoke-Download -Uri 'https://alice:redacted-origin-cred@github.com/a?q=redacted-origin' -OutFile (Join-Path $redirDir 'downgrade.bin')
           } catch {
             $caught = $_.Exception.Message
           }
           if ($null -eq $caught -or $caught -notlike '*Refusing non-HTTPS redirect*') {
             Fail "expected non-HTTPS redirect rejection for $code -> $targetLoc, got '$caught'"
           }
-          if ($caught -like '*redacted-origin*' -or $caught -like '*redacted-target*') {
-            Fail "query string leaked in redirect error: $caught"
+          if ($caught -like '*redacted-origin*' -or $caught -like '*redacted-target*' -or $caught -like '*alice*' -or $caught -like '*bob*') {
+            Fail "query or userinfo leaked in redirect error: $caught"
           }
           if ($redirectMock.Calls.Count -ne 1 -or $redirectMock.Sleeps -ne 0) {
             Fail "redirect downgrade $code -> $targetLoc retried: calls=$($redirectMock.Calls.Count) sleeps=$($redirectMock.Sleeps)"
@@ -654,9 +669,10 @@ try {
         Fail "multi-hop downgrade made unexpected calls: $($redirectMock.Calls -join ', ')"
       }
 
-      # Valid absolute, path-relative, and scheme-relative HTTPS redirects succeed.
+      # Valid absolute, OWS-padded, path-relative, and scheme-relative HTTPS redirects succeed.
       $validCases = @(
         @{ Start = 'https://a.example/dir/1'; Location = 'https://b.example/2'; Expected = 'https://b.example/2' },
+        @{ Start = 'https://a.example/dir/1'; Location = " `thttps://b.example/ows "; Expected = 'https://b.example/ows' },
         @{ Start = 'https://a.example/dir/1'; Location = '/download/file'; Expected = 'https://a.example/download/file' },
         @{ Start = 'https://a.example/dir/1'; Location = '//cdn.example.com/file'; Expected = 'https://cdn.example.com/file' }
       )
@@ -679,12 +695,15 @@ try {
         Remove-Item -LiteralPath $dest -Force
       }
 
-      # Missing, blank, multiple, invalid Location and >5 redirects fail fast.
+      # Missing, blank, multiple, invalid, and control-whitespace Location fail fast.
       $malformedCases = @(
         @{ Response = [pscustomobject]@{ StatusCode = 302; Location = $null; MultipleLocations = $false }; Expected = 'missing a Location header' },
-        @{ Response = [pscustomobject]@{ StatusCode = 302; Location = '   '; MultipleLocations = $false }; Expected = 'missing a Location header' },
+        @{ Response = [pscustomobject]@{ StatusCode = 302; Location = " `t "; MultipleLocations = $false }; Expected = 'missing a Location header' },
         @{ Response = [pscustomobject]@{ StatusCode = 302; Location = $null; MultipleLocations = $true }; Expected = 'multiple Location headers' },
-        @{ Response = [pscustomobject]@{ StatusCode = 302; Location = 'https:///missing-host?q=redacted-loc'; MultipleLocations = $false }; Expected = 'Invalid redirect Location' }
+        @{ Response = [pscustomobject]@{ StatusCode = 302; Location = 'https:///missing-host?q=redacted-loc'; MultipleLocations = $false }; Expected = 'Invalid redirect Location' },
+        @{ Response = [pscustomobject]@{ StatusCode = 302; Location = "https://example.com/ok`r`n"; MultipleLocations = $false }; Expected = 'Invalid redirect Location' },
+        @{ Response = [pscustomobject]@{ StatusCode = 302; Location = "`vhttps://example.com/ok"; MultipleLocations = $false }; Expected = 'Invalid redirect Location' },
+        @{ Response = [pscustomobject]@{ StatusCode = 302; Location = "https://example.com/ok`f"; MultipleLocations = $false }; Expected = 'Invalid redirect Location' }
       )
       foreach ($mc in $malformedCases) {
         $redirectMock.Calls = @()
@@ -761,6 +780,28 @@ try {
           Fail "retry recovery failed for '$transientMsg': calls=$($redirectMock.Calls.Count) sleeps=$($redirectMock.Sleeps)"
         }
         Remove-Item -LiteralPath $retryOut -Force
+      }
+
+      # Exhausted retries strip userinfo and query from warnings and final error.
+      $redirectMock.Calls = @()
+      $redirectMock.Sleeps = 0
+      $redirectMock.Warnings = @()
+      $redirectMock.Handler = {
+        param([Uri]$u, [string]$out, [int]$t)
+        throw 'simulated persistent failure'
+      }
+      $caught = $null
+      try {
+        Invoke-Download -Uri 'https://alice:redacted-retry-cred@a.example/1?q=redacted-retry' -OutFile (Join-Path $redirDir 'exhausted.bin')
+      } catch {
+        $caught = $_.Exception.Message
+      }
+      $allDiag = ($redirectMock.Warnings -join "`n") + "`n" + $caught
+      if ($null -eq $caught -or $caught -notlike '*after 3 attempts*') {
+        Fail "exhausted retry did not fail after 3 attempts: $caught"
+      }
+      if ($allDiag -like '*redacted-retry*' -or $allDiag -like '*alice*') {
+        Fail "userinfo or query leaked in retry diagnostics: $allDiag"
       }
 
       # End-to-end: main and release paths abort on HTTP downgrade and succeed on HTTPS redirect.
@@ -872,6 +913,7 @@ try {
     function New-CraftedZip {
       param([string]$Path, [hashtable[]]$Entries)
       if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
+      $patches = @()
       $archive = [IO.Compression.ZipFile]::Open($Path, [IO.Compression.ZipArchiveMode]::Create)
       try {
         foreach ($spec in $Entries) {
@@ -888,9 +930,60 @@ try {
               $stream.Dispose()
             }
           }
+          if ($spec.ContainsKey('PatchFrom') -and $spec.ContainsKey('PatchTo')) {
+            $patches += @{ From = [string]$spec.PatchFrom; To = [string]$spec.PatchTo }
+          }
         }
       } finally {
         $archive.Dispose()
+      }
+
+      if ($patches.Count -gt 0) {
+        $raw = [IO.File]::ReadAllBytes($Path)
+        foreach ($patch in $patches) {
+          $needle = [Text.Encoding]::UTF8.GetBytes($patch.From)
+          $replacement = [Text.Encoding]::UTF8.GetBytes($patch.To)
+          if ($needle.Length -ne $replacement.Length) {
+            Fail "zip binary patch requires equal UTF-8 byte lengths: '$($patch.From)'"
+          }
+          $localPatched = 0
+          $cdPatched = 0
+          for ($i = 0; $i -le ($raw.Length - 4); $i++) {
+            if ($raw[$i] -ne 0x50 -or $raw[$i + 1] -ne 0x4B) { continue }
+            if ($raw[$i + 2] -eq 0x03 -and $raw[$i + 3] -eq 0x04 -and ($i + 30 + $needle.Length) -le $raw.Length) {
+              $nameLen = ([int]$raw[$i + 26] -bor ([int]$raw[$i + 27] -shl 8))
+              if ($nameLen -eq $needle.Length) {
+                $matched = $true
+                for ($j = 0; $j -lt $needle.Length; $j++) {
+                  if ($raw[$i + 30 + $j] -ne $needle[$j]) { $matched = $false; break }
+                }
+                if ($matched) {
+                  for ($j = 0; $j -lt $replacement.Length; $j++) { $raw[$i + 30 + $j] = $replacement[$j] }
+                  $localPatched++
+                }
+              }
+            } elseif ($raw[$i + 2] -eq 0x01 -and $raw[$i + 3] -eq 0x02 -and ($i + 46 + $needle.Length) -le $raw.Length) {
+              $nameLen = ([int]$raw[$i + 28] -bor ([int]$raw[$i + 29] -shl 8))
+              if ($nameLen -eq $needle.Length) {
+                $matched = $true
+                for ($j = 0; $j -lt $needle.Length; $j++) {
+                  if ($raw[$i + 46 + $j] -ne $needle[$j]) { $matched = $false; break }
+                }
+                if ($matched) {
+                  for ($j = 0; $j -lt $replacement.Length; $j++) { $raw[$i + 46 + $j] = $replacement[$j] }
+                  # Mark central directory host OS as Unix (3) so .NET Framework
+                  # ZipFile::OpenRead does not reject control chars before Assert-SafeZipEntries.
+                  $raw[$i + 5] = [byte]3
+                  $cdPatched++
+                }
+              }
+            }
+          }
+          if ($localPatched -ne 1 -or $cdPatched -ne 1) {
+            Fail "zip binary patch expected 1 local and 1 central header for '$($patch.From)', got local=$localPatched cd=$cdPatched"
+          }
+        }
+        [IO.File]::WriteAllBytes($Path, $raw)
       }
     }
 
@@ -940,7 +1033,7 @@ try {
         @{ Label = 'win32 trailing dot'; Entries = ($baseEntries + @(@{ Name = 'gos/gos.sh.'; Content = 'x' })); Expected = 'Unsafe archive entry' },
         @{ Label = 'win32 trailing space'; Entries = ($baseEntries + @(@{ Name = 'gos/gos.sh '; Content = 'x' })); Expected = 'Unsafe archive entry' },
         @{ Label = 'win32 trailing dot segment'; Entries = ($baseEntries + @(@{ Name = 'gos/sub./extra.txt'; Content = 'x' })); Expected = 'Unsafe archive entry' },
-        @{ Label = 'control char in name'; Entries = ($baseEntries + @(@{ Name = "gos/bad`nname.txt"; Content = 'x' })); Expected = 'Unsafe archive entry' },
+        @{ Label = 'control char in name'; Entries = ($baseEntries + @(@{ Name = 'gos/badXname.txt'; Content = 'x'; PatchFrom = 'gos/badXname.txt'; PatchTo = "gos/bad`nname.txt" })); Expected = 'Unsafe archive entry' },
         @{ Label = 'other root'; Entries = ($baseEntries + @(@{ Name = 'other/gos.sh'; Content = 'x' })); Expected = 'Unsafe archive entry' },
         @{ Label = 'prefix confusion root'; Entries = ($baseEntries + @(@{ Name = 'gos2/gos.sh'; Content = 'x' })); Expected = 'Unsafe archive entry' },
         @{ Label = 'flat root'; Entries = @(@{ Name = 'gos.sh'; Content = $baseGosSh }, @{ Name = 'gos.cmd'; Content = $baseGosCmd }, @{ Name = 'uninstall.ps1'; Content = $baseUninstall }); Expected = 'Unsafe archive entry' },
@@ -968,7 +1061,7 @@ try {
         if ($null -eq $caught -or $caught -notlike "*$($rc.Expected)*") {
           Fail "zip case '$($rc.Label)' expected '$($rc.Expected)', got '$caught'"
         }
-        if ($rc.Label -eq 'control char in name' -and $caught -match "[\r\n]") {
+        if ($rc.Label -eq 'control char in name' -and (($caught -match "[\r\n]") -or ($caught -notlike '*gos/bad?name.txt*'))) {
           Fail "control char was not sanitized in zip error: $caught"
         }
         if ($extractSpy.Calls -ne 0) { Fail "zip case '$($rc.Label)' invoked Expand-Archive before rejection" }

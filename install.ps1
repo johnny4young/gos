@@ -42,6 +42,26 @@ function New-TempDir {
   return $path
 }
 
+function Format-SafeUri {
+  param(
+    [Uri]$Uri,
+    [string]$RawUri
+  )
+
+  $display = ''
+  if ($null -ne $Uri -and $Uri.IsAbsoluteUri) {
+    if ($Uri.Scheme -in @('http', 'https', 'file')) {
+      $display = $Uri.GetComponents([UriComponents]::SchemeAndServer -bor [UriComponents]::Path, [UriFormat]::UriEscaped)
+    } else {
+      $display = "$($Uri.Scheme):"
+    }
+  } elseif (-not [string]::IsNullOrEmpty($RawUri)) {
+    $display = ($RawUri -split '[?#]', 2)[0]
+    $display = $display -replace '^(([A-Za-z][A-Za-z0-9+.-]*://)?)[^/]*@', '$1'
+  }
+  return ($display -replace '[\x00-\x1F\x7F]', '?')
+}
+
 function Assert-HttpsUri {
   param([string]$Uri)
 
@@ -51,14 +71,7 @@ function Assert-HttpsUri {
       -not [Uri]::TryCreate($Uri, [UriKind]::Absolute, [ref]$parsed) -or
       $parsed.Scheme -cne 'https' -or
       [string]::IsNullOrWhiteSpace($parsed.Host)) {
-    $displayUri = if ($null -ne $parsed -and $parsed.IsAbsoluteUri -and $parsed.Scheme -in @('http', 'https', 'ftp', 'file')) {
-      $parsed.GetLeftPart([UriPartial]::Path)
-    } elseif ($null -eq $Uri) {
-      ''
-    } else {
-      ($Uri -split '[?#]', 2)[0]
-    }
-    $displayUri = $displayUri -replace '[\x00-\x1F\x7F]', '?'
+    $displayUri = Format-SafeUri -Uri $parsed -RawUri $Uri
     throw "Refusing non-HTTPS URL: $displayUri"
   }
 
@@ -79,18 +92,11 @@ function Invoke-HttpRequest {
   )
 
   if ($null -eq $Uri -or -not $Uri.IsAbsoluteUri -or $Uri.Scheme -cne 'https' -or [string]::IsNullOrWhiteSpace($Uri.Host)) {
-    $displayUri = if ($null -ne $Uri -and $Uri.IsAbsoluteUri -and $Uri.Scheme -in @('http', 'https', 'ftp', 'file')) {
-      $Uri.GetLeftPart([UriPartial]::Path)
-    } elseif ($null -eq $Uri) {
-      ''
-    } else {
-      ([string]$Uri -split '[?#]', 2)[0]
-    }
-    $displayUri = $displayUri -replace '[\x00-\x1F\x7F]', '?'
+    $displayUri = Format-SafeUri -Uri $Uri -RawUri ([string]$Uri)
     throw "Refusing non-HTTPS URL: $displayUri"
   }
 
-  $safeUri = $Uri.GetLeftPart([UriPartial]::Path)
+  $safeUri = Format-SafeUri -Uri $Uri
   $request = New-HttpRequest -Uri $Uri
   $request.Method = 'GET'
   $request.AllowAutoRedirect = $false
@@ -167,9 +173,14 @@ function Invoke-HttpRequest {
       if ($response.ContentLength -ge 0 -and $bytesWritten -ne $response.ContentLength) {
         throw "Incomplete download from ${safeUri}: expected $($response.ContentLength) bytes, got $bytesWritten."
       }
+      $fileStream.Flush()
+      $fileStream.Dispose()
+      $fileStream = $null
       $completed = $true
     } finally {
-      if ($null -ne $fileStream) { $fileStream.Dispose() }
+      if ($null -ne $fileStream) {
+        try { $fileStream.Dispose() } catch { Write-Verbose 'File stream disposal failed.' }
+      }
       if ($null -ne $responseStream) {
         try { $responseStream.Dispose() } catch { Write-Verbose 'Response stream disposal failed.' }
       }
@@ -197,7 +208,7 @@ function Invoke-Download {
   )
 
   $initialUri = Assert-HttpsUri -Uri $Uri
-  $safeInitialUri = $initialUri.GetLeftPart([UriPartial]::Path)
+  $safeInitialUri = Format-SafeUri -Uri $initialUri
 
   # Enforce a TLS 1.2 floor without downgrading runtimes that support TLS 1.3
   # (the Tls13 enum value is missing on older .NET Framework builds).
@@ -222,11 +233,11 @@ function Invoke-Download {
       while ($true) {
         $result = Invoke-HttpRequest -Uri $currentUri -OutFile $OutFile -TimeoutSec 60
         if ($null -eq $result) {
-          throw "Download returned no response for $($currentUri.GetLeftPart([UriPartial]::Path))."
+          throw "Download returned no response for $(Format-SafeUri -Uri $currentUri)."
         }
         $statusCode = [int]$result.StatusCode
         if ($statusCode -in @(301, 302, 303, 307, 308)) {
-          $safeCurrentUri = $currentUri.GetLeftPart([UriPartial]::Path)
+          $safeCurrentUri = Format-SafeUri -Uri $currentUri
           if ($redirects -ge $maxRedirects) {
             $retryable = $false
             throw "Exceeded maximum redirection count ($maxRedirects) downloading $safeInitialUri."
@@ -236,11 +247,12 @@ function Invoke-Download {
             throw "Redirect response from $safeCurrentUri contained multiple Location headers."
           }
           $rawLocation = if ($null -ne $result.PSObject.Properties['Location']) { [string]$result.Location } else { '' }
-          if ([string]::IsNullOrWhiteSpace($rawLocation)) {
+          # Trim only HTTP OWS (SP/HTAB) so CR/LF/VT/FF still fail the control-char check.
+          $trimmedLocation = $rawLocation.Trim([char[]]@([char]0x20, [char]0x09))
+          if ([string]::IsNullOrEmpty($trimmedLocation)) {
             $retryable = $false
             throw "Redirect response from $safeCurrentUri is missing a Location header."
           }
-          $trimmedLocation = $rawLocation.Trim()
           $nextUri = $null
           if ($trimmedLocation -match '[\x00-\x1F\x7F]' -or
               -not [Uri]::TryCreate($currentUri, $trimmedLocation, [ref]$nextUri) -or
@@ -250,11 +262,7 @@ function Invoke-Download {
           }
           if ($nextUri.Scheme -cne 'https') {
             $retryable = $false
-            $safeNextUri = if ($nextUri.Scheme -in @('http', 'ftp', 'file')) {
-              $nextUri.GetLeftPart([UriPartial]::Path)
-            } else {
-              "$($nextUri.Scheme):"
-            }
+            $safeNextUri = Format-SafeUri -Uri $nextUri
             throw "Refusing non-HTTPS redirect from $safeCurrentUri to $safeNextUri."
           }
           if ([string]::IsNullOrWhiteSpace($nextUri.Host)) {
