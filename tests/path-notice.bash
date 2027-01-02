@@ -303,6 +303,9 @@ SESSION
   while IFS= read -r sentence; do
     case "$sentence" in
       *"hook selects go"*)
+        # Conditional: gos cannot tell a one-command GOS_AUTO_SWITCH=0 from an export.
+        # Its pin then runs only if the hook did not pause.
+        case "$sentence" in *"go${next} in"*) ;; *"unless GOS_AUTO_SWITCH=0"*) continue ;; esac
         assert_contains "$sentence" "selects go${next} in this project, not go${done_go}" "${name}: real next go"
         [ "$next" != "$done_go" ] || fail "${name}: false warning: ${sentence}"
         case "$sentence" in *"applies outside"*) [ "$outside" = "$done_go" ] || fail "${name}: outside runs ${outside}: ${sentence}" ;; esac
@@ -403,14 +406,21 @@ hook_cases() {
   hook_case "one-off-dirs" "$pin" 'cp -R "$1/versions" "$1/tmp-versions"; GOS_VERSIONS_DIR="$1/tmp-versions" GOS_INSTALL_DIR="$1/tmp-go" gos use 1.21.5' "1.20.0|1.20.0|1.22.0"
   assert_silent "directories set for one command"
 
-  hook_case "paused-use" "$pin" "export GOS_AUTO_SWITCH=0; gos use 1.21.5" "1.20.0|1.21.5|1.21.5"
+  local unless_exported="hook selects go1.20.0 in this project, not go1.21.5, unless GOS_AUTO_SWITCH=0 is exported"
+  hook_case "one-off-pause" "$pin" "GOS_AUTO_SWITCH=0 gos use 1.21.5" "1.20.0|1.20.0|1.21.5"
+  assert_contains "$stderr" "$unless_exported" "pause set for one command"
+
+  hook_case "paused-then-use" "${pin}; export GOS_AUTO_SWITCH=0" "gos use 1.21.5" "none|1.21.5|1.21.5"
   assert_silent "paused hook lets gos use take effect"
 
+  hook_case "paused-use" "$pin" "export GOS_AUTO_SWITCH=0; gos use 1.21.5" "1.20.0|1.21.5|1.21.5"
+  assert_contains "$stderr" "$unless_exported" "export and use on one line"
+
   hook_case "paused-missing" "$pin" "export GOS_AUTO_SWITCH=0; ${drop_managed}; gos use 1.21.5" "1.20.0|none|none"
-  assert_contains "$stderr" "Warning: go is not in your PATH" "paused hook without managed bin"
-  assert_contains "$stderr" "Run this now, and add it" "paused hook without managed bin"
-  assert_not_contains "$stderr" "hook selects" "paused hook does not warn about pin"
-  assert_not_contains "$stderr" "outside this project" "paused hook applies now, not only outside"
+  assert_contains "$stderr" "Warning: outside this project, go is not in your PATH" "paused hook without managed bin"
+
+  hook_case "paused-same-pin-missing" "$pin" "export GOS_AUTO_SWITCH=0; ${drop_managed}; gos use 1.20.0" "1.20.0|none|none"
+  assert_contains "$stderr" "Warning: go is not in your PATH" "paused hook warns when pin matches but PATH is missing"
 
   hook_case "resumed-use" "${pin}; export GOS_AUTO_SWITCH=0" "unset GOS_AUTO_SWITCH; gos use 1.21.5" "none|1.20.0|1.21.5"
   assert_contains "$stderr" "hook selects go1.20.0 in this project, not go1.21.5" "resuming hook warns that pin will select again"

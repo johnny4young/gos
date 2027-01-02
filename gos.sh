@@ -5271,7 +5271,10 @@ _gos_predict_path_go() {
     return 1
   fi
 
-  if [ "${GOS_AUTO_SWITCH:-}" != "0" ] && [ -n "${GOS_AUTO_STATE:-}" ] && _gos_versions_mode; then
+  # GOS_AUTO_SWITCH=0 may be set for this command only: trust it once the hook
+  # has paused too.
+  if [ -n "${GOS_AUTO_STATE:-}" ] && _gos_versions_mode \
+    && ! { [ "${GOS_AUTO_SWITCH:-}" = "0" ] && [ "$GOS_AUTO_STATE" = "paused" ]; }; then
     _gos_path_pin=$(cmd___project_version "$PWD" 2>/dev/null) || _gos_path_pin=""
     pinned_go="${GOS_VERSIONS_DIR}/go${_gos_path_pin}/bin/go"
     if [ -n "$_gos_path_pin" ] && [ -x "$pinned_go" ]; then
@@ -5283,7 +5286,9 @@ _gos_predict_path_go() {
         _gos_path_hook="unsure"
       elif [ "$pinned_go" -ef "${GOS_INSTALL_DIR}/bin/go" ] \
         || [ "$_gos_path_pin" = "$(_gos_extract_go_version "$_gos_checked_version")" ]; then
-        return 1
+        [ "${GOS_AUTO_SWITCH:-}" = "0" ] || return 1
+        # Same Go while switching; check PATH as if the hook pauses.
+        _gos_path_hook=""
       fi
     fi
   fi
@@ -5336,7 +5341,11 @@ _gos_warn_path_go() {
     new=$(_gos_extract_go_version "$_gos_checked_version") || new=""
     new="${new:+go${new}}"
     version="the auto-switch hook selects go${_gos_path_pin} in this project, not ${new:-the activated Go}"
-    [ "$_gos_path_state" != "ok" ] || version="${version}, which applies outside it or after you change the pin"
+    if [ "${GOS_AUTO_SWITCH:-}" = "0" ]; then
+      version="${version}, unless GOS_AUTO_SWITCH=0 is exported in your shell"
+    elif [ "$_gos_path_state" = "ok" ]; then
+      version="${version}, which applies outside it or after you change the pin"
+    fi
     _gos_warning "${version}."
   fi
   if [ -n "$_gos_path_hook" ]; then
