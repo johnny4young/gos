@@ -126,7 +126,7 @@ complete -c gos -n '__gos_needs_command' -a 'help' -d 'Show this help message, o
 # gos-commands:fish:end
 # --json only where gos actually supports it (leading flag or per command).
 complete -c gos -n '__gos_needs_command' -l json -d 'Output machine-readable JSON where supported'
-complete -c gos -n '__gos_using_command check current list platforms status which verify self-verify doctor prune env version use' -l json -d 'Output machine-readable JSON'
+complete -c gos -n '__gos_using_command latest install rollback use check current list platforms status which verify self-verify doctor prune env version' -l json -d 'Output machine-readable JSON'
 complete -c gos -n '__gos_using_command latest' -l pre -d 'Include pre-release (rc/beta) versions'
 complete -c gos -n '__gos_using_command self-uninstall' -l dry-run -d 'Preview removals without deleting'
 complete -c gos -n '__gos_using_command self-uninstall' -l all -d 'Also remove managed Go installations and versions'
