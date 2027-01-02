@@ -1404,15 +1404,20 @@ _gos_feed_parser() {
 _gos_feed_query() {
   local kind="$1" arg="${2:-}"
   _gos_feed_parser
+  # A body that is not the release array must fail; only bad entries are skipped.
+  local jq_entries='if type == "array" then .[] | objects else error("unexpected feed") end'
   case "${kind}:${GOS_FEED_PARSER}" in
     versions:jq)
-      jq -r '.[] | objects | .version | strings | select(. != "")' | sed 's/^go//'
+      jq -r "$jq_entries"' | .version | strings | select(. != "")' | sed 's/^go//'
       ;;
     versions:python3)
       python3 -c '
 import json, sys
 
-for item in json.load(sys.stdin):
+data = json.load(sys.stdin)
+if not isinstance(data, list):
+    sys.exit("unexpected feed")
+for item in data:
     if not isinstance(item, dict):
         continue
     version = item.get("version")
@@ -1430,7 +1435,7 @@ for item in json.load(sys.stdin):
       # objects/arrays/strings skip null and mistyped fields: jq would otherwise
       # abort before a later valid entry, or print "null".
       jq -r --arg pkg "$arg" \
-        '.[] | objects | .files | arrays[] | objects | select(.filename == $pkg) | .sha256 | strings | select(. != "")'
+        "$jq_entries"' | .files | arrays[] | objects | select(.filename == $pkg) | .sha256 | strings | select(. != "")'
       ;;
     checksum:python3)
       python3 -c '
@@ -1438,6 +1443,8 @@ import json, sys
 
 pkg = sys.argv[1]
 data = json.load(sys.stdin)
+if not isinstance(data, list):
+    sys.exit("unexpected feed")
 for v in data:
     if not isinstance(v, dict):
         continue
@@ -1459,7 +1466,7 @@ for v in data:
       ;;
     platforms:jq)
       jq -r --arg version "$arg" \
-        '.[] | objects | select(.version == $version) | .files | arrays[] | objects | select(.kind == "archive") | "\(.os | strings | select(. != ""))/\(.arch | strings | select(. != ""))"' \
+        "$jq_entries"' | select(.version == $version) | .files | arrays[] | objects | select(.kind == "archive") | "\(.os | strings | select(. != ""))/\(.arch | strings | select(. != ""))"' \
         | sort -u
       ;;
     platforms:python3)
@@ -1469,6 +1476,8 @@ import sys
 
 version = sys.argv[1]
 data = json.load(sys.stdin)
+if not isinstance(data, list):
+    sys.exit("unexpected feed")
 platforms = set()
 for item in data:
     if not isinstance(item, dict) or item.get("version") != version:

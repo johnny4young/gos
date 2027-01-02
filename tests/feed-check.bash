@@ -678,6 +678,14 @@ for parser in jq python3 grep; do
   answers="$(feed_answers "$parser" "$original_path")" || fail "null feed queries failed (${parser})"
   [ "$answers" = "$expected" ] || fail "null feed answers (${parser}): ${answers}"
   [ "$parser" != grep ] || continue
+  # Valid JSON that is not the release array fails; it is not an empty result.
+  for query in versions "checksum go1.21.6.linux-amd64.tar.gz" "platforms go1.21.6"; do
+    # shellcheck disable=SC2016 # Child shell owns these variables/functions.
+    if PATH="$original_path" bash -c '. "$1"; GOS_FEED_PARSER="$2"; echo "{\"error\":\"x\"}" | _gos_feed_query $3' \
+      bash "$sourceable_script" "$parser" "$query" >/dev/null 2>&1; then
+      fail "non-array feed accepted (${parser} ${query%% *})"
+    fi
+  done
   mkdir -p "${test_root}/crlf-${parser}-bin"
   cat >"${test_root}/crlf-${parser}-bin/${parser}" <<STUB
 #!/usr/bin/env bash
@@ -688,7 +696,7 @@ STUB
     || fail "CRLF feed queries failed (${parser})"
   [ "$answers" = "$expected" ] || fail "CRLF feed answers (${parser}): $(printf '%q' "$answers")"
 done
-pass "feed queries agree across parsers on null fields and strip CRLF"
+pass "feed queries agree on null fields, strip CRLF and reject a non-array feed"
 
 case_dir="${test_root}/list-supported"
 mkdir -p "${case_dir}/cache"
