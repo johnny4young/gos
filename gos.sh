@@ -222,12 +222,21 @@ _gos_acquire_partial_lock() {
 }
 
 _GOS_FIRST_LINE=""
-# Read line 1 of a file with Bash builtins (stripping trailing CR) instead of
-# forking sed on every lock probe or release.
+# Read line 1 without forking sed, dropping NULs and a trailing CR; returns 1
+# when there is nothing. Byte by byte and capped, because Bash 3.2 cuts a line
+# at a NUL and strips a huge one very slowly.
 _gos_read_first_line() {
+  local char left=256
   _GOS_FIRST_LINE=""
-  { IFS= read -r _GOS_FIRST_LINE <"$1"; } 2>/dev/null || [ -n "$_GOS_FIRST_LINE" ] || return 1
+  {
+    while [ "$left" -gt 0 ] && IFS= read -r -d '' -n 1 char; do
+      [ "$char" != $'\n' ] || break
+      _GOS_FIRST_LINE="${_GOS_FIRST_LINE}${char}"
+      left=$((left - 1))
+    done <"$1"
+  } 2>/dev/null
   _GOS_FIRST_LINE="${_GOS_FIRST_LINE%$'\r'}"
+  [ -n "$_GOS_FIRST_LINE" ]
 }
 
 _gos_release_partial_lock() {
@@ -2637,6 +2646,8 @@ _gos_acquire_lock_path() {
     [ -z "$mkdir_output" ] || printf '%s\n' "$mkdir_output" >&2
   fi
 
+  # Before the loop, so the probes of a contended lock reuse it too.
+  _gos_init_lock_host
   deadline=$((SECONDS + wait_seconds))
   while :; do
     mkdir "$lock_dir" 2>/dev/null && break
@@ -2671,7 +2682,6 @@ _gos_acquire_lock_path() {
     pid_written_var="_GOS_LOCK_PID_WRITTEN"
   fi
   printf -v "$pid_written_var" false
-  _gos_init_lock_host
   local_host=$(_gos_lock_host)
   # The brace group applies 2>/dev/null before the inner redirection is tried:
   # bash reports a failed redirection on the stderr in effect at that moment, so

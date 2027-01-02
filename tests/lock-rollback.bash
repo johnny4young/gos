@@ -1341,6 +1341,8 @@ case_dir="${test_root}/helper-perf"
 mkdir -p "${case_dir}/bin"
 printf 'first-line\r\nsecond-line\n' >"${case_dir}/crlf.txt"
 printf 'no-newline' >"${case_dir}/nonl.txt"
+printf '12\00034\n' >"${case_dir}/nul.txt"
+printf '%0300d\n' 0 >"${case_dir}/long.txt"
 : >"${case_dir}/empty.txt"
 
 run_gos "$case_dir" bash -c '
@@ -1349,10 +1351,14 @@ run_gos "$case_dir" bash -c '
   [ "$_GOS_FIRST_LINE" = "first-line" ] || { echo "crlf=$_GOS_FIRST_LINE"; exit 1; }
   _gos_read_first_line "$2/nonl.txt"
   [ "$_GOS_FIRST_LINE" = "no-newline" ] || { echo "nonl=$_GOS_FIRST_LINE"; exit 1; }
+  _gos_read_first_line "$2/nul.txt"
+  [ "$_GOS_FIRST_LINE" = "1234" ] || { echo "nul=$_GOS_FIRST_LINE"; exit 1; }
+  _gos_read_first_line "$2/long.txt"
+  [ "${#_GOS_FIRST_LINE}" -eq 256 ] || { echo "long=${#_GOS_FIRST_LINE}"; exit 1; }
   ! _gos_read_first_line "$2/empty.txt" || { echo "empty succeeded"; exit 1; }
   ! _gos_read_first_line "$2/missing.txt" || { echo "missing succeeded"; exit 1; }
 ' bash "$sourceable_script" "$case_dir"
-assert_status 0 "$status" "builtin _gos_read_first_line handles CRLF, no-newline, empty, and missing files" "$output"
+assert_status 0 "$status" "builtin _gos_read_first_line handles CRLF, no-newline, NUL, oversized, empty, and missing files" "$output"
 
 cat >"${case_dir}/bin/uname" <<'COUNT_UNAME'
 #!/usr/bin/env bash
@@ -1387,3 +1393,17 @@ assert_status 0 "$status" "locks are taken, read, and released without sed" "$ou
 uname_n_count="$(grep -cx -- '-n' "${case_dir}/uname.log" || true)"
 [ "$uname_n_count" -eq 1 ] || fail "expected uname -n once across dual-lock acquire, read, and release, got ${uname_n_count}"
 pass "lock metadata is read without sed and the lock host is resolved once"
+
+: >"${case_dir}/uname.log"
+run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_TEST_UNAME_LOG="${case_dir}/uname.log" GOS_LOCK_WAIT=1 bash -c '
+  . "$1"
+  mkdir "$2/held.gos-lock"
+  printf "%s\n" "$$" >"$2/held.gos-lock/pid"
+  printf "memo-host\n" >"$2/held.gos-lock/host"
+  _gos_acquire_lock_path "$2/held.gos-lock" install true
+' bash "$sourceable_script" "$case_dir"
+assert_status 5 "$status" "a held lock still fails after GOS_LOCK_WAIT" "$output"
+uname_n_count="$(grep -cx -- '-n' "${case_dir}/uname.log" || true)"
+[ "$uname_n_count" -eq 1 ] || fail "expected uname -n once while waiting for a held lock, got ${uname_n_count}"
+pass "waiting for a held lock resolves the host once"

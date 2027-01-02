@@ -26,7 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Performance
 
-- Taking and releasing mutation locks no longer forks `sed` to read the lock metadata, and resolves the host name once per run instead of on every lock.
+- Commands that take a mutation lock no longer fork `sed` to read its metadata, and resolve the host name once however many locks they take or how long they wait for one.
 
 ## [1.14.0] - 2026-12-25
 
