@@ -167,6 +167,8 @@ GOS_VERSIONS_LOCK_DIR=""
 _GOS_LOCK_PID_WRITTEN="false"
 _GOS_VERSIONS_LOCK_PID_WRITTEN="false"
 _GOS_PARTIAL_LOCK_DIR=""
+_GOS_PARTIAL_LOCK_PID_WRITTEN="false"
+_GOS_PARTIAL_RECLAIM_DIR=""
 unset _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -189,22 +191,151 @@ _GOS_PREPARED_STAGE=""
 _GOS_ATTESTATION_STATE=""
 _GOS_ATTESTATION_DETAIL=""
 
-_gos_reclaim_stale_partial_lock() {
-  local lock_dir="$1" reclaim_dir="${1}.reclaim"
-  [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || return 1
-  mkdir "$reclaim_dir" 2>/dev/null || return 1
-  case "$(_gos_lock_state "$lock_dir")" in
-    stale\|*)
-      rm -f "${lock_dir}/pid" 2>/dev/null || true
-      rmdir "$lock_dir" 2>/dev/null || {
-        rmdir "$reclaim_dir" 2>/dev/null || true
-        return 1
-      }
-      rmdir "$reclaim_dir" 2>/dev/null || true
+# Probe a *.partial.lock.reclaim guard once: prints "<state>|<pid>" with state
+# none, held, stale, stale_empty, or unreadable. Per-owner pid.<pid> files let
+# cleaners unlink only a confirmed dead owner without racing a live holder.
+_gos_reclaim_lock_state_once() {
+  local reclaim_dir="$1" entry pid stale_pid="" lock_dir mtime now
+  if [ -z "$reclaim_dir" ] || [ ! -d "$reclaim_dir" ] || [ -L "$reclaim_dir" ]; then
+    printf 'none|\n'
+    return 0
+  fi
+  if _gos_lock_is_unreadable "$reclaim_dir"; then
+    if [ -d "$reclaim_dir" ]; then
+      printf 'unreadable|\n'
+    else
+      printf 'none|\n'
+    fi
+    return 0
+  fi
+  for entry in "${reclaim_dir}"/pid.*; do
+    [ -f "$entry" ] && [ ! -L "$entry" ] || continue
+    pid="${entry##*/pid.}"
+    case "$pid" in '' | *[!0-9]*) continue ;; esac
+    if _gos_pid_is_running "$pid"; then
+      printf 'held|%s\n' "$pid"
+      return 0
+    fi
+    [ -n "$stale_pid" ] || stale_pid="$pid"
+  done
+  if [ -n "$stale_pid" ]; then
+    printf 'stale|%s\n' "$stale_pid"
+    return 0
+  fi
+  lock_dir="${reclaim_dir%.reclaim}"
+  if [ ! -e "$lock_dir" ] && [ ! -L "$lock_dir" ]; then
+    printf 'stale_empty|\n'
+    return 0
+  fi
+  mtime=$(_gos_file_mtime "$reclaim_dir" 2>/dev/null) || mtime=""
+  case "$mtime" in
+    '' | *[!0-9]*)
+      printf 'held|\n'
       return 0
       ;;
   esac
-  rmdir "$reclaim_dir" 2>/dev/null || true
+  now=$(date +%s 2>/dev/null) || now=""
+  case "$now" in
+    '' | *[!0-9]*)
+      printf 'held|\n'
+      return 0
+      ;;
+  esac
+  if [ "$((now - mtime))" -ge 60 ]; then
+    printf 'stale_empty|\n'
+  else
+    printf 'held|\n'
+  fi
+}
+
+_gos_reclaim_lock_state() {
+  local raw previous=""
+  raw=$(_gos_reclaim_lock_state_once "$1")
+  while [ "$raw" != "$previous" ]; do
+    case "$raw" in
+      'stale|'* | 'stale_empty|'*) ;;
+      *) break ;;
+    esac
+    previous="$raw"
+    raw=$(_gos_reclaim_lock_state_once "$1")
+  done
+  printf '%s\n' "$raw"
+}
+
+_gos_reclaim_lock_is_removable() {
+  case "$(_gos_reclaim_lock_state "$1")" in
+    stale\|* | stale_empty\|*) return 0 ;;
+  esac
+  return 1
+}
+
+_gos_clean_stale_reclaim_lock() {
+  local reclaim_dir="$1" state dead_pid
+  [ -d "$reclaim_dir" ] && [ ! -L "$reclaim_dir" ] || return 1
+  state=$(_gos_reclaim_lock_state "$reclaim_dir")
+  case "$state" in
+    stale\|*)
+      dead_pid="${state#stale|}"
+      # shellcheck disable=SC2217 # rm without -f prompts on a tty if write-protected.
+      if rm "${reclaim_dir}/pid.${dead_pid}" </dev/null 2>/dev/null \
+        && rmdir "$reclaim_dir" 2>/dev/null; then
+        return 0
+      fi
+      ;;
+    stale_empty\|*)
+      rmdir "$reclaim_dir" 2>/dev/null && return 0
+      ;;
+  esac
+  return 1
+}
+
+_gos_release_partial_reclaim_lock() {
+  if [ -n "$_GOS_PARTIAL_RECLAIM_DIR" ] \
+    && [ -d "$_GOS_PARTIAL_RECLAIM_DIR" ] \
+    && [ ! -L "$_GOS_PARTIAL_RECLAIM_DIR" ]; then
+    # shellcheck disable=SC2217 # rm without -f prompts on a tty if write-protected.
+    if rm "${_GOS_PARTIAL_RECLAIM_DIR}/pid.$$" </dev/null 2>/dev/null; then
+      rmdir "$_GOS_PARTIAL_RECLAIM_DIR" 2>/dev/null || true
+    fi
+  fi
+  _GOS_PARTIAL_RECLAIM_DIR=""
+  return 0
+}
+
+_gos_reclaim_stale_partial_lock() {
+  local lock_dir="$1" reclaim_dir="${1}.reclaim" entry other_pid
+  [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || return 1
+  if ! mkdir "$reclaim_dir" 2>/dev/null; then
+    _gos_clean_stale_reclaim_lock "$reclaim_dir" || return 1
+    mkdir "$reclaim_dir" 2>/dev/null || return 1
+  fi
+  _GOS_PARTIAL_RECLAIM_DIR="$reclaim_dir"
+  if ! { printf '%s\n' "$$" >"${reclaim_dir}/pid.$$"; } 2>/dev/null; then
+    _gos_release_partial_reclaim_lock
+    return 1
+  fi
+  # Back off if a concurrent cleaner raced into the same empty reclaim dir.
+  for entry in "${reclaim_dir}"/pid.*; do
+    [ -f "$entry" ] && [ ! -L "$entry" ] || continue
+    other_pid="${entry##*/pid.}"
+    case "$other_pid" in '' | *[!0-9]*) continue ;; esac
+    if [ "$other_pid" != "$$" ]; then
+      _gos_release_partial_reclaim_lock
+      return 1
+    fi
+  done
+  case "$(_gos_lock_state "$lock_dir")" in
+    stale\|*)
+      if [ -f "${reclaim_dir}/pid.$$" ]; then
+        rm -f "${lock_dir}/pid" 2>/dev/null || true
+        if rmdir "$lock_dir" 2>/dev/null; then
+          _gos_release_partial_reclaim_lock
+          return 0
+        fi
+      fi
+      ;;
+  esac
+  _gos_release_partial_reclaim_lock
   return 1
 }
 
@@ -215,19 +346,33 @@ _gos_acquire_partial_lock() {
     mkdir "$lock_dir" 2>/dev/null || return 1
   fi
   _GOS_PARTIAL_LOCK_DIR="$lock_dir"
-  { printf '%s\n' "$$" >"${lock_dir}/pid"; } 2>/dev/null || true
+  _GOS_PARTIAL_LOCK_PID_WRITTEN="false"
+  if { printf '%s\n' "$$" >"${lock_dir}/pid"; } 2>/dev/null; then
+    _GOS_PARTIAL_LOCK_PID_WRITTEN="true"
+  fi
+  return 0
 }
 
 _gos_release_partial_lock() {
   local owner=""
-  if [ -n "$_GOS_PARTIAL_LOCK_DIR" ] && [ -d "$_GOS_PARTIAL_LOCK_DIR" ] && [ ! -L "$_GOS_PARTIAL_LOCK_DIR" ]; then
-    [ -f "${_GOS_PARTIAL_LOCK_DIR}/pid" ] && owner=$(sed -n '1p' "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true)
-    if [ -z "$owner" ] || [ "$owner" = "$$" ]; then
-      rm -f "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true
+  if [ -n "$_GOS_PARTIAL_LOCK_DIR" ] \
+    && [ -d "$_GOS_PARTIAL_LOCK_DIR" ] \
+    && [ ! -L "$_GOS_PARTIAL_LOCK_DIR" ]; then
+    if [ -f "${_GOS_PARTIAL_LOCK_DIR}/pid" ]; then
+      owner=$(sed -n '1p' "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true)
+      owner="${owner%$'\r'}"
+      if [ "$owner" = "$$" ] \
+        || { [ -z "$owner" ] && [ "$_GOS_PARTIAL_LOCK_PID_WRITTEN" != "true" ]; }; then
+        rm -f "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true
+        rmdir "$_GOS_PARTIAL_LOCK_DIR" 2>/dev/null || true
+      fi
+    elif [ "$_GOS_PARTIAL_LOCK_PID_WRITTEN" != "true" ]; then
       rmdir "$_GOS_PARTIAL_LOCK_DIR" 2>/dev/null || true
     fi
   fi
   _GOS_PARTIAL_LOCK_DIR=""
+  _GOS_PARTIAL_LOCK_PID_WRITTEN="false"
+  return 0
 }
 
 _gos_discard_completed_partial() {
@@ -285,6 +430,7 @@ _gos_cleanup_tmp() {
   _gos_restore_replacement_backup || true
   _gos_discard_completed_partial
   _gos_release_partial_lock
+  _gos_release_partial_reclaim_lock
   if [ -n "$_GOS_SELF_UPDATE_STAGED" ] && [ -e "$_GOS_SELF_UPDATE_STAGED" ]; then
     if [ "$_GOS_SELF_UPDATE_SUDO" = "true" ]; then
       sudo rm -f "$_GOS_SELF_UPDATE_STAGED" 2>/dev/null || true
@@ -8707,11 +8853,16 @@ cmd_self_uninstall() {
         *.partial)
           if [ -d "${file}.lock" ] && [ ! -L "${file}.lock" ]; then
             case "$(_gos_lock_state "${file}.lock")" in
-              held\|* | unreadable\|*)
+              held\|* | unreadable\|* | unknown\|*)
                 echo "Skipping active download: ${file}"
                 continue
                 ;;
             esac
+          fi
+          if [ -d "${file}.lock.reclaim" ] && [ ! -L "${file}.lock.reclaim" ] \
+            && ! _gos_reclaim_lock_is_removable "${file}.lock.reclaim"; then
+            echo "Skipping active download: ${file}"
+            continue
           fi
           ;;
       esac
@@ -8720,26 +8871,39 @@ cmd_self_uninstall() {
       fi
       echo "${verb} cache file: ${file}"
     done
+    for reclaim_dir in "$GOS_CACHE_DIR"/go[0-9]*.*.partial.lock.reclaim; do
+      [ -d "$reclaim_dir" ] && [ ! -L "$reclaim_dir" ] || continue
+      if [ "$dry_run" = "true" ]; then
+        if _gos_reclaim_lock_is_removable "$reclaim_dir"; then
+          echo "${verb} stale reclaim lock: ${reclaim_dir}"
+        else
+          echo "Skipping active reclaim lock: ${reclaim_dir}"
+        fi
+      elif _gos_clean_stale_reclaim_lock "$reclaim_dir"; then
+        echo "${verb} stale reclaim lock: ${reclaim_dir}"
+      elif [ -d "$reclaim_dir" ]; then
+        echo "Skipping active reclaim lock: ${reclaim_dir}"
+      fi
+    done
     for lock_dir in "$GOS_CACHE_DIR"/go[0-9]*.*.partial.lock; do
       [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || continue
       case "$(_gos_lock_state "$lock_dir")" in
-        held\|* | unreadable\|*)
+        held\|* | unreadable\|* | unknown\|*)
           echo "Skipping active download lock: ${lock_dir}"
           continue
           ;;
       esac
       if [ "$dry_run" = "true" ]; then
-        echo "${verb} cache lock: ${lock_dir}"
+        if [ -d "${lock_dir}.reclaim" ] && [ ! -L "${lock_dir}.reclaim" ] \
+          && ! _gos_reclaim_lock_is_removable "${lock_dir}.reclaim"; then
+          echo "Skipping active download lock: ${lock_dir}"
+        else
+          echo "${verb} cache lock: ${lock_dir}"
+        fi
       elif _gos_reclaim_stale_partial_lock "$lock_dir"; then
         echo "${verb} cache lock: ${lock_dir}"
-      fi
-    done
-    for reclaim_dir in "$GOS_CACHE_DIR"/go[0-9]*.*.partial.lock.reclaim; do
-      [ -d "$reclaim_dir" ] && [ ! -L "$reclaim_dir" ] || continue
-      if [ "$dry_run" = "true" ]; then
-        echo "${verb} stale reclaim lock: ${reclaim_dir}"
-      elif rmdir "$reclaim_dir" 2>/dev/null; then
-        echo "${verb} stale reclaim lock: ${reclaim_dir}"
+      elif [ -d "$lock_dir" ]; then
+        echo "Skipping active download lock: ${lock_dir}"
       fi
     done
     for feed_file in "$(_gos_feed_cache_path false)" "$(_gos_feed_cache_path true)"; do
@@ -8927,7 +9091,7 @@ cmd_prune() {
             [ "$dry_run" = "true" ] || _gos_reclaim_stale_partial_lock "$file" || true
             ;;
           *.partial.lock.reclaim)
-            [ "$dry_run" = "true" ] || rmdir "$file" 2>/dev/null || true
+            [ "$dry_run" = "true" ] || _gos_clean_stale_reclaim_lock "$file" || true
             ;;
         esac
         continue
@@ -8937,8 +9101,12 @@ cmd_prune() {
         *.partial)
           if [ -d "${file}.lock" ] && [ ! -L "${file}.lock" ]; then
             case "$(_gos_lock_state "${file}.lock")" in
-              held\|* | unreadable\|*) continue ;;
+              held\|* | unreadable\|* | unknown\|*) continue ;;
             esac
+          fi
+          if [ -d "${file}.lock.reclaim" ] && [ ! -L "${file}.lock.reclaim" ] \
+            && ! _gos_reclaim_lock_is_removable "${file}.lock.reclaim"; then
+            continue
           fi
           ;;
       esac

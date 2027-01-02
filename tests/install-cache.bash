@@ -206,3 +206,72 @@ assert_status 0 "$status" "prune partial lock cleanup" "$output"
 [ -f "${case_dir}/cache/go1.22.0.darwin-arm64.tar.gz.partial" ] || fail "prune removed an active .partial held by a live download"
 rm -rf "${case_dir}/cache/go1.22.0.darwin-arm64.tar.gz.partial.lock"
 pass "prune reclaims stale .partial.lock directories and preserves active partials"
+
+# Prune protects active/fresh .reclaim guards and foreign-host partial locks,
+# while cleaning stale pid.<dead>, aged empty, and orphaned empty .reclaim dirs.
+case_dir="${test_root}/prune-partial-reclaim"
+mkdir -p "${case_dir}/cache"
+
+# 1. Live pid.<pid> .reclaim beside stale .partial.lock + .partial: keep all three.
+active_base="${case_dir}/cache/go1.21.1.darwin-arm64.tar.gz.partial"
+mkdir -p "${active_base}.lock" "${active_base}.lock.reclaim"
+printf '99999999\n' >"${active_base}.lock/pid"
+printf '%s\n' "$$" >"${active_base}.lock.reclaim/pid.$$"
+printf 'active-reclaim\n' >"$active_base"
+
+# 2. Fresh empty .reclaim beside held .partial.lock + .partial: keep all three.
+fresh_base="${case_dir}/cache/go1.21.2.darwin-arm64.tar.gz.partial"
+mkdir -p "${fresh_base}.lock" "${fresh_base}.lock.reclaim"
+printf '%s\n' "$$" >"${fresh_base}.lock/pid"
+printf 'fresh-reclaim\n' >"$fresh_base"
+
+# 3. Aged (>=60s) empty .reclaim beside stale .partial.lock + .partial: remove all three.
+aged_base="${case_dir}/cache/go1.21.3.darwin-arm64.tar.gz.partial"
+mkdir -p "${aged_base}.lock" "${aged_base}.lock.reclaim"
+printf '99999999\n' >"${aged_base}.lock/pid"
+printf 'aged-reclaim\n' >"$aged_base"
+touch -t 202001010000 "${aged_base}.lock.reclaim"
+
+# 4. Stale pid.<dead> .reclaim beside stale .partial.lock + .partial: remove all three.
+stale_base="${case_dir}/cache/go1.21.4.darwin-arm64.tar.gz.partial"
+mkdir -p "${stale_base}.lock" "${stale_base}.lock.reclaim"
+printf '99999999\n' >"${stale_base}.lock/pid"
+printf '99999998\n' >"${stale_base}.lock.reclaim/pid.99999998"
+printf 'stale-reclaim\n' >"$stale_base"
+
+# 5. Orphaned empty .reclaim (no sibling .partial.lock): remove immediately.
+orphan_reclaim="${case_dir}/cache/go1.21.5.darwin-arm64.tar.gz.partial.lock.reclaim"
+mkdir -p "$orphan_reclaim"
+
+# 6. Foreign-host unknown .partial.lock + .partial: keep both.
+foreign_base="${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial"
+mkdir -p "${foreign_base}.lock"
+printf '99999999\n' >"${foreign_base}.lock/pid"
+printf 'other-host.example\n' >"${foreign_base}.lock/host"
+printf 'foreign-partial\n' >"$foreign_base"
+
+run_gos "$case_dir" bash "$script" prune --dry-run
+assert_status 0 "$status" "prune --dry-run with .reclaim guards" "$output"
+assert_contains "$output" "Would remove 2 cached Go archive(s)" "prune --dry-run counts only removable partials"
+[ -f "$aged_base" ] && [ -f "$stale_base" ] && [ -d "$orphan_reclaim" ] || fail "prune --dry-run modified cache entries"
+
+run_gos "$case_dir" bash "$script" prune
+assert_status 0 "$status" "prune with .reclaim guards" "$output"
+assert_contains "$output" "Removed 2 cached Go archive(s)" "prune removes only removable partials"
+
+[ -f "$active_base" ] && [ -d "${active_base}.lock" ] && [ -f "${active_base}.lock.reclaim/pid.$$" ] \
+  || fail "prune disturbed active .reclaim guard or its sibling files"
+[ -f "$fresh_base" ] && [ -d "${fresh_base}.lock" ] && [ -d "${fresh_base}.lock.reclaim" ] \
+  || fail "prune disturbed fresh empty .reclaim guard or its sibling files"
+[ ! -e "$aged_base" ] && [ ! -d "${aged_base}.lock" ] && [ ! -d "${aged_base}.lock.reclaim" ] \
+  || fail "prune left aged empty .reclaim or its stale siblings behind"
+[ ! -e "$stale_base" ] && [ ! -d "${stale_base}.lock" ] && [ ! -d "${stale_base}.lock.reclaim" ] \
+  || fail "prune left stale pid.<dead> .reclaim or its stale siblings behind"
+[ ! -d "$orphan_reclaim" ] || fail "prune left orphaned empty .reclaim behind"
+[ -f "$foreign_base" ] && [ -d "${foreign_base}.lock" ] \
+  || fail "prune removed foreign-host .partial or .partial.lock"
+
+rm -rf "${active_base}.lock" "${active_base}.lock.reclaim" \
+  "${fresh_base}.lock" "${fresh_base}.lock.reclaim" \
+  "${foreign_base}.lock"
+pass "prune respects active/fresh .reclaim guards and foreign-host partial locks while cleaning stale/aged/orphaned ones"

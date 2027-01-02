@@ -286,6 +286,111 @@ assert_contains "$output" "Skipped removing gos script: runs from a git checkout
 [ -f "${case_dir}/git-repo/gos" ] || fail "self-uninstall deleted a git checkout script"
 pass "self-uninstall safely previews and removes gos artifacts while respecting git checkouts and unrelated files"
 
+# gos self-uninstall and --dry-run report identical actions for active, fresh,
+# stale, aged, orphaned .reclaim guards and foreign-host partial locks.
+case_dir="${test_root}/self-uninstall-reclaim-guards"
+mkdir -p "${case_dir}/bin" "${case_dir}/cache" "${case_dir}/xdg-data" "${case_dir}/xdg-config"
+cp "$script" "${case_dir}/bin/gos"
+chmod +x "${case_dir}/bin/gos"
+
+active_base="${case_dir}/cache/go1.21.1.darwin-arm64.tar.gz.partial"
+mkdir -p "${active_base}.lock" "${active_base}.lock.reclaim"
+printf '99999999\n' >"${active_base}.lock/pid"
+printf '%s\n' "$$" >"${active_base}.lock.reclaim/pid.$$"
+printf 'active-reclaim\n' >"$active_base"
+
+fresh_base="${case_dir}/cache/go1.21.2.darwin-arm64.tar.gz.partial"
+mkdir -p "${fresh_base}.lock" "${fresh_base}.lock.reclaim"
+printf '%s\n' "$$" >"${fresh_base}.lock/pid"
+printf 'fresh-reclaim\n' >"$fresh_base"
+
+aged_base="${case_dir}/cache/go1.21.3.darwin-arm64.tar.gz.partial"
+mkdir -p "${aged_base}.lock" "${aged_base}.lock.reclaim"
+printf '99999999\n' >"${aged_base}.lock/pid"
+printf 'aged-reclaim\n' >"$aged_base"
+touch -t 202001010000 "${aged_base}.lock.reclaim"
+
+stale_base="${case_dir}/cache/go1.21.4.darwin-arm64.tar.gz.partial"
+mkdir -p "${stale_base}.lock" "${stale_base}.lock.reclaim"
+printf '99999999\n' >"${stale_base}.lock/pid"
+printf '99999998\n' >"${stale_base}.lock.reclaim/pid.99999998"
+printf 'stale-reclaim\n' >"$stale_base"
+
+orphan_reclaim="${case_dir}/cache/go1.21.5.darwin-arm64.tar.gz.partial.lock.reclaim"
+mkdir -p "$orphan_reclaim"
+
+foreign_base="${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial"
+mkdir -p "${foreign_base}.lock"
+printf '99999999\n' >"${foreign_base}.lock/pid"
+printf 'other-host.example\n' >"${foreign_base}.lock/host"
+printf 'foreign-partial\n' >"$foreign_base"
+
+XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" \
+  run_gos "$case_dir" bash "${case_dir}/bin/gos" self-uninstall --dry-run
+assert_status 0 "$status" "self-uninstall --dry-run with .reclaim guards" "$output"
+dry_output="$output"
+
+assert_contains "$dry_output" "Skipping active download: ${active_base}" "dry-run skips active-reclaim .partial"
+assert_contains "$dry_output" "Skipping active reclaim lock: ${active_base}.lock.reclaim" "dry-run skips active .reclaim"
+assert_contains "$dry_output" "Skipping active download lock: ${active_base}.lock" "dry-run skips active-reclaim .partial.lock"
+assert_contains "$dry_output" "Skipping active download: ${fresh_base}" "dry-run skips fresh-reclaim .partial"
+assert_contains "$dry_output" "Skipping active reclaim lock: ${fresh_base}.lock.reclaim" "dry-run skips fresh empty .reclaim"
+assert_contains "$dry_output" "Skipping active download lock: ${fresh_base}.lock" "dry-run skips fresh-reclaim .partial.lock"
+assert_contains "$dry_output" "Would remove cache file: ${aged_base}" "dry-run previews aged .partial removal"
+assert_contains "$dry_output" "Would remove stale reclaim lock: ${aged_base}.lock.reclaim" "dry-run previews aged empty .reclaim removal"
+assert_contains "$dry_output" "Would remove cache lock: ${aged_base}.lock" "dry-run previews aged .partial.lock removal"
+assert_contains "$dry_output" "Would remove cache file: ${stale_base}" "dry-run previews stale .partial removal"
+assert_contains "$dry_output" "Would remove stale reclaim lock: ${stale_base}.lock.reclaim" "dry-run previews stale .reclaim removal"
+assert_contains "$dry_output" "Would remove cache lock: ${stale_base}.lock" "dry-run previews stale .partial.lock removal"
+assert_contains "$dry_output" "Would remove stale reclaim lock: ${orphan_reclaim}" "dry-run previews orphan .reclaim removal"
+assert_contains "$dry_output" "Skipping active download: ${foreign_base}" "dry-run skips foreign-host .partial"
+assert_contains "$dry_output" "Skipping active download lock: ${foreign_base}.lock" "dry-run skips foreign-host .partial.lock"
+[ -f "$aged_base" ] && [ -f "$stale_base" ] && [ -d "$orphan_reclaim" ] || fail "self-uninstall --dry-run modified cache entries"
+
+XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" \
+  run_gos "$case_dir" bash "${case_dir}/bin/gos" self-uninstall
+assert_status 0 "$status" "self-uninstall with .reclaim guards" "$output"
+real_output="$output"
+
+assert_contains "$real_output" "Skipping active download: ${active_base}" "real skips active-reclaim .partial"
+assert_contains "$real_output" "Skipping active reclaim lock: ${active_base}.lock.reclaim" "real skips active .reclaim"
+assert_contains "$real_output" "Skipping active download lock: ${active_base}.lock" "real skips active-reclaim .partial.lock"
+assert_contains "$real_output" "Skipping active download: ${fresh_base}" "real skips fresh-reclaim .partial"
+assert_contains "$real_output" "Skipping active reclaim lock: ${fresh_base}.lock.reclaim" "real skips fresh empty .reclaim"
+assert_contains "$real_output" "Skipping active download lock: ${fresh_base}.lock" "real skips fresh-reclaim .partial.lock"
+assert_contains "$real_output" "Removed cache file: ${aged_base}" "real removes aged .partial"
+assert_contains "$real_output" "Removed stale reclaim lock: ${aged_base}.lock.reclaim" "real removes aged empty .reclaim"
+assert_contains "$real_output" "Removed cache lock: ${aged_base}.lock" "real removes aged .partial.lock"
+assert_contains "$real_output" "Removed cache file: ${stale_base}" "real removes stale .partial"
+assert_contains "$real_output" "Removed stale reclaim lock: ${stale_base}.lock.reclaim" "real removes stale .reclaim"
+assert_contains "$real_output" "Removed cache lock: ${stale_base}.lock" "real removes stale .partial.lock"
+assert_contains "$real_output" "Removed stale reclaim lock: ${orphan_reclaim}" "real removes orphan .reclaim"
+assert_contains "$real_output" "Skipping active download: ${foreign_base}" "real skips foreign-host .partial"
+assert_contains "$real_output" "Skipping active download lock: ${foreign_base}.lock" "real skips foreign-host .partial.lock"
+
+# Normalized dry-run vs real output parity across cache file/lock/reclaim lines.
+dry_cache_lines=$(printf '%s\n' "$dry_output" | grep -E '^(Would remove|Skipping active) ' | sed 's/^Would remove /Removed /')
+real_cache_lines=$(printf '%s\n' "$real_output" | grep -E '^(Removed|Skipping active) ' | grep -v '^Removed gos script: ')
+dry_cache_lines=$(printf '%s\n' "$dry_cache_lines" | grep -v '^Removed gos script: ' | grep -v '^Removed empty cache directory if empty: ')
+[ "$dry_cache_lines" = "$real_cache_lines" ] || fail "self-uninstall --dry-run and real output diverged:\n--- dry-run ---\n${dry_cache_lines}\n--- real ---\n${real_cache_lines}"
+
+[ -f "$active_base" ] && [ -d "${active_base}.lock" ] && [ -f "${active_base}.lock.reclaim/pid.$$" ] \
+  || fail "self-uninstall disturbed active .reclaim guard or its sibling files"
+[ -f "$fresh_base" ] && [ -d "${fresh_base}.lock" ] && [ -d "${fresh_base}.lock.reclaim" ] \
+  || fail "self-uninstall disturbed fresh empty .reclaim guard or its sibling files"
+[ ! -e "$aged_base" ] && [ ! -d "${aged_base}.lock" ] && [ ! -d "${aged_base}.lock.reclaim" ] \
+  || fail "self-uninstall left aged empty .reclaim or its stale siblings behind"
+[ ! -e "$stale_base" ] && [ ! -d "${stale_base}.lock" ] && [ ! -d "${stale_base}.lock.reclaim" ] \
+  || fail "self-uninstall left stale pid.<dead> .reclaim or its stale siblings behind"
+[ ! -d "$orphan_reclaim" ] || fail "self-uninstall left orphaned empty .reclaim behind"
+[ -f "$foreign_base" ] && [ -d "${foreign_base}.lock" ] \
+  || fail "self-uninstall removed foreign-host .partial or .partial.lock"
+
+rm -rf "${active_base}.lock" "${active_base}.lock.reclaim" \
+  "${fresh_base}.lock" "${fresh_base}.lock.reclaim" \
+  "${foreign_base}.lock"
+pass "self-uninstall and --dry-run preserve active/fresh .reclaim guards and foreign-host partial locks with output parity"
+
 # Lock and download stay stubbed: these paths name real files on some hosts, and
 # a regression run as root would replace them.
 # shellcheck disable=SC2016 # expanded by the child shell

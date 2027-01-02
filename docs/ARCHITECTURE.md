@@ -184,7 +184,12 @@ exit 1 if the target disappeared mid-switch. Stale detection checks the
 lock's pid on the local host only, so sharing one tree across containers or
 hosts is not supported; locks whose recorded `host` differs from the local host
 are reported as `unknown` (never `stale`) so `status`/`doctor` do not suggest
-removing a live foreign lock. A lock this user cannot read is `unreadable`: it
+removing a live foreign lock. Sharing `GOS_CACHE_DIR` across containers or hosts
+is likewise unsupported: per-archive `*.partial.lock` and
+`*.partial.lock.reclaim` locks remain pid-only so crashed local downloads and
+reclaims stay reclaimable after a host rename or container restart, and
+`*.partial.lock.reclaim` records per-owner `pid.<pid>` files so `prune` and
+`self-uninstall` never strip an active guard. A lock this user cannot read is `unreadable`: it
 blocks and waits like a held one, and `_gos_lock_state` never calls `sudo` to
 look inside. A parent directory this user cannot enter is reported the same way,
 and taking a lock there fails with exit 1 before creating it. Version discovery
@@ -448,7 +453,7 @@ gos has no database; its state is the filesystem:
 | `<resolved gos script>.gos-lock/{pid,host}` | The path-scoped self-update lock. |
 | `$GOS_VERSIONS_DIR/go<version>/` | Installed versions in side-by-side mode. |
 | `$GOS_VERSIONS_DIR/go<version>.gos-backup.<pid>` | Transient backup of a version directory being replaced in place; crash residue if left behind (`gos status`/`doctor` report it, `gos list --installed` ignores it, and `gos prune --rollback` removes it only when its matching `go<version>` has `VERSION`, `src` and `pkg` and its `bin/go` reports a valid local version). |
-| `$GOS_CACHE_DIR/go*.tar.gz`, `go*.zip`, `*.partial`, `*.partial.*`, `*.partial.lock` | Verified archive cache, resumable partial downloads, per-archive partial locks, and temporary cache publication files (also reclaimed by prune). |
+| `$GOS_CACHE_DIR/go*.tar.gz`, `go*.zip`, `*.partial`, `*.partial.*`, `*.partial.lock`, `*.partial.lock.reclaim` | Verified archive cache, resumable partial downloads, pid-only per-archive partial locks and per-owner `pid.<pid>` reclaim guards, and temporary cache publication files (also reclaimed by prune). |
 | `$GOS_CACHE_DIR/feed-default.json`, `feed-all.json` | Discovery feed cache. |
 | `./.go-version` | Written by `gos pin`, read (with `.tool-versions`, `go.work`, and `go.mod`) by `gos use`, `gos run --`, `gos status`, `gos doctor`, and the auto-switch hook. |
 

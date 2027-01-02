@@ -953,6 +953,169 @@ run_gos "$case_dir" bash -c '
 assert_status 0 "$status" "exported HOSTNAME does not make a local lock foreign" "$output"
 pass "lock helpers keep replacement locks, retry released locks, reclaim crashed partials, and ignore an exported HOSTNAME"
 
+# Partial reclaim guards: per-owner pid.<pid> files prevent concurrent prune or
+# rival reclaimers from stripping an active .reclaim mutex, stale/aged guards
+# recover safely, TERM cleans up via the EXIT trap, and _gos_release_partial_lock
+# keeps a replacement lock without a pid once its own pid was written.
+case_dir="${test_root}/partial-reclaim-guards"
+mkdir -p "${case_dir}/cache"
+lock="${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial.lock"
+partial="${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial"
+mkdir -p "$lock"
+printf '99999999\n' >"${lock}/pid"
+printf 'resumable-bytes\n' >"$partial"
+run_gos "$case_dir" bash -c '
+  . "$1"
+  gos_script="$2"
+  lock="$3"
+  partial="$4"
+  case_dir="$5"
+  fired="false"
+  eval "$(declare -f _gos_lock_state | sed "1s/_gos_lock_state/_gos_real_lock_state/")"
+  _gos_lock_state() {
+    if [ "$fired" = "false" ] && [ "$1" = "$lock" ]; then
+      fired="true"
+      bash "$gos_script" prune >"${case_dir}/prune.log" 2>&1
+      printf "%s\n" "$?" >"${case_dir}/prune.status"
+      [ -d "${lock}.reclaim" ] && printf "yes\n" >"${case_dir}/reclaim-after-prune" || printf "no\n" >"${case_dir}/reclaim-after-prune"
+      [ -f "$partial" ] && printf "yes\n" >"${case_dir}/partial-after-prune" || printf "no\n" >"${case_dir}/partial-after-prune"
+      bash -c ". \"\$1\"; _gos_reclaim_stale_partial_lock \"\$2\"" bash "$sourceable_script" "$lock" >"${case_dir}/rival.log" 2>&1
+      printf "%s\n" "$?" >"${case_dir}/rival.status"
+    fi
+    _gos_real_lock_state "$@"
+  }
+  sourceable_script="$1"
+  _gos_reclaim_stale_partial_lock "$lock"
+' bash "$sourceable_script" "$script" "$lock" "$partial" "$case_dir"
+assert_status 0 "$status" "reclaim succeeds despite concurrent prune and rival reclaimer" "$output"
+[ "$(cat "${case_dir}/prune.status" 2>/dev/null || true)" = "0" ] || fail "concurrent prune failed: $(cat "${case_dir}/prune.log" 2>/dev/null || true)"
+[ "$(cat "${case_dir}/reclaim-after-prune" 2>/dev/null || true)" = "yes" ] || fail "concurrent prune stripped active .reclaim guard"
+[ "$(cat "${case_dir}/partial-after-prune" 2>/dev/null || true)" = "yes" ] || fail "concurrent prune deleted .partial while .reclaim was active"
+[ "$(cat "${case_dir}/rival.status" 2>/dev/null || true)" != "0" ] || fail "rival reclaimer unexpectedly succeeded while .reclaim was active"
+[ ! -d "$lock" ] && [ ! -d "${lock}.reclaim" ] || fail "reclaim left stale lock or .reclaim directory behind"
+[ -f "$partial" ] || fail "reclaim deleted .partial file"
+
+run_gos "$case_dir" bash -c '
+  . "$1"
+  reclaim_dir="$2/race-swap.partial.lock.reclaim"
+  mkdir -p "$reclaim_dir"
+  printf "99999999\n" >"${reclaim_dir}/pid.99999999"
+  _gos_reclaim_lock_state() {
+    rm -f "${1}/pid.99999999"
+    rmdir "$1"
+    mkdir "$1"
+    printf "%s\n" "$$" >"${1}/pid.$$"
+    printf "stale|99999999\n"
+  }
+  if _gos_clean_stale_reclaim_lock "$reclaim_dir"; then
+    echo "unexpectedly cleaned live replacement reclaim dir"
+    exit 1
+  fi
+  [ -f "${reclaim_dir}/pid.$$" ] || { echo "live replacement pid file was deleted"; exit 1; }
+  rm -rf "$reclaim_dir"
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "stale reclaim cleaner does not delete a live replacement pid.<live> guard" "$output"
+
+run_gos "$case_dir" bash -c '
+  . "$1"
+  lock="$2/sole-owner.partial.lock"
+  rival_pid="$3"
+  mkdir -p "$lock"
+  printf "99999999\n" >"${lock}/pid"
+  mkdir() {
+    command mkdir "$@" || return $?
+    if [ "$1" = "${lock}.reclaim" ]; then
+      printf "%s\n" "$rival_pid" >"${1}/pid.${rival_pid}"
+    fi
+  }
+  if _gos_reclaim_stale_partial_lock "$lock"; then
+    echo "reclaim succeeded despite another pid.<live> in .reclaim"
+    exit 1
+  fi
+  [ -d "$lock" ] || { echo "reclaim deleted lock after backing off"; exit 1; }
+  [ -f "${lock}.reclaim/pid.${rival_pid}" ] || { echo "reclaim deleted rival pid file"; exit 1; }
+  [ ! -e "${lock}.reclaim/pid.$$" ] || { echo "reclaim leaked its own pid file on back-off"; exit 1; }
+  rm -rf "$lock" "${lock}.reclaim"
+' bash "$sourceable_script" "$case_dir" "$$"
+assert_status 0 "$status" "post-write sole-owner scan backs off without disturbing rival pid or lock" "$output"
+
+run_gos "$case_dir" bash -c '
+  . "$1"
+  # Cross-host recovery from a stale pid.<dead> .reclaim stays pid-only.
+  lock="$2/cross-host-reclaim.partial.lock"
+  mkdir -p "$lock" "${lock}.reclaim"
+  printf "99999999\n" >"${lock}/pid"
+  printf "99999998\n" >"${lock}.reclaim/pid.99999998"
+  _gos_lock_host() { printf "other-container\n"; }
+  _gos_reclaim_stale_partial_lock "$lock"
+  [ ! -d "$lock" ] && [ ! -d "${lock}.reclaim" ] || exit 1
+
+  # Fresh empty .reclaim beside a stale lock is kept; aged (>=60s) is recovered.
+  lock2="$2/empty-reclaim.partial.lock"
+  mkdir -p "$lock2" "${lock2}.reclaim"
+  printf "99999999\n" >"${lock2}/pid"
+  if _gos_reclaim_stale_partial_lock "$lock2"; then
+    echo "reclaimed fresh empty .reclaim"
+    exit 1
+  fi
+  [ -d "$lock2" ] && [ -d "${lock2}.reclaim" ] || exit 1
+  touch -t 202001010000 "${lock2}.reclaim"
+  _gos_reclaim_stale_partial_lock "$lock2"
+  [ ! -d "$lock2" ] && [ ! -d "${lock2}.reclaim" ] || exit 1
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "stale pid.<dead> and aged empty .reclaim recover while fresh empty .reclaim is kept" "$output"
+
+term_lock="${case_dir}/term-mid-reclaim.partial.lock"
+mkdir -p "$term_lock"
+printf '99999999\n' >"${term_lock}/pid"
+run_gos "$case_dir" bash -c '
+  . "$1"
+  lock="$2"
+  _gos_lock_state() {
+    kill -TERM "$$"
+  }
+  _gos_reclaim_stale_partial_lock "$lock"
+' bash "$sourceable_script" "$term_lock"
+assert_status 143 "$status" "TERM mid-reclaim exits 143" "$output"
+[ ! -d "${term_lock}.reclaim" ] || fail "TERM mid-reclaim leaked ${term_lock}.reclaim"
+[ -d "$term_lock" ] || fail "TERM mid-reclaim removed lock before probe finished"
+rm -rf "$term_lock"
+
+run_gos "$case_dir" bash -c '
+  . "$1"
+  # After pid was written, release preserves a replacement lock with no pid yet.
+  lock="$2/replaced-partial.partial.lock"
+  _gos_acquire_partial_lock "$lock"
+  rm -rf "$lock"
+  mkdir "$lock"
+  _gos_release_partial_lock
+  [ -d "$lock" ] || { echo "deleted replacement pid-less lock"; exit 1; }
+  rm -rf "$lock"
+
+  # After pid was written, release also preserves a replacement lock with an empty pid file.
+  _gos_acquire_partial_lock "$lock"
+  : >"${lock}/pid"
+  _gos_release_partial_lock
+  [ -d "$lock" ] || { echo "deleted replacement empty-pid lock"; exit 1; }
+  rm -rf "$lock"
+
+  # When pid was never written (e.g. ENOSPC), release still cleans its own empty/0-byte lock.
+  mkdir "$lock"
+  : >"${lock}/pid"
+  _GOS_PARTIAL_LOCK_DIR="$lock"
+  _GOS_PARTIAL_LOCK_PID_WRITTEN="false"
+  _gos_release_partial_lock
+  [ ! -d "$lock" ] || { echo "leaked own 0-byte pid lock when pid was unwritten"; exit 1; }
+
+  mkdir "$lock"
+  _GOS_PARTIAL_LOCK_DIR="$lock"
+  _GOS_PARTIAL_LOCK_PID_WRITTEN="false"
+  _gos_release_partial_lock
+  [ ! -d "$lock" ] || { echo "leaked own pid-less lock when pid was unwritten"; exit 1; }
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "_gos_release_partial_lock preserves replacement locks and cleans unwritten locks" "$output"
+pass "partial reclaim guards serialize prune/reclaimers, recover stale/aged guards, clean up on TERM, and protect replacement partial locks"
+
 # Locks created through sudo under a strict root umask. The fake sudo leaves the
 # user only the "other" permission bits, as for files owned by root.
 case_dir="${test_root}/lock-sudo-umask"
