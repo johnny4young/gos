@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- `gos platforms` now queries the small default go.dev downloads feed first (reusing it when resolving the latest version) and escalates to `include=all` only for older or unlisted releases.
 - Failed or unavailable `sudo` when taking a mutation lock or creating its parent directory now reports a single actionable error naming both `GOS_HOME="$HOME/.gos"` and running from an interactive terminal, with error class `"permission"` (added to `docs/schema/error.schema.json`) and exit code `6` (previously exit `1`; still non-zero, so only scripts comparing strictly against `1` are affected).
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.
 

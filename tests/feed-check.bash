@@ -633,3 +633,135 @@ run_gos "$case_dir" bash "$script" install --pre 1.21.6
 assert_status 2 "$status" "install --pre rejects explicit version" "$output"
 assert_contains "$output" "--pre only applies" "install --pre explicit version error"
 pass "gos latest --pre and gos install --pre latest install the newest pre-release"
+
+case_dir="${test_root}/platforms-default-feed"
+mkdir -p "$case_dir"
+for parsers in jq python3 none; do
+  if [ "$parsers" != "none" ] && ! command -v "$parsers" >/dev/null 2>&1; then
+    skip_assertion "platforms default-feed skipped for ${parsers}: not installed"
+    continue
+  fi
+  GOS_TEST_PARSERS="$parsers" GOS_TEST_FEED_TTL=0 run_gos "$case_dir" bash "$script" platforms
+  assert_status 0 "$status" "platforms default-feed no-arg (${parsers})" "$output"
+  assert_contains "$output" "Supported platforms for go1.21.6:" "platforms header (${parsers})"
+  assert_contains "$output" "darwin/arm64" "platforms darwin/arm64 (${parsers})"
+  assert_contains "$output" "linux/amd64" "platforms linux/amd64 (${parsers})"
+  default_fetches=$(grep -c '^https://go\.dev/dl/?mode=json$' "${case_dir}/urls.log" || true)
+  [ "$default_fetches" -eq 1 ] \
+    || fail "platforms (${parsers}) should fetch default feed once, got ${default_fetches}: $(cat "${case_dir}/urls.log")"
+  if grep -q 'include=all' "${case_dir}/urls.log"; then
+    fail "platforms (${parsers}) must not fetch include=all for a default-feed hit: $(cat "${case_dir}/urls.log")"
+  fi
+done
+
+GOS_TEST_FEED_TTL=0 run_gos "$case_dir" bash "$script" platforms 1.21.6
+assert_status 0 "$status" "platforms explicit default-feed version" "$output"
+assert_contains "$output" "darwin/arm64" "platforms 1.21.6 darwin/arm64"
+assert_contains "$output" "linux/amd64" "platforms 1.21.6 linux/amd64"
+default_fetches=$(grep -c '^https://go\.dev/dl/?mode=json$' "${case_dir}/urls.log" || true)
+[ "$default_fetches" -eq 1 ] \
+  || fail "platforms 1.21.6 should fetch default feed once, got ${default_fetches}: $(cat "${case_dir}/urls.log")"
+if grep -q 'include=all' "${case_dir}/urls.log"; then
+  fail "platforms 1.21.6 must not fetch include=all: $(cat "${case_dir}/urls.log")"
+fi
+
+GOS_TEST_FEED_TTL=600 run_gos "$case_dir" bash "$script" platforms
+assert_status 0 "$status" "platforms cached initial run" "$output"
+[ -f "${case_dir}/cache/feed-default.json" ] || fail "platforms should populate feed-default.json"
+if grep -q 'include=all' "${case_dir}/urls.log"; then
+  fail "platforms cached initial run must not fetch include=all: $(cat "${case_dir}/urls.log")"
+fi
+GOS_TEST_FEED_TTL=600 run_gos "$case_dir" bash "$script" platforms
+assert_status 0 "$status" "platforms cached second run" "$output"
+assert_contains "$output" "darwin/arm64" "platforms cached output"
+if [ -s "${case_dir}/urls.log" ]; then
+  fail "platforms cached second run should not reach the network: $(cat "${case_dir}/urls.log")"
+fi
+
+cat >"${case_dir}/feed-all-legacy.json" <<'LEGACY_FEED'
+[
+  {
+    "version": "go1.19.13",
+    "files": [
+      {"filename": "go1.19.13.darwin-arm64.tar.gz", "os": "darwin", "arch": "arm64", "kind": "archive", "sha256": "legacysha1"},
+      {"filename": "go1.19.13.linux-amd64.tar.gz", "os": "linux", "arch": "amd64", "kind": "archive", "sha256": "legacysha2"}
+    ]
+  }
+]
+LEGACY_FEED
+GOS_TEST_FEED_TTL=0 GOS_TEST_FEED_ALL_FILE="${case_dir}/feed-all-legacy.json" \
+  run_gos "$case_dir" bash "$script" platforms 1.19.13
+assert_status 0 "$status" "platforms escalates for older version" "$output"
+assert_contains "$output" "darwin/arm64" "platforms legacy darwin/arm64"
+assert_contains "$output" "linux/amd64" "platforms legacy linux/amd64"
+default_fetches=$(grep -c '^https://go\.dev/dl/?mode=json$' "${case_dir}/urls.log" || true)
+all_fetches=$(grep -c '^https://go\.dev/dl/?mode=json&include=all$' "${case_dir}/urls.log" || true)
+[ "$default_fetches" -eq 1 ] && [ "$all_fetches" -eq 1 ] \
+  || fail "platforms 1.19.13 should check default then escalate once, got: $(cat "${case_dir}/urls.log")"
+
+for parsers in jq python3 none; do
+  if [ "$parsers" != "none" ] && ! command -v "$parsers" >/dev/null 2>&1; then
+    skip_assertion "platforms file-less escalation skipped for ${parsers}: not installed"
+    continue
+  fi
+  GOS_TEST_PARSERS="$parsers" GOS_TEST_FEED_TTL=0 run_gos "$case_dir" bash "$script" platforms 1.22rc1
+  assert_status 0 "$status" "platforms escalates for file-less default entry (${parsers})" "$output"
+  assert_contains "$output" "darwin/arm64" "platforms 1.22rc1 darwin/arm64 (${parsers})"
+  default_fetches=$(grep -c '^https://go\.dev/dl/?mode=json$' "${case_dir}/urls.log" || true)
+  all_fetches=$(grep -c '^https://go\.dev/dl/?mode=json&include=all$' "${case_dir}/urls.log" || true)
+  [ "$default_fetches" -eq 1 ] && [ "$all_fetches" -eq 1 ] \
+    || fail "platforms 1.22rc1 (${parsers}) should check default then escalate once, got: $(cat "${case_dir}/urls.log")"
+done
+
+GOS_TEST_FEED_TTL=0 run_gos "$case_dir" bash "$script" platforms 1.99.9
+assert_status 1 "$status" "platforms missing from both feeds" "$output"
+assert_contains "$output" "no supported platforms found for go1.99.9." "platforms missing message"
+
+GOS_TEST_STDERR_FILE="${case_dir}/stderr" GOS_TEST_FEED_TTL=0 run_gos "$case_dir" bash "$script" platforms bogus --json
+assert_status 2 "$status" "platforms invalid version exit code" "$output"
+assert_single_json "platforms invalid version JSON"
+assert_contains "$output" '"code":"usage"' "platforms invalid version JSON class"
+if [ -s "${case_dir}/urls.log" ]; then
+  fail "platforms with invalid version must not reach the network: $(cat "${case_dir}/urls.log")"
+fi
+
+GOS_TEST_STDERR_FILE="${case_dir}/stderr" GOS_TEST_DOWNLOAD_MODE=fail-all GOS_TEST_FEED_TTL=0 \
+  run_gos "$case_dir" bash "$script" platforms
+assert_status 3 "$status" "offline platforms no-arg exit code" "$output"
+assert_contains "$(cat "${case_dir}/stderr")" "could not fetch latest version" "offline platforms no-arg diagnostic"
+offline_urls=$(wc -l <"${case_dir}/urls.log" | tr -d ' ')
+[ "$offline_urls" -eq 1 ] \
+  || fail "offline platforms no-arg should attempt 1 request, got ${offline_urls}: $(cat "${case_dir}/urls.log")"
+if grep -q 'include=all' "${case_dir}/urls.log"; then
+  fail "offline platforms no-arg must not attempt include=all: $(cat "${case_dir}/urls.log")"
+fi
+
+GOS_TEST_STDERR_FILE="${case_dir}/stderr" GOS_TEST_DOWNLOAD_MODE=fail-all GOS_TEST_FEED_TTL=0 \
+  run_gos "$case_dir" bash "$script" platforms --json
+assert_status 3 "$status" "offline platforms --json no-arg exit code" "$output"
+assert_single_json "offline platforms --json no-arg"
+assert_contains "$output" '"code":"network"' "offline platforms --json no-arg class"
+assert_contains "$(cat "${case_dir}/stderr")" "could not fetch latest version" "offline platforms --json no-arg diagnostic"
+offline_urls=$(wc -l <"${case_dir}/urls.log" | tr -d ' ')
+[ "$offline_urls" -eq 1 ] \
+  || fail "offline platforms --json no-arg should attempt 1 request, got ${offline_urls}: $(cat "${case_dir}/urls.log")"
+if grep -q 'include=all' "${case_dir}/urls.log"; then
+  fail "offline platforms --json no-arg must not attempt include=all: $(cat "${case_dir}/urls.log")"
+fi
+
+GOS_TEST_STDERR_FILE="${case_dir}/stderr" GOS_TEST_FEED_TTL=0 \
+  GOS_TEST_FEED_ALL_FILE="${case_dir}/missing-feed-all.json" \
+  run_gos "$case_dir" bash "$script" platforms 1.22rc1
+assert_status 3 "$status" "platforms escalation failure exit code" "$output"
+assert_contains "$(cat "${case_dir}/stderr")" "could not fetch the Go downloads feed" "platforms escalation failure diagnostic"
+assert_not_contains "$(cat "${case_dir}/stderr")" "no supported platforms found" "platforms escalation failure must not misreport empty"
+
+GOS_TEST_STDERR_FILE="${case_dir}/stderr" GOS_TEST_FEED_TTL=0 \
+  GOS_TEST_FEED_ALL_FILE="${case_dir}/missing-feed-all.json" \
+  run_gos "$case_dir" bash "$script" platforms 1.22rc1 --json
+assert_status 3 "$status" "platforms escalation failure --json exit code" "$output"
+assert_single_json "platforms escalation failure --json"
+assert_contains "$output" '"code":"network"' "platforms escalation failure --json class"
+assert_contains "$(cat "${case_dir}/stderr")" "could not fetch the Go downloads feed" "platforms escalation failure --json diagnostic"
+assert_not_contains "$output" "no supported platforms found" "platforms escalation failure --json must not misreport empty"
+pass "platforms queries the default feed first and escalates to include=all only on miss"

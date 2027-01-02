@@ -5175,9 +5175,9 @@ _gos_list_versions() {
 }
 
 _gos_platforms_for_version() {
-  local version="$1" json go_version
+  local version="$1" include_all="${2:-false}" json go_version
   go_version="go${version#go}"
-  json=$(_gos_feed_json true true) || {
+  json=$(_gos_feed_json "$include_all" true) || {
     _gos_fail network "could not fetch the Go downloads feed. Check your internet connection."
     return 1
   }
@@ -6804,7 +6804,11 @@ cmd_platforms() {
   _gos_validate_feed_ttl || return 1
 
   if [ -z "$version" ]; then
-    version=$(_gos_fetch_latest true) || version=""
+    if ! _gos_feed_json false true >/dev/null; then
+      [ -n "$GOS_EXIT_CODE" ] || _gos_fail network "could not fetch latest version. Check your internet connection."
+      return 1
+    fi
+    version=$(_gos_latest_from_json "$GOS_FEED_JSON_DEFAULT") || version=""
     if [ -z "$version" ]; then
       _gos_fail network "could not fetch latest version. Check your internet connection."
       return 1
@@ -6812,14 +6816,21 @@ cmd_platforms() {
   fi
 
   _gos_validate_version "$version" || return 1
-  # Fetch in the parent shell: a failure classified inside the command
-  # substitution below would not survive the subshell, and the memoized feed
-  # is reused there anyway.
-  if ! _gos_feed_json true true >/dev/null; then
-    _gos_fail network "could not fetch the Go downloads feed. Check your internet connection."
+  # Warm the feed in the parent shell so classified failures survive and the
+  # subshell reuses the memoized copy; escalate to include=all only on a miss.
+  if ! _gos_feed_json false true >/dev/null; then
+    [ -n "$GOS_EXIT_CODE" ] || _gos_fail network "could not fetch the Go downloads feed. Check your internet connection."
     return 1
   fi
-  platforms=$(_gos_platforms_for_version "$version") || platforms=""
+  platforms=$(_gos_platforms_for_version "$version" false) || platforms=""
+
+  if [ -z "$platforms" ]; then
+    if ! _gos_feed_json true true >/dev/null; then
+      [ -n "$GOS_EXIT_CODE" ] || _gos_fail network "could not fetch the Go downloads feed. Check your internet connection."
+      return 1
+    fi
+    platforms=$(_gos_platforms_for_version "$version" true) || platforms=""
+  fi
 
   if [ -z "$platforms" ]; then
     _gos_error "no supported platforms found for go${version}."
