@@ -6,9 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- `gos list --supported` filters remote or locally `--installed` Go versions to stable releases within Go's two security-supported `major.minor` release lines, composing with `--minor` and `--json`. With `--installed`, it reuses a fresh local feed cache offline and otherwise fetches the default `go.dev` feed (failing closed with exit `3` when offline or unparseable); an installed minor newer than the cache refreshes it, and stays listed when offline.
+- Optional Claude Code plugin and reusable agent skill in `skills/gos/SKILL.md` (`.claude-plugin/marketplace.json`) teaching coding agents to inspect, run, and switch Go versions with an installed `gos` (no hook, no pre-approved permissions).
+- `docs/MIGRATION.md`, a guide for switching from a manual `/usr/local/go`, Homebrew, `gvm`, `asdf`, `mise` or `actions/setup-go`; the issue templates and support checklist now cover BSD, the GitHub Action and `gos status`.
+- GitHub Action (`action.yml`) now warns when a `go X.Y.Z` directive in `go.mod` or `go.work` keeps the job on an older patch of a supported minor, adds the opt-in `latest-patch` input (default `false`) to install the newest patch of that minor without affecting `go-version`, `toolchain`, `.go-version`, or `.tool-versions` pins, and exposes the `patch-behind` output (`true`, `false`, or `unknown`).
+- `gos check --json` now includes `latest_patch` and `patch_behind` from the go.dev default feed (`null` when no Go is active or the feed lists no stable release of the active minor), and `gos use --print --json` now includes `directive` (`"go"`, `"toolchain"`, or `null`).
+- `--json` output for `gos latest`, `gos install`, `gos use`, and `gos rollback` (leading or trailing flag), emitting a single `docs/schema/activation.schema.json` document on stdout (`action`, `changed`, `previous_version`, `version`, `install_dir`) while routing human progress to stderr and closing the JSON stdout fd across `go version` probes. `gos rollback --dry-run --json` exits `2` and points to `gos status --json`.
+- CLI commands (`install`, `use`, `pin`, `run`, `each`, `bisect`, `platforms`, `which`, `verify`, `uninstall`), `.go-version`, `.tool-versions`, and the GitHub Action `go-version` input now accept SemVer pre-release spellings (`1.28.0-rc.1`, `1.28-rc.1`, `1.28.0-rc1`, `1.28.0-beta.2`, with or without a leading `go`) and normalize them to Go's canonical spelling (`1.28rc1`, `1.28beta2`); `go.mod` and `go.work` keep Go's own version syntax, and rejected pre-release spellings passed to `gos use` (such as `1.22.1-rc.1`) now exit `2` as invalid versions instead of being treated as missing directories.
+- `GOS_AUTO_SWITCH=0` pauses the `gos env --auto` hook (Bash, Zsh, and Fish): at the next prompt the hook removes its injected project version from `PATH` so `gos use <version>` applies inside a pinned project, and stops running until `GOS_AUTO_SWITCH` is unset or set to `1`. `gos status` reports when auto-switching is paused (and adds `auto_switch_paused` to `gos status --json`).
+- GitHub Action (`action.yml`) inputs `verify-sumdb` and `require-sumdb-signature` and output `sumdb-signature` (`verified`, `unchecked`, or `skipped`), running sumdb verification once during install instead of duplicating it in `verify: 'true'` (including with ambient `GOS_VERIFY=sumdb`) and verifying already-installed toolchains before exposing runner paths.
+- `gos env --direnv` prints a `use_gos` helper for direnv: save it as `~/.config/direnv/lib/gos.sh` and add `use gos` to a project's `.envrc` to put its installed Go on `PATH`, offline and without the prompt hook.
+
 ### Changed
 
+- Failed or unavailable `sudo` when taking a mutation lock or creating its parent directory now reports a single actionable error naming both `GOS_HOME="$HOME/.gos"` and running from an interactive terminal, with error class `"permission"` (added to `docs/schema/error.schema.json`) and exit code `6` (previously exit `1`; still non-zero, so only scripts comparing strictly against `1` are affected).
+- Updated the draft WinGet manifest schema (`packaging/winget/johnny4young.gos.yaml`) from `1.6.0` to `1.28.0` and added `python`, `unzip`, and `github-cli` to the draft AUR `optdepends` (`packaging/aur/PKGBUILD`, `packaging/aur/.SRCINFO`).
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.
+
+### Fixed
+
+- Offline support-window lookups (`gos status`, `gos current`, and `gos doctor`) now use a fresh `feed-all.json` cache when it is newer than `feed-default.json`, instead of an older or stale window.
+- Non-root `install.sh` runs now verify the release attestation with the caller's `gh` Sigstore cache first instead of starting with a cold temporary cache on every install, falling back to an isolated temporary cache when the caller's cache cannot load Sigstore's trust root; root runs still isolate the cache so `sudo` never writes root-owned files into the user's `HOME`, and so do runs without `HOME`, where `gh` would write to a shared temporary directory and the current one.
+- **Security:** `scripts/update-homebrew-tap.sh` now keeps `StrictHostKeyChecking=yes` by falling back to GitHub's pinned SSH host keys when `api.github.com/meta` is unreachable (removing the `accept-new` fallback), and skips with a warning instead of downgrading the Homebrew tap when an older release is republished.
+
+### Performance
+
+- Commands that take a mutation lock no longer fork `sed` to read its metadata, and resolve the host name once however many locks they take or how long they wait for one.
 
 ## [1.14.0] - 2026-12-25
 

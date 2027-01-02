@@ -14,10 +14,23 @@
     "source": {
       "type": "string",
       "description": "File the version was read from."
+    },
+    "directive": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "go",
+        "toolchain",
+        null
+      ],
+      "description": "Directive that selected the version in go.mod or go.work (\"go\" or \"toolchain\"), or null for .go-version and .tool-versions."
     }
   },
   "required": [
     "version",
-    "source"
+    "source",
+    "directive"
   ]
 }

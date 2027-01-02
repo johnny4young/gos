@@ -19,14 +19,14 @@ _gos() {
     'bisect:Binary search Go versions in side-by-side mode to find the first release where a command fails (defaults to GOTOOLCHAIN=local)'
     'check:Check whether newer stable Go or gos releases are available (no install)'
     'current:Show the currently active Go version'
-    'list:List available Go versions (or locally installed ones); --minor keeps the newest per minor'
+    'list:List available Go versions (or locally installed ones); --minor keeps the newest per minor, --supported limits to security-supported lines'
     'platforms:List supported OS/arch archives for a Go version'
     'status:Show an offline dashboard for gos and the active Go'
     'which:Show the active or side-by-side Go binary path'
     'verify:Re-verify an installed Go file by file against the official go.dev archive and its checksum'
     'prune:Remove cached Go archives; --rollback also removes the rollback copy, --dry-run only previews'
     'doctor:Diagnose gos, Go, PATH, and local tool dependencies; --fix creates safe missing directories and prints the shell setup line'
-    'env:Print the PATH setup line or an opt-in per-shell auto-switch hook'
+    'env:Print the PATH setup line, per-shell auto-switch hook, or direnv helper'
     'completions:Print a Bash, Zsh, or Fish completion script (or install it with --install)'
     'self-update:Update gos itself to the latest verified release'
     'self-verify:Verify the running gos script against its release checksums and build attestation'
@@ -45,7 +45,7 @@ _gos() {
     args)
       case "${line[1]}" in
         latest)
-          _arguments '--pre[Include pre-release (rc/beta) versions]'
+          _arguments '--pre[Include pre-release (rc/beta) versions]' '--json[Output machine-readable JSON]'
           ;;
         prune)
           _arguments '--rollback[Also remove the rollback installation]' '--dry-run[Preview removals without deleting]' '--json[Output machine-readable JSON]'
@@ -71,6 +71,7 @@ _gos() {
           _arguments '--from-file[Install from a local Go archive instead of downloading]:archive:_files' \
             '--sha256[Expected SHA256 digest of the local archive]:digest:' \
             '--pre[With latest, include pre-release (rc/beta) versions]' \
+            '--json[Output machine-readable JSON]' \
             "1:Go version:(${versions[*]})"
           ;;
         run | each)
@@ -150,16 +151,16 @@ _gos() {
           _arguments '--json[Output machine-readable JSON]'
           ;;
         list)
-          _arguments '--installed[List locally installed versions]' '--minor[Keep only the newest version per minor]' '--json[Output machine-readable JSON]'
+          _arguments '--installed[List locally installed versions]' '--minor[Keep only the newest version per minor]' '--supported[Limit to security-supported Go release lines]' '--json[Output machine-readable JSON]'
           ;;
         rollback)
-          _arguments '--dry-run[Preview the rollback without switching]'
+          _arguments '--dry-run[Preview the rollback without switching]' '--json[Output machine-readable JSON]'
           ;;
         help)
           _describe -t commands 'gos command' commands
           ;;
         env)
-          _arguments '--fish[Emit fish shell syntax]' '--auto[Emit opt-in auto-switch hook]' '--json[Output machine-readable JSON]'
+          _arguments '--fish[Emit fish shell syntax]' '--auto[Emit opt-in auto-switch hook]' '--direnv[Emit direnv use_gos helper]' '--json[Output machine-readable JSON]'
           ;;
         completions)
           _arguments '--install[Write the completion to the standard per-user directory]' '*:shell:(bash zsh fish)'

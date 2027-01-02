@@ -101,23 +101,17 @@ assert_contains "$output" '"name":"lock","status":"ok","message":"another gos op
 pass "a lock directory without a pid file is reported as held, never stale"
 
 case_dir="${test_root}/leading-json"
-run_gos "$case_dir" bash "$script" --json install 1.21.6
-[ "$status" -ne 0 ] || fail "gos --json install should be rejected"
-assert_contains "$output" "gos install does not support --json" "leading --json rejected for install"
-if [ -s "${case_dir}/urls.log" ]; then
-  fail "a rejected leading --json must fail before network access"
-fi
 run_gos "$case_dir" bash "$script" --json run 1.21.6 -- go version
 [ "$status" -ne 0 ] || fail "gos --json run should be rejected"
 assert_contains "$output" "gos run does not support --json" "leading --json rejected for run"
+run_gos "$case_dir" bash "$script" --json uninstall 1.21.6
+[ "$status" -ne 0 ] || fail "gos --json uninstall should be rejected"
+assert_contains "$output" "gos uninstall does not support --json" "leading --json rejected for uninstall"
+if [ -s "${case_dir}/urls.log" ]; then
+  fail "a rejected leading --json must fail before network access"
+fi
 mkdir -p "${case_dir}/project"
 printf '1.21.6\n' >"${case_dir}/project/.go-version"
-run_gos "$case_dir" bash "$script" --json use "${case_dir}/project"
-[ "$status" -ne 0 ] || fail "gos --json use without --print should be rejected"
-assert_contains "$output" "gos use supports --json only together with --print" "leading --json use requires print"
-if [ -s "${case_dir}/urls.log" ]; then
-  fail "a rejected leading --json use must fail before network access"
-fi
 run_gos "$case_dir" bash "$script" --json use --print "${case_dir}/project"
 [ "$status" -eq 0 ] || fail "gos --json use --print failed: ${output}"
 assert_json "$output" "leading --json use --print"
@@ -274,7 +268,7 @@ GOS_TEST_GO_BROKEN=1 run_gos "$case_dir" bash "$script" install 1.21.6
 pass "a broken go binary on PATH does not abort gos"
 
 case_dir="${test_root}/install-extra-arg"
-run_gos "$case_dir" bash "$script" install 1.21.6 --json
+run_gos "$case_dir" bash "$script" install 1.21.6 --bogus
 [ "$status" -ne 0 ] || fail "install with trailing argument should fail"
 assert_contains "$output" "unexpected argument for gos install" "install trailing argument"
 pass "install rejects trailing arguments instead of ignoring them"
@@ -321,7 +315,7 @@ pass "unknown commands suggest close-typo commands by edit distance"
 case_dir="${test_root}/help-topic"
 run_gos "$case_dir" bash "$script" help list
 [ "$status" -eq 0 ] || fail "help list failed: ${output}"
-assert_contains "$output" "Usage: gos list [--installed] [--minor]" "help topic usage"
+assert_contains "$output" "Usage: gos list [--installed] [--minor] [--supported] [--json]" "help topic usage"
 assert_contains "$output" "List available Go versions" "help topic description"
 assert_not_contains "$output" "COMMANDS:" "help topic omits the full listing"
 run_gos "$case_dir" bash "$script" help isntall
@@ -347,7 +341,7 @@ while IFS='|' read -r command_name command_usage _description; do
     || fail "error usage ${command_name} diverged from help: ${output}"
 done <<<"$(bash "$script" __commands --details)"
 run_gos "$case_dir" bash "$script" help use
-assert_contains "$output" 'use [--print [--json]] [version or path]' "conditional use JSON usage"
+assert_contains "$output" 'use [--print] [version or path] [--json]' "use JSON usage"
 # Every subcommand accepts --help/-h without taking locks or touching network.
 mkdir -p "${case_dir}/go.gos-lock"
 printf '%s\n' "$$" >"${case_dir}/go.gos-lock/pid"
