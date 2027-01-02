@@ -1308,7 +1308,7 @@ _gos_feed_cache_fresh() {
 
   _gos_feed_cache_enabled || return 1
   ttl=$(_gos_feed_ttl_seconds) || return 1
-  [ -f "$cache_file" ] || return 1
+  [ -f "$cache_file" ] && [ -r "$cache_file" ] || return 1
   mtime=$(_gos_file_mtime "$cache_file") || return 1
   case "$mtime" in '' | *[!0-9]*) return 1 ;; esac
   now=$(date +%s 2>/dev/null) || return 1
@@ -1328,6 +1328,8 @@ _gos_write_feed_cache() {
   local include_all="$1" json="$2" cache_file tmp_file
 
   _gos_feed_cache_enabled || return 0
+  # A captive portal answers 200 too; caching it would outlast the portal.
+  [ -n "$(_gos_feed_versions "$json" 2>/dev/null)" ] || return 0
   cache_file=$(_gos_feed_cache_path "$include_all")
   if ! mkdir -p "$GOS_CACHE_DIR" 2>/dev/null; then
     _gos_warning "could not write Go downloads feed cache at ${GOS_CACHE_DIR}."

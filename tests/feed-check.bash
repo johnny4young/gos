@@ -815,6 +815,41 @@ for parsers in jq python3 none; do
   assert_status 3 "$status" "platforms unusable full feed (${parsers})" "$output"
   assert_contains "$output" "could not read the Go downloads feed" "platforms unusable full feed (${parsers})"
 done
+
+# An unreadable default cache is no default cache (root and Windows still read it).
+printf '[]\n' >"${case_dir}/cache/feed-default.json"
+cat >"${case_dir}/cache/feed-all.json" <<'JSON'
+[{"version": "go1.19.13", "files": [{"os": "linux", "arch": "amd64", "kind": "archive"}]}]
+JSON
+chmod 000 "${case_dir}/cache/feed-default.json"
+if [ -r "${case_dir}/cache/feed-default.json" ]; then
+  skip_assertion "platforms unreadable default cache skipped: chmod 000 not enforced"
+else
+  GOS_TEST_DOWNLOAD_MODE=fail-all run_gos "$case_dir" bash "$script" platforms 1.19.13 --json
+  assert_status 0 "$status" "platforms unreadable default cache" "$output"
+  [ "$output" = '{"version":"go1.19.13","platforms":["linux/amd64"]}' ] \
+    || fail "platforms unreadable default cache mismatch: ${output}"
+  assert_platforms_urls "" "platforms unreadable default cache"
+fi
+chmod 644 "${case_dir}/cache/feed-default.json"
+
+# With the default TTL, a captive portal answer is not cached, so the next run
+# recovers as soon as the network does.
+rm -f "${case_dir}"/cache/feed-*.json
+for parsers in jq python3 none; do
+  if [ "$parsers" != "none" ] && ! command -v "$parsers" >/dev/null 2>&1; then
+    skip_assertion "platforms portal recovery skipped for ${parsers}: not installed"
+    continue
+  fi
+  GOS_TEST_PARSERS="$parsers" GOS_TEST_FEED_DEFAULT_FILE="${case_dir}/portal.html" \
+    GOS_TEST_FEED_ALL_FILE="${case_dir}/portal.html" run_gos "$case_dir" bash "$script" platforms 1.21.6
+  assert_status 3 "$status" "platforms behind a portal (${parsers})" "$output"
+  GOS_TEST_PARSERS="$parsers" run_gos "$case_dir" bash "$script" platforms 1.21.6
+  assert_status 0 "$status" "platforms after the portal (${parsers})" "$output"
+  assert_contains "$output" "linux/amd64" "platforms after the portal (${parsers})"
+  assert_platforms_urls "$default_url" "platforms after the portal (${parsers})"
+  rm -f "${case_dir}"/cache/feed-*.json
+done
 pass "platforms queries the default feed first and escalates to include=all only on miss"
 
 # One feed with null and missing fields: the three parsers answer alike, never
