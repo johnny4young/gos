@@ -324,3 +324,42 @@ GOS_TEST_UNAME_S="Linux" GOS_TEST_SW_VERS_LOG="$test_root/sw_vers.log" GOS_TEST_
   bash -c '. "$1"; _gos_init_macos_version; value=$(_gos_macos_version); [ -z "$value" ]' _ "$test_root/functions.bash"
 [ "$(wc -l <"$test_root/sw_vers.log" | tr -d ' ')" -eq 0 ] || fail "non-darwin should never run sw_vers"
 pass "macOS version detection is lazy, memoized across success/failure, and skipped off darwin"
+
+# 32-bit ARM maps to armv6l in Linux archive names and arm in non-Linux archive
+# names (FreeBSD, OpenBSD, NetBSD, etc.), while Go's runtime GOARCH is always
+# arm. Other architectures pass through unchanged.
+arm_mapping_table() {
+  cat <<'TABLE'
+linux|armv6l|armv6l|arm
+freebsd|armv6l|arm|arm
+openbsd|armv6l|arm|arm
+netbsd|armv6l|arm|arm
+windows|armv6l|arm|arm
+darwin|armv6l|arm|arm
+linux|amd64|amd64|amd64
+freebsd|amd64|amd64|amd64
+freebsd|arm64|arm64|arm64
+openbsd|arm64|arm64|arm64
+netbsd|386|386|386
+freebsd|riscv64|riscv64|riscv64
+TABLE
+}
+
+bash -c '
+  set -euo pipefail
+  . "$1"
+  while IFS="|" read -r os arch expected_archive expected_goarch; do
+    [ -n "$os" ] || continue
+    got_archive=$(_gos_archive_arch "$os" "$arch")
+    [ "$got_archive" = "$expected_archive" ] || {
+      printf "archive arch for %s/%s: expected %s, got %s\n" "$os" "$arch" "$expected_archive" "$got_archive" >&2
+      exit 1
+    }
+    got_goarch=$(_gos_goarch "$arch")
+    [ "$got_goarch" = "$expected_goarch" ] || {
+      printf "goarch for %s: expected %s, got %s\n" "$arch" "$expected_goarch" "$got_goarch" >&2
+      exit 1
+    }
+  done
+' _ "$test_root/functions.bash" < <(arm_mapping_table) || fail "_gos_archive_arch / _gos_goarch mapping mismatch"
+pass "_gos_archive_arch and _gos_goarch map armv6l to arm off Linux and in GOARCH"

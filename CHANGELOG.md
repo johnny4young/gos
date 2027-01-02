@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- 32-bit ARM (`armv6l`) on FreeBSD, OpenBSD, and NetBSD now maps to `arm` for archive downloads, checksum lookups, `gos verify`, and `gos install --from-file`, matching the filenames and `go version` platform strings published on `go.dev/dl/` while keeping `linux-armv6l` unchanged.
 - Non-root `install.sh` runs now verify the release attestation with the caller's `gh` Sigstore cache first instead of starting with a cold temporary cache on every install, falling back to an isolated temporary cache when the caller's cache cannot load Sigstore's trust root; root runs still isolate the cache so `sudo` never writes root-owned files into the user's `HOME`, and so do runs without `HOME`, where `gh` would write to a shared temporary directory and the current one.
 - **Security:** `scripts/update-homebrew-tap.sh` now keeps `StrictHostKeyChecking=yes` by falling back to GitHub's pinned SSH host keys when `api.github.com/meta` is unreachable (removing the `accept-new` fallback), and skips with a warning instead of downgrading the Homebrew tap when an older release is republished.
 

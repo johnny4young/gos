@@ -546,6 +546,28 @@ _gos_arch_for() {
   printf '%s\n' "$arch"
 }
 
+# Archive arch in go.dev/dl filenames: only Linux uses armv6l; other OSes
+# (FreeBSD, OpenBSD, NetBSD, etc.) publish 32-bit ARM archives as arm.
+_gos_archive_arch() {
+  local os="$1" arch="$2"
+  if [ "$arch" = "armv6l" ] && [ "$os" != "linux" ]; then
+    printf '%s\n' "arm"
+  else
+    printf '%s\n' "$arch"
+  fi
+}
+
+# Go runtime GOARCH (`go version` and golang.org/toolchain sumdb modules):
+# 32-bit ARM is always arm on every OS.
+_gos_goarch() {
+  local arch="$1"
+  if [ "$arch" = "armv6l" ]; then
+    printf '%s\n' "arm"
+  else
+    printf '%s\n' "$arch"
+  fi
+}
+
 _gos_detect_arch() {
   local raw_arch
   raw_arch=$(uname -m)
@@ -3558,8 +3580,7 @@ _gos_verify_sumdb() {
     return 1
   fi
 
-  sumdb_arch="$arch"
-  [ "$sumdb_arch" != "armv6l" ] || sumdb_arch="arm"
+  sumdb_arch=$(_gos_goarch "$arch")
   mod_ver="v0.0.1-go${version}.${os}-${sumdb_arch}"
   mod_prefix="${mod_path}@${mod_ver}"
   sumdb_base=$(_gos_sumdb_base_url)
@@ -4275,7 +4296,7 @@ _gos_hint_from_file_arch() {
 # and verify so both apply exactly the same trust rules.
 _gos_obtain_archive() {
   local version="$1" include_all_checksums="$2" tmp_dir="$3" private="${4:-false}"
-  local os arch ext pkg url tmp_file
+  local os arch pkg_arch ext pkg url tmp_file
   _gos_obtained_archive=""
   _gos_obtained_ext=""
   _gos_obtained_pkg=""
@@ -4300,7 +4321,8 @@ _gos_obtain_archive() {
   if [ -z "$GOS_ARCHIVE_FROM_FILE" ] && [ "$arch" != "$(_gos_arch)" ]; then
     _gos_progress "go${version} has no ${os}-$(_gos_arch) build; using ${os}-${arch}, which needs Rosetta 2."
   fi
-  pkg="go${version}.${os}-${arch}.${ext}"
+  pkg_arch=$(_gos_archive_arch "$os" "$arch")
+  pkg="go${version}.${os}-${pkg_arch}.${ext}"
   url="$(_gos_archive_base_url)/${pkg}"
   tmp_file="${tmp_dir}/${pkg}"
 
@@ -4637,8 +4659,7 @@ _gos_install_version() {
     # A digest binds bytes, not the version/platform requested by the operator.
     # Suppress Go's per-project toolchain selection when identifying those bytes.
     local reported expected_platform
-    expected_platform="$(_gos_os)/${_gos_obtained_arch}"
-    [ "$expected_platform" != "linux/armv6l" ] || expected_platform="linux/arm"
+    expected_platform="$(_gos_os)/$(_gos_goarch "$_gos_obtained_arch")"
     reported=$(_gos_run_go_version "${staged_go_dir}/bin/go" 2>/dev/null) || reported=""
     reported="${reported%$'\r'}"
     if [ "$reported" != "go version go${version} ${expected_platform}" ]; then
