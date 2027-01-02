@@ -20,8 +20,10 @@ assert_contains "$output" "Checksum verified." "wget install verifies"
 [ ! -s "${case_dir}/curl-args.log" ] || fail "wget mode must not reach curl: $(cat "${case_dir}/curl-args.log")"
 archive_wget=$(grep 'go1.21.6.darwin-arm64.tar.gz' "${case_dir}/wget-args.log" | tail -n 1 || true)
 assert_contains "$archive_wget" "--https-only --secure-protocol=TLSv1_2 --timeout=15 --tries=3" "wget archive hardening flags"
+assert_contains "$archive_wget" "-e netrc=off" "wget archive skips netrc"
 assert_contains "$archive_wget" "-qO ${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial" "wget archive downloads into the partial"
 feed_wget=$(grep 'mode=json' "${case_dir}/wget-args.log" | head -n 1 || true)
+assert_contains "$feed_wget" "-e netrc=off" "wget feed skips netrc"
 assert_contains "$feed_wget" "-qO- https://go.dev/dl/?mode=json" "wget feed fetch streams to stdout"
 pass "the wget branch installs and verifies like curl"
 
@@ -30,7 +32,18 @@ GOS_TEST_DOWNLOADER=wget run_gos "$case_dir" bash "$script" list --json
 [ "$status" -eq 0 ] || fail "list via wget failed: ${output}"
 assert_json "$output" "list --json via wget"
 assert_contains "$output" '"versions":["go1.20.0","go1.21rc1","go1.21.6","go1.22rc1"]' "wget list json"
+[ -s "${case_dir}/wget-args.log" ] || fail "wget-list must invoke wget"
+! grep -Fqv -- '-e netrc=off' "${case_dir}/wget-args.log" \
+  || fail "every wget call must skip netrc: $(cat "${case_dir}/wget-args.log")"
 pass "the wget branch serves discovery commands"
+
+case_dir="${test_root}/wget-mirror"
+GOS_TEST_DOWNLOADER=wget GOS_TEST_MIRROR=https://mirror.test.invalid/dl run_gos "$case_dir" bash "$script" install 1.21.6
+[ "$status" -eq 0 ] || fail "mirror install via wget failed: ${output}"
+[ -x "${case_dir}/go/bin/go" ] || fail "mirror install via wget left no go binary"
+mirror_wget=$(grep 'mirror.test.invalid/dl/go1.21.6.darwin-arm64.tar.gz' "${case_dir}/wget-args.log" | tail -n 1 || true)
+assert_contains "$mirror_wget" "-e netrc=off" "wget mirror archive skips netrc"
+pass "the wget branch skips ~/.netrc for mirror downloads like curl"
 
 # wget -O restarts a file, so gos must not promise a resume it cannot do.
 case_dir="${test_root}/wget-partial"
