@@ -1004,6 +1004,7 @@ assert(readme.include?("gos status --json"), "README must document status JSON")
 assert(readme.include?("GOS_FEED_TTL"), "README must document feed cache TTL")
 assert(readme.include?("gos doctor --fix"), "README must document doctor --fix")
 assert(readme.include?("gos env --auto"), "README must document env --auto")
+assert(readme.include?("gos env --direnv"), "README must document env --direnv")
 assert(readme.include?(".gos-lock"), "README must mention the concurrent-operation guard")
 assert(bash_completion.include?("__versions --remote-cached"), "Bash completion must use cached dynamic versions")
 assert(zsh_completion.include?("__versions --remote-cached"), "Zsh completion must use cached dynamic versions")
@@ -1018,6 +1019,9 @@ assert(fish_completion_file.include?("-l fix"), "Fish completion must include do
 assert(bash_completion.include?("--auto"), "Bash completion must include env --auto")
 assert(zsh_completion.include?("--auto"), "Zsh completion must include env --auto")
 assert(fish_completion_file.include?("-l auto"), "Fish completion must include env --auto")
+assert(bash_completion.include?("--direnv"), "Bash completion must include env --direnv")
+assert(zsh_completion.include?("--direnv"), "Zsh completion must include env --direnv")
+assert(fish_completion_file.include?("-l direnv"), "Fish completion must include env --direnv")
 
 assert(contributing.include?("_gos_command_manifest"), "CONTRIBUTING must point command changes at the manifest")
 assert(contributing.include?("scripts/sync-command-surfaces.bash --write"), "CONTRIBUTING must document command surface sync writes")
@@ -1191,7 +1195,7 @@ assert(map_sections == real_sections, "gos.sh section map #{map_sections.inspect
 # section. Internal state variables are recognised by prefix.
 env_manifest = `bash gos.sh __env`.lines.map { |line| line.split("|").first }
 assert($?.success? && !env_manifest.empty?, "gos __env must print the environment manifest")
-internal_prefixes = %w[GOS_AUTO_PWD GOS_AUTO_MANIFEST GOS_AUTO_INSTALLED GOS_AUTO_STATE GOS_AUTO_BIN GOS_AUTO_HINTED GOS_DOCTOR_ GOS_EXIT_ GOS_FEED_JSON_ GOS_FEED_PARSER GOS_LAST_ERROR GOS_OUTPUT_JSON GOS_PS_ GOS_SUDO_TARGET GOS_ACTIVATION_BACKUP GOS_REPLACEMENT_ GOS_COMPLETED_PARTIAL GOS_TMP_DIR GOS_LOCK_DIR GOS_RELEASE_REPO GOS_RELEASE_BASE_URL GOS_RELEASE_SIGNER_WORKFLOW GOS_VERSION GOS_JSON_COMMANDS GOS_PROGRESS_FD GOS_VERSIONS_MODE_EXAMPLE GOS_TEST_]
+internal_prefixes = %w[GOS_AUTO_PWD GOS_AUTO_MANIFEST GOS_AUTO_INSTALLED GOS_AUTO_STATE GOS_AUTO_BIN GOS_AUTO_HINTED GOS_DIRENV_DIR GOS_DIRENV_BIN GOS_DOCTOR_ GOS_EXIT_ GOS_FEED_JSON_ GOS_FEED_PARSER GOS_LAST_ERROR GOS_OUTPUT_JSON GOS_PS_ GOS_SUDO_TARGET GOS_ACTIVATION_BACKUP GOS_REPLACEMENT_ GOS_COMPLETED_PARTIAL GOS_TMP_DIR GOS_LOCK_DIR GOS_RELEASE_REPO GOS_RELEASE_BASE_URL GOS_RELEASE_SIGNER_WORKFLOW GOS_VERSION GOS_JSON_COMMANDS GOS_PROGRESS_FD GOS_VERSIONS_MODE_EXAMPLE GOS_TEST_]
 gos_sh.scan(/\$\{(GOS_[A-Z0-9_]+|NO_COLOR|TERM|XDG_[A-Z0-9_]+|GOTOOLCHAIN|GOWORK)[:}-]/).flatten.uniq.each do |name|
   next if internal_prefixes.any? { |prefix| prefix.end_with?("_") ? name.start_with?(prefix) : name == prefix }
   assert(env_manifest.include?(name), "gos.sh reads #{name} but _gos_env_manifest does not document it")

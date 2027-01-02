@@ -475,7 +475,7 @@ Bare `gos` prints a three-line status (active Go, project version or no manifest
 | `gos verify [version] [--json]` | Re-verify an installed Go file by file against the official go.dev archive and its checksum |
 | `gos prune [--rollback] [--dry-run] [--json]` | Remove cached Go archives; `--rollback` also removes the rollback copy, `--dry-run` only previews |
 | `gos doctor [--fix] [--json]` | Diagnose gos, Go, PATH, and local tool dependencies; `--fix` creates safe missing directories and prints the shell setup line |
-| `gos env [--fish] [--auto] [--json]` | Print the PATH setup line or an opt-in per-shell auto-switch hook |
+| `gos env [--fish] [--auto] [--direnv] [--json]` | Print the PATH setup line, per-shell auto-switch hook, or direnv helper |
 | `gos completions <shell> [--install]` | Print a Bash, Zsh, or Fish completion script (or install it with `--install`) |
 | `gos self-update` | Update gos itself to the latest verified release |
 | `gos self-verify [--json]` | Verify the running gos script against its release checksums and build attestation |
@@ -741,6 +741,24 @@ pinned project), run `export GOS_AUTO_SWITCH=0` (`set -gx GOS_AUTO_SWITCH 0` in
 Fish). At the next prompt the project's Go leaves `PATH` and the version
 activated with `gos use` applies. Resume with `unset GOS_AUTO_SWITCH`
 (`set -e GOS_AUTO_SWITCH` in Fish) or `export GOS_AUTO_SWITCH=1`.
+
+If you use [direnv](https://direnv.net/), install the `use_gos` helper instead of the prompt hook:
+
+```bash
+mkdir -p ~/.config/direnv/lib
+gos env --direnv > ~/.config/direnv/lib/gos.sh
+```
+
+Then put `use gos` in a project's `.envrc` and run `direnv allow`. Like the hook,
+`use_gos` stays offline, needs `GOS_HOME` or `GOS_VERSIONS_DIR`, and prints a hint
+when it finds no usable version file or the version is not installed. direnv reloads
+the project when a version file, here or in a parent directory, or the set of
+installed versions changes.
+
+Use the hook or direnv, not both: each restores `PATH` on its own, so a project's Go
+can stay on `PATH` after you leave it. To keep the hook line in your shell profile,
+add `export GOS_AUTO_SWITCH=0` before it. That variable pauses only the hook, not
+`use gos`.
 
 > **Note:** For safety, `GOS_INSTALL_DIR` must have at least 2 path components and the basename must contain "go" (e.g. `mygo`, `golang`, `.go` all work). System-critical paths like `/usr` or `/etc` are rejected.
 
