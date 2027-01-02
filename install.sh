@@ -223,6 +223,31 @@ _gos_verify_release_attestation() {
   return 0
 }
 
+_gh_lacks_trust_root() {
+  [ "$_GOS_ATTESTATION_STATE" = "failed" ] || return 1
+  case "$_GOS_ATTESTATION_DETAIL" in
+    *"igstore verifier"* | *"trusted root"* | *"verifier is not available"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_gh_trust_root_hint() {
+  echo "gh could not load Sigstore's trust root, so it checked nothing. Update gh, or allow access to tuf-repo-cdn.sigstore.dev and tuf-repo.github.com, then retry." >&2
+}
+
+# Root must not write to the user's HOME, and without HOME gh writes to the shared
+# temp and current directories. Others fall back if their own cache fails.
+_gos_verify_release_attestation_isolating() {
+  local file="$1" cache_dir="$2" uid isolate=0
+  uid=$(id -u 2>/dev/null) || uid="${EUID:-}"
+  if [ "$uid" = "0" ] || [ -z "${HOME:-}" ]; then isolate=1; fi
+  [ "$isolate" = "1" ] || _gos_verify_release_attestation "$file"
+  if [ "$isolate" = "1" ] || _gh_lacks_trust_root; then
+    XDG_CACHE_HOME="$cache_dir" XDG_STATE_HOME="$cache_dir" \
+      _gos_verify_release_attestation "$file"
+  fi
+}
+
 # Prove that the release workflow built the download. Scripts from main have no attestation.
 _verify_attestation() {
   local file="$1" detail
@@ -230,9 +255,7 @@ _verify_attestation() {
   [ "$GOS_RELEASE_TAG" != "UPDATE_ON_RELEASE" ] || return 0
 
   ! command -v gh &>/dev/null || echo "Verifying the release attestation..."
-  # Under sudo, gh would leave a root-owned cache in the user's HOME.
-  XDG_CACHE_HOME="${GOS_TMP_DIR}/gh" XDG_STATE_HOME="${GOS_TMP_DIR}/gh" \
-    _gos_verify_release_attestation "$file"
+  _gos_verify_release_attestation_isolating "$file" "${GOS_TMP_DIR}/gh"
   if [ "$_GOS_ATTESTATION_STATE" = "verified" ]; then
     echo "Attestation verified (${GOS_RELEASE_SIGNER_WORKFLOW})."
     return 0
@@ -241,14 +264,11 @@ _verify_attestation() {
   detail="${_GOS_ATTESTATION_DETAIL:-gh could not verify}"
   if [ "$_GOS_ATTESTATION_STATE" = "failed" ]; then
     echo "Error: release attestation verification failed (${detail}). Aborting." >&2
-    case "$detail" in
-      *"igstore verifier"* | *"trusted root"* | *"verifier is not available"*)
-        echo "gh could not load Sigstore's trust root, so it checked nothing. Update gh, or allow access to tuf-repo-cdn.sigstore.dev and tuf-repo.github.com, then retry." >&2
-        ;;
-      *"open local artifact"*)
-        echo "gh cannot see the installer's temporary directory. Set TMPDIR to a directory gh can open, then retry." >&2
-        ;;
-    esac
+    if _gh_lacks_trust_root; then
+      _gh_trust_root_hint
+    elif [[ "$detail" == *"open local artifact"* ]]; then
+      echo "gh cannot see the installer's temporary directory. Set TMPDIR to a directory gh can open, then retry." >&2
+    fi
     return 1
   fi
 

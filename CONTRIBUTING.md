@@ -118,10 +118,10 @@ unless GNU `gnubin` directories precede it.
 
 ## Optional suite observations
 
-Use `scripts/run-tests.bash --jobs 2 --summary /tmp/gos-suite-summary.json` to
+Use `scripts/run-tests.bash --jobs auto --summary /tmp/gos-suite-summary.json` to
 record per-suite whole-second durations, pass/partial/fail/OS-skip status, exit status,
 host/target OS, Bash version and source HEAD/dirty state. It adds no runtime
-dependency and does not change test criteria or the portable wave scheduler.
+dependency and does not change test criteria.
 The summary is written atomically even when a child fails; missing/corrupt
 status, duration or log evidence fails closed. Exported sources have a null HEAD.
 CI retains separate current-Bash and Bash 3.2 observations from Linux.

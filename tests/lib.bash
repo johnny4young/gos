@@ -134,6 +134,9 @@ write_fake_gh() {
 #!/usr/bin/env bash
 # Messages copy what gh 2.107 prints when its output is captured.
 printf 'GH_HOST=%s %s\n' "${GH_HOST:-}" "$*" >>"$GOS_TEST_GH_LOG"
+if [ -n "${GOS_TEST_GH_ENV_LOG:-}" ]; then
+  printf 'XDG_CACHE_HOME=%s XDG_STATE_HOME=%s\n' "${XDG_CACHE_HOME:-}" "${XDG_STATE_HOME:-}" >>"$GOS_TEST_GH_ENV_LOG"
+fi
 api='https://api.github.com/repos/johnny4young/gos/attestations/sha256:aaaa'
 case "${GOS_TEST_GH_MODE:-verified}" in
   verified) exit 0 ;;
@@ -155,6 +158,13 @@ case "${GOS_TEST_GH_MODE:-verified}" in
   no-trusted-root) echo 'error creating Sigstore verifier: no valid Sigstore verifiers could be initialized' >&2; exit 1 ;;
   old-trusted-root) printf '\nError: failed to find recognized issuer from bundle content: failed to create Public Good Sigstore verifier: failed to get trusted root: unsupported tlog public key type: PKIX_ED25519\n' >&2; exit 1 ;;
   tuf-blocked) echo 'error creating Sigstore verifier: failed to create TUF client: tuf refresh failed: Get "https://tuf-repo-cdn.sigstore.dev/13.root.json": proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused' >&2; exit 1 ;;
+  unusable-caller-cache)
+    if [ "${XDG_CACHE_HOME:-}" = "${GOS_TEST_CALLER_CACHE:-}" ]; then
+      echo 'error creating Sigstore verifier: no valid Sigstore verifiers could be initialized' >&2
+      exit 1
+    fi
+    mkdir -p "${XDG_CACHE_HOME}/gh" "${XDG_STATE_HOME}/gh"
+    ;;
   writes-cache) mkdir -p "${XDG_CACHE_HOME}/gh" "${XDG_STATE_HOME}/gh" ;;
   reads-stdin) cat >/dev/null; exit 0 ;;
 esac

@@ -28,7 +28,7 @@ Sections, in file order, with the functions that matter:
 | Section | What lives there |
 |---|---|
 | Configuration | `GOS_*` defaults from the environment (including Unix `GOS_HOME` single-knob derivation); trailing-slash normalization. Every user-facing knob is an env var (see README "Configuration"). |
-| Helpers | `_gos_cleanup_tmp` (the EXIT trap), lazy `_gos_os`/`_gos_arch`/`_gos_macos_version` (arch honors `GOS_ARCH` and detects macOS Rosetta 2), minimum macOS guard (`_gos_min_macos_for_go`, `_gos_platform_supports`, `GOS_ALLOW_UNSUPPORTED_OS`), JSON escaping, color gating (`_gos_color_enabled` is TTY-only and off under `--json`/`NO_COLOR`), `_gos_error`/`_gos_warning`/`_gos_progress`, path validation (`_gos_reject_unsafe_path`, `_gos_validate_install_dir`, `_gos_validate_versions_dir`, `_gos_validate_cache_dir`), download helpers (`_gos_download`, `_gos_download_stdout`, BusyBox `wget` detection). |
+| Helpers | `_gos_cleanup_tmp` (the EXIT trap), lazy `_gos_os`/`_gos_arch`/`_gos_macos_version` (arch honors `GOS_ARCH` and detects macOS Rosetta 2), minimum macOS guard (`_gos_min_macos_for_go`, `_gos_platform_supports`, `GOS_ALLOW_UNSUPPORTED_OS`), JSON escaping, color gating (`_gos_color_enabled` is TTY-only and off under `--json`/`NO_COLOR`), `_gos_error`/`_gos_warning`/`_gos_progress`, version normalization (`_gos_normalize_version`), path validation (`_gos_reject_unsafe_path`, `_gos_validate_install_dir`, `_gos_validate_versions_dir`, `_gos_validate_cache_dir`), download helpers (`_gos_download`, `_gos_download_stdout`, BusyBox `wget` detection). |
 | Go downloads feed | `_gos_feed_json` (memoized per run, optional on-disk TTL cache), the jq → python3 → grep parser cascade (`_gos_feed_versions`, `_gos_fetch_checksum`, `_gos_platforms_for_version`), `_gos_resolve_latest` (macOS-compatible latest selection), `_gos_resolve_bare_minor`. |
 | Checksums and cache | `_gos_sha256` (`sha256sum`, `shasum`, BSD `sha256 -q`, NetBSD `cksum -a sha256 -q`), `_gos_try_cache`, `_gos_store_cache`, per-archive `.partial.lock` concurrency guard, fail-closed checksum policy (`GOS_REQUIRE_CHECKSUM` / `GOS_ALLOW_UNVERIFIED`), the `.sha256` companion fallback. |
 | Privilege and locking | `_gos_needs_sudo` / `_gos_sudo` / `_gos_sudo_for` (escalation decided per target path), `_gos_check_tree_ownership`, `_gos_acquire_lock` / `_gos_release_lock` / `_gos_lock_state`. |
@@ -43,8 +43,8 @@ Sections, in file order, with the functions that matter:
 ## The command manifest
 
 `_gos_command_manifest` reads a heredoc of `name|usage|description|group` lines and
-formats effective usage by appending JSON options from `GOS_JSON_COMMANDS`.
-The conditional `use [--print [--json]]` form stays in its manifest entry.
+formats effective usage by appending JSON options from `GOS_JSON_COMMANDS`
+(including `use`, which supports `--json` with or without `--print`).
 Entries are ordered by task group for help and generated command lists.
 `__commands --details` retains the three-field `name|usage|description` format;
 `__commands --details --json` includes the additive `group` field.
@@ -228,7 +228,11 @@ path being written is not writable, retrying with `sudo` once when a plain
 attempt fails with a permission error. The decision is made per target path
 (`_gos_sudo_for`): the install slot may be root-owned while the versions tree
 is the user's, and vice versa. No user-controlled string is ever interpolated
-into a `sudo sh -c`.
+into a `sudo sh -c`. `gos` invokes plain `sudo` (never `sudo -n`) so piped
+stdin in an interactive terminal, `SUDO_ASKPASS`, `sudo.conf` askpass helpers,
+and passwordless PAM methods (such as Touch ID) keep working; when taking a
+mutation lock or creating its parent directory fails because `sudo` failed or
+is missing, `_gos_fail_unwritable` classifies it as `permission` (exit `6`).
 
 When a Go tree's target needs `sudo`, or gos already runs as root
 (`_gos_target_is_root_owned`, also used by `_gos_check_tree_ownership`),
@@ -460,8 +464,9 @@ Invariant, enforced by `tests/workflows.bash`: every function that writes under
 - stdout is data; stderr is diagnostics. Errors are `Error: ...` on stderr;
   warnings are `Warning: ...` on stderr. Exit 1 is a generic failure; 2 is
   invalid arguments/configuration, 3 a download/feed failure, 4 a verification
-  failure, and 5 a blocking mutation lock. `gos each` keeps exit 1 when any
-  version fails; `gos run` passes through its child command's exit status.
+  failure, 5 a blocking mutation lock, and 6 a `sudo` failure or absence when
+  writing the mutation lock or its parent directory. `gos each` keeps exit 1
+  when any version fails; `gos run` passes through its child command's exit status.
 - Text gos did not write (manifests, paths, arguments, lock files) may hold
   terminal escapes. The shared printers mask it with `_gos_printable`; a direct
   `printf` or `echo` of such text must call it too. Data on stdout (`which`,
@@ -471,7 +476,7 @@ Invariant, enforced by `tests/workflows.bash`: every function that writes under
   commands listed in `gos help`; fields are only ever added. Every document is
   described by a JSON Schema in `docs/schema/` and `tests/json-schema.bash`
   validates the real outputs against them. Failures print
-  one `{"error":{"code":"usage|network|verification|lock|failure","message":"..."}}`
+  one `{"error":{"code":"usage|network|verification|lock|permission|failure","message":"..."}}`
   document. Doctor retains its diagnostic report and exit 1 for problems;
   invalid doctor arguments still produce a usage error document.
 - `_gos_fail` records a class in the parent process and the EXIT trap promotes
@@ -481,8 +486,9 @@ Invariant, enforced by `tests/workflows.bash`: every function that writes under
   before preflight, but never scan child arguments of `run` or `each`.
 - Bare `gos` is an offline three-line status, including an explicit Project
   line when no manifest is found. `gos help` remains the full command listing.
-- Install progress goes to stdout for `install`/`latest`/`use` and to stderr
-  for `run`/`each`, whose stdout belongs to the command they run.
+- Install progress goes to stdout for `install`/`latest`/`use`, and to stderr
+  under `--json` (for `install`/`latest`/`use`/`rollback`) or for `run`/`each`,
+  whose stdout belongs to the command they run.
 - Color and progress bars appear only on a TTY and never under `--json`,
   `NO_COLOR`, `GOS_NO_COLOR=1`, or `TERM=dumb`.
 
@@ -508,8 +514,9 @@ and fails the run only under `--fail-on-partial`.
 failures, and kills gos between the two renames of a rollback, to prove the
 saga above. `tests/workflows.bash` asserts repository invariants (pinned
 actions, job timeouts, CI concurrency groups, generated surfaces, doc
-fragments). The nightly canary workflow is the only thing that talks to the
-real go.dev.
+fragments). Outside the suites, the nightly canary workflow checks the live
+go.dev, sum.golang.org, and proxy.golang.org endpoints, and the `action` job in
+CI installs a real Go from go.dev.
 
 `tests/windows-lifecycle.ps1`, invoked by the PowerShell installer suite, covers
 shared-directory ownership, legacy installs, invalid receipts, link refusal,
