@@ -257,12 +257,29 @@ assert_contains "$output" "export PATH='${hostile_dir}/go/bin':\"\$PATH\"" "gos 
 unset GOS_TEST_INSTALL_DIR
 pass "PATH notices mask terminal controls and gos env keeps the exact path"
 
+# Stands in for the hook in hook_case: like direnv, restore PATH, then load the
+# project's use_gos.
+# shellcheck disable=SC2016 # Expanded by the session.
+direnv_setup='root="$1" entry_path="$GOS_INSTALL_DIR/bin:$PATH"
+watch_file() { :; }
+PATH_add() { PATH="$1:$PATH"; }
+eval "$(gos env --direnv)"
+__gos_auto_switch() {
+  local dir="$PWD"
+  PATH="$entry_path"
+  unset GOS_DIRENV_DIR GOS_DIRENV_BIN
+  case "${dir}/" in "${root}/project/"*) cd "${root}/project" && use_gos && cd "$dir" ;; esac
+}'
+# shellcheck disable=SC2016 # Expanded by the session.
+hook_setup='eval "$(gos env --auto)"'
+
 # Run one line in a real shell with the auto-switch hook loaded. Expected is
 # "<selected pin>|<next go in the project>|<go outside it>", and every version
 # that gos names must match what that shell ran.
 hook_case() {
-  local name="$1" before="$2" command="$3" expected="$4" selected next outside done_go sentence
-  hook_dir="${test_root}/hook-${hook_shell##*/}-${name}"
+  local name="$1" before="$2" command="$3" expected="$4" selected next outside done_go sentence setup="$hook_setup"
+  [ "$hook_tool" != direnv ] || setup="$direnv_setup"
+  hook_dir="${test_root}/${hook_tool}-${hook_shell##*/}-${name}"
   mkdir -p "${hook_dir}/project" "${hook_dir}/outside" "${hook_dir}/bin"
   printf '#!/usr/bin/env bash\nexec bash "%s" "$@"\n' "$script" >"${hook_dir}/bin/gos"
   chmod +x "${hook_dir}/bin/gos"
@@ -272,15 +289,15 @@ hook_case() {
   ln -s "${hook_dir}/versions/go1.22.0" "${hook_dir}/go"
   cat >"${hook_dir}/session" <<SESSION
 set -euo pipefail
-unset GITHUB_ACTIONS SUDO_USER GOS_AUTO_BIN GOS_AUTO_PWD GOS_AUTO_STATE GOS_AUTO_HINTED GOWORK GOS_HOME
+unset GITHUB_ACTIONS SUDO_USER GOS_AUTO_SWITCH GOS_AUTO_BIN GOS_AUTO_PWD GOS_AUTO_STATE GOS_AUTO_HINTED GOWORK GOS_HOME GOS_DIRENV_DIR GOS_DIRENV_BIN
 unset GOS_AUTO_MANIFEST GOS_AUTO_INSTALLED PROMPT_COMMAND
 report() { printf '%s=%s\n' "\$1" "\$(command -v go >/dev/null && go version || echo none)"; }
 export SHELL=/bin/bash GOS_INSTALL_DIR="\$1/go" GOS_VERSIONS_DIR="\$1/versions" GOS_CACHE_DIR="\$1/cache"
 cd "\$1/project"
 ${before}
-eval "\$(gos env --auto)"
+${setup}
 __gos_auto_switch
-printf 'before=%s\n' "\${GOS_AUTO_BIN:-none}"
+printf 'before=%s\n' "\${GOS_DIRENV_BIN:-\${GOS_AUTO_BIN:-none}}"
 { ${command}; } 2>"\$1/stderr"
 __gos_auto_switch
 report next
@@ -288,7 +305,7 @@ cd "\$1/outside"
 __gos_auto_switch
 report outside
 SESSION
-  name="${hook_shell##*/} hook ${name}"
+  name="${hook_shell##*/} ${hook_tool} ${name}"
   output=$(PATH="${hook_dir}/bin:${tools_bin}" "$hook_shell" "${hook_dir}/session" "$hook_dir" 2>&1) \
     || fail "${name}: session failed: ${output} $(cat "${hook_dir}/stderr" 2>/dev/null)"
   stderr=$(<"${hook_dir}/stderr")
@@ -302,7 +319,10 @@ SESSION
 
   while IFS= read -r sentence; do
     case "$sentence" in
-      *"hook selects go"*)
+      *"hook selects go"* | *"direnv selects go"*)
+        # Conditional: gos cannot tell a one-command GOS_AUTO_SWITCH=0 from an export.
+        # Its pin then runs only if the hook did not pause.
+        case "$sentence" in *"go${next} in"*) ;; *"unless GOS_AUTO_SWITCH=0"*) continue ;; esac
         assert_contains "$sentence" "selects go${next} in this project, not go${done_go}" "${name}: real next go"
         [ "$next" != "$done_go" ] || fail "${name}: false warning: ${sentence}"
         case "$sentence" in *"applies outside"*) [ "$outside" = "$done_go" ] || fail "${name}: outside runs ${outside}: ${sentence}" ;; esac
@@ -402,10 +422,60 @@ hook_cases() {
   # shellcheck disable=SC2016 # Expanded by the session.
   hook_case "one-off-dirs" "$pin" 'cp -R "$1/versions" "$1/tmp-versions"; GOS_VERSIONS_DIR="$1/tmp-versions" GOS_INSTALL_DIR="$1/tmp-go" gos use 1.21.5' "1.20.0|1.20.0|1.22.0"
   assert_silent "directories set for one command"
+
+  local unless_exported="hook selects go1.20.0 in this project, not go1.21.5, unless GOS_AUTO_SWITCH=0 is exported"
+  hook_case "one-off-pause" "$pin" "GOS_AUTO_SWITCH=0 gos use 1.21.5" "1.20.0|1.20.0|1.21.5"
+  assert_contains "$stderr" "$unless_exported" "pause set for one command"
+
+  hook_case "paused-then-use" "${pin}; export GOS_AUTO_SWITCH=0" "gos use 1.21.5" "none|1.21.5|1.21.5"
+  assert_silent "paused hook lets gos use take effect"
+
+  hook_case "paused-use" "$pin" "export GOS_AUTO_SWITCH=0; gos use 1.21.5" "1.20.0|1.21.5|1.21.5"
+  assert_contains "$stderr" "$unless_exported" "export and use on one line"
+
+  hook_case "paused-missing" "$pin" "export GOS_AUTO_SWITCH=0; ${drop_managed}; gos use 1.21.5" "1.20.0|none|none"
+  assert_contains "$stderr" "Warning: outside this project, go is not in your PATH" "paused hook without managed bin"
+
+  hook_case "paused-same-pin-missing" "$pin" "export GOS_AUTO_SWITCH=0; ${drop_managed}; gos use 1.20.0" "1.20.0|none|none"
+  assert_contains "$stderr" "Warning: go is not in your PATH" "paused hook warns when pin matches but PATH is missing"
+
+  hook_case "resumed-use" "${pin}; export GOS_AUTO_SWITCH=0" "unset GOS_AUTO_SWITCH; gos use 1.21.5" "none|1.20.0|1.21.5"
+  assert_contains "$stderr" "hook selects go1.20.0 in this project, not go1.21.5" "resuming hook warns that pin will select again"
   pass "with the auto-switch hook in ${hook_shell##*/}, the warning matches what the shell runs next"
 }
 
+direnv_cases() {
+  local pin='echo 1.20.0 >.go-version'
+  hook_case "pin-kept" "$pin" "gos use 1.21.5" "1.20.0|1.20.0|1.21.5"
+  assert_contains "$stderr" "Warning: direnv selects go1.20.0 in this project, not go1.21.5, which applies outside it or after you change the pin." "direnv keeps the pin"
+  assert_not_contains "$stderr" "export PATH" "direnv keeps the pin"
+
+  hook_case "subdirectory" "${pin}; mkdir sub; echo 1.22.0 >sub/.go-version" "cd sub; gos use 1.21.5" "1.20.0|1.20.0|1.21.5"
+  assert_contains "$stderr" "direnv selects go1.20.0 in this project" "direnv resolves from the directory of .envrc"
+
+  hook_case "new-pin" "$pin" "gos pin 1.21.5 && gos use 1.22.0" "1.20.0|1.21.5|1.22.0"
+  assert_contains "$stderr" "direnv selects go1.21.5 in this project, not go1.22.0" "direnv reads the new pin"
+
+  hook_case "pause" "$pin" "GOS_AUTO_SWITCH=0 gos use 1.21.5" "1.20.0|1.20.0|1.21.5"
+  assert_contains "$stderr" "direnv selects go1.20.0" "GOS_AUTO_SWITCH does not pause direnv"
+  assert_not_contains "$stderr" "unless GOS_AUTO_SWITCH" "GOS_AUTO_SWITCH does not pause direnv"
+
+  hook_case "use-pin" "$pin" "gos use" "1.20.0|1.20.0|1.20.0"
+  assert_silent "activating the direnv pin"
+
+  hook_case "pin-removed" "$pin" "rm .go-version; gos use 1.21.5" "1.20.0|1.21.5|1.21.5"
+  assert_silent "direnv pin removed"
+
+  # shellcheck disable=SC2016 # Expanded by the session.
+  hook_case "left" "$pin" 'cd "$1/outside"; gos use 1.21.5' "1.20.0|1.21.5|1.21.5"
+  assert_silent "leaving the direnv project"
+  pass "with use_gos in direnv, the warning matches what the shell runs next"
+}
+
 if [ "$symlinks" -eq 1 ]; then
+  hook_tool=direnv hook_shell=$(command -v bash)
+  direnv_cases
+  hook_tool=hook
   for hook_shell in bash zsh; do
     if hook_shell=$(command -v "$hook_shell"); then
       hook_cases

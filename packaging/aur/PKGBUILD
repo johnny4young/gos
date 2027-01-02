@@ -10,6 +10,9 @@ depends=('bash' 'curl')
 optdepends=(
   'jq: faster release-metadata parsing'
   'coreutils: SHA-256 archive verification'
+  'python: faster feed parsing and GOS_VERIFY=sumdb signature verification'
+  'unzip: toolchain module zip extraction under GOS_VERIFY=sumdb'
+  'github-cli: release build attestation verification in self-verify and self-update'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('dae0c9c8b3bec0cc0ed8ca41a1771dbff117de88d96b5132e823320b85812c36')

@@ -68,6 +68,8 @@ assert_validate_invalid_usage "required-only-extra-argument" --required-only ext
 
 # -EUTF-8 keeps file parsing locale-independent (repo files contain UTF-8).
 ruby -EUTF-8 <<'RUBY'
+require "json"
+require "open3"
 require "yaml"
 
 def fail!(message)
@@ -160,6 +162,22 @@ workflows.each do |path, config|
   end.compact
   references.reject { |used| used.start_with?("./") }.each do |used|
     assert(used.match?(/\A[^@\s]+@[0-9a-f]{40}\z/), "#{path} must pin #{used} to a full commit SHA")
+  end
+end
+
+# A persisted checkout token stays readable by every later step, so only the
+# jobs that push with it may keep it.
+jobs_pushing_with_checkout_token = { ".github/workflows/release.yml" => %w[version-bump update-aur] }
+workflows.each do |path, config|
+  config.fetch("jobs").each do |job_name, job|
+    next if jobs_pushing_with_checkout_token.fetch(path, []).include?(job_name)
+
+    (job["steps"] || []).select { |step| step["uses"].to_s.start_with?("actions/checkout@") }.each do |checkout|
+      assert(checkout.dig("with", "persist-credentials") == false, "#{path} #{job_name} checkout must set persist-credentials: false")
+    end
+    (job["steps"] || []).flat_map { |step| step["run"].to_s.lines }.grep(/^(?!\s*#).*\bgit\b.*\bpush\b/).each do |line|
+      assert(line.include?("credential.helper='!gh auth git-credential' push"), "#{path} #{job_name} keeps no checkout token, so its git push must use the gh helper")
+    end
   end
 end
 
@@ -321,8 +339,6 @@ assert(scorecard_analysis["permissions"] == {
   "id-token" => "write"
 }, "Scorecard analysis must keep its exact least-privilege permissions")
 scorecard_steps = steps_for(scorecard_jobs, "analysis")
-scorecard_checkout = step_named(scorecard_steps, "Checkout code")
-assert(scorecard_checkout&.dig("with", "persist-credentials") == false, "Scorecard checkout must not persist credentials")
 scorecard_run = step_named(scorecard_steps, "Run analysis")
 assert(scorecard_run&.dig("with", "results_file") == "results.sarif", "Scorecard must write results.sarif")
 assert(scorecard_run&.dig("with", "results_format") == "sarif", "Scorecard must emit SARIF")
@@ -351,8 +367,6 @@ assert(codeql_analyze["permissions"] == {
   "security-events" => "write"
 }, "CodeQL analyze must keep its exact least-privilege permissions")
 codeql_steps = steps_for(codeql_jobs, "analyze")
-codeql_checkout = step_named(codeql_steps, "Checkout repository")
-assert(codeql_checkout&.dig("with", "persist-credentials") == false, "CodeQL checkout must not persist credentials")
 codeql_init = step_named(codeql_steps, "Initialize CodeQL")
 assert(codeql_init&.fetch("uses", "").start_with?("github/codeql-action/init@"), "CodeQL must initialize with github/codeql-action/init")
 assert(codeql_init&.dig("with", "build-mode") == "none", "CodeQL must use build-mode: none")
@@ -376,6 +390,8 @@ assert(validate_job.dig("permissions", "pull-requests") == "read", "validate-rel
 assert(validate_job.dig("outputs", "version") == "${{ steps.release-ref.outputs.version }}", "validate-release-ref must expose version output")
 assert(validate_job.dig("outputs", "tag") == "${{ steps.release-ref.outputs.tag }}", "validate-release-ref must expose tag output")
 validate_steps = steps_for(release_jobs, "validate-release-ref")
+validate_checkout = validate_steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
+assert(validate_checkout&.dig("with", "fetch-depth") == 0, "validate-release-ref must checkout full history so origin/main is available without a post-checkout fetch")
 validate_step = step_named(validate_steps, "Validate release ref")
 assert(validate_step, "validate-release-ref must validate the release ref")
 validate_env = validate_step["env"] || {}
@@ -395,6 +411,7 @@ validate_run = validate_step["run"].to_s
 ].each do |fragment|
   assert(validate_run.include?(fragment), "validate-release-ref must include #{fragment}")
 end
+assert(!validate_run.include?("git fetch"), "validate-release-ref must rely on checkout fetch-depth: 0 instead of an unauthenticated post-checkout git fetch")
 
 release_run_blocks = release_jobs.values.flat_map { |job| (job["steps"] || []).map { |step| step["run"].to_s } }.join("\n")
 assert(!release_run_blocks.match?(/\$\{\{[^}]*\binputs\./), "release run scripts must not interpolate workflow inputs directly")
@@ -510,6 +527,13 @@ update_formula_steps = steps_for(release_jobs, "update-formula")
 update_formula_checkout = update_formula_steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
 assert(update_formula_checkout, "update-formula must checkout the released gos source for the bump script and template")
 assert(update_formula_checkout.dig("with", "ref").nil?, "update-formula must checkout the pushed tag through the event, which fails if it moved")
+publish_formula_step = step_named(update_formula_steps, "Publish the formula to the central Homebrew tap")
+assert(publish_formula_step, "update-formula must define the formula publish step")
+assert(publish_formula_step.dig("env", "GH_TOKEN") == "${{ secrets.GITHUB_TOKEN }}", "update-formula publish step must pass GH_TOKEN for tag-SHA verification")
+assert(
+  publish_formula_step["run"].to_s.lines.any? { |line| line.lstrip.start_with?(%q(curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --retry 2 -fsSL "$ARCHIVE_URL")) },
+  "update-formula must download the release tarball over HTTPS only, with TLS 1.2+, timeouts and retries"
+)
 update_formula_runs = update_formula_steps.map { |step| step["run"].to_s }.join("\n")
 assert(update_formula_runs.include?('TAG:?missing release tag'), "update-formula must use the validated release tag")
 assert(update_formula_runs.include?("scripts/update-homebrew-tap.sh"), "update-formula must use the in-repo central-tap bump script")
@@ -535,9 +559,14 @@ update_aur_runs = steps_for(release_jobs, "update-aur").map { |step| step["run"]
 update_aur_checkout = steps_for(release_jobs, "update-aur").find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
 assert(!update_aur_checkout.fetch("with").key?("fetch-depth") && !update_aur_checkout.fetch("with").key?("fetch-tags"), "update-aur must not fetch tags, or tests/packaging.bash accepts an older release")
 assert(update_aur_runs.include?("scripts/update-aur.bash"), "update-aur must use scripts/update-aur.bash")
-{ "release" => [publish_release_step["run"], "--method PATCH"], "update-aur" => [update_aur_runs, "scripts/update-aur.bash"] }.each do |job_name, (run, action)|
-  tag_check = run.index('commits/refs/tags/${TAG}" --jq .sha)" != "$GITHUB_SHA"')
-  assert(tag_check && tag_check < run.index(action), "#{job_name} must require the tag to still point at the validated commit before #{action}")
+{
+  "release" => [publish_release_step["run"].to_s, "--method PATCH"],
+  "update-formula" => [publish_formula_step["run"].to_s, "curl "],
+  "update-aur" => [update_aur_runs, "scripts/update-aur.bash"]
+}.each do |job_name, (run, action)|
+  tag_check = run.index(%r{^[ \t]*if [^\n]*commits/refs/tags/\$\{TAG\}" --jq \.sha\)" != "\$GITHUB_SHA" \]; then\n[ \t]*printf [^\n]*\n[ \t]*exit 1$})
+  action_idx = run.index(action)
+  assert(tag_check && action_idx && tag_check < action_idx, "#{job_name} must require the tag to still point at the validated commit before #{action}")
 end
 assert(update_aur_runs.include?("bash tests/packaging.bash"), "update-aur must verify the bumped files before committing")
 assert(update_aur_runs.include?("gh pr create"), "update-aur must open a PR instead of pushing directly to protected main")
@@ -629,6 +658,23 @@ canary_pre_run = canary_pre_step["run"].to_s
 ].each do |fragment|
   assert(canary_pre_run.include?(fragment), "canary pre-release step must include #{fragment}")
 end
+canary_sumdb_step = step_named(canary_steps, "Verify toolchain against sumdb")
+assert(canary_sumdb_step, "canary must define a sumdb verification step")
+assert(canary_sumdb_step["if"] == "${{ !cancelled() }}", "canary sumdb step must run on every OS, even after an earlier step fails")
+assert(canary_sumdb_step.dig("env", "GOS_REQUIRE_CHECKSUM") == "feed", "canary sumdb step must require feed checksums")
+assert(canary_sumdb_step.dig("env", "GOS_VERIFY") == "sumdb", "canary sumdb step must enable sumdb verification")
+assert(canary_sumdb_step.dig("env", "GOS_REQUIRE_SUMDB_SIGNATURE") == "1", "canary sumdb step must require sumdb signature verification")
+canary_sumdb_run = canary_sumdb_step["run"].to_s
+[
+  "canary-sumdb-go",
+  "./gos.sh latest",
+  "./gos.sh verify --json",
+  '"sumdb":"verified"',
+  '"sumdb_signature":"verified"',
+  '"ok":true'
+].each do |fragment|
+  assert(canary_sumdb_run.include?(fragment), "canary sumdb step must include #{fragment}")
+end
 assert(canary.dig("jobs", "live-feed", "permissions", "issues") == "write", "canary job must be allowed to open its tracking issue")
 canary_failure_step = canary.dig("jobs", "live-feed", "steps").find { |step| step["if"].to_s == "failure()" }
 assert(canary_failure_step, "canary must open or update a tracking issue when it fails")
@@ -638,6 +684,37 @@ canary_success_step = canary.dig("jobs", "live-feed", "steps").find { |step| ste
 assert(canary_success_step, "canary must close its resolved tracking issue when it succeeds")
 assert(canary_success_step["run"].to_s.include?("gh issue close"), "canary success step must close matching open issues")
 assert(canary_success_step["timeout-minutes"].is_a?(Integer), "canary issue closer must have its own timeout")
+[canary_failure_step, canary_success_step].each do |step|
+  assert(step["run"].to_s.include?('--author "app/github-actions" --label canary --state open --limit 100 --json number,title'), "canary issue steps must list the titles of open canary issues the workflow opened")
+end
+
+# Run both issue steps against a fake gh that ends lines with CRLF like gh.exe.
+canary_fake_gh = <<~'SH'
+  gh() {
+    if [ "$1 $2" = "issue list" ]; then
+      jq -r "${@: -1}" <<<"$FAKE_ISSUES" | while IFS= read -r line; do printf '%s\r\n' "${line%$'\r'}"; done
+    else
+      printf '%s\n' "$*"
+    fi
+  }
+SH
+canary_issue_calls = lambda do |step, issues|
+  env = { "FAKE_ISSUES" => JSON.generate(issues), "OS_NAME" => "ubuntu-latest", "RUN_URL" => "run-url" }
+  out, err, status = Open3.capture3(env, "bash", "-eo", "pipefail", stdin_data: canary_fake_gh + step.fetch("run"), binmode: true)
+  assert(status.success?, "canary issue step failed: #{err}")
+  out.scan(/^issue (create --title .*? --label canary|comment [^ ]*|close [^ ]*)/).flatten
+end
+
+if system("bash", "-c", "command -v jq >/dev/null")
+  lookalike = { "number" => 10, "title" => "Canary failed on ubuntu-latest (sumdb)" }
+  tracked = [11, 12].map { |number| { "number" => number, "title" => "Canary failed on ubuntu-latest" } }
+  assert(canary_issue_calls.call(canary_failure_step, [lookalike]) == ["create --title Canary failed on ubuntu-latest --label canary"], "canary must open its own issue, not comment on a lookalike title")
+  assert(canary_issue_calls.call(canary_failure_step, [lookalike, *tracked]) == ["comment 11"], "canary must comment on its open issue instead of duplicating it")
+  assert(canary_issue_calls.call(canary_success_step, [lookalike, *tracked]) == ["close 11", "close 12"], "canary must close only its own issues")
+else
+  puts "skip - canary issue behavior (jq unavailable)"
+  File.write(ENV["GOS_TEST_ASSERTION_SKIP_FILE"], "skipped\n", mode: "a") if ENV["GOS_TEST_ASSERTION_SKIP_FILE"]
+end
 canary_live_steps = canary.dig("jobs", "live-feed", "steps").select { |step| step["run"].to_s.include?("./gos.sh") }
 assert(!canary_live_steps.empty?, "canary must define live gos command steps")
 canary_live_steps.each do |step|
@@ -678,7 +755,10 @@ assert(!check_ci_tools_runs.include?("--search"), "check-ci-tools workflow must 
 ci_on = workflow_on(ci)
 assert(ci_on.key?("pull_request"), "CI must run on pull_request")
 assert(ci_on.dig("push", "branches")&.include?("main"), "CI must run on pushes to main")
-assert(steps_for(ci.fetch("jobs"), "smoke").any? { |step| step["run"].to_s.include?("refs/tags/v*:refs/tags/v*") }, "CI smoke must fetch release tags so the AUR drift check sees published versions")
+ci_smoke_steps = steps_for(ci.fetch("jobs"), "smoke")
+ci_smoke_checkout = ci_smoke_steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
+assert(ci_smoke_checkout&.dig("with", "fetch-tags") == true, "CI smoke checkout must set fetch-tags: true so the AUR drift check sees published versions without post-checkout git fetch")
+assert(ci_smoke_steps.none? { |step| step["run"].to_s.include?("git fetch") }, "CI smoke must not run a post-checkout git fetch step")
 assert(ci.dig("permissions", "contents") == "read", "CI must use read-only contents permission")
 assert(ci.dig("defaults", "run", "shell") == "bash", "CI must default to bash shell")
 
@@ -789,7 +869,16 @@ assert(workflow_validation_runs.include?("bash tests/workflows.bash"), "workflow
 assert(workflow_validation_runs.include?("git diff --check \"$(git hash-object -t tree /dev/null)\" HEAD"), "workflow-validation job must check every tracked file for whitespace errors and conflict markers")
 
 shellcheck_runs = ci_jobs.dig("shellcheck", "steps").map { |step| step["run"].to_s }.join("\n")
-assert(shellcheck_runs.include?("shellcheck gos.sh install.sh completions/gos.bash scripts/*.bash scripts/*.sh tests/*.bash"), "ShellCheck job must cover scripts and tests")
+shellcheck_run = step_named(ci_jobs.dig("shellcheck", "steps"), "Run ShellCheck")
+assert(shellcheck_run && shellcheck_run["run"].to_s.lines.map(&:strip) == [
+  "shellcheck gos.sh &",
+  "gos_pid=$!",
+  "rc=0",
+  %q{printf '%s\0' install.sh completions/gos.bash scripts/*.bash scripts/*.sh tests/*.bash \\},
+  '| xargs -0 -P "$(nproc)" -n 4 shellcheck -x || rc=$?',
+  'wait "$gos_pid" || rc=$?',
+  'exit "$rc"',
+], "ShellCheck job must cover gos.sh, scripts, completions, and tests, and fail when either run fails")
 assert(ci_jobs.dig("shellcheck", "env", "SHELLCHECK_VERSION").to_s.match?(/\Av\d+\.\d+\.\d+\z/), "ShellCheck job must pin an exact koalaman/shellcheck release")
 assert(ci_jobs.dig("shellcheck", "env", "SHELLCHECK_SHA256").to_s.match?(/\A[0-9a-f]{64}\z/), "ShellCheck job must pin a SHA-256 checksum")
 assert(shellcheck_runs.include?("koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"), "ShellCheck job must install the pinned release binary")
@@ -813,10 +902,19 @@ assert(!matrix_os.include?("macos-latest"), "smoke matrix must not consume share
 
 smoke_runs = ci_jobs.dig("smoke", "steps").map { |step| step["run"].to_s }.join("\n")
 smoke_steps = ci_jobs.dig("smoke", "steps")
+bash32_cache = step_named(smoke_steps, "Cache Bash 3.2")
 bash32_build = step_named(smoke_steps, "Build Bash 3.2")
-assert(bash32_build && bash32_build["if"] == "runner.os == 'Linux'", "smoke job must build Bash 3.2 on Linux")
-assert(bash32_build.dig("env", "BASH32_VERSION").to_s.match?(/\A3\.2\.\d+\z/), "the Bash 3.2 build must pin a 3.2 release")
-assert(bash32_build.dig("env", "BASH32_SHA256").to_s.match?(/\A[0-9a-f]{64}\z/), "the Bash 3.2 build must pin a SHA-256 checksum")
+assert(bash32_cache && bash32_cache["if"] == "runner.os == 'Linux'" && bash32_cache["uses"].to_s.start_with?("actions/cache@"), "smoke job must cache the compiled Bash 3.2 binary on Linux")
+assert(bash32_cache.dig("with", "path") == "${{ runner.temp }}/bash32", "Bash 3.2 cache must target ${RUNNER_TEMP}/bash32")
+assert(bash32_build && bash32_build["if"] == "runner.os == 'Linux' && steps.bash32-cache.outputs.cache-hit != 'true'", "smoke job must build Bash 3.2 on Linux when the cache misses")
+bash32_version = bash32_build.dig("env", "BASH32_VERSION").to_s
+bash32_sha256 = bash32_build.dig("env", "BASH32_SHA256").to_s
+assert(bash32_version.match?(/\A3\.2\.\d+\z/), "the Bash 3.2 build must pin a 3.2 release")
+assert(bash32_sha256.match?(/\A[0-9a-f]{64}\z/), "the Bash 3.2 build must pin a SHA-256 checksum")
+assert(bash32_cache.dig("with", "key").to_s.include?(bash32_version) && bash32_cache.dig("with", "key").to_s.include?(bash32_sha256), "Bash 3.2 cache key must pin the Bash version and tarball SHA-256")
+runner_image = step_named(smoke_steps, "Identify runner image")
+assert(runner_image && runner_image["id"] == "runner-image" && smoke_steps.index(runner_image) < smoke_steps.index(bash32_cache) && runner_image["run"] == 'echo "os=${ImageOS:?}" >>"$GITHUB_OUTPUT"', "smoke job must identify the runner image before restoring Bash 3.2")
+assert(["${{ steps.runner-image.outputs.os }}", "${{ hashFiles('.github/workflows/ci.yml') }}"].all? { |part| bash32_cache.dig("with", "key").to_s.include?(part) }, "Bash 3.2 cache key must change with the runner image and the build recipe")
 bash32_suites = step_named(smoke_steps, "Bash 3.2 compatibility")
 assert(bash32_suites && bash32_suites["if"] == "runner.os == 'Linux'", "smoke job must run the suites under Bash 3.2 on Linux")
 bash32_build_run = bash32_build["run"].to_s
@@ -830,7 +928,7 @@ assert(bash32_suites["run"].to_s.lines.map(&:strip) == [
   'export PATH="${RUNNER_TEMP}/bash32:${PATH}"',
   %q{bash -c 'echo "$BASH_VERSION"; [ "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}" = 3.2 ]'},
   "git ls-files -z '*.sh' '*.bash' | xargs -0 -n 1 bash -n --",
-  'bash scripts/run-tests.bash --jobs 2 --summary "${RUNNER_TEMP}/test-summary-bash32.json"',
+  'bash scripts/run-tests.bash --jobs auto --summary "${RUNNER_TEMP}/test-summary-bash32.json"',
 ], "the Bash 3.2 step must put the built Bash first on PATH, assert its version, then check the syntax and run every suite, with no failure ignored")
 parser_dependencies = step_named(smoke_steps, "Require feed parser matrix dependencies")
 assert(parser_dependencies, "smoke job must require jq and python3 for the feed parser matrix")
@@ -842,7 +940,7 @@ assert(install_completion_shells, "smoke job must install completion shells")
 assert(install_completion_shells["if"] == "runner.os == 'Linux'", "completion shell install must run on Linux")
 install_completion_shells_run = install_completion_shells["run"].to_s
 assert(install_completion_shells_run.include?("sudo apt-get install -y zsh fish"), "completion shell install must install zsh and fish")
-assert(install_completion_shells_run.match?(/apt-get update \|\| echo .::warning/), "a failing third-party apt source must warn, not fail the smoke job")
+assert(install_completion_shells_run.match?(/apt-get\b.*\bupdate \|\| echo .::warning/), "a failing third-party apt source must warn, not fail the smoke job")
 
 fish_completion = smoke_steps.find { |step| step["name"] == "Fish completion syntax" }
 assert(fish_completion, "smoke job must define Fish completion syntax step")
@@ -884,7 +982,7 @@ summary_upload = step_named(smoke_steps, "Upload suite observations")
 assert(summary_upload && summary_upload["if"] == "always()", "suite summaries must survive failed suites")
 assert(summary_upload.dig("with", "name") == "suite-observations-${{ matrix.os }}", "summary artifact names must distinguish OS jobs")
 assert(summary_upload.dig("with", "path") == "${{ runner.temp }}/test-summary-*.json", "both current Bash and Bash 3.2 summaries must be retained")
-assert(smoke_runs.include?('bash scripts/run-tests.bash --jobs 2 --summary "${RUNNER_TEMP}/test-summary-current.json"'), "ordinary suite runs must collect comparable observations")
+assert(smoke_runs.include?('bash scripts/run-tests.bash --jobs auto --summary "${RUNNER_TEMP}/test-summary-current.json"'), "ordinary suite runs must collect comparable observations")
 assert(!smoke_runs.match?(%r{bash tests/}), "smoke job must run suites through scripts/run-tests.bash, not hand-listed bash tests/ commands")
 assert(smoke_runs.include?("packaging/chocolatey/tools/chocolateyInstall.ps1"), "smoke job must parse the Chocolatey PowerShell installer")
 assert(smoke_runs.include?("packaging/chocolatey/tools/chocolateyUninstall.ps1"), "smoke job must parse the Chocolatey PowerShell uninstaller")
@@ -969,6 +1067,7 @@ assert(readme.include?("gos status --json"), "README must document status JSON")
 assert(readme.include?("GOS_FEED_TTL"), "README must document feed cache TTL")
 assert(readme.include?("gos doctor --fix"), "README must document doctor --fix")
 assert(readme.include?("gos env --auto"), "README must document env --auto")
+assert(readme.include?("gos env --direnv"), "README must document env --direnv")
 assert(readme.include?(".gos-lock"), "README must mention the concurrent-operation guard")
 assert(bash_completion.include?("__versions --remote-cached"), "Bash completion must use cached dynamic versions")
 assert(zsh_completion.include?("__versions --remote-cached"), "Zsh completion must use cached dynamic versions")
@@ -983,6 +1082,9 @@ assert(fish_completion_file.include?("-l fix"), "Fish completion must include do
 assert(bash_completion.include?("--auto"), "Bash completion must include env --auto")
 assert(zsh_completion.include?("--auto"), "Zsh completion must include env --auto")
 assert(fish_completion_file.include?("-l auto"), "Fish completion must include env --auto")
+assert(bash_completion.include?("--direnv"), "Bash completion must include env --direnv")
+assert(zsh_completion.include?("--direnv"), "Zsh completion must include env --direnv")
+assert(fish_completion_file.include?("-l direnv"), "Fish completion must include env --direnv")
 
 assert(contributing.include?("_gos_command_manifest"), "CONTRIBUTING must point command changes at the manifest")
 assert(contributing.include?("scripts/sync-command-surfaces.bash --write"), "CONTRIBUTING must document command surface sync writes")
@@ -1156,7 +1258,7 @@ assert(map_sections == real_sections, "gos.sh section map #{map_sections.inspect
 # section. Internal state variables are recognised by prefix.
 env_manifest = `bash gos.sh __env`.lines.map { |line| line.split("|").first }
 assert($?.success? && !env_manifest.empty?, "gos __env must print the environment manifest")
-internal_prefixes = %w[GOS_AUTO_ GOS_DOCTOR_ GOS_EXIT_ GOS_FEED_JSON_ GOS_FEED_PARSER GOS_LAST_ERROR GOS_OUTPUT_JSON GOS_PS_ GOS_SUDO_TARGET GOS_ACTIVATION_BACKUP GOS_REPLACEMENT_ GOS_COMPLETED_PARTIAL GOS_TMP_DIR GOS_LOCK_DIR GOS_RELEASE_REPO GOS_RELEASE_BASE_URL GOS_RELEASE_SIGNER_WORKFLOW GOS_VERSION GOS_JSON_COMMANDS GOS_PROGRESS_FD GOS_VERSIONS_MODE_EXAMPLE GOS_TEST_]
+internal_prefixes = %w[GOS_AUTO_PWD GOS_AUTO_MANIFEST GOS_AUTO_INSTALLED GOS_AUTO_STATE GOS_AUTO_BIN GOS_AUTO_HINTED GOS_DIRENV_DIR GOS_DIRENV_BIN GOS_DOCTOR_ GOS_EXIT_ GOS_FEED_JSON_ GOS_FEED_PARSER GOS_LAST_ERROR GOS_OUTPUT_JSON GOS_PS_ GOS_SUDO_TARGET GOS_ACTIVATION_BACKUP GOS_REPLACEMENT_ GOS_COMPLETED_PARTIAL GOS_TMP_DIR GOS_LOCK_DIR GOS_RELEASE_REPO GOS_RELEASE_BASE_URL GOS_RELEASE_SIGNER_WORKFLOW GOS_VERSION GOS_JSON_COMMANDS GOS_PROGRESS_FD GOS_VERSIONS_MODE_EXAMPLE GOS_TEST_]
 gos_sh.scan(/\$\{(GOS_[A-Z0-9_]+|NO_COLOR|TERM|XDG_[A-Z0-9_]+|GOTOOLCHAIN|GOWORK)[:}-]/).flatten.uniq.each do |name|
   next if internal_prefixes.any? { |prefix| prefix.end_with?("_") ? name.start_with?(prefix) : name == prefix }
   assert(env_manifest.include?(name), "gos.sh reads #{name} but _gos_env_manifest does not document it")
@@ -1234,13 +1336,23 @@ assert(action_steps.none? { |step| step["id"] == "go-cache-paths" }, "action.yml
 cache_go_step = action_steps.find { |step| step["name"] == "Restore Go build and module caches" }
 assert(cache_go_step && cache_go_step.dig("with", "path").to_s.include?("steps.go-env.outputs.go-mod-cache") && cache_go_step.dig("with", "path").to_s.include?("steps.go-env.outputs.go-cache"), "action.yml cache-go step must reuse steps.go-env outputs")
 assert(cache_go_step["if"].to_s.include?("inputs.cache-go == 'true'") && go_env_step.dig("env", "INPUT_CACHE_GO") == "${{ inputs.cache-go == 'true' }}", "action.yml go-env must fail on missing cache paths only when cache-go is true")
-%w[go-version go-root cache-hit go-path go-mod-cache go-cache go-env-version go-toolchain].each do |name|
+%w[go-version go-root cache-hit go-path go-mod-cache go-cache go-env-version go-toolchain sumdb-signature].each do |name|
   assert(action.fetch("outputs").key?(name), "action.yml must declare the #{name} output")
 end
+assert(action.dig("inputs", "verify-sumdb", "default") == "false", "action.yml verify-sumdb must default to false")
+assert(action.dig("inputs", "require-sumdb-signature", "default") == "false", "action.yml require-sumdb-signature must default to false")
+assert(action.dig("outputs", "sumdb-signature", "value") == "${{ steps.install.outputs.sumdb-signature }}", "action.yml must expose the sumdb-signature output from install")
+verify_step = action_steps.find { |step| step["id"] == "verify" }
+assert(verify_step, "action.yml verify step must declare id: verify")
+assert(verify_step["if"].to_s.include?("inputs.verify == 'true'") && verify_step["if"].to_s.include?("steps.install.outputs.installation-verified != 'true'"), "action.yml verify step must skip when install already ran full verify")
+assert(verify_step.dig("env", "INSTALL_SUMDB_RAN") == "${{ steps.install.outputs.sumdb-ran }}", "action.yml verify step must receive INSTALL_SUMDB_RAN from install")
+assert(verify_step["run"].to_s.include?("unset GOS_VERIFY GOS_REQUIRE_SUMDB_SIGNATURE"), "action.yml verify step must unset both GOS_VERIFY and GOS_REQUIRE_SUMDB_SIGNATURE when sumdb already ran")
 support_step = action_steps.find { |step| step["id"] == "support" }
 assert(support_step && support_step["run"].include?("check --json") && support_step["run"].include?("INPUT_FAIL_ON_UNSUPPORTED"), "action.yml must check Go support status and honor fail-on-unsupported")
 assert(action.dig("inputs", "fail-on-unsupported", "default") == "false", "action.yml fail-on-unsupported must default to false")
+assert(action.dig("inputs", "latest-patch", "default") == "false", "action.yml latest-patch must default to false")
 assert(action.dig("outputs", "supported", "value") == "${{ steps.support.outputs.supported }}", "action.yml must expose the supported output")
+assert(action.dig("outputs", "patch-behind", "value") == "${{ steps.support.outputs.patch-behind }}", "action.yml must expose the patch-behind output")
 action_inputs = action.fetch("inputs").keys
 action_inputs.each do |name|
   assert(readme.include?("`#{name}`"), "README must document the action input #{name}")
@@ -1252,12 +1364,15 @@ assert(readme.include?("uses: johnny4young/gos@v1"), "README must show the actio
 ci_action_job = ci_jobs.fetch("action") { fail!("ci.yml must exercise the action") }
 assert(ci_action_job.dig("strategy", "matrix", "os") == ci_jobs.fetch("smoke").dig("strategy", "matrix", "os"), "the action job must run on the same OS matrix as the smoke job")
 assert(ci_action_job.dig("strategy", "fail-fast") == false, "the action job must not fail fast")
-assert((ci_action_job["steps"] || []).any? { |step| step["uses"] == "./" && step.dig("with", "verify") == "true" }, "the action job must use the local action with verify enabled")
+assert((ci_action_job["steps"] || []).any? { |step| step["uses"] == "./" && step.dig("with", "verify") == "true" && step.dig("with", "verify-sumdb") == "true" }, "the action job must use the local action with verify and verify-sumdb enabled")
 assert((ci_action_job["steps"] || []).any? { |step| step["uses"] == "./" && step.dig("with", "install-dir").to_s.include?("runner.temp") }, "action CI must exercise a custom native runner path")
 ci_action_env = (ci_action_job["steps"] || []).flat_map { |step| (step["env"] || {}).values.map(&:to_s) }.join("\n")
-%w[go-path go-mod-cache go-cache go-env-version go-toolchain].each do |name|
+%w[go-path go-mod-cache go-cache go-env-version go-toolchain sumdb-signature].each do |name|
   assert(ci_action_env.include?("steps.setup.outputs.#{name}"), "action CI must verify the #{name} output")
 end
+ci_noop_step = (ci_action_job["steps"] || []).find { |step| step["id"] == "setup-noop" }
+assert(ci_noop_step && ci_noop_step["uses"] == "./" && ci_noop_step.dig("with", "verify-sumdb") == "true", "action CI must exercise the already-installed no-op sumdb re-run")
+assert(ci_action_env.include?("steps.setup-noop.outputs.sumdb-signature"), "action CI must verify the no-op re-run sumdb-signature output")
 %w[pwsh cmd].each do |shell|
   assert((ci_action_job["steps"] || []).any? { |step| step["shell"] == shell && step["run"].to_s.include?("gos version") }, "Windows action CI must exercise gos from #{shell}")
 end
@@ -1265,7 +1380,11 @@ major_tag_step = release_jobs.fetch("release").fetch("steps").find { |step| step
 assert(major_tag_step, "release job must move the major version tag for uses: johnny4young/gos@v1")
 assert(major_tag_step["if"].to_s.include?("is_prerelease != 'true'"), "the major tag must only follow stable releases")
 assert(major_tag_step["run"].include?('git tag -f "$major" "$GITHUB_SHA"'), "the major tag must point at the validated release commit")
-assert(major_tag_step["run"].include?('git push -f origin "refs/tags/${major}"'), "the major tag step must push the tag explicitly")
+assert(major_tag_step.dig("env", "GH_TOKEN") == "${{ secrets.GITHUB_TOKEN }}", "the major tag step must give gh the job token")
+assert(
+  major_tag_step["run"].lines.map(&:strip).include?(%q(git -c credential.helper= -c credential.helper='!gh auth git-credential' push -f origin "refs/tags/${major}")),
+  "the major tag push must take its credential from gh, since the checkout persists none"
+)
 
 # Shared Windows PowerShell helpers duplicated between install.ps1 and
 # packaging/windows/uninstall.ps1 must stay identical so receipt/registry logic never drifts.

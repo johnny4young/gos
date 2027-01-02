@@ -97,7 +97,7 @@ run_self_update_with_gh() {
   : >"${case_dir}/gh.log"
   set +e
   output="$(
-    PATH="${gh_bin}:${fake_bin}:${tools_bin}" \
+    PATH="${GOS_TEST_EXTRA_PATH:+${GOS_TEST_EXTRA_PATH}:}${gh_bin}:${fake_bin}:${tools_bin}" \
       GOS_INSTALL_DIR="${case_dir}/go" \
       GOS_CACHE_DIR="${case_dir}/cache" \
       GOS_REQUIRE_ATTESTATION="$req" \
@@ -184,6 +184,81 @@ assert_contains "$output" "GOS_REQUIRE_ATTESTATION='yes' must be unset, '0', or 
 [ ! -s "${case_dir}/urls.log" ] || fail "invalid GOS_REQUIRE_ATTESTATION must fail before network access"
 [ "$(sha256_file "${case_dir}/app/gos")" = "$original_self_update_sha" ] || fail "invalid GOS_REQUIRE_ATTESTATION modified script"
 pass "self-update rejects invalid GOS_REQUIRE_ATTESTATION with exit 2 before network access"
+
+# gh's Sigstore cache follows install.sh: root never writes to the caller's HOME.
+real_id="$(command -v id)"
+id_bin="${test_root}/id-bin"
+mkdir -p "$id_bin"
+cat >"${id_bin}/id" <<FAKE_ID
+#!/usr/bin/env bash
+[ "\${1:-}" != "-u" ] || { echo "\${GOS_TEST_UID}"; exit 0; }
+exec "${real_id}" "\$@"
+FAKE_ID
+chmod +x "${id_bin}/id"
+
+new_gh_cache_case() {
+  case_dir="${test_root}/gh-cache-$1"
+  mkdir -p "${case_dir}/app"
+  cp "$script" "${case_dir}/app/gos"
+  chmod +x "${case_dir}/app/gos"
+  sed 's/^GOS_VERSION=.*/GOS_VERSION="9.9.9"/' "$script" >"${case_dir}/release-gos.sh"
+  caller_env="XDG_CACHE_HOME=${case_dir}/caller-cache XDG_STATE_HOME=${case_dir}/caller-state"
+}
+
+assert_temporary_gh_env() {
+  local line="$1" dir="${1#XDG_CACHE_HOME=}"
+  dir="${dir%% XDG_STATE_HOME=*}"
+  case "$dir" in
+    "${case_dir}"/*) fail "gh must not use the caller's cache: ${line}" ;;
+    */gh) ;;
+    *) fail "gh cache must live in a temporary .../gh: ${line}" ;;
+  esac
+  [ "$line" = "XDG_CACHE_HOME=${dir} XDG_STATE_HOME=${dir}" ] || fail "gh cache and state must share it: ${line}"
+  [ ! -e "$dir" ] || fail "temporary gh cache was left behind: ${dir}"
+}
+
+for command in self-update self-verify; do
+  new_gh_cache_case "root-${command}"
+  : >"${case_dir}/gh.log"
+  GOS_TEST_UID=0 GOS_TEST_GH_MODE=writes-cache GOS_TEST_SHA256_VALUE="$(printf 'a%.0s' {1..64})" \
+    GOS_TEST_SELFUPDATE_SCRIPT="${case_dir}/release-gos.sh" \
+    XDG_CACHE_HOME="${case_dir}/caller-cache" XDG_STATE_HOME="${case_dir}/caller-state" \
+    run_gos "$case_dir" env PATH="${id_bin}:${gh_bin}:${fake_bin}:${original_path}" \
+    GOS_TEST_GH_LOG="${case_dir}/gh.log" GOS_TEST_GH_ENV_LOG="${case_dir}/gh-env.log" \
+    bash "${case_dir}/app/gos" "$command"
+  assert_status 0 "$status" "root ${command}" "$output"
+  [ ! -e "${case_dir}/caller-cache" ] && [ ! -e "${case_dir}/caller-state" ] \
+    || fail "root ${command} wrote to the caller's cache or state directory"
+  assert_temporary_gh_env "$(cat "${case_dir}/gh-env.log")"
+done
+pass "root self-update and self-verify keep gh's cache in a temporary directory"
+
+new_gh_cache_case "fallback"
+GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 GOS_TEST_CALLER_CACHE="${case_dir}/caller-cache" \
+  GOS_TEST_GH_ENV_LOG="${case_dir}/gh-env.log" \
+  XDG_CACHE_HOME="${case_dir}/caller-cache" XDG_STATE_HOME="${case_dir}/caller-state" \
+  run_self_update_with_gh "$case_dir" unusable-caller-cache "" "${case_dir}/app/gos" "${case_dir}/release-gos.sh"
+assert_status 0 "$status" "non-root unusable gh cache" "$output"
+assert_contains "$output" "Attestation verified" "non-root unusable gh cache"
+[ "$(sed -n '1p' "${case_dir}/gh-env.log")" = "$caller_env" ] \
+  || fail "non-root self-update must try the caller's gh cache first: $(cat "${case_dir}/gh-env.log")"
+assert_temporary_gh_env "$(sed -n '2p' "${case_dir}/gh-env.log")"
+
+new_gh_cache_case "retry-offline"
+original_self_update_sha="$(sha256_file "${case_dir}/app/gos")"
+GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 GOS_TEST_CALLER_CACHE="${case_dir}/caller-cache" \
+  XDG_CACHE_HOME="${case_dir}/caller-cache" XDG_STATE_HOME="${case_dir}/caller-state" \
+  run_self_update_with_gh "$case_dir" unusable-caller-cache-offline "" "${case_dir}/app/gos" "${case_dir}/release-gos.sh"
+assert_status 4 "$status" "self-update whose gh cache retry is offline" "$output"
+assert_contains "$output" "Update gh, or allow access to" "self-update offline retry keeps the trust root hint"
+[ "$(sha256_file "${case_dir}/app/gos")" = "$original_self_update_sha" ] || fail "offline retry modified the installed script"
+
+new_gh_cache_case "no-trusted-root"
+GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 \
+  run_self_update_with_gh "$case_dir" no-trusted-root "" "${case_dir}/app/gos" "${case_dir}/release-gos.sh"
+assert_status 4 "$status" "self-update without a trust root" "$output"
+assert_contains "$output" "Update gh, or allow access to" "self-update trust root hint"
+pass "non-root self-update retries an unusable gh cache and explains a missing trust root"
 
 case_dir="${test_root}/self-update-mv-failure"
 mkdir -p "${case_dir}/app"
