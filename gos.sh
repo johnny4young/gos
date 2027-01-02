@@ -1291,9 +1291,9 @@ _gos_file_mtime() {
   stat -c %Y "$file" 2>/dev/null || stat -f %m "$file" 2>/dev/null
 }
 
+# GNU stat first for the same reason as _gos_file_mtime.
 _gos_path_uid() {
   local path="$1"
-  # GNU stat first for the same reason as _gos_file_mtime.
   stat -c %u "$path" 2>/dev/null || stat -f %u "$path" 2>/dev/null
 }
 
@@ -4279,6 +4279,33 @@ _gos_root_only_dir() {
   return 1
 }
 
+# Set GOS_TMP_DIR to a new private directory. Root uses files in it by path, so it
+# works only where no other account can replace them. TMPDIR follows, because Bash
+# here-documents and child tools keep files there too.
+_gos_make_work_dir() {
+  local parent="/tmp"
+  GOS_TMP_DIR=""
+  if ! _gos_is_root; then
+    GOS_TMP_DIR=$(mktemp -d)
+    return
+  fi
+  if ! command -v stat &>/dev/null || ! command -v find &>/dev/null; then
+    [ "${TMPDIR:-/tmp}" = "/tmp" ] \
+      || _gos_warning "root needs stat and find to check TMPDIR (${TMPDIR}), so it uses /tmp."
+  elif ! parent=$(_gos_root_only_dir "${TMPDIR:-/tmp}"); then
+    parent="/tmp"
+    if ! _gos_root_only_dir /tmp >/dev/null; then
+      _gos_warning "root works in /tmp, which another account can change. Give /tmp to root with mode 1777, or set TMPDIR to a directory only root can change."
+    elif [ -d "$TMPDIR" ]; then
+      _gos_warning "another account can change TMPDIR (${TMPDIR}), so root uses /tmp. To use another place, set TMPDIR to a directory only root can change."
+    else
+      _gos_warning "TMPDIR (${TMPDIR}) is not a directory, so root uses /tmp."
+    fi
+  fi
+  [ -z "${TMPDIR:-}" ] || export TMPDIR="$parent"
+  GOS_TMP_DIR=$(mktemp -d "${parent}/tmp.XXXXXXXXXX")
+}
+
 # Usage: _gos_make_container <target> <container>.
 _gos_make_container() {
   if _gos_is_root; then
@@ -4830,7 +4857,7 @@ _gos_install_version() {
   local version=$1
   local include_all_checksums="${2:-false}"
   local activate="${3:-true}"
-  local ext tmp_dir work_parent="/tmp" stage_dir staged_go_dir version_dir replacement_backup=""
+  local ext tmp_dir stage_dir staged_go_dir version_dir replacement_backup=""
 
   _gos_validate_version "$version" || return 1
   _gos_record_previous_version
@@ -4877,21 +4904,11 @@ _gos_install_version() {
 
   # Use a unique temp directory to prevent symlink/TOCTOU attacks.
   # The EXIT/INT/TERM trap removes it on every exit path.
-  if _gos_is_root; then
-    # Root changes owners and modes by path in there, so nobody may swap it.
-    if [ "${TMPDIR:-/tmp}" != "/tmp" ] && ! work_parent=$(_gos_root_only_dir "$TMPDIR"); then
-      _gos_warning "TMPDIR is missing, or another account can replace ${TMPDIR}, so root uses /tmp. To use another place, set TMPDIR to a directory only root can change."
-      work_parent="/tmp"
-    fi
-    tmp_dir=$(mktemp -d "${work_parent}/tmp.XXXXXXXXXX") || tmp_dir=""
-  else
-    tmp_dir=$(mktemp -d) || tmp_dir=""
-  fi
-  if [ -z "$tmp_dir" ]; then
+  _gos_make_work_dir || {
     _gos_error "failed to create temp directory."
     return 1
-  fi
-  GOS_TMP_DIR="$tmp_dir"
+  }
+  tmp_dir="$GOS_TMP_DIR"
   stage_dir="${tmp_dir}/stage"
   staged_go_dir="${stage_dir}/go"
 
@@ -7238,11 +7255,11 @@ cmd_verify() {
   fi
 
   _gos_progress "Verifying go${version} at ${target_dir}..."
-  tmp_dir=$(mktemp -d) || {
+  _gos_make_work_dir || {
     _gos_error "failed to create temp directory."
     return 1
   }
-  GOS_TMP_DIR="$tmp_dir"
+  tmp_dir="$GOS_TMP_DIR"
   stage_dir="${tmp_dir}/stage"
   staged_go_dir="${stage_dir}/go"
 
@@ -7500,6 +7517,17 @@ _gh_trust_root_hint() {
   echo "gh could not load Sigstore's trust root, so it checked nothing. Update gh, or allow access to tuf-repo-cdn.sigstore.dev and tuf-repo.github.com, then retry." >&2
 }
 
+# gh may not see the download, as when a sandbox gives it a /tmp of its own.
+_gh_download_hint() {
+  local who=""
+  if _gh_lacks_trust_root; then
+    _gh_trust_root_hint
+  elif [[ "$_GOS_ATTESTATION_DETAIL" == *"open local artifact"* ]]; then
+    ! _gos_is_root || who=" and only root can change"
+    echo "gh cannot open the downloaded file. Set TMPDIR to a directory gh can open${who}, then retry." >&2
+  fi
+}
+
 # Root must not write to the user's HOME, and without HOME gh writes to the shared
 # temp and current directories. Others fall back if their own cache fails.
 _gos_verify_release_attestation_isolating() {
@@ -7551,11 +7579,11 @@ cmd_self_verify() {
     return 1
   fi
 
-  tmp_dir=$(mktemp -d) || {
+  _gos_make_work_dir || {
     _gos_error "failed to create temp directory."
     return 1
   }
-  GOS_TMP_DIR="$tmp_dir"
+  tmp_dir="$GOS_TMP_DIR"
   checksums="${tmp_dir}/checksums.txt"
   release_url=$(_gos_release_asset_url "v${GOS_VERSION}" checksums.txt)
   _gos_json_enabled || echo "Fetching the checksums of gos v${GOS_VERSION}..."
@@ -8984,11 +9012,11 @@ cmd_self_update() {
   _gos_acquire_lock "${script_path}.gos-lock" || return 1
 
   echo "Checking for the latest gos release..."
-  tmp_dir=$(mktemp -d) || {
+  _gos_make_work_dir || {
     _gos_error "failed to create temp directory."
     return 1
   }
-  GOS_TMP_DIR="$tmp_dir"
+  tmp_dir="$GOS_TMP_DIR"
   new_script="${tmp_dir}/gos.sh"
   checksums="${tmp_dir}/checksums.txt"
 
@@ -9059,7 +9087,7 @@ cmd_self_update() {
       ;;
     failed)
       _gos_fail verification "release attestation verification failed for gos v${new_version}${_GOS_ATTESTATION_DETAIL:+ (${_GOS_ATTESTATION_DETAIL})}. Aborting."
-      ! _gh_lacks_trust_root || _gh_trust_root_hint
+      _gh_download_hint
       return 1
       ;;
     *)
@@ -10148,16 +10176,13 @@ cmd_doctor() {
     _gos_doctor_check "problem" "attestation-policy" "$attestation_policy_error" "Unset GOS_REQUIRE_ATTESTATION or set it to 0 or 1."
   fi
 
-  # Actually hash a throwaway file (not "$0", which is "bash" under curl | bash),
-  # so a present-but-broken tool — a shasum missing a Perl module, a wrong-arch
-  # binary — is caught here instead of only when an install later fails.
-  local hash_probe hash_out hash_hex_pattern='^[0-9a-fA-F]{64}$'
-  hash_probe=$(mktemp -t gos.XXXXXX 2>/dev/null) || hash_probe=""
-  hash_out=""
-  if [ -n "$hash_probe" ]; then
-    printf 'gos' >"$hash_probe"
-    hash_out=$(_gos_sha256 "$hash_probe" 2>/dev/null) || hash_out=""
-    rm -f "$hash_probe"
+  # Actually hash something, so a present-but-broken tool — a shasum missing a
+  # Perl module, a wrong-arch binary — is caught here instead of only when an
+  # install later fails.
+  local hash_tool hash_out="" hash_hex_pattern='^[0-9a-fA-F]{64}$'
+  if hash_tool=$(_gos_sha256_tool); then
+    # shellcheck disable=SC2086
+    hash_out=$(printf 'gos' | $hash_tool 2>/dev/null | cut -d' ' -f1) || hash_out=""
   fi
   if [[ "$hash_out" =~ $hash_hex_pattern ]]; then
     _gos_doctor_check "ok" "checksum-hash" "SHA256 hash tool is available"

@@ -587,6 +587,8 @@ run_install() {
       ;;
   esac
 
+  set -- install 1.21.6
+  [ -z "${GOS_TEST_CHILD:-}" ] || set -- run 1.21.6 -- "$GOS_TEST_CHILD"
   set +e
   output="$(
     PATH="${fake_bin}:${original_path}" \
@@ -608,7 +610,7 @@ run_install() {
       GOS_TEST_MV_FAIL_ONCE_MARKER="${case_dir}/mv-failed-once" \
       GOS_TEST_MV_KILL_AFTER_TARGET_GLOB="$mv_kill_after_glob" \
       GOS_TEST_MV_KILL_AFTER_ONCE_MARKER="${case_dir}/mv-killed-after-once" \
-      bash "$script" install 1.21.6 2>&1
+      bash "$script" "$@" 2>&1
   )"
   status=$?
   set -e
@@ -1030,7 +1032,9 @@ u=rwx,go= ./go.gos-staging' ] || fail "${name}: unexpected explicit modes: '${cr
       assert_not_contains "$output" "so root uses /tmp" "$name"
       assert_not_contains "$output" "${tmpdir}/" "$name"
     else
-      assert_contains "$output" "another account can replace ${tmpdir}, so root uses /tmp" "$name"
+      warning="another account can change TMPDIR (${tmpdir}), so root uses /tmp"
+      [ "$scenario" != "missing" ] || warning="TMPDIR (${tmpdir}) is not a directory, so root uses /tmp"
+      assert_contains "$output" "$warning" "$name"
     fi
     assert_contains "$output" "root chown -Rh 0:0 ${expected_parent}/tmp." "$name"
     # A stderr file there could be swapped for a link that root then truncates.
@@ -1038,7 +1042,20 @@ u=rwx,go= ./go.gos-staging' ] || fail "${name}: unexpected explicit modes: '${cr
     residue=$(find "$work_parent" -mindepth 1)
     [ -z "$residue" ] || fail "${name}: left behind ${residue}"
   done
-  pass "a root run works only where another account cannot swap its files"
+  pass "a root run works only where root alone can change files"
+
+  # gos moves its own TMPDIR, never the one a command it runs inherits.
+  name="root_tmpdir_child"
+  mkdir -p "${test_root}/${name}/versions"
+  # shellcheck disable=SC2016 # Expands in the child.
+  printf '#!/bin/sh\necho "child TMPDIR=$TMPDIR"\n' >"${test_root}/${name}/child"
+  chmod +x "${test_root}/${name}/child"
+  TMPDIR="${test_root}/${name}" GOS_TEST_UID=0 GOS_TEST_CHILD="${test_root}/${name}/child" \
+    run_install "$name" "ok" "default" "${test_root}/${name}/versions"
+  assert_status 0 "$status" "$name" "$output"
+  assert_contains "$output" "TMPDIR (${test_root}/${name}), so root uses /tmp" "$name"
+  assert_contains "$output" "child TMPDIR=${test_root}/${name}" "$name"
+  pass "gos run keeps the caller's TMPDIR for the command when root installs elsewhere"
 
   name="root_chown_fail"
   create_old_install "${test_root}/${name}/usr/local/go"
