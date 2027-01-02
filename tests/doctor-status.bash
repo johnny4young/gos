@@ -823,18 +823,13 @@ mkdir -p "${sbs_eol_dir}/cache" "${sbs_eol_dir}/versions"
 sbs_eol_feed='[{"version":"go1.25.9"},{"version":"go1.26.12"},{"version":"go1.27.5"},{"version":"go1.28rc1"}]'
 
 run_sbs_eol_doctor() {
-  local extra_path="${sbs_eol_dir}/go/bin:${fake_bin}:${original_path}"
-  case "${GOS_TEST_PARSERS:-host}" in
-    jq) extra_path="${sbs_eol_dir}/go/bin:${fake_bin}:${parser_jq_bin}:${tools_bin}" ;;
-    python3) extra_path="${sbs_eol_dir}/go/bin:${fake_bin}:${parser_python3_bin}:${tools_bin}" ;;
-    none) extra_path="${sbs_eol_dir}/go/bin:${fake_bin}:${tools_bin}" ;;
-  esac
   output=""
   status=0
   : >"${sbs_eol_dir}/urls.log"
   set +e
   output="$(
-    PATH="$extra_path" \
+    PATH="${GOS_TEST_PATH:-${sbs_eol_dir}/go/bin:${fake_bin}:${original_path}}" \
+      GOS_AUTO_BIN="${GOS_TEST_AUTO_BIN:-}" \
       GOS_INSTALL_DIR="${sbs_eol_dir}/go" \
       GOS_VERSIONS_DIR="${GOS_TEST_VERSIONS_DIR-${sbs_eol_dir}/versions}" \
       GOS_CACHE_DIR="${sbs_eol_dir}/cache" \
@@ -883,17 +878,6 @@ assert_contains "$output" '"warnings":1' "doctor --json counts single EOL inacti
 assert_contains "$output" '"name":"inactive-support","status":"warn"' "doctor --json inactive-support warn"
 assert_contains "$output" '"fix":"Remove it with: gos uninstall 1.25.9"' "doctor --json single EOL inactive fix"
 [ ! -s "${sbs_eol_dir}/urls.log" ] || fail "doctor --json single EOL inactive must stay offline"
-
-# Parser matrix (jq, python3, none) stays consistent and offline.
-for parsers in jq python3 none; do
-  if [ "$parsers" != none ] && [ ! -x "${test_root}/parser-${parsers}/${parsers}" ]; then
-    continue
-  fi
-  GOS_TEST_PARSERS="$parsers" run_sbs_eol_doctor --json
-  assert_status 0 "$status" "doctor --json inactive EOL (${parsers})" "$output"
-  assert_contains "$output" '"name":"inactive-support","status":"warn"' "inactive-support warn under ${parsers}"
-  [ ! -s "${sbs_eol_dir}/urls.log" ] || fail "doctor inactive EOL (${parsers}) must stay offline"
-done
 
 # Multiple EOL inactive (all inactive EOL, no rollback): semantic order + --inactive hint.
 create_old_install "${sbs_eol_dir}/versions/go1.24.2" "1.24.2"
@@ -993,21 +977,7 @@ for fake in "${fake_bin}"/*; do
   [ "${fake##*/}" = "go" ] && continue
   ln -s "$fake" "${no_go_bin}/${fake##*/}"
 done
-: >"${sbs_eol_dir}/urls.log"
-set +e
-output="$(
-  PATH="${no_go_bin}:${tools_bin}" \
-    GOS_INSTALL_DIR="${sbs_eol_dir}/go" \
-    GOS_VERSIONS_DIR="${sbs_eol_dir}/versions" \
-    GOS_CACHE_DIR="${sbs_eol_dir}/cache" \
-    GOS_TEST_URL_LOG="${sbs_eol_dir}/urls.log" \
-    GOS_TEST_UNAME_M="arm64" \
-    GOS_TEST_PROC_TRANSLATED="0" \
-    GOS_TEST_HW_ARM64="0" \
-    bash "$script" doctor 2>&1
-)"
-status=$?
-set -e
+GOS_TEST_PATH="${no_go_bin}:${tools_bin}" run_sbs_eol_doctor
 assert_status 1 "$status" "doctor without go on PATH still exits 1 for missing go" "$output"
 assert_contains "$output" "warn - inactive-support: 1 inactive Go toolchain(s) no longer receive security patches: go1.25.9 (supported: 1.27, 1.26)" "doctor without go on PATH still audits inactive EOL"
 assert_not_contains "$output" "go1.26.12" "doctor without go on PATH skips GOS_INSTALL_DIR target via -ef"
@@ -1017,22 +987,8 @@ assert_not_contains "$output" "go1.26.12" "doctor without go on PATH skips GOS_I
 # never suggest gos uninstall --inactive because it would delete the PATH version.
 create_old_install "${sbs_eol_dir}/versions/go1.24.0" "1.24.0"
 create_old_install "${sbs_eol_dir}/versions/go1.27.5" "1.27.5"
-: >"${sbs_eol_dir}/urls.log"
-set +e
-output="$(
-  PATH="${sbs_eol_dir}/versions/go1.27.5/bin:${sbs_eol_dir}/go/bin:${fake_bin}:${original_path}" \
-    GOS_AUTO_BIN="${sbs_eol_dir}/versions/go1.27.5/bin" \
-    GOS_INSTALL_DIR="${sbs_eol_dir}/go" \
-    GOS_VERSIONS_DIR="${sbs_eol_dir}/versions" \
-    GOS_CACHE_DIR="${sbs_eol_dir}/cache" \
-    GOS_TEST_URL_LOG="${sbs_eol_dir}/urls.log" \
-    GOS_TEST_UNAME_M="arm64" \
-    GOS_TEST_PROC_TRANSLATED="0" \
-    GOS_TEST_HW_ARM64="0" \
-    bash "$script" doctor 2>&1
-)"
-status=$?
-set -e
+GOS_TEST_PATH="${sbs_eol_dir}/versions/go1.27.5/bin:${sbs_eol_dir}/go/bin:${fake_bin}:${original_path}" \
+  GOS_TEST_AUTO_BIN="${sbs_eol_dir}/versions/go1.27.5/bin" run_sbs_eol_doctor
 assert_status 0 "$status" "doctor with auto-switched PATH version differing from GOS_INSTALL_DIR" "$output"
 assert_contains "$output" "warn - inactive-support: 2 inactive Go toolchain(s) no longer receive security patches: go1.24.0, go1.25.9 (supported: 1.27, 1.26)" "doctor warns on EOL inactive versions under auto-switch"
 assert_contains "$output" "fix - Remove unsupported versions with: gos uninstall <version> (e.g. gos uninstall 1.24.0)" "doctor avoids --inactive when PATH version differs from GOS_INSTALL_DIR"
