@@ -167,9 +167,6 @@ GOS_VERSIONS_LOCK_DIR=""
 _GOS_LOCK_PID_WRITTEN="false"
 _GOS_VERSIONS_LOCK_PID_WRITTEN="false"
 _GOS_PARTIAL_LOCK_DIR=""
-_GOS_PARTIAL_LOCK_PID_WRITTEN="false"
-_GOS_PARTIAL_RECLAIM_DIR=""
-_GOS_PARTIAL_RECLAIM_PID_WRITTEN="false"
 unset _GOS_EXEC_FORCE_LOCAL_TOOLCHAIN
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -185,6 +182,9 @@ _GOS_FILLING_FROM=""
 _GOS_FILLING_BACKUP=""
 GOS_SUDO_TARGET=""
 _GOS_SUDO_ERR_FILE=""
+_GOS_JSON_FD=1
+_GOS_RESULT_ACTION="unchanged"
+_GOS_RESULT_PREVIOUS=""
 _GOS_SELF_UPDATE_STAGED=""
 _GOS_SELF_UPDATE_SUDO="false"
 _GOS_STAGING_DIR=""
@@ -192,207 +192,101 @@ _GOS_PREPARED_STAGE=""
 _GOS_ATTESTATION_STATE=""
 _GOS_ATTESTATION_DETAIL=""
 
-# Probe a *.partial.lock.reclaim guard once: prints "<state>|<pid>" with state
-# none, held, stale, stale_empty, or unreadable. Per-owner pid.<pid> files let
-# cleaners unlink only a confirmed dead owner without racing a live holder.
-_gos_reclaim_lock_state_once() {
-  local reclaim_dir="$1" entry pid stale_pid="" lock_dir mtime now
-  if [ -z "$reclaim_dir" ] || [ ! -d "$reclaim_dir" ] || [ -L "$reclaim_dir" ]; then
-    printf 'none|\n'
-    return 0
-  fi
-  if _gos_lock_is_unreadable "$reclaim_dir"; then
-    if [ -d "$reclaim_dir" ]; then
-      printf 'unreadable|\n'
-    else
-      printf 'none|\n'
-    fi
-    return 0
-  fi
-  for entry in "${reclaim_dir}"/pid.*; do
-    [ -f "$entry" ] && [ ! -L "$entry" ] || continue
-    pid="${entry##*/pid.}"
-    case "$pid" in '' | *[!0-9]*) continue ;; esac
-    if _gos_pid_is_running "$pid"; then
-      printf 'held|%s\n' "$pid"
-      return 0
-    fi
-    [ -n "$stale_pid" ] || stale_pid="$pid"
-  done
-  if [ -n "$stale_pid" ]; then
-    printf 'stale|%s\n' "$stale_pid"
-    return 0
-  fi
-  lock_dir="${reclaim_dir%.reclaim}"
-  if [ ! -e "$lock_dir" ] && [ ! -L "$lock_dir" ]; then
-    printf 'stale_empty|\n'
-    return 0
-  fi
-  mtime=$(_gos_file_mtime "$reclaim_dir" 2>/dev/null) || mtime=""
-  case "$mtime" in
-    '' | *[!0-9]*)
-      printf 'held|\n'
-      return 0
-      ;;
-  esac
-  now=$(date +%s 2>/dev/null) || now=""
-  case "$now" in
-    '' | *[!0-9]*)
-      printf 'held|\n'
-      return 0
-      ;;
-  esac
-  if [ "$((now - mtime))" -ge 60 ]; then
-    printf 'stale_empty|\n'
-  else
-    printf 'held|\n'
-  fi
-}
-
-_gos_reclaim_lock_state() {
-  local raw previous=""
-  raw=$(_gos_reclaim_lock_state_once "$1")
-  while [ "$raw" != "$previous" ]; do
-    case "$raw" in
-      'stale|'* | 'stale_empty|'*) ;;
-      *) break ;;
-    esac
-    previous="$raw"
-    raw=$(_gos_reclaim_lock_state_once "$1")
-  done
-  printf '%s\n' "$raw"
-}
-
-_gos_reclaim_lock_is_removable() {
-  case "$(_gos_reclaim_lock_state "$1")" in
-    stale\|* | stale_empty\|*) return 0 ;;
-  esac
-  return 1
-}
-
-_gos_clean_stale_reclaim_lock() {
-  local reclaim_dir="$1" state dead_pid prev_dead=""
-  [ -d "$reclaim_dir" ] && [ ! -L "$reclaim_dir" ] || return 1
-  while true; do
-    state=$(_gos_reclaim_lock_state "$reclaim_dir")
-    case "$state" in
-      stale\|*)
-        dead_pid="${state#stale|}"
-        # Guard against spinning if an unlink cannot make progress.
-        [ "$dead_pid" != "$prev_dead" ] || return 1
-        prev_dead="$dead_pid"
-        # shellcheck disable=SC2217 # rm without -f prompts on a tty if write-protected.
-        rm "${reclaim_dir}/pid.${dead_pid}" </dev/null 2>/dev/null || return 1
-        if rmdir "$reclaim_dir" 2>/dev/null; then
-          return 0
-        fi
-        ;;
-      stale_empty\|*)
-        rmdir "$reclaim_dir" 2>/dev/null && return 0
-        return 1
-        ;;
-      *)
-        return 1
-        ;;
-    esac
-  done
-}
-
-_gos_release_partial_reclaim_lock() {
-  if [ -n "$_GOS_PARTIAL_RECLAIM_DIR" ] \
-    && [ -d "$_GOS_PARTIAL_RECLAIM_DIR" ] \
-    && [ ! -L "$_GOS_PARTIAL_RECLAIM_DIR" ]; then
-    # shellcheck disable=SC2217 # rm without -f prompts on a tty if write-protected.
-    if rm "${_GOS_PARTIAL_RECLAIM_DIR}/pid.$$" </dev/null 2>/dev/null; then
-      rmdir "$_GOS_PARTIAL_RECLAIM_DIR" 2>/dev/null || true
-    elif [ "$_GOS_PARTIAL_RECLAIM_PID_WRITTEN" != "true" ]; then
-      rmdir "$_GOS_PARTIAL_RECLAIM_DIR" 2>/dev/null || true
-    fi
-  fi
-  _GOS_PARTIAL_RECLAIM_DIR=""
-  _GOS_PARTIAL_RECLAIM_PID_WRITTEN="false"
-  return 0
+# Create a lock's pid file with O_EXCL. This, not mkdir, decides who owns the
+# lock: uutils mkdir can report success to two callers racing for one directory.
+# Returns 1 if the file could not be created and 3 if it could not be written.
+_gos_claim_pid_file() {
+  (
+    # An interrupt must not leave an empty pid file, which no process owns.
+    trap '' HUP INT TERM
+    set -o noclobber
+    # shellcheck disable=SC2094 # rm deletes the file; nothing reads it.
+    {
+      printf '%s\n' "$$" || {
+        rm -f "$1"
+        exit 3
+      }
+    } >"$1"
+  ) 2>/dev/null
 }
 
 _gos_reclaim_stale_partial_lock() {
-  local lock_dir="$1" keep_reclaim="${2:-false}" reclaim_dir="${1}.reclaim" entry other_pid
+  local lock_dir="$1" reclaim_dir="${1}.reclaim" reclaimed=1
   [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || return 1
-  if ! mkdir "$reclaim_dir" 2>/dev/null; then
-    _gos_clean_stale_reclaim_lock "$reclaim_dir" || return 1
-    mkdir "$reclaim_dir" 2>/dev/null || return 1
-  fi
-  _GOS_PARTIAL_RECLAIM_DIR="$reclaim_dir"
-  _GOS_PARTIAL_RECLAIM_PID_WRITTEN="false"
-  if ! { printf '%s\n' "$$" >"${reclaim_dir}/pid.$$"; } 2>/dev/null; then
-    _gos_release_partial_reclaim_lock
-    return 1
-  fi
-  _GOS_PARTIAL_RECLAIM_PID_WRITTEN="true"
-  # Back off if a concurrent cleaner raced into the same empty reclaim dir.
-  for entry in "${reclaim_dir}"/pid.*; do
-    [ -f "$entry" ] && [ ! -L "$entry" ] || continue
-    other_pid="${entry##*/pid.}"
-    case "$other_pid" in '' | *[!0-9]*) continue ;; esac
-    if [ "$other_pid" != "$$" ]; then
-      _gos_release_partial_reclaim_lock
-      return 1
-    fi
-  done
-  case "$(_gos_lock_state "$lock_dir")" in
-    stale\|*)
-      if [ -f "${reclaim_dir}/pid.$$" ]; then
+  mkdir "$reclaim_dir" 2>/dev/null || return 1
+  if _gos_claim_pid_file "${reclaim_dir}/pid"; then
+    case "$(_gos_lock_state "$lock_dir")" in
+      stale\|*)
         rm -f "${lock_dir}/pid" 2>/dev/null || true
-        if rmdir "$lock_dir" 2>/dev/null; then
-          [ "$keep_reclaim" = "true" ] || _gos_release_partial_reclaim_lock
-          return 0
-        fi
-      fi
-      ;;
+        ! rmdir "$lock_dir" 2>/dev/null || reclaimed=0
+        ;;
+    esac
+    rm -f "${reclaim_dir}/pid" 2>/dev/null || true
+  fi
+  rmdir "$reclaim_dir" 2>/dev/null || true
+  return "$reclaimed"
+}
+
+# Remove a reclaim guard left by a crash; rmdir keeps one that still has a pid.
+# A guard lasts milliseconds, so an old one is a crash even if its pid is empty
+# or now belongs to another process.
+_gos_remove_stale_reclaim_guard() {
+  local guard="$1" state mtime now
+  state=$(_gos_lock_state "$guard")
+  mtime=$(_gos_file_mtime "$guard") || mtime=""
+  now=$(date +%s 2>/dev/null) || now=""
+  case "$mtime$now" in
+    *[!0-9]*) ;;
+    *) [ -z "$mtime" ] || [ -z "$now" ] || [ "$((now - mtime))" -lt 60 ] || state="stale|" ;;
   esac
-  _gos_release_partial_reclaim_lock
-  return 1
+  case "$state" in
+    stale\|*) rm -f "${guard}/pid" 2>/dev/null || true ;;
+  esac
+  rmdir "$guard" 2>/dev/null
 }
 
 _gos_acquire_partial_lock() {
   local lock_dir="$1"
   if ! mkdir "$lock_dir" 2>/dev/null; then
-    # Keep .reclaim held across the replacement mkdir so prune/self-uninstall
-    # cannot observe a gap with neither .reclaim nor .lock present.
-    _gos_reclaim_stale_partial_lock "$lock_dir" true || return 1
-    if ! mkdir "$lock_dir" 2>/dev/null; then
-      _gos_release_partial_reclaim_lock
-      return 1
-    fi
+    _gos_reclaim_stale_partial_lock "$lock_dir" || return 1
+    mkdir "$lock_dir" 2>/dev/null || return 1
   fi
   _GOS_PARTIAL_LOCK_DIR="$lock_dir"
-  _GOS_PARTIAL_LOCK_PID_WRITTEN="false"
-  if { printf '%s\n' "$$" >"${lock_dir}/pid"; } 2>/dev/null; then
-    _GOS_PARTIAL_LOCK_PID_WRITTEN="true"
-  fi
-  _gos_release_partial_reclaim_lock
-  return 0
+  _gos_claim_pid_file "${lock_dir}/pid" && return 0
+  _GOS_PARTIAL_LOCK_DIR=""
+  rmdir "$lock_dir" 2>/dev/null || true
+  return 1
+}
+
+_GOS_FIRST_LINE=""
+# Read line 1 without forking sed, dropping NULs and a trailing CR; returns 1
+# when there is nothing. Byte by byte and capped, because Bash 3.2 cuts a line
+# at a NUL and strips a huge one very slowly.
+_gos_read_first_line() {
+  local char left=256
+  _GOS_FIRST_LINE=""
+  {
+    while [ "$left" -gt 0 ] && IFS= read -r -d '' -n 1 char; do
+      [ "$char" != $'\n' ] || break
+      _GOS_FIRST_LINE="${_GOS_FIRST_LINE}${char}"
+      left=$((left - 1))
+    done <"$1"
+  } 2>/dev/null
+  _GOS_FIRST_LINE="${_GOS_FIRST_LINE%$'\r'}"
+  [ -n "$_GOS_FIRST_LINE" ]
 }
 
 _gos_release_partial_lock() {
   local owner=""
-  if [ -n "$_GOS_PARTIAL_LOCK_DIR" ] \
-    && [ -d "$_GOS_PARTIAL_LOCK_DIR" ] \
-    && [ ! -L "$_GOS_PARTIAL_LOCK_DIR" ]; then
-    if [ -f "${_GOS_PARTIAL_LOCK_DIR}/pid" ]; then
-      owner=$(sed -n '1p' "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true)
-      owner="${owner%$'\r'}"
-      if [ "$owner" = "$$" ] \
-        || { [ -z "$owner" ] && [ "$_GOS_PARTIAL_LOCK_PID_WRITTEN" != "true" ]; }; then
-        rm -f "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true
-        rmdir "$_GOS_PARTIAL_LOCK_DIR" 2>/dev/null || true
-      fi
-    elif [ "$_GOS_PARTIAL_LOCK_PID_WRITTEN" != "true" ]; then
-      rmdir "$_GOS_PARTIAL_LOCK_DIR" 2>/dev/null || true
+  if [ -n "$_GOS_PARTIAL_LOCK_DIR" ] && [ -d "$_GOS_PARTIAL_LOCK_DIR" ] && [ ! -L "$_GOS_PARTIAL_LOCK_DIR" ]; then
+    if [ -f "${_GOS_PARTIAL_LOCK_DIR}/pid" ] && _gos_read_first_line "${_GOS_PARTIAL_LOCK_DIR}/pid"; then
+      owner="$_GOS_FIRST_LINE"
     fi
+    [ "$owner" != "$$" ] || rm -f "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true
+    # Without our pid, only an empty directory may go: another claim may be in it.
+    rmdir "$_GOS_PARTIAL_LOCK_DIR" 2>/dev/null || true
   fi
   _GOS_PARTIAL_LOCK_DIR=""
-  _GOS_PARTIAL_LOCK_PID_WRITTEN="false"
-  return 0
 }
 
 _gos_discard_completed_partial() {
@@ -450,7 +344,6 @@ _gos_cleanup_tmp() {
   _gos_restore_replacement_backup || true
   _gos_discard_completed_partial
   _gos_release_partial_lock
-  _gos_release_partial_reclaim_lock
   if [ -n "$_GOS_SELF_UPDATE_STAGED" ] && [ -e "$_GOS_SELF_UPDATE_STAGED" ]; then
     if [ "$_GOS_SELF_UPDATE_SUDO" = "true" ]; then
       sudo rm -f "$_GOS_SELF_UPDATE_STAGED" 2>/dev/null || true
@@ -470,9 +363,9 @@ _gos_cleanup_tmp() {
 trap _gos_cleanup_tmp EXIT
 
 # Last step of the EXIT trap: promote a generic failure to its classified
-# exit code, and under --json give parsers one error document on stdout
-# (nothing was written there before: JSON commands resolve everything before
-# emitting). Interrupts (130/143) and successes pass through untouched.
+# exit code, and under --json give parsers one error document on the original
+# stdout (fd _GOS_JSON_FD; nothing was written there before). Interrupts
+# (130/143) and successes pass through untouched.
 _gos_finish_status() {
   local status="$1"
   if [ "$status" -eq 1 ] && [ -n "$GOS_EXIT_CODE" ]; then
@@ -483,7 +376,7 @@ _gos_finish_status() {
     # External commands may fail without going through _gos_error. Keep the
     # machine contract in that case too; their diagnostic remains on stderr.
     printf '{"error":{"code":%s,"message":%s}}\n' \
-      "$(_gos_json_string "${GOS_EXIT_CLASS:-failure}")" "$(_gos_json_string "${GOS_LAST_ERROR:-command failed with exit status ${status}.}")"
+      "$(_gos_json_string "${GOS_EXIT_CLASS:-failure}")" "$(_gos_json_string "${GOS_LAST_ERROR:-command failed with exit status ${status}.}")" >&"$_GOS_JSON_FD"
   fi
   [ "$status" -eq "$1" ] || exit "$status"
 }
@@ -869,6 +762,7 @@ GOS_EXIT_USAGE=2        # invalid arguments or configuration
 GOS_EXIT_NETWORK=3      # a download or feed fetch failed
 GOS_EXIT_VERIFICATION=4 # a checksum or release could not be verified
 GOS_EXIT_LOCK=5         # another gos holds the mutation lock
+GOS_EXIT_PERMISSION=6   # writing the lock needs sudo, which failed or is unavailable
 # Set by _gos_fail; the EXIT trap turns a run that failed with status 1 into
 # this status, so the classification survives every `|| return 1` chain.
 GOS_EXIT_CODE=""
@@ -895,8 +789,8 @@ _gos_progress() {
   printf '%s\n' "$(_gos_printable "$*")" >&"$GOS_PROGRESS_FD"
 }
 
-# Report an error of a known class: usage, network, verification, or lock.
-# A drop-in for _gos_error (it returns 0 so callers keep their own return).
+# Report an error of a known class: usage, network, verification, lock, or
+# permission. A drop-in for _gos_error (returns 0 so callers keep their return).
 _gos_fail() {
   local class="$1" message="$2"
   case "$class" in
@@ -904,6 +798,7 @@ _gos_fail() {
     network) GOS_EXIT_CODE="$GOS_EXIT_NETWORK" ;;
     verification) GOS_EXIT_CODE="$GOS_EXIT_VERIFICATION" ;;
     lock) GOS_EXIT_CODE="$GOS_EXIT_LOCK" ;;
+    permission) GOS_EXIT_CODE="$GOS_EXIT_PERMISSION" ;;
     *)
       _gos_error "internal: unknown error class '${class}'."
       return 0
@@ -952,6 +847,23 @@ _gos_version_syntax_is_valid() {
   local version="$1" LC_ALL=C
   local pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
   [[ "$version" =~ $pattern ]]
+}
+
+# Assign to $1 the Go release name for $2: drop a leading "go" and rewrite
+# SemVer pre-releases (1.28.0-rc.1) to Go's 1.28rc1; keep anything else as is.
+_gos_normalize_version() {
+  local _gos_version="${2#go}" LC_ALL=C
+  local _gos_pattern='^([0-9]+\.[0-9]+)(\.0)?-(rc|beta)\.?([0-9]+)$'
+  if [[ "$_gos_version" =~ $_gos_pattern ]]; then
+    _gos_version="${BASH_REMATCH[1]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+  fi
+  printf -v "$1" '%s' "$_gos_version"
+}
+
+# True for a version with a pre-release suffix (1.22.1-rc.1), but not for a path.
+_gos_version_looks_like_prerelease() {
+  local LC_ALL=C pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?-([Rr][Cc]|[Bb][Ee][Tt][Aa]|[Aa][Ll][Pp][Hh][Aa]|[Pp][Rr][Ee])([^A-Za-z/][^/]*)?$'
+  [[ "$1" =~ $pattern ]]
 }
 
 # Validate version string to prevent path traversal and URL injection.
@@ -1219,10 +1131,8 @@ _gos_download_progress_enabled() {
 #
 # Usage: _gos_http_get <url> [<output-file> [resume|netrc|no-netrc]]
 # Without an output file the body goes to stdout under the metadata limits; "-"
-# keeps the archive limits. netrc lets curl read ~/.netrc; no-netrc stops wget,
-# which reads it by default.
+# keeps the archive limits. Only "netrc" turns ~/.netrc on; a curlrc still can.
 _GOS_WGET_STRICT_TLS=""
-_GOS_WGET_NO_NETRC="no"
 
 _gos_wget_supports_strict_tls() {
   if [ -z "$_GOS_WGET_STRICT_TLS" ]; then
@@ -1236,8 +1146,6 @@ _gos_wget_supports_strict_tls() {
         _GOS_WGET_STRICT_TLS="no"
         ;;
     esac
-    # Older GNU wget lacks --no-netrc.
-    case "$help_out" in *netrc*) _GOS_WGET_NO_NETRC="yes" ;; esac
   fi
   [ "$_GOS_WGET_STRICT_TLS" = "yes" ]
 }
@@ -1269,7 +1177,8 @@ _gos_http_get() {
     fi
     local -a wget_args
     wget_args=(--https-only --secure-protocol=TLSv1_2 --timeout=15 --tries=3)
-    [ "$mode" = "no-netrc" ] && [ "$_GOS_WGET_NO_NETRC" = "yes" ] && wget_args=("${wget_args[@]}" --no-netrc)
+    # -e rather than --no-netrc, which GNU wget before 1.19.2 rejects.
+    [ "$mode" != "netrc" ] && wget_args=("${wget_args[@]}" -e netrc=off)
     if [ -n "$output" ]; then
       if _gos_download_progress_enabled; then
         wget "${wget_args[@]}" -q --show-progress -O "$output" "$url"
@@ -1575,7 +1484,7 @@ for platform in sorted(platforms):
 
 # Print bare version numbers (no "go" prefix) from feed JSON in feed order.
 _gos_feed_versions() {
-  printf '%s\n' "$1" | _gos_feed_query versions
+  printf '%s\n' "$1" | _gos_feed_query versions | tr -d '\r'
 }
 
 _gos_latest_from_json() {
@@ -1657,6 +1566,32 @@ EOF_VERSIONS
   _gos_resolved_latest_from_all="$use_all"
 }
 
+# Print the semantic maximum version of minor X.Y from feed JSON, or return 1
+# when none matches.
+_gos_newest_in_minor() {
+  local LC_ALL=C json="$1" minor="$2" include_pre="${3:-false}"
+  local minor_re='^[0-9]+\.[0-9]+$' escaped pattern resolved
+
+  [ -n "$json" ] || return 1
+  [[ "$minor" =~ $minor_re ]] || return 1
+
+  escaped=${minor//./\\.}
+  if [ "$include_pre" = "true" ]; then
+    pattern="^${escaped}(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$"
+  else
+    pattern="^${escaped}(\.[0-9]+)?$"
+  fi
+  resolved=$(
+    _gos_feed_versions "$json" \
+      | grep -E "$pattern" \
+      | _gos_sort_versions \
+      | tail -1
+  ) || resolved=""
+
+  [ -n "$resolved" ] || return 1
+  printf '%s\n' "$resolved"
+}
+
 # Resolve a bare X.Y version to the newest matching release in the feed.
 # Since Go 1.21 the first release of every minor ships as X.Y.0, so `gos
 # install 1.22` (or a go.mod `go 1.22` directive) has no matching archive.
@@ -1665,7 +1600,7 @@ EOF_VERSIONS
 # Prints the input unchanged when it already has a patch or pre-release
 # component, or when the feed is unavailable.
 _gos_resolve_bare_minor() {
-  local version="$1" include_pre="${2:-false}" json resolved escaped pattern
+  local version="$1" include_pre="${2:-false}" json resolved
 
   if ! _gos_version_is_bare_minor "$version"; then
     printf '%s\n' "$version"
@@ -1679,18 +1614,7 @@ _gos_resolve_bare_minor() {
     printf '%s\n' "$version"
     return 0
   }
-  escaped=${version//./\\.}
-  if [ "$include_pre" = "true" ]; then
-    pattern="^${escaped}(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$"
-  else
-    pattern="^${escaped}(\.[0-9]+)?$"
-  fi
-  resolved=$(
-    _gos_feed_versions "$json" \
-      | grep -E "$pattern" \
-      | _gos_sort_versions \
-      | tail -1
-  ) || resolved=""
+  resolved=$(_gos_newest_in_minor "$json" "$version" "$include_pre") || resolved=""
 
   if [ -n "$resolved" ]; then
     printf '%s\n' "$resolved"
@@ -1711,7 +1635,6 @@ _gos_supported_minors_from_json() {
   local lines newest older
   lines=$(
     _gos_feed_versions "$1" 2>/dev/null \
-      | tr -d '\r' \
       | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?$' \
       | awk -F. '{ printf "%s.%s\n", $1, $2 }' \
       | _gos_sort_versions \
@@ -1736,8 +1659,13 @@ _gos_supported_minors() {
 
   (_gos_validate_cache_dir >/dev/null 2>&1) || return 1
   (_gos_feed_cache_enabled >/dev/null 2>&1) || return 1
-  # Prefer the small default feed (~20 KB) over the full history feed (~2 MB).
-  for file in "$(_gos_feed_cache_path false)" "$(_gos_feed_cache_path true)"; do
+  # Prefer the small default feed (~20 KB) over the full history feed (~2 MB),
+  # unless the full one is fresh and was fetched later.
+  set -- "$(_gos_feed_cache_path false)" "$(_gos_feed_cache_path true)"
+  if [ "$2" -nt "$1" ] && (_gos_feed_cache_fresh "$2"); then
+    set -- "$2" "$1"
+  fi
+  for file in "$@"; do
     [ -f "$file" ] && [ -r "$file" ] || continue
     json=$(cat "$file" 2>/dev/null) && [ -n "$json" ] || continue
     window=$(_gos_supported_minors_from_json "$json") || continue
@@ -1745,6 +1673,40 @@ _gos_supported_minors() {
     printf '%s\n' "$window"
     return 0
   done
+  return 1
+}
+
+# Set _GOS_SUPPORTED_MINORS to a fresh support window, fetching the default feed
+# when no fresh cache has one or $1, the newest installed stable version, is from
+# a later minor. Call it in the parent shell: a command substitution would lose
+# the network exit code.
+_GOS_SUPPORTED_MINORS=""
+_gos_resolve_supported_minors() {
+  local newest_installed="$1" window error
+  _gos_validate_feed_ttl || return 1
+  _GOS_SUPPORTED_MINORS=$(_gos_supported_minors) || _GOS_SUPPORTED_MINORS=""
+  case "$_GOS_SUPPORTED_MINORS" in *'|stale') _GOS_SUPPORTED_MINORS="" ;; esac
+  if [ -n "$_GOS_SUPPORTED_MINORS" ] && { [ -z "$newest_installed" ] \
+    || ! _gos_go_version_is_newer "$(_gos_version_minor_line "$newest_installed")" "${_GOS_SUPPORTED_MINORS%%|*}"; }; then
+    return 0
+  fi
+
+  # Skip the disk cache, and replace it only with a usable feed: a fresh but
+  # broken file would otherwise fail every run until GOS_FEED_TTL expires.
+  error="could not fetch the Go version list. Check your internet connection."
+  if _gos_feed_json false >/dev/null; then
+    if window=$(_gos_supported_minors_from_json "$GOS_FEED_JSON_DEFAULT"); then
+      _gos_write_feed_cache false "$GOS_FEED_JSON_DEFAULT"
+      _GOS_SUPPORTED_MINORS="$window"
+      return 0
+    fi
+    error="could not determine supported Go versions from the go.dev feed."
+  fi
+  if [ -n "$_GOS_SUPPORTED_MINORS" ]; then
+    _gos_warning "could not refresh the Go version list; using the cached one."
+    return 0
+  fi
+  _gos_fail network "$error"
   return 1
 }
 
@@ -2075,7 +2037,7 @@ _gos_fetch_checksum_file() {
 # activation, rollback, and local-archive identity checks so the isolation
 # cannot drift between them. Usage: _gos_run_go_version <go-binary>
 _gos_run_go_version() {
-  GOROOT='' GOTOOLCHAIN=local "$1" version </dev/null
+  GOROOT='' GOTOOLCHAIN=local "$1" version </dev/null 9>&-
 }
 
 # Probe the effective GOTOOLCHAIN configured in go.env or `go env -w`, isolated
@@ -2273,6 +2235,39 @@ _gos_is_root() {
   [ "$uid" = "0" ]
 }
 
+# Report a failed lock or lock-parent creation from its captured output. It is a
+# permission error only when sudo never got to run mkdir.
+_gos_fail_unwritable() {
+  local path="$1" prefix="$2" output="$3" line ran="" said="" first="" detail permission="false"
+  while IFS= read -r line; do
+    case "$line" in
+      mkdir:* | /*/mkdir:*) [ -n "$ran" ] || ran="$line" ;;
+      # After a failed plain mkdir, sudo may refuse the retry.
+      sudo:*) said="$line" ran="" ;;
+      *) [ -n "$first" ] || first="$line" ;;
+    esac
+  done <<<"$output"
+  detail="${ran:-$first}"
+  if [ -z "$ran" ] && ! _gos_is_root; then
+    detail="${said:-$first}"
+    if [ -n "$said" ] || _gos_needs_sudo "$path"; then
+      command -v sudo &>/dev/null || detail="sudo is not installed"
+      if [ ! -e "$path" ] && [ ! -L "$path" ]; then permission="true"; fi
+    fi
+  fi
+  detail="${detail%$'\r'}"
+  detail=$(_gos_printable "$(_gos_cut_text "${detail%.}")")
+  # JSON must be UTF-8, and sudo writes in the user's locale.
+  if ! printf '%s' "$detail" | iconv -f UTF-8 -t UTF-8 &>/dev/null; then
+    detail=$(printf '%s' "$detail" | LC_ALL=C tr '\200-\377' '?')
+  fi
+  if [ "$permission" = "true" ]; then
+    _gos_fail permission "${prefix}: writing there needs sudo, which failed or is not available${detail:+ (${detail})}. Use a location you own (for Go: export GOS_HOME=\"\$HOME/.gos\") or run gos from a terminal where sudo can ask for your password."
+  else
+    _gos_error "${prefix}${detail:+: ${detail}}."
+  fi
+}
+
 # Whether a new path must belong to root: writing there needs sudo, or gos
 # already runs as root, whoever owns the parent.
 _gos_target_is_root_owned() {
@@ -2457,9 +2452,16 @@ _gos_versions_lock_dir() {
   printf '%s/.gos-lock' "$GOS_VERSIONS_DIR"
 }
 
+_GOS_LOCK_HOST_CACHE=""
+_GOS_LOCK_HOST_PROBED=0
+
 # Ask the kernel: bash imports HOSTNAME from the environment, so two processes
 # on one machine could otherwise record different hosts.
 _gos_lock_host() {
+  if [ "$_GOS_LOCK_HOST_PROBED" -eq 1 ]; then
+    printf '%s\n' "$_GOS_LOCK_HOST_CACHE"
+    return 0
+  fi
   local host=""
   if command -v uname >/dev/null 2>&1; then
     host=$(uname -n 2>/dev/null) || host=""
@@ -2471,6 +2473,13 @@ _gos_lock_host() {
   host="${host%%$'\n'*}"
   host="${host//|/}"
   printf '%s\n' "$host"
+}
+
+_gos_init_lock_host() {
+  if [ "$_GOS_LOCK_HOST_PROBED" -eq 0 ]; then
+    _GOS_LOCK_HOST_CACHE=$(_gos_lock_host)
+    _GOS_LOCK_HOST_PROBED=1
+  fi
 }
 
 _gos_lock_is_unreadable() {
@@ -2498,8 +2507,9 @@ _gos_lock_owned_by_self() {
     return 0
   fi
   if [ -f "${lock_dir}/pid" ]; then
-    recorded_pid=$(sed -n '1p' "${lock_dir}/pid" 2>/dev/null || true)
-    recorded_pid="${recorded_pid%$'\r'}"
+    if _gos_read_first_line "${lock_dir}/pid"; then
+      recorded_pid="$_GOS_FIRST_LINE"
+    fi
     [ "$recorded_pid" = "$$" ] || return 1
   elif [ "$pid_written" = "true" ]; then
     # Our pid was recorded on acquire, so a missing pid file means the lock
@@ -2507,8 +2517,9 @@ _gos_lock_owned_by_self() {
     return 1
   fi
   if [ -f "${lock_dir}/host" ]; then
-    recorded_host=$(sed -n '1p' "${lock_dir}/host" 2>/dev/null || true)
-    recorded_host="${recorded_host%$'\r'}"
+    if _gos_read_first_line "${lock_dir}/host"; then
+      recorded_host="$_GOS_FIRST_LINE"
+    fi
     local_host=$(_gos_lock_host)
     if [ -n "$recorded_host" ] && [ -n "$local_host" ] && [ "$recorded_host" != "$local_host" ]; then
       return 1
@@ -2521,7 +2532,16 @@ _gos_release_lock_dir() {
   local lock_dir="$1" pid_written="${2:-true}"
   [ -n "$lock_dir" ] && [ -d "$lock_dir" ] || return 0
   _gos_lock_owned_by_self "$lock_dir" "$pid_written" || return 0
-  _gos_sudo_for "$lock_dir" rm -rf "$lock_dir" 2>/dev/null || rm -rf "$lock_dir" 2>/dev/null || true
+  if [ "$pid_written" != "true" ] \
+    && ! { _gos_read_first_line "${lock_dir}/pid" && [ "$_GOS_FIRST_LINE" = "$$" ]; }; then
+    _gos_sudo_for "$lock_dir" rmdir "$lock_dir" 2>/dev/null || true
+    return 0
+  fi
+  # The pid goes last: whoever claims the directory after that keeps it, because
+  # rmdir then fails. rm -rf could delete that claim.
+  # shellcheck disable=SC2016
+  _gos_sudo_for "$lock_dir" sh -c 'trap "" HUP INT TERM; rm -f "$1/host" "$1/pid" && rmdir "$1"' \
+    sh "$lock_dir" 2>/dev/null || true
 }
 
 _gos_release_lock() {
@@ -2587,14 +2607,14 @@ _gos_lock_state_once() {
     fi
     return 0
   fi
-  [ -f "${lock_dir}/pid" ] && pid=$(sed -n '1p' "${lock_dir}/pid" 2>/dev/null || true)
-  pid="${pid%$'\r'}"
+  if [ -f "${lock_dir}/pid" ] && _gos_read_first_line "${lock_dir}/pid"; then
+    pid="$_GOS_FIRST_LINE"
+  fi
   case "$pid" in
     '' | *[!0-9]*) pid="" ;;
   esac
-  if [ -f "${lock_dir}/host" ]; then
-    lock_host=$(sed -n '1p' "${lock_dir}/host" 2>/dev/null || true)
-    lock_host=$(_gos_cut_text "${lock_host%$'\r'}")
+  if [ -f "${lock_dir}/host" ] && _gos_read_first_line "${lock_dir}/host"; then
+    lock_host=$(_gos_cut_text "$_GOS_FIRST_LINE")
     lock_host="${lock_host//|/}"
   fi
   if [ -n "$lock_host" ]; then
@@ -2679,16 +2699,60 @@ _gos_report_existing_lock() {
   return 1
 }
 
+# Claim the directory mkdir just reported as created, and record it as held so
+# the EXIT trap can release it. Returns 1 if another process owns it or did
+# until just now, so a missing pid file alone never means the lock is free.
+_gos_claim_lock() {
+  local lock_dir="$1" slot="$2" pid_file="${1}/pid" host_file="${1}/host"
+  local local_host="" claim_status=0 lock_var="GOS_LOCK_DIR" pid_written_var="_GOS_LOCK_PID_WRITTEN"
+  if [ "$slot" = "versions" ]; then
+    lock_var="GOS_VERSIONS_LOCK_DIR"
+    pid_written_var="_GOS_VERSIONS_LOCK_PID_WRITTEN"
+  fi
+  printf -v "$pid_written_var" false
+  printf -v "$lock_var" '%s' "$lock_dir"
+  local_host=$(_gos_lock_host)
+  _gos_claim_pid_file "$pid_file" || claim_status=$?
+  if [ "$claim_status" -eq 0 ]; then
+    printf -v "$pid_written_var" true
+    if [ -n "$local_host" ]; then
+      # The group silences bash's own error about a failed redirection.
+      { printf '%s\n' "$local_host" >"$host_file"; } 2>/dev/null || true
+    fi
+    return 0
+  fi
+  if [ "$claim_status" -ne 3 ] && [ -d "$lock_dir" ] && [ ! -w "$lock_dir" ]; then
+    claim_status=2
+    _gos_init_os
+    if [ ! -e "$pid_file" ] && [ "$(_gos_os)" != "windows" ] && command -v sudo &>/dev/null; then
+      # Root created the directory. One call with a fixed umask, so an interrupt
+      # never leaves files this user cannot read and release. Status 17 means
+      # sudo worked but the pid file could not be created.
+      # shellcheck disable=SC2016
+      sudo sh -c 'trap "" HUP INT TERM; umask 022; set -C; { printf "%s\n" "$4" || { rm -f "$1"; exit 3; }; } >"$1" || exit 17; [ -z "$3" ] || printf "%s\n" "$3" >|"$2" || :' \
+        sh "$pid_file" "$host_file" "$local_host" "$$" >/dev/null 2>&1 && claim_status=0 || claim_status=$?
+      if [ "$claim_status" -eq 0 ]; then
+        printf -v "$pid_written_var" true
+        return 0
+      fi
+    fi
+    # With no answer from sudo, only a pid file shows that the race was lost.
+    [ "$claim_status" -eq 17 ] || [ ! -x "$lock_dir" ] || [ -e "$pid_file" ] || claim_status=3
+  fi
+  # Nobody could write a pid: keep the lock on mkdir's word.
+  [ "$claim_status" -ne 3 ] || return 0
+  printf -v "$lock_var" '%s' ''
+  return 1
+}
+
 _gos_acquire_lock_path() {
   local lock_dir="$1" slot="$2" create_parent="${3:-true}"
-  local lock_parent existing_parent pid_file host_file wait_seconds deadline waited="false"
-  local lock_raw lock_state local_host="" pid_written_var
+  local lock_parent existing_parent wait_seconds deadline waited="false"
+  local lock_raw lock_state mkdir_output
   _gos_validate_lock_wait || return 1
   # Force base 10 so leading zeros are not read as octal.
   wait_seconds=$((10#$GOS_LOCK_WAIT))
   lock_parent=$(_gos_dirname "$lock_dir")
-  pid_file="${lock_dir}/pid"
-  host_file="${lock_dir}/host"
 
   if [ ! -d "$lock_parent" ] && [ "$create_parent" != "true" ]; then
     return 0
@@ -2700,25 +2764,34 @@ _gos_acquire_lock_path() {
     return 1
   fi
   if [ ! -d "$lock_parent" ]; then
-    if ! _gos_ensure_dir "$lock_parent"; then
-      _gos_error "failed to create parent directory for gos lock: ${lock_parent}"
+    if ! mkdir_output=$(_gos_ensure_dir "$lock_parent" 2>&1); then
+      _gos_fail_unwritable "$lock_parent" "failed to create parent directory for gos lock: ${lock_parent}" "$mkdir_output"
       return 1
     fi
+    [ -z "$mkdir_output" ] || printf '%s\n' "$mkdir_output" >&2
   fi
 
+  # Before the loop, so the probes of a contended lock reuse it too.
+  _gos_init_lock_host
   deadline=$((SECONDS + wait_seconds))
   while :; do
-    mkdir "$lock_dir" 2>/dev/null && break
-    if [ ! -d "$lock_dir" ]; then
-      _gos_sudo_for "$lock_dir" mkdir -m 0755 "$lock_dir" 2>/dev/null && break
-      if [ ! -d "$lock_dir" ]; then
-        _gos_error "could not create gos lock at ${lock_dir}."
+    if mkdir "$lock_dir" 2>/dev/null; then
+      _gos_claim_lock "$lock_dir" "$slot" && return 0
+    elif [ ! -d "$lock_dir" ]; then
+      if mkdir_output=$(_gos_sudo_for "$lock_dir" mkdir -m 0755 "$lock_dir" 2>&1); then
+        _gos_claim_lock "$lock_dir" "$slot" && return 0
+      elif [ ! -d "$lock_dir" ]; then
+        # Another process took the lock and released it since our attempts.
+        if [ ! -e "$lock_dir" ] && [ ! -L "$lock_dir" ]; then
+          case "$mkdir_output" in *"File exists") continue ;; esac
+        fi
+        _gos_fail_unwritable "$lock_dir" "could not create gos lock at ${lock_dir}" "$mkdir_output"
         return 1
       fi
     fi
     lock_raw=$(_gos_lock_state "$lock_dir")
     lock_state="${lock_raw%%|*}"
-    # The holder released it after mkdir failed: try again.
+    # The holder released it since our attempt: try again.
     [ "$lock_state" != "none" ] || continue
     if { [ "$lock_state" = "held" ] || [ "$lock_state" = "unreadable" ]; } && [ "$SECONDS" -lt "$deadline" ]; then
       if [ "$waited" = "false" ]; then
@@ -2731,38 +2804,6 @@ _gos_acquire_lock_path() {
     _gos_report_existing_lock "$lock_dir" "$lock_raw"
     return 1
   done
-
-  if [ "$slot" = "versions" ]; then
-    GOS_VERSIONS_LOCK_DIR="$lock_dir"
-    pid_written_var="_GOS_VERSIONS_LOCK_PID_WRITTEN"
-  else
-    GOS_LOCK_DIR="$lock_dir"
-    pid_written_var="_GOS_LOCK_PID_WRITTEN"
-  fi
-  printf -v "$pid_written_var" false
-  local_host=$(_gos_lock_host)
-  # The brace group applies 2>/dev/null before the inner redirection is tried:
-  # bash reports a failed redirection on the stderr in effect at that moment, so
-  # `>"$pid_file" 2>/dev/null` still leaks "Permission denied" for a lock
-  # directory created by root (the sudo escalation under a protected parent
-  # like /usr/local).
-  if { printf '%s\n' "$$" >"$pid_file"; } 2>/dev/null; then
-    printf -v "$pid_written_var" true
-    if [ -n "$local_host" ]; then
-      { printf '%s\n' "$local_host" >"$host_file"; } 2>/dev/null || true
-    fi
-  else
-    _gos_init_os
-    if [ "$(_gos_os)" != "windows" ] && command -v sudo &>/dev/null; then
-      # One call with a fixed umask, so an interrupt never leaves files this
-      # user cannot read and release.
-      # shellcheck disable=SC2016
-      if sudo sh -c 'umask 022; [ -z "$3" ] || printf "%s\n" "$3" >"$2"; printf "%s\n" "$4" >"$1"' \
-        sh "$pid_file" "$host_file" "$local_host" "$$" >/dev/null 2>&1; then
-        printf -v "$pid_written_var" true
-      fi
-    fi
-  fi
 }
 
 _gos_acquire_lock() {
@@ -3950,7 +3991,11 @@ _gos_verify_sumdb() {
     fi
   fi
 
-  _gos_progress "Sumdb verified (${expected_h1})."
+  if [ "$_GOS_SUMDB_SIGNATURE" = "verified" ]; then
+    _gos_progress "Sumdb verified (${expected_h1}, signature verified)."
+  else
+    _gos_progress "Sumdb verified (${expected_h1}, signature unchecked)."
+  fi
 }
 
 _gos_restore_backup() {
@@ -4247,6 +4292,19 @@ _gos_discard_partial_slot() {
   _GOS_FILLING_SLOT=""
 }
 
+_gos_slot_version() {
+  local v=""
+  if [ -x "${GOS_INSTALL_DIR}/bin/go" ]; then
+    v=$(_gos_go_version_of "${GOS_INSTALL_DIR}/bin/go") || v=""
+  fi
+  [ -z "$v" ] || printf 'go%s\n' "$v"
+}
+
+_gos_record_previous_version() {
+  _gos_json_enabled || return 0
+  _GOS_RESULT_PREVIOUS=$(_gos_slot_version)
+}
+
 # Activate a new Go installation transactionally: back up whatever occupies
 # GOS_INSTALL_DIR, put the new tree in place, validate it runs, and either save
 # the displaced install for rollback or restore it on any failure. The single
@@ -4330,7 +4388,9 @@ _gos_activate_install() {
   GOS_REPLACEMENT_TARGET=""
   GOS_ACTIVATION_BACKUP=""
 
+  local same_target="false"
   if [ -L "$backup_dir" ] && [ "$backup_dir" -ef "$GOS_INSTALL_DIR" ]; then
+    same_target="true"
     # Same version dir relinked: this link restores nothing, so it must not
     # displace an older rollback.
     _gos_sudo rm -f "$backup_dir" || _gos_warning "could not remove ${backup_dir}."
@@ -4339,6 +4399,7 @@ _gos_activate_install() {
   fi
 
   _gos_verify_unlocked_switch_target || return 1
+  [ "$same_target" = "true" ] || _GOS_RESULT_ACTION="activated"
 
   _gos_progress "Done! ${_gos_checked_version}"
   (_gos_warn_path_go) || true
@@ -4373,6 +4434,7 @@ _gos_activate_rollback() {
 
   _gos_require_rollback_slot || return 1
   _gos_require_free_backup_path "$current_backup" || return 1
+  _gos_record_previous_version
 
   # -L also moves a (possibly dangling) side-by-side symlink out of the way;
   # otherwise the restore mv below fails because the slot is still occupied.
@@ -4417,6 +4479,7 @@ _gos_activate_rollback() {
   fi
 
   _gos_verify_unlocked_switch_target || return 1
+  _GOS_RESULT_ACTION="rolled_back"
 
   _gos_warn_tree_ownership "$GOS_INSTALL_DIR"
   echo "Rolled back! ${_gos_checked_version}"
@@ -4718,6 +4781,7 @@ _gos_install_version() {
   local ext tmp_dir work_parent="/tmp" stage_dir staged_go_dir version_dir replacement_backup=""
 
   _gos_validate_version "$version" || return 1
+  _gos_record_previous_version
   # A gos each/bisect iteration whose restore failed still owns the trap's
   # replacement state; a later install would otherwise clear it unrestored.
   if [ -n "$GOS_REPLACEMENT_BACKUP" ]; then
@@ -4864,6 +4928,7 @@ _gos_install_version() {
     _gos_prepare_protected_tree "$staged_go_dir" "$GOS_INSTALL_DIR" || return 1
     _gos_activate_install move "$_GOS_PREPARED_STAGE" || return 1
   fi
+  [ "$activate" != "true" ] || _GOS_RESULT_ACTION="installed"
 
   if [ -n "$replacement_backup" ]; then
     _gos_sudo_for "$replacement_backup" rm -rf "$replacement_backup" \
@@ -4880,7 +4945,7 @@ _gos_read_go_version_file() {
     line="${line#"${line%%[![:space:]]*}"}"
     line="${line%"${line##*[![:space:]]}"}"
     [ -z "$line" ] && continue
-    line="${line#go}"
+    _gos_normalize_version line "$line"
     printf '%s\n' "$line"
     return 0
   done 2>/dev/null <"$file"
@@ -4905,7 +4970,7 @@ _gos_read_tool_versions_file() {
     version="${version%%[[:space:]]*}"
     case "$tool" in
       go | golang)
-        version="${version#go}"
+        _gos_normalize_version version "$version"
         if [ -z "$version" ]; then
           incomplete="$tool"
           break
@@ -4941,7 +5006,8 @@ _gos_go_line_outranks_toolchain() {
 # Resolve the Go version requested by a go.mod or go.work file. Like the Go
 # toolchain itself, use the newer of the `toolchain goX.Y.Z` and `go X.Y`
 # directives; only the first `go` directive is considered. Handles inline `//` comments, optional quotes, and CRLF endings.
-# When $2 is "go-only", ignore `toolchain` and return only the `go` directive.
+# Prints "<go|toolchain>|<version>"; when $2 is "go-only", ignores `toolchain`
+# and prints only the `go` version.
 _gos_read_go_mod_version() {
   local file="$1" mode="${2:-default}" directives go_version toolchain
   # In a UTF-8 locale the macOS awk stops at an invalid byte and quotes the raw line.
@@ -4972,10 +5038,12 @@ _gos_read_go_mod_version() {
   go_version="${directives%% *}"
   toolchain="${directives#* }"
 
-  if [ -z "$toolchain" ] || { [ -n "$go_version" ] && _gos_go_line_outranks_toolchain "$go_version" "$toolchain"; }; then
+  if [ "$mode" = "go-only" ]; then
     printf '%s\n' "$go_version"
+  elif [ -z "$toolchain" ] || { [ -n "$go_version" ] && _gos_go_line_outranks_toolchain "$go_version" "$toolchain"; }; then
+    printf 'go|%s\n' "$go_version"
   else
-    printf '%s\n' "$toolchain"
+    printf 'toolchain|%s\n' "$toolchain"
   fi
 }
 
@@ -5071,13 +5139,14 @@ _gos_version_below_go_mod() {
   _gos_go_version_is_newer "$min" "$version"
 }
 
-# Print "<version>|<manifest>", or both on separate lines with status 3 when gos
-# does not accept the version, which may hold a `|` and is cut to keep messages and
-# JSON escaping short. A function status: as an exit code, 3 means network.
+# Print "<version>|<directive>|<manifest>", or version and manifest on separate
+# lines with status 3 when gos does not accept the version, which may hold a `|`
+# and is cut to keep messages and JSON escaping short. The directive is empty
+# outside go.mod and go.work. A function status: as an exit code, 3 means network.
 _gos_print_project_version() {
-  local version="${1#go}" manifest="$2"
+  local version="${1#go}" manifest="$2" directive="${3:-}"
   if _gos_version_syntax_is_valid "$version"; then
-    printf '%s|%s\n' "$version" "$manifest"
+    printf '%s|%s|%s\n' "$version" "$directive" "$manifest"
     return 0
   fi
   printf '%s\n%s\n' "$(_gos_cut_text "$version")" "$manifest"
@@ -5089,12 +5158,12 @@ _gos_unread_manifest_message() {
   [ ! -e "$1" ] || [ -r "$1" ] || printf ' (permission denied)'
 }
 
-# Prints "<version>|<manifest>". Returns 1 when no manifest exists, 2 with only
-# the manifest path when the nearest one declares no version, or 3 as above.
+# Prints "<version>|<directive>|<manifest>". Returns 1 when no manifest exists, 2 with
+# only the manifest path when the nearest one declares no version, or 3 as above.
 _gos_resolve_project_version() {
-  local start_dir="$1" dir candidate version
+  local start_dir="$1" dir candidate version pair=""
   local gowork_found="" gowork_mode="" gowork_file="" gowork_dir="" gowork_norm=""
-  local gowork_version="" gowork_unreadable="false" gowork_over_ancestors="false"
+  local gowork_version="" gowork_directive="" gowork_unreadable="false" gowork_over_ancestors="false"
 
   dir=$(CDPATH='' cd -- "$start_dir" 2>/dev/null && pwd) || return 1
 
@@ -5107,7 +5176,10 @@ _gos_resolve_project_version() {
     if [ ! -r "$gowork_file" ]; then
       gowork_unreadable="true"
     else
-      gowork_version=$(_gos_read_go_mod_version "$gowork_file" 2>/dev/null) || gowork_version=""
+      if pair=$(_gos_read_go_mod_version "$gowork_file" 2>/dev/null); then
+        gowork_directive="${pair%%|*}"
+        gowork_version="${pair#*|}"
+      fi
     fi
     # Without a go.mod to bound the project, an ancestor pin (say, in $HOME) is
     # less specific than an explicit GOWORK; only a pin in start_dir beats it.
@@ -5144,7 +5216,7 @@ _gos_resolve_project_version() {
     fi
 
     if [ "$gowork_over_ancestors" = "true" ]; then
-      _gos_print_project_version "$gowork_version" "$gowork_file"
+      _gos_print_project_version "$gowork_version" "$gowork_file" "$gowork_directive"
       return
     fi
 
@@ -5154,7 +5226,7 @@ _gos_resolve_project_version() {
         return 2
       fi
       if [ -n "$gowork_version" ]; then
-        _gos_print_project_version "$gowork_version" "$gowork_file"
+        _gos_print_project_version "$gowork_version" "$gowork_file" "$gowork_directive"
         return
       fi
     fi
@@ -5168,18 +5240,18 @@ _gos_resolve_project_version() {
         :
       elif [ -n "$gowork_version" ]; then
         if [ "$gowork_mode" = "env" ]; then
-          _gos_print_project_version "$gowork_version" "$gowork_file"
+          _gos_print_project_version "$gowork_version" "$gowork_file" "$gowork_directive"
           return
         fi
         # Auto-discovered go.work lives in an ancestor directory; keep walking
         # so a .go-version or .tool-versions closer to (or alongside) go.work
         # still takes precedence before go.work is selected.
       else
-        version=$(_gos_read_go_mod_version "$candidate") || {
+        pair=$(_gos_read_go_mod_version "$candidate") || {
           printf '%s\n' "$candidate"
           return 2
         }
-        _gos_print_project_version "$version" "$candidate"
+        _gos_print_project_version "${pair#*|}" "$candidate" "${pair%%|*}"
         return
       fi
     fi
@@ -5194,7 +5266,7 @@ _gos_resolve_project_version() {
     return 2
   fi
   if [ -n "$gowork_version" ]; then
-    _gos_print_project_version "$gowork_version" "$gowork_file"
+    _gos_print_project_version "$gowork_version" "$gowork_file" "$gowork_directive"
     return
   fi
   if [ -n "$gowork_file" ]; then
@@ -5316,49 +5388,68 @@ _gos_check_path_go() {
   fi
 }
 
-# Print PATH without the entry added by the gos env --auto hook: what the shell
-# uses where no installed pin applies.
-_gos_path_without_hook() {
-  local path=":${PATH}:"
-  if [ -n "${GOS_AUTO_BIN:-}" ]; then
+# Print PATH without the entries added by the gos env --auto hook and by use_gos
+# in direnv: what the shell uses where no installed pin applies.
+_gos_path_without_project() {
+  local path=":${PATH}:" entry
+  for entry in "${GOS_AUTO_BIN:-}" "${GOS_DIRENV_BIN:-}"; do
+    [ -n "$entry" ] || continue
     case "$path" in
-      *":${GOS_AUTO_BIN}:"*) path="${path%%":${GOS_AUTO_BIN}:"*}:${path#*":${GOS_AUTO_BIN}:"}" ;;
+      *":${entry}:"*) path="${path%%":${entry}:"*}:${path#*":${entry}:"}" ;;
     esac
-  fi
+  done
   path="${path#:}"
   printf '%s\n' "${path%:}"
 }
 
 # Predict the go that runs after the next prompt. _gos_path_go and _gos_path_state
-# ignore the hook's PATH entry; _gos_path_hook is "pin" when the hook puts its pin
-# first. Returns 1 when the activated version will run or gos cannot tell.
+# ignore project entries in PATH; _gos_path_hook is "pin" when _gos_path_selector
+# (the hook or direnv) puts its pin first. Returns 1 when the activated version
+# will run or gos cannot tell.
 _gos_predict_path_go() {
-  local pinned_go
-  _gos_path_hook="" _gos_path_pin=""
-  if [ -n "${GOS_AUTO_BIN:-}" ] && ! [ "${GOS_AUTO_BIN%/*/bin}" -ef "$GOS_VERSIONS_DIR" ]; then
-    # The hook reads another versions directory than this run.
+  local pinned_go entry="${GOS_AUTO_BIN:-}" start_dir="" selected_dir="${GOS_AUTO_PWD:-}"
+  _gos_path_hook="" _gos_path_pin="" _gos_path_selector="the auto-switch hook"
+  if [ -n "${GOS_DIRENV_DIR:-}" ] && _gos_path_is_under "$PWD" "$GOS_DIRENV_DIR"; then
+    # direnv resolves from the directory that runs use_gos, not from PWD.
+    _gos_path_selector="direnv"
+    entry="${GOS_DIRENV_BIN:-}" start_dir="$GOS_DIRENV_DIR" selected_dir="$GOS_DIRENV_DIR"
+  elif [ -n "${GOS_AUTO_STATE:-}" ] \
+    && ! { [ "${GOS_AUTO_SWITCH:-}" = "0" ] && [ "$GOS_AUTO_STATE" = "paused" ]; }; then
+    # GOS_AUTO_SWITCH=0 may be set for this command only: trust it once the
+    # hook has paused too.
+    start_dir="$PWD"
+  fi
+  if [ -n "$entry" ] && ! [ "${entry%/*/bin}" -ef "$GOS_VERSIONS_DIR" ]; then
+    # The hook or direnv reads another versions directory than this run.
     return 1
   fi
 
-  if [ -n "${GOS_AUTO_STATE:-}" ] && _gos_versions_mode; then
-    _gos_path_pin=$(cmd___project_version "$PWD" 2>/dev/null) || _gos_path_pin=""
+  if [ -n "$start_dir" ] && _gos_versions_mode; then
+    _gos_path_pin=$(cmd___project_version "$start_dir" 2>/dev/null) || _gos_path_pin=""
     pinned_go="${GOS_VERSIONS_DIR}/go${_gos_path_pin}/bin/go"
     if [ -n "$_gos_path_pin" ] && [ -x "$pinned_go" ]; then
       _gos_path_hook="pin"
-      # With this pin already selected here, the hook may see no change and
-      # leave alone a PATH that was edited since.
-      if [ "${GOS_AUTO_PWD:-}" = "$PWD" ] && [ "${pinned_go%/*}" -ef "${GOS_AUTO_BIN:-}" ] \
+      # With this pin already selected here, the hook or direnv may see no change
+      # and leave alone a PATH that was edited since.
+      if [ "$selected_dir" = "$start_dir" ] && [ "${pinned_go%/*}" -ef "$entry" ] \
         && ! [ "$(_gos_active_go_path)" -ef "$pinned_go" ]; then
         _gos_path_hook="unsure"
       elif [ "$pinned_go" -ef "${GOS_INSTALL_DIR}/bin/go" ] \
         || [ "$_gos_path_pin" = "$(_gos_extract_go_version "$_gos_checked_version")" ]; then
-        return 1
+        _gos_hook_may_pause || return 1
+        # Same Go while switching; check PATH as if the hook pauses.
+        _gos_path_hook=""
       fi
     fi
   fi
 
-  _gos_check_path_go "$(_gos_path_without_hook)"
+  _gos_check_path_go "$(_gos_path_without_project)"
   [ -n "$_gos_path_hook" ] || [ "$_gos_path_state" != "ok" ]
+}
+
+# GOS_AUTO_SWITCH=0 pauses the hook, not direnv.
+_gos_hook_may_pause() {
+  [ "${GOS_AUTO_SWITCH:-}" = "0" ] && [ "$_gos_path_selector" != "direnv" ]
 }
 
 # Print the version of a working managed Go when PATH has no go at all.
@@ -5404,8 +5495,12 @@ _gos_warn_path_go() {
   if [ "$_gos_path_hook" = "pin" ]; then
     new=$(_gos_extract_go_version "$_gos_checked_version") || new=""
     new="${new:+go${new}}"
-    version="the auto-switch hook selects go${_gos_path_pin} in this project, not ${new:-the activated Go}"
-    [ "$_gos_path_state" != "ok" ] || version="${version}, which applies outside it or after you change the pin"
+    version="${_gos_path_selector} selects go${_gos_path_pin} in this project, not ${new:-the activated Go}"
+    if _gos_hook_may_pause; then
+      version="${version}, unless GOS_AUTO_SWITCH=0 is exported in your shell"
+    elif [ "$_gos_path_state" = "ok" ]; then
+      version="${version}, which applies outside it or after you change the pin"
+    fi
     _gos_warning "${version}."
   fi
   if [ -n "$_gos_path_hook" ]; then
@@ -5602,6 +5697,7 @@ cmd_latest() {
   for arg in "$@"; do
     case "$arg" in
       --pre) include_pre="true" ;;
+      --json) GOS_OUTPUT_JSON=1 ;;
       *)
         _gos_fail usage "unexpected argument for gos latest: ${arg}"
         _gos_usage latest
@@ -5656,6 +5752,7 @@ cmd_latest() {
 cmd_check() {
   local latest current up_to_date ahead_of_latest="false" gos_latest="" gos_up_to_date="null"
   local supported_minors="" support_status="unknown" supported_json="null" support_newest="" support_older="" support_minor=""
+  local latest_patch="" patch_behind="null" current_minor=""
   local installed
   _gos_set_json_from_args "$@" || return 1
   _gos_validate_feed_ttl || return 1
@@ -5681,6 +5778,16 @@ cmd_check() {
     supported_minors=$(_gos_supported_minors) || supported_minors=""
     support_status=$(_gos_version_support "$current" "$supported_minors")
     supported_json=$(_gos_support_json_value "$support_status")
+    current_minor=$(_gos_version_minor_line "$current")
+    if latest_patch=$(_gos_newest_in_minor "${GOS_FEED_JSON_DEFAULT:-}" "$current_minor" false); then
+      if _gos_go_version_is_newer "$latest_patch" "$current"; then
+        patch_behind="true"
+      else
+        patch_behind="false"
+      fi
+    else
+      latest_patch=""
+    fi
   fi
 
   gos_latest=$(_gos_fetch_latest_gos_release 2>/dev/null) || gos_latest=""
@@ -5701,7 +5808,13 @@ cmd_check() {
     fi
     printf ',"latest":'
     _gos_json_string "go${latest}"
-    printf ',"up_to_date":%s,"supported":%s,"gos":{"current":' "$up_to_date" "$supported_json"
+    printf ',"up_to_date":%s,"supported":%s,"latest_patch":' "$up_to_date" "$supported_json"
+    if [ -n "$latest_patch" ]; then
+      _gos_json_string "go${latest_patch}"
+    else
+      printf 'null'
+    fi
+    printf ',"patch_behind":%s,"gos":{"current":' "$patch_behind"
     _gos_json_string "v${GOS_VERSION}"
     printf ',"latest":'
     if [ -n "$gos_latest" ]; then
@@ -5759,6 +5872,10 @@ cmd_install() {
     case "$arg" in
       --pre)
         include_pre="true"
+        shift
+        ;;
+      --json)
+        GOS_OUTPUT_JSON=1
         shift
         ;;
       --from-file)
@@ -5836,8 +5953,7 @@ cmd_install() {
     return
   fi
 
-  # Strip leading 'go' prefix if provided e.g. go1.26.1 -> 1.26.1
-  version="${version#go}"
+  _gos_normalize_version version "$version"
 
   _gos_validate_version "$version" || return 1
   _gos_validate_platform_policy || return 1
@@ -6100,19 +6216,18 @@ cmd_run() {
         ;;
     esac
     version="${project_resolved%%|*}"
-    project_source="${project_resolved#*|}"
+    project_source="${project_resolved#*|*|}"
     version="${version#go}"
     _gos_progress "Using Go ${version} from ${project_source}"
-  elif [ "${1:-}" = "--" ]; then
-    shift
+  else
+    _gos_normalize_version version "$version"
+    [ "${1:-}" != "--" ] || shift
   fi
   if [ "$#" -eq 0 ]; then
     _gos_fail usage "gos run requires a command."
     _gos_usage run
     return 1
   fi
-
-  version="${version#go}"
 
   _gos_require_versions_mode "gos run" "$GOS_VERSIONS_MODE_EXAMPLE" || return 1
   _gos_validate_versions_dir || return 1
@@ -6195,16 +6310,18 @@ cmd_each() {
   # inside a command substitution always disables itself); the summary is
   # styled at top level below.
   local -a result_label=() result_ok=()
-  local -a requested=()
+  local -a raw_versions=() requested=()
   case ",${versions_arg}," in
     *,,* | *$'\n'* | *$'\r'*)
       _gos_fail usage "gos each requires a nonempty comma-separated list of versions."
       return 1
       ;;
   esac
-  IFS=',' read -r -a requested <<<"$versions_arg"
-  for raw_version in "${requested[@]}"; do
-    _gos_validate_version "${raw_version#go}" || return 1
+  IFS=',' read -r -a raw_versions <<<"$versions_arg"
+  for raw_version in "${raw_versions[@]}"; do
+    _gos_normalize_version version "$raw_version"
+    _gos_validate_version "$version" || return 1
+    requested+=("$version")
   done
 
   _gos_resolve_toolchain_policy each "$toolchain_arg"
@@ -6212,8 +6329,7 @@ cmd_each() {
   # Vet every install before the first command runs. Versions below the minimum
   # are never used.
   local -a usable=()
-  for raw_version in "${requested[@]}"; do
-    version="${raw_version#go}"
+  for version in "${requested[@]}"; do
     # Check the minimum first, so a skipped minor never reads the feed, and again
     # once the minor resolves to a patch.
     if [ -n "$_gos_go_mod_min" ] && _gos_version_below_go_mod "$_gos_go_mod_min" "$version"; then
@@ -6232,8 +6348,7 @@ cmd_each() {
   done
   _gos_check_versions_arch each ${usable[@]+"${usable[@]}"} || return 1
 
-  for raw_version in "${requested[@]}"; do
-    version="${raw_version#go}"
+  for version in "${requested[@]}"; do
     total=$((total + 1))
     _gos_print_styled_value 36 '' "=== go${version} ==="
     # Check before installing, then again once a bare minor resolves to a patch.
@@ -6393,7 +6508,9 @@ cmd_bisect() {
   _gos_validate_versions_dir || return 1
   _gos_validate_feed_ttl || return 1
 
-  local good="${good_arg#go}" bad="${bad_arg#go}"
+  local good bad
+  _gos_normalize_version good "$good_arg"
+  _gos_normalize_version bad "$bad_arg"
   _gos_validate_version "$good" || return 1
   _gos_validate_version "$bad" || return 1
 
@@ -6762,13 +6879,27 @@ _gos_newest_per_minor() {
   '
 }
 
+# Keep the stable versions of the older supported minor and later. Like
+# _gos_version_support, this counts a minor newer than the feed as supported.
+_gos_filter_supported_versions() {
+  awk -F. -v older="${1#*|}" '
+    BEGIN { split(older, min, ".") }
+    /^go[0-9]+[.][0-9]+([.][0-9]+)?$/ {
+      major = substr($1, 3) - min[1]
+      if (major > 0 || (major == 0 && $2 >= min[2] + 0)) print
+    }
+  '
+}
+
 cmd_list() {
-  local versions installed="false" minor_only="false" current arg
+  local versions installed="false" minor_only="false" supported="false"
+  local supported_minors current arg
   for arg in "$@"; do
     case "$arg" in
       --json) GOS_OUTPUT_JSON=1 ;;
       --installed) installed="true" ;;
       --minor) minor_only="true" ;;
+      --supported) supported="true" ;;
       *)
         _gos_fail usage "unknown option for gos list: ${arg}"
         _gos_usage list
@@ -6778,10 +6909,14 @@ cmd_list() {
   done
 
   if [ "$installed" = "true" ]; then
+    versions=$(_gos_installed_versions | _gos_sort_versions | sed 's/^/go/')
+    if [ "$supported" = "true" ]; then
+      # From 0.0 up, the filter keeps every stable version.
+      _gos_resolve_supported_minors "$(printf '%s\n' "$versions" | _gos_filter_supported_versions 0.0 | tail -n 1)" || return 1
+      versions=$(printf '%s\n' "$versions" | _gos_filter_supported_versions "$_GOS_SUPPORTED_MINORS")
+    fi
     if [ "$minor_only" = "true" ]; then
-      versions=$(_gos_installed_versions | _gos_sort_versions | _gos_newest_per_minor | sed 's/^/go/')
-    else
-      versions=$(_gos_installed_versions | _gos_sort_versions | sed 's/^/go/')
+      versions=$(printf '%s\n' "$versions" | _gos_newest_per_minor)
     fi
     if _gos_json_enabled; then
       current=$(_gos_current)
@@ -6795,7 +6930,11 @@ cmd_list() {
       fi
       printf '}\n'
     elif [ -z "$versions" ]; then
-      echo "No Go versions installed."
+      if [ "$supported" = "true" ]; then
+        echo "No supported Go versions installed."
+      else
+        echo "No Go versions installed."
+      fi
     elif _gos_color_enabled; then
       # Interactive-only marker: piped output keeps the bare one-per-line
       # contract that scripts already parse.
@@ -6818,29 +6957,34 @@ EOF
   _gos_validate_feed_ttl || return 1
 
   # Classify fetch failures in the parent, before JSON command substitutions
-  # or the --minor pipeline. Their children reuse this memoized feed.
+  # or filtering pipelines. Their children reuse this memoized feed.
   if ! _gos_json_enabled; then echo "Fetching available Go versions..."; fi
   if ! _gos_feed_json true true >/dev/null; then
     _gos_fail network "could not fetch the Go version list. Check your internet connection."
     return 1
   fi
 
+  if [ "$supported" = "true" ]; then
+    supported_minors=$(_gos_supported_minors_from_json "$GOS_FEED_JSON_ALL") || {
+      _gos_fail network "could not determine supported Go versions from the go.dev feed."
+      return 1
+    }
+  fi
+
+  versions=$(_gos_list_versions) || return 1
+  if [ "$supported" = "true" ]; then
+    versions=$(printf '%s\n' "$versions" | _gos_filter_supported_versions "$supported_minors")
+  fi
+  if [ "$minor_only" = "true" ]; then
+    versions=$(printf '%s\n' "$versions" | _gos_newest_per_minor)
+  fi
+
   if _gos_json_enabled; then
-    # Resolve the list before emitting JSON so failures never print a
-    # truncated document.
-    versions=$(_gos_list_versions) || return 1
-    if [ "$minor_only" = "true" ]; then
-      versions=$(printf '%s\n' "$versions" | _gos_newest_per_minor)
-    fi
     printf '{"versions":'
     printf '%s\n' "$versions" | _gos_json_array_from_lines
     printf '}\n'
-  else
-    if [ "$minor_only" = "true" ]; then
-      _gos_list_versions | _gos_newest_per_minor
-    else
-      _gos_list_versions
-    fi
+  elif [ -n "$versions" ]; then
+    printf '%s\n' "$versions"
   fi
 }
 
@@ -6860,7 +7004,7 @@ cmd_platforms() {
           _gos_usage platforms
           return 1
         fi
-        version="${arg#go}"
+        _gos_normalize_version version "$arg"
         ;;
     esac
   done
@@ -6916,7 +7060,7 @@ cmd_which() {
         ;;
       *)
         if [ -z "$version" ]; then
-          version="${arg#go}"
+          _gos_normalize_version version "$arg"
         else
           _gos_fail usage "unexpected argument for gos which: ${arg}"
           _gos_usage which
@@ -6985,7 +7129,7 @@ cmd_verify() {
         ;;
       *)
         if [ -z "$version" ]; then
-          version="${arg#go}"
+          _gos_normalize_version version "$arg"
         else
           _gos_fail usage "unexpected argument for gos verify: ${arg}"
           _gos_usage verify
@@ -7292,6 +7436,38 @@ _gos_verify_release_attestation() {
   return 0
 }
 
+_gh_lacks_trust_root() {
+  [ "$_GOS_ATTESTATION_STATE" = "failed" ] || return 1
+  case "$_GOS_ATTESTATION_DETAIL" in
+    *"igstore verifier"* | *"trusted root"* | *"verifier is not available"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_gh_trust_root_hint() {
+  echo "gh could not load Sigstore's trust root, so it checked nothing. Update gh, or allow access to tuf-repo-cdn.sigstore.dev and tuf-repo.github.com, then retry." >&2
+}
+
+# Root must not write to the user's HOME, and without HOME gh writes to the shared
+# temp and current directories. Others fall back if their own cache fails.
+_gos_verify_release_attestation_isolating() {
+  local file="$1" cache_dir="$2" uid isolate=0 trust_root_detail=""
+  uid=$(id -u 2>/dev/null) || uid="${EUID:-}"
+  if [ "$uid" = "0" ] || [ -z "${HOME:-}" ]; then isolate=1; fi
+  if [ "$isolate" = "0" ]; then
+    _gos_verify_release_attestation "$file"
+    _gh_lacks_trust_root || return 0
+    trust_root_detail="$_GOS_ATTESTATION_DETAIL"
+  fi
+  XDG_CACHE_HOME="$cache_dir" XDG_STATE_HOME="$cache_dir" \
+    _gos_verify_release_attestation "$file"
+  # A retry that could not check must not soften the trust-root failure.
+  if [ -n "$trust_root_detail" ] && [ "$_GOS_ATTESTATION_STATE" = "unavailable" ]; then
+    _GOS_ATTESTATION_STATE="failed"
+    _GOS_ATTESTATION_DETAIL="$trust_root_detail"
+  fi
+}
+
 # Verify the running script against the checksums published with its own
 # release, and, when the GitHub CLI can do it, against the release's build
 # attestation pinned to the release workflow. A checksum mismatch or a failed
@@ -7348,8 +7524,6 @@ cmd_self_verify() {
     return 1
   fi
   expected=$(printf '%s' "$expected_candidates" | tr '[:upper:]' '[:lower:]')
-  rm -rf "$tmp_dir"
-  GOS_TMP_DIR=""
 
   if [ "$actual" = "$expected" ]; then
     checksum_state="match"
@@ -7360,15 +7534,18 @@ cmd_self_verify() {
 
   # Provenance: only meaningful once the bytes are the released ones.
   if [ "$checksum_state" = "match" ]; then
-    _gos_verify_release_attestation "$script_path"
+    _gos_verify_release_attestation_isolating "$script_path" "${tmp_dir}/gh"
     attestation="$_GOS_ATTESTATION_STATE"
     attestation_detail="$_GOS_ATTESTATION_DETAIL"
     if [ "$attestation" = "failed" ]; then
       ok="false"
+      ! _gh_lacks_trust_root || _gh_trust_root_hint
     elif [ "$attestation" = "unavailable" ] && _gos_require_attestation; then
       ok="false"
     fi
   fi
+  rm -rf "$tmp_dir"
+  GOS_TMP_DIR=""
 
   if _gos_json_enabled; then
     printf '{"version":'
@@ -7450,8 +7627,10 @@ cmd_status() {
   local versions_lock_dir="" versions_lock_raw versions_lock_rest versions_lock_pid="" versions_lock_host="" versions_lock_state="none"
   local supported_minors="" active_support="unknown" active_supported_json="null" project_support="unknown"
   local support_newest="" support_older="" active_minor="" project_minor=""
+  local auto_paused="false"
 
   _gos_set_json_from_args "$@" || return 1
+  [ "${GOS_AUTO_SWITCH:-}" != "0" ] || auto_paused="true"
 
   active=$(_gos_current)
   go_path=$(_gos_active_go_path 2>/dev/null) || go_path=""
@@ -7483,7 +7662,7 @@ cmd_status() {
   project_resolved=""
   if [ "$project_status" -eq 0 ]; then
     project_version="${resolved%%|*}"
-    project_source="${resolved#*|}"
+    project_source="${resolved#*|*|}"
     project_version="${project_version#go}"
     # A bare X.Y in go.mod is satisfied by any installed X.Y.Z; resolve it the
     # way the shell hook does so "go 1.24" with go1.24.3 active reads as a
@@ -7595,7 +7774,7 @@ cmd_status() {
     _gos_json_lock "$lock_state" "$lock_pid"
     printf ',"versions_lock":'
     _gos_json_lock "$versions_lock_state" "$versions_lock_pid"
-    printf ',"orphaned_staging":%s,"gos_version":' "$orphaned_staging"
+    printf ',"orphaned_staging":%s,"auto_switch_paused":%s,"gos_version":' "$orphaned_staging" "$auto_paused"
     _gos_json_string "$GOS_VERSION"
     printf '}\n'
     return 0
@@ -7644,6 +7823,9 @@ cmd_status() {
   else
     _gos_print_unusable_project 'Project:      ' "$project_status" "$resolved"
   fi
+  if [ "$auto_paused" = "true" ]; then
+    _gos_print_styled_value 33 'Auto-switch:  ' 'paused' ' (GOS_AUTO_SWITCH=0)'
+  fi
   if [ "$rollback_available" = "true" ] && [ -n "$rollback_version" ]; then
     printf 'Rollback:     available (go%s)\n' "$rollback_version"
   elif [ "$rollback_available" = "true" ]; then
@@ -7685,7 +7867,7 @@ cmd_status() {
 }
 
 cmd_use() {
-  local target="" start_dir="" print_only="false" resolved project_status=0 version source arg
+  local target="" start_dir="" print_only="false" resolved project_status=0 version directive="" source arg
 
   for arg in "$@"; do
     case "$arg" in
@@ -7707,16 +7889,12 @@ cmd_use() {
     esac
   done
 
-  # Installing prints human progress; JSON only describes the resolution.
-  if _gos_json_enabled && [ "$print_only" != "true" ]; then
-    _gos_fail usage "gos use supports --json only together with --print."
-    return 1
-  fi
-
   # A non-directory argument matching a Go version or "latest" switches
   # directly; --print only resolves project manifests and rejects versions.
   if [ -n "$target" ] && [ ! -d "$target" ]; then
-    if [ "$target" = "latest" ] || _gos_version_syntax_is_valid "${target#go}"; then
+    local requested_ver="" resolved_local=""
+    _gos_normalize_version requested_ver "$target"
+    if [ "$target" = "latest" ] || _gos_version_syntax_is_valid "$requested_ver"; then
       if [ "$print_only" = "true" ]; then
         _gos_fail usage "gos use --print resolves a project directory, not an explicit version."
         _gos_usage use
@@ -7726,15 +7904,20 @@ cmd_use() {
         cmd_latest
         return
       fi
-      local requested_ver="${target#go}" resolved_local=""
       if _gos_versions_mode && _gos_version_is_bare_minor "$requested_ver"; then
         if resolved_local=$(_gos_newest_installed_patch "$requested_ver"); then
-          _gos_validate_platform_policy && _gos_acquire_lock && _gos_install_exact "$resolved_local"
+          _gos_validate_platform_policy || return 1
+          _gos_acquire_lock || return 1
+          _gos_install_exact "$resolved_local"
           return
         fi
       fi
       cmd_install "$requested_ver"
       return
+    fi
+    # A rejected pre-release such as 1.22.1-rc.1 is a bad version, not a path.
+    if _gos_version_looks_like_prerelease "$requested_ver"; then
+      _gos_validate_version "$requested_ver" || return 1
     fi
   fi
 
@@ -7763,7 +7946,9 @@ cmd_use() {
   esac
 
   version="${resolved%%|*}"
-  source="${resolved#*|}"
+  source="${resolved#*|*|}"
+  directive="${resolved#*|}"
+  directive="${directive%%|*}"
   version="${version#go}"
 
   _gos_validate_version "$version" || return 1
@@ -7776,6 +7961,12 @@ cmd_use() {
       _gos_json_string "go${version}"
       printf ',"source":'
       _gos_json_string "$source"
+      printf ',"directive":'
+      if [ -n "$directive" ]; then
+        _gos_json_string "$directive"
+      else
+        printf 'null'
+      fi
       printf '}\n'
     else
       printf 'go%s\n' "$version"
@@ -7807,7 +7998,7 @@ cmd_pin() {
     echo "Pinning the active Go ${version}."
   fi
 
-  version="${version#go}"
+  _gos_normalize_version version "$version"
   _gos_validate_version "$version" || return 1
   printf '%s\n' "$version" >.go-version
   echo "Pinned Go ${version} in .go-version"
@@ -7819,6 +8010,7 @@ cmd_rollback() {
   for arg in "$@"; do
     case "$arg" in
       --dry-run) dry_run="true" ;;
+      --json) GOS_OUTPUT_JSON=1 ;;
       *)
         _gos_fail usage "unexpected argument for gos rollback: ${arg}"
         _gos_usage rollback
@@ -7826,6 +8018,11 @@ cmd_rollback() {
         ;;
     esac
   done
+
+  if [ "$dry_run" = "true" ] && _gos_json_enabled; then
+    _gos_fail usage "gos rollback --dry-run does not support --json; inspect the rollback slot with: gos status --json"
+    return 1
+  fi
 
   if [ "$dry_run" != "true" ]; then
     _gos_acquire_lock || return 1
@@ -7944,7 +8141,7 @@ cmd_uninstall() {
     return
   fi
 
-  version="${version#go}"
+  _gos_normalize_version version "$version"
   _gos_validate_version "$version" || return 1
 
   # A bare X.Y resolves to the matching installed patch release, mirroring
@@ -8016,7 +8213,34 @@ _gos_shquote_fish() {
 
 _gos_env_auto_posix() {
   cat <<'GOS_ENV_AUTO_POSIX'
+__gos_auto_unswitch() {
+  local gos_p
+  # Strip only the leftmost (hook-injected) GOS_AUTO_BIN entry so PATH edits
+  # made inside a project (venv, nvm, direnv, custom exports) are preserved.
+  if [ -n "${GOS_AUTO_BIN:-}" ]; then
+    gos_p=":${PATH:-}:"
+    case "$gos_p" in
+      *":${GOS_AUTO_BIN}:"*)
+        gos_p="${gos_p%%":${GOS_AUTO_BIN}:"*}:${gos_p#*":${GOS_AUTO_BIN}:"}"
+        ;;
+    esac
+    gos_p="${gos_p#:}"
+    PATH="${gos_p%:}"
+    export PATH
+    unset GOS_AUTO_BIN
+  fi
+}
+
 __gos_auto_switch_run() {
+  # Paused: drop the injected entry once, and forget PWD so resuming switches again.
+  if [ "${GOS_AUTO_SWITCH:-}" = "0" ]; then
+    __gos_auto_unswitch
+    unset GOS_AUTO_PWD
+    GOS_AUTO_STATE="paused"
+    export GOS_AUTO_STATE
+    return 0
+  fi
+
   local gos_versions_dir=""
   if [ "${GOS_VERSIONS_DIR+x}" = "x" ]; then
     gos_versions_dir="$GOS_VERSIONS_DIR"
@@ -8041,7 +8265,7 @@ __gos_auto_switch_run() {
   # Git branch switch, or changing GOWORK still invalidates the cached PATH.
   local gos_version gos_bin gos_key gos_manifest="" gos_manifest_line gos_trimmed
   local gos_dir="$PWD" gos_candidate gos_installed="$gos_versions_dir"
-  local gos_has_pin gos_pin_found gos_p
+  local gos_has_pin gos_pin_found
   local gos_gowork="" gos_gowork_file="" gos_gowork_is_auto=false gos_wdir gos_decl
   # Only an exported GOWORK reaches gos and go; the fork runs only when it is set.
   if [ -n "${GOWORK+x}" ]; then
@@ -8177,20 +8401,7 @@ __gos_auto_switch_run() {
   GOS_AUTO_STATE="none"
   export GOS_AUTO_PWD GOS_AUTO_STATE
 
-  # Strip only the leftmost (hook-injected) GOS_AUTO_BIN entry so PATH edits
-  # made inside a project (venv, nvm, direnv, custom exports) are preserved.
-  if [ -n "${GOS_AUTO_BIN:-}" ]; then
-    gos_p=":${PATH}:"
-    case "$gos_p" in
-      *":${GOS_AUTO_BIN}:"*)
-        gos_p="${gos_p%%":${GOS_AUTO_BIN}:"*}:${gos_p#*":${GOS_AUTO_BIN}:"}"
-        ;;
-    esac
-    gos_p="${gos_p#:}"
-    PATH="${gos_p%:}"
-    export PATH
-    unset GOS_AUTO_BIN
-  fi
+  __gos_auto_unswitch
 
   gos_version=$(gos __project-version 2>/dev/null || true)
   if [ -n "$gos_version" ]; then
@@ -8255,7 +8466,23 @@ GOS_ENV_AUTO_POSIX
 
 _gos_env_auto_fish() {
   cat <<'GOS_ENV_AUTO_FISH'
+function __gos_auto_unswitch
+  if set -q GOS_AUTO_BIN
+    if set -l idx (contains -i -- "$GOS_AUTO_BIN" $PATH)
+      set -e PATH[$idx]
+    end
+    set -e GOS_AUTO_BIN
+  end
+end
+
 function __gos_auto_switch --on-variable PWD --on-event fish_prompt
+  if test "$GOS_AUTO_SWITCH" = 0
+    __gos_auto_unswitch
+    set -e GOS_AUTO_PWD
+    set -gx GOS_AUTO_STATE paused
+    return 0
+  end
+
   set -l gos_versions_dir ""
   if set -q GOS_VERSIONS_DIR
     set gos_versions_dir "$GOS_VERSIONS_DIR"
@@ -8381,12 +8608,7 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
   set -g GOS_AUTO_INSTALLED "$gos_installed"
   set -gx GOS_AUTO_STATE none
 
-  if set -q GOS_AUTO_BIN
-    if set -l idx (contains -i -- "$GOS_AUTO_BIN" $PATH)
-      set -e PATH[$idx]
-    end
-    set -e GOS_AUTO_BIN
-  end
+  __gos_auto_unswitch
 
   set -l gos_version (gos __project-version 2>/dev/null)
   if test -n "$gos_version"
@@ -8411,6 +8633,84 @@ __gos_auto_switch
 GOS_ENV_AUTO_FISH
 }
 
+_gos_env_direnv() {
+  cat <<'GOS_ENV_DIRENV'
+# shellcheck shell=bash
+# gos direnv helper: save it as ~/.config/direnv/lib/gos.sh,
+# then put `use gos` in a project's .envrc.
+use_gos() {
+  if [ "$#" -gt 0 ]; then
+    echo "gos: use_gos does not take arguments; set the version in .go-version, .tool-versions, go.work, or go.mod" >&2
+    return 1
+  fi
+
+  local gos_versions_dir="" gos_dir="$PWD" gos_version gos_bin gos_error
+  if [ "${GOS_VERSIONS_DIR+x}" = "x" ]; then
+    gos_versions_dir="$GOS_VERSIONS_DIR"
+  elif [ -n "${GOS_HOME:-}" ]; then
+    case "$GOS_HOME" in
+      [A-Za-z]:\\* | [A-Za-z]:/* | \\\\*) ;;
+      *)
+        case "${OSTYPE:-}" in
+          msys* | mingw* | cygwin*) ;;
+          *) gos_versions_dir="${GOS_HOME%/}/versions" ;;
+        esac
+        ;;
+    esac
+  fi
+  if [ -z "$gos_versions_dir" ]; then
+    echo "gos: set GOS_HOME or GOS_VERSIONS_DIR for per-project switching" >&2
+    return 0
+  fi
+  # gos doctor and gos use read GOS_DIRENV_*; direnv unsets them on exit.
+  export GOS_DIRENV_DIR="$PWD"
+
+  # A parent's manifest can set the version, even one created later.
+  while :; do
+    watch_file "${gos_dir%/}/.go-version" "${gos_dir%/}/.tool-versions" \
+      "${gos_dir%/}/go.work" "${gos_dir%/}/go.mod"
+    [ "$gos_dir" != "/" ] || break
+    gos_dir="${gos_dir%/*}"
+    [ -n "$gos_dir" ] || gos_dir="/"
+  done
+  case "${GOWORK:-}" in
+    /*) watch_file "$GOWORK" ;;
+  esac
+  # Installing or removing a version reloads the project.
+  watch_file "$gos_versions_dir"
+
+  if ! command -v gos >/dev/null 2>&1; then
+    echo "gos: command not found" >&2
+    return 0
+  fi
+
+  gos_version="$(GOS_VERSIONS_DIR="$gos_versions_dir" gos __project-version 2>/dev/null || true)"
+  if [ -z "$gos_version" ]; then
+    # Nothing was resolved, so this only prints the reason.
+    gos_error="$(GOS_VERSIONS_DIR="$gos_versions_dir" gos use --print 2>&1 >/dev/null || true)"
+    gos_error="${gos_error%%$'\n'*}"
+    [ -z "$gos_error" ] || echo "gos: ${gos_error#Error: }" >&2
+    return 0
+  fi
+
+  gos_bin="${gos_versions_dir%/}/go${gos_version}/bin"
+  if [ ! -x "${gos_bin}/go" ]; then
+    echo "gos: go${gos_version} is not installed; run: gos use" >&2
+    return 0
+  fi
+
+  # direnv restores the PATH it found on entry, including the prompt hook's entry.
+  case "${GOS_AUTO_BIN:+:${PATH}:}" in
+    *":${GOS_AUTO_BIN:-}:"*)
+      echo "gos: the gos env --auto hook had already put a Go on PATH, and direnv will put it back when you leave; use only one of them: remove the hook from your shell profile, or export GOS_AUTO_SWITCH=0 there" >&2
+      ;;
+  esac
+  PATH_add "$gos_bin"
+  export GOS_DIRENV_BIN="$gos_bin"
+}
+GOS_ENV_DIRENV
+}
+
 # Print the line that puts the managed Go on PATH, for posix shells or fish.
 # "move" makes fish reorder a directory that PATH already lists.
 _gos_path_setup_line() {
@@ -8428,13 +8728,14 @@ _gos_path_setup_line() {
 # Print the shell configuration needed to put the managed Go on PATH.
 # Usage: eval "$(gos env)"    or    gos env --fish | source
 cmd_env() {
-  local arg shell_kind="posix" go_bin auto="false"
+  local arg shell_kind="posix" go_bin auto="false" direnv="false"
 
   for arg in "$@"; do
     case "$arg" in
       --json) GOS_OUTPUT_JSON=1 ;;
       --fish) shell_kind="fish" ;;
       --auto) auto="true" ;;
+      --direnv) direnv="true" ;;
       *)
         _gos_fail usage "unknown option for gos env: ${arg}"
         _gos_usage env
@@ -8442,6 +8743,26 @@ cmd_env() {
         ;;
     esac
   done
+
+  if [ "$direnv" = "true" ]; then
+    if [ "$shell_kind" = "fish" ]; then
+      _gos_fail usage "gos env --direnv cannot be combined with --fish."
+      _gos_usage env
+      return 1
+    fi
+    if [ "$auto" = "true" ]; then
+      _gos_fail usage "gos env --direnv cannot be combined with --auto."
+      _gos_usage env
+      return 1
+    fi
+    if _gos_json_enabled; then
+      _gos_fail usage "gos env --direnv cannot be combined with --json."
+      _gos_usage env
+      return 1
+    fi
+    _gos_env_direnv
+    return 0
+  fi
 
   go_bin="${GOS_INSTALL_DIR}/bin"
 
@@ -8679,13 +9000,14 @@ cmd_self_update() {
 
   # Verify the release build attestation pinned to the release workflow so
   # self-update does not rely solely on checksums.txt from the same release.
-  _gos_verify_release_attestation "$new_script"
+  _gos_verify_release_attestation_isolating "$new_script" "${tmp_dir}/gh"
   case "$_GOS_ATTESTATION_STATE" in
     verified)
       echo "Attestation verified (${GOS_RELEASE_SIGNER_WORKFLOW})."
       ;;
     failed)
       _gos_fail verification "release attestation verification failed for gos v${new_version}${_GOS_ATTESTATION_DETAIL:+ (${_GOS_ATTESTATION_DETAIL})}. Aborting."
+      ! _gh_lacks_trust_root || _gh_trust_root_hint
       return 1
       ;;
     *)
@@ -8871,14 +9193,9 @@ cmd_self_uninstall() {
       [ -f "$file" ] || continue
       case "$file" in
         *.partial)
-          if [ -d "${file}.lock.reclaim" ] && [ ! -L "${file}.lock.reclaim" ] \
-            && ! _gos_reclaim_lock_is_removable "${file}.lock.reclaim"; then
-            echo "Skipping active download: ${file}"
-            continue
-          fi
           if [ -d "${file}.lock" ] && [ ! -L "${file}.lock" ]; then
             case "$(_gos_lock_state "${file}.lock")" in
-              held\|* | unreadable\|* | unknown\|*)
+              held\|* | unreadable\|*)
                 echo "Skipping active download: ${file}"
                 continue
                 ;;
@@ -8891,47 +9208,26 @@ cmd_self_uninstall() {
       fi
       echo "${verb} cache file: ${file}"
     done
+    for lock_dir in "$GOS_CACHE_DIR"/go[0-9]*.*.partial.lock; do
+      [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || continue
+      case "$(_gos_lock_state "$lock_dir")" in
+        held\|* | unreadable\|*)
+          echo "Skipping active download lock: ${lock_dir}"
+          continue
+          ;;
+      esac
+      if [ "$dry_run" = "true" ]; then
+        echo "${verb} cache lock: ${lock_dir}"
+      elif _gos_reclaim_stale_partial_lock "$lock_dir"; then
+        echo "${verb} cache lock: ${lock_dir}"
+      fi
+    done
     for reclaim_dir in "$GOS_CACHE_DIR"/go[0-9]*.*.partial.lock.reclaim; do
       [ -d "$reclaim_dir" ] && [ ! -L "$reclaim_dir" ] || continue
       if [ "$dry_run" = "true" ]; then
-        if _gos_reclaim_lock_is_removable "$reclaim_dir"; then
-          echo "${verb} stale reclaim lock: ${reclaim_dir}"
-        else
-          echo "Skipping active reclaim lock: ${reclaim_dir}"
-        fi
-      elif _gos_clean_stale_reclaim_lock "$reclaim_dir"; then
         echo "${verb} stale reclaim lock: ${reclaim_dir}"
-      elif [ -d "$reclaim_dir" ]; then
-        echo "Skipping active reclaim lock: ${reclaim_dir}"
-      fi
-    done
-    for lock_dir in "$GOS_CACHE_DIR"/go[0-9]*.*.partial.lock; do
-      [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || continue
-      if [ "$dry_run" = "true" ]; then
-        if [ -d "${lock_dir}.reclaim" ] && [ ! -L "${lock_dir}.reclaim" ] \
-          && ! _gos_reclaim_lock_is_removable "${lock_dir}.reclaim"; then
-          echo "Skipping active download lock: ${lock_dir}"
-          continue
-        fi
-        case "$(_gos_lock_state "$lock_dir")" in
-          held\|* | unreadable\|* | unknown\|*)
-            echo "Skipping active download lock: ${lock_dir}"
-            continue
-            ;;
-        esac
-        echo "${verb} cache lock: ${lock_dir}"
-      else
-        case "$(_gos_lock_state "$lock_dir")" in
-          held\|* | unreadable\|* | unknown\|*)
-            echo "Skipping active download lock: ${lock_dir}"
-            continue
-            ;;
-        esac
-        if _gos_reclaim_stale_partial_lock "$lock_dir"; then
-          echo "${verb} cache lock: ${lock_dir}"
-        elif [ -d "$lock_dir" ]; then
-          echo "Skipping active download lock: ${lock_dir}"
-        fi
+      elif _gos_remove_stale_reclaim_guard "$reclaim_dir"; then
+        echo "${verb} stale reclaim lock: ${reclaim_dir}"
       fi
     done
     for feed_file in "$(_gos_feed_cache_path false)" "$(_gos_feed_cache_path true)"; do
@@ -9119,7 +9415,7 @@ cmd_prune() {
             [ "$dry_run" = "true" ] || _gos_reclaim_stale_partial_lock "$file" || true
             ;;
           *.partial.lock.reclaim)
-            [ "$dry_run" = "true" ] || _gos_clean_stale_reclaim_lock "$file" || true
+            [ "$dry_run" = "true" ] || _gos_remove_stale_reclaim_guard "$file" || true
             ;;
         esac
         continue
@@ -9127,13 +9423,9 @@ cmd_prune() {
       [ -f "$file" ] || continue
       case "$file" in
         *.partial)
-          if [ -d "${file}.lock.reclaim" ] && [ ! -L "${file}.lock.reclaim" ] \
-            && ! _gos_reclaim_lock_is_removable "${file}.lock.reclaim"; then
-            continue
-          fi
           if [ -d "${file}.lock" ] && [ ! -L "${file}.lock" ]; then
             case "$(_gos_lock_state "${file}.lock")" in
-              held\|* | unreadable\|* | unknown\|*) continue ;;
+              held\|* | unreadable\|*) continue ;;
             esac
           fi
           ;;
@@ -9391,9 +9683,26 @@ _gos_go_version_output_is_valid() {
   [[ "$1" =~ $pattern ]]
 }
 
+_gos_doctor_check_lock() {
+  local check_name="$1" lock_dir="$2" none_msg="$3" held_prefix="$4" noun="$5"
+  local raw rest state pid host
+  raw=$(_gos_lock_state "$lock_dir")
+  state="${raw%%|*}"
+  rest="${raw#*|}"
+  pid="${rest%%|*}"
+  host="${rest#*|}"
+  case "$state" in
+    none) _gos_doctor_check "ok" "$check_name" "$none_msg" ;;
+    held) _gos_doctor_check "ok" "$check_name" "${held_prefix} (pid ${pid:-unknown})" ;;
+    unknown) _gos_doctor_check "warn" "$check_name" "a ${noun} at ${lock_dir} is owned by host ${host:-unknown} (pid ${pid:-unknown}) and cannot be verified locally" "Verify no gos operation is running on ${host:-that host} before removing ${lock_dir}." ;;
+    unreadable) _gos_doctor_check "warn" "$check_name" "${lock_dir} cannot be read, which blocks mutating commands" "Check permissions or inspect ${lock_dir} with sudo before removing it." ;;
+    *) _gos_doctor_check "warn" "$check_name" "a stale ${noun} at ${lock_dir} blocks mutating commands" "Remove it if no gos install/update is active: rm -rf \"${lock_dir}\"" ;;
+  esac
+}
+
 cmd_doctor() {
   local go_status
-  local os arch macos_version raw_os raw_arch arch_error arch_note rosetta install_error mirror_error versions_error feed_ttl_error cache_dir_error go_path go_version go_valid go_bin arg hooked="" doctor_fix="false" cache_dir_valid="true"
+  local os arch macos_version raw_os raw_arch arch_error arch_note rosetta install_error mirror_error versions_error feed_ttl_error cache_dir_error go_path go_version go_valid go_bin arg selector="" doctor_fix="false" cache_dir_valid="true"
   GOS_DOCTOR_PROBLEMS=0
   GOS_DOCTOR_WARNINGS=0
   GOS_DOCTOR_JSON_ITEMS=""
@@ -9518,13 +9827,17 @@ cmd_doctor() {
 
   go_bin="${GOS_INSTALL_DIR}/bin"
   if [ -d "$go_bin" ]; then
-    # Judge what is left where no pin applies: the hook's own entry hides it.
-    _gos_check_path_go "$(_gos_path_without_hook)"
-    [ -z "${GOS_AUTO_BIN:-}" ] || [ "${go_path%/*}" != "$GOS_AUTO_BIN" ] || hooked="true"
+    # Judge what is left where no pin applies: a project entry hides it.
+    _gos_check_path_go "$(_gos_path_without_project)"
+    case "${go_path%/*}" in
+      "") ;;
+      "${GOS_DIRENV_BIN:-}") selector="direnv" ;;
+      "${GOS_AUTO_BIN:-}") selector="gos env --auto" ;;
+    esac
     case "$_gos_path_state" in
-      ok) _gos_doctor_check "ok" "path-order" "PATH resolves go from ${go_path%/*}${hooked:+ (set by gos env --auto)}" ;;
-      missing) _gos_doctor_check "problem" "path-order" "${go_bin} exists but go is not on PATH${hooked:+ outside the pinned project}" "Add ${go_bin} to PATH." ;;
-      *) _gos_doctor_check "problem" "path-order" "${hooked:+outside the pinned project, }PATH resolves go from ${_gos_path_go}, not ${go_bin}" "Put ${go_bin} before other Go installations in PATH." ;;
+      ok) _gos_doctor_check "ok" "path-order" "PATH resolves go from ${go_path%/*}${selector:+ (set by ${selector})}" ;;
+      missing) _gos_doctor_check "problem" "path-order" "${go_bin} exists but go is not on PATH${selector:+ outside the pinned project}" "Add ${go_bin} to PATH." ;;
+      *) _gos_doctor_check "problem" "path-order" "${selector:+outside the pinned project, }PATH resolves go from ${_gos_path_go}, not ${go_bin}" "Put ${go_bin} before other Go installations in PATH." ;;
     esac
   else
     _gos_doctor_check "warn" "path-order" "${go_bin} does not exist yet"
@@ -9603,7 +9916,7 @@ cmd_doctor() {
   doctor_project_resolved=$(_gos_resolve_project_version "$PWD" 2>/dev/null) || doctor_project_status=$?
   if [ "$doctor_project_status" -eq 0 ] && [ -n "$doctor_project_resolved" ]; then
     doctor_project_version="${doctor_project_resolved%%|*}"
-    doctor_project_source="${doctor_project_resolved#*|}"
+    doctor_project_source="${doctor_project_resolved#*|*|}"
     doctor_project_version="${doctor_project_version#go}"
     doctor_project_installed="$doctor_project_version"
     if _gos_versions_mode; then
@@ -9719,36 +10032,16 @@ cmd_doctor() {
     _gos_doctor_check "ok" "residue" "no orphaned backups or staging directories from interrupted installs"
   fi
 
-  local doctor_lock_dir doctor_lock_raw doctor_lock_rest doctor_lock_state doctor_lock_pid doctor_lock_host
-  doctor_lock_dir=$(_gos_lock_dir)
-  doctor_lock_raw=$(_gos_lock_state "$doctor_lock_dir")
-  doctor_lock_state="${doctor_lock_raw%%|*}"
-  doctor_lock_rest="${doctor_lock_raw#*|}"
-  doctor_lock_pid="${doctor_lock_rest%%|*}"
-  doctor_lock_host="${doctor_lock_rest#*|}"
-  case "$doctor_lock_state" in
-    none) _gos_doctor_check "ok" "lock" "no gos operation lock is present" ;;
-    held) _gos_doctor_check "ok" "lock" "another gos operation is running (pid ${doctor_lock_pid:-unknown})" ;;
-    unknown) _gos_doctor_check "warn" "lock" "a lock at ${doctor_lock_dir} is owned by host ${doctor_lock_host:-unknown} (pid ${doctor_lock_pid:-unknown}) and cannot be verified locally" "Verify no gos operation is running on ${doctor_lock_host:-that host} before removing ${doctor_lock_dir}." ;;
-    unreadable) _gos_doctor_check "warn" "lock" "${doctor_lock_dir} cannot be read, which blocks mutating commands" "Check permissions or inspect ${doctor_lock_dir} with sudo before removing it." ;;
-    *) _gos_doctor_check "warn" "lock" "a stale lock at ${doctor_lock_dir} blocks mutating commands" "Remove it if no gos install/update is active: rm -rf \"${doctor_lock_dir}\"" ;;
-  esac
+  _gos_doctor_check_lock "lock" "$(_gos_lock_dir)" \
+    "no gos operation lock is present" \
+    "another gos operation is running" \
+    "lock"
 
   if _gos_versions_dir_is_valid; then
-    local doctor_versions_lock_dir doctor_versions_lock_raw doctor_versions_lock_rest doctor_versions_lock_state doctor_versions_lock_pid doctor_versions_lock_host
-    doctor_versions_lock_dir=$(_gos_versions_lock_dir)
-    doctor_versions_lock_raw=$(_gos_lock_state "$doctor_versions_lock_dir")
-    doctor_versions_lock_state="${doctor_versions_lock_raw%%|*}"
-    doctor_versions_lock_rest="${doctor_versions_lock_raw#*|}"
-    doctor_versions_lock_pid="${doctor_versions_lock_rest%%|*}"
-    doctor_versions_lock_host="${doctor_versions_lock_rest#*|}"
-    case "$doctor_versions_lock_state" in
-      none) _gos_doctor_check "ok" "versions-lock" "no gos versions lock is present" ;;
-      held) _gos_doctor_check "ok" "versions-lock" "another gos operation is using ${GOS_VERSIONS_DIR} (pid ${doctor_versions_lock_pid:-unknown})" ;;
-      unknown) _gos_doctor_check "warn" "versions-lock" "a versions lock at ${doctor_versions_lock_dir} is owned by host ${doctor_versions_lock_host:-unknown} (pid ${doctor_versions_lock_pid:-unknown}) and cannot be verified locally" "Verify no gos operation is running on ${doctor_versions_lock_host:-that host} before removing ${doctor_versions_lock_dir}." ;;
-      unreadable) _gos_doctor_check "warn" "versions-lock" "${doctor_versions_lock_dir} cannot be read, which blocks mutating commands" "Check permissions or inspect ${doctor_versions_lock_dir} with sudo before removing it." ;;
-      *) _gos_doctor_check "warn" "versions-lock" "a stale versions lock at ${doctor_versions_lock_dir} blocks mutating commands" "Remove it if no gos install/update is active: rm -rf \"${doctor_versions_lock_dir}\"" ;;
-    esac
+    _gos_doctor_check_lock "versions-lock" "$(_gos_versions_lock_dir)" \
+      "no gos versions lock is present" \
+      "another gos operation is using ${GOS_VERSIONS_DIR}" \
+      "versions lock"
   fi
 
   if _gos_has_checksum_parser; then
@@ -9923,7 +10216,7 @@ _gos_completions() {
     cmd="${COMP_WORDS[$cmd_index]:-}"
     case "$cmd" in
       latest)
-        words="--pre"
+        words="--pre --json"
         ;;
       prune)
         words="--rollback --dry-run --json"
@@ -9952,7 +10245,7 @@ _gos_completions() {
         if command -v gos >/dev/null 2>&1; then
           versions=$(gos __versions --remote-cached 2>/dev/null || true)
         fi
-        words="--from-file --sha256 --pre latest $versions"
+        words="--from-file --sha256 --pre --json latest $versions"
         [ "$cmd" = "platforms" ] && words="--json $versions"
         ;;
       run | each)
@@ -10031,16 +10324,16 @@ _gos_completions() {
         words="--json"
         ;;
       list)
-        words="--installed --minor --json"
+        words="--installed --minor --supported --json"
         ;;
       rollback)
-        words="--dry-run"
+        words="--dry-run --json"
         ;;
       help)
         words="$commands"
         ;;
       env)
-        words="--fish --auto --json"
+        words="--fish --auto --direnv --json"
         ;;
       completions)
         words="bash zsh fish --install"
@@ -10103,14 +10396,14 @@ _gos() {
     'bisect:Binary search Go versions in side-by-side mode to find the first release where a command fails (defaults to GOTOOLCHAIN=local)'
     'check:Check whether newer stable Go or gos releases are available (no install)'
     'current:Show the currently active Go version'
-    'list:List available Go versions (or locally installed ones); --minor keeps the newest per minor'
+    'list:List available Go versions (or locally installed ones); --minor keeps the newest per minor, --supported limits to security-supported lines'
     'platforms:List supported OS/arch archives for a Go version'
     'status:Show an offline dashboard for gos and the active Go'
     'which:Show the active or side-by-side Go binary path'
     'verify:Re-verify an installed Go file by file against the official go.dev archive and its checksum'
     'prune:Remove cached Go archives; --rollback also removes the rollback copy, --dry-run only previews'
     'doctor:Diagnose gos, Go, PATH, and local tool dependencies; --fix creates safe missing directories and prints the shell setup line'
-    'env:Print the PATH setup line or an opt-in per-shell auto-switch hook'
+    'env:Print the PATH setup line, per-shell auto-switch hook, or direnv helper'
     'completions:Print a Bash, Zsh, or Fish completion script (or install it with --install)'
     'self-update:Update gos itself to the latest verified release'
     'self-verify:Verify the running gos script against its release checksums and build attestation'
@@ -10129,7 +10422,7 @@ _gos() {
     args)
       case "${line[1]}" in
         latest)
-          _arguments '--pre[Include pre-release (rc/beta) versions]'
+          _arguments '--pre[Include pre-release (rc/beta) versions]' '--json[Output machine-readable JSON]'
           ;;
         prune)
           _arguments '--rollback[Also remove the rollback installation]' '--dry-run[Preview removals without deleting]' '--json[Output machine-readable JSON]'
@@ -10155,6 +10448,7 @@ _gos() {
           _arguments '--from-file[Install from a local Go archive instead of downloading]:archive:_files' \
             '--sha256[Expected SHA256 digest of the local archive]:digest:' \
             '--pre[With latest, include pre-release (rc/beta) versions]' \
+            '--json[Output machine-readable JSON]' \
             "1:Go version:(${versions[*]})"
           ;;
         run | each)
@@ -10234,16 +10528,16 @@ _gos() {
           _arguments '--json[Output machine-readable JSON]'
           ;;
         list)
-          _arguments '--installed[List locally installed versions]' '--minor[Keep only the newest version per minor]' '--json[Output machine-readable JSON]'
+          _arguments '--installed[List locally installed versions]' '--minor[Keep only the newest version per minor]' '--supported[Limit to security-supported Go release lines]' '--json[Output machine-readable JSON]'
           ;;
         rollback)
-          _arguments '--dry-run[Preview the rollback without switching]'
+          _arguments '--dry-run[Preview the rollback without switching]' '--json[Output machine-readable JSON]'
           ;;
         help)
           _describe -t commands 'gos command' commands
           ;;
         env)
-          _arguments '--fish[Emit fish shell syntax]' '--auto[Emit opt-in auto-switch hook]' '--json[Output machine-readable JSON]'
+          _arguments '--fish[Emit fish shell syntax]' '--auto[Emit opt-in auto-switch hook]' '--direnv[Emit direnv use_gos helper]' '--json[Output machine-readable JSON]'
           ;;
         completions)
           _arguments '--install[Write the completion to the standard per-user directory]' '*:shell:(bash zsh fish)'
@@ -10386,14 +10680,14 @@ complete -c gos -n '__gos_needs_command' -a 'each' -d 'Run a command against sev
 complete -c gos -n '__gos_needs_command' -a 'bisect' -d 'Binary search Go versions in side-by-side mode to find the first release where a command fails (defaults to GOTOOLCHAIN=local)'
 complete -c gos -n '__gos_needs_command' -a 'check' -d 'Check whether newer stable Go or gos releases are available (no install)'
 complete -c gos -n '__gos_needs_command' -a 'current' -d 'Show the currently active Go version'
-complete -c gos -n '__gos_needs_command' -a 'list' -d 'List available Go versions (or locally installed ones); --minor keeps the newest per minor'
+complete -c gos -n '__gos_needs_command' -a 'list' -d 'List available Go versions (or locally installed ones); --minor keeps the newest per minor, --supported limits to security-supported lines'
 complete -c gos -n '__gos_needs_command' -a 'platforms' -d 'List supported OS/arch archives for a Go version'
 complete -c gos -n '__gos_needs_command' -a 'status' -d 'Show an offline dashboard for gos and the active Go'
 complete -c gos -n '__gos_needs_command' -a 'which' -d 'Show the active or side-by-side Go binary path'
 complete -c gos -n '__gos_needs_command' -a 'verify' -d 'Re-verify an installed Go file by file against the official go.dev archive and its checksum'
 complete -c gos -n '__gos_needs_command' -a 'prune' -d 'Remove cached Go archives; --rollback also removes the rollback copy, --dry-run only previews'
 complete -c gos -n '__gos_needs_command' -a 'doctor' -d 'Diagnose gos, Go, PATH, and local tool dependencies; --fix creates safe missing directories and prints the shell setup line'
-complete -c gos -n '__gos_needs_command' -a 'env' -d 'Print the PATH setup line or an opt-in per-shell auto-switch hook'
+complete -c gos -n '__gos_needs_command' -a 'env' -d 'Print the PATH setup line, per-shell auto-switch hook, or direnv helper'
 complete -c gos -n '__gos_needs_command' -a 'completions' -d 'Print a Bash, Zsh, or Fish completion script (or install it with --install)'
 complete -c gos -n '__gos_needs_command' -a 'self-update' -d 'Update gos itself to the latest verified release'
 complete -c gos -n '__gos_needs_command' -a 'self-verify' -d 'Verify the running gos script against its release checksums and build attestation'
@@ -10403,7 +10697,7 @@ complete -c gos -n '__gos_needs_command' -a 'help' -d 'Show this help message, o
 # gos-commands:fish:end
 # --json only where gos actually supports it (leading flag or per command).
 complete -c gos -n '__gos_needs_command' -l json -d 'Output machine-readable JSON where supported'
-complete -c gos -n '__gos_using_command check current list platforms status which verify self-verify doctor prune env version use' -l json -d 'Output machine-readable JSON'
+complete -c gos -n '__gos_using_command latest install rollback use check current list platforms status which verify self-verify doctor prune env version' -l json -d 'Output machine-readable JSON'
 complete -c gos -n '__gos_using_command latest' -l pre -d 'Include pre-release (rc/beta) versions'
 complete -c gos -n '__gos_using_command self-uninstall' -l dry-run -d 'Preview removals without deleting'
 complete -c gos -n '__gos_using_command self-uninstall' -l all -d 'Also remove managed Go installations and versions'
@@ -10420,6 +10714,7 @@ complete -c gos -n '__gos_using_command use' -l print -d 'Only resolve the proje
 complete -c gos -n '__gos_using_command help' -a '(gos __commands 2>/dev/null)' -d 'gos command'
 complete -c gos -n '__gos_using_command list' -l installed -d 'List locally installed versions'
 complete -c gos -n '__gos_using_command list' -l minor -d 'Keep only the newest version per minor'
+complete -c gos -n '__gos_using_command list' -l supported -d 'Limit to security-supported Go release lines'
 complete -c gos -n '__gos_using_command install platforms' -a '(gos __versions --remote-cached 2>/dev/null)' -d 'Go version'
 complete -c gos -n '__gos_using_command install use' -a 'latest' -d 'Latest stable Go version'
 complete -c gos -n '__gos_using_command use' -a '(gos __versions --remote-cached 2>/dev/null)' -d 'Go version'
@@ -10436,6 +10731,7 @@ complete -c gos -n '__gos_using_command uninstall' -l inactive -d 'Remove all in
 complete -c gos -n '__gos_using_command uninstall' -l dry-run -d 'Preview removals without deleting'
 complete -c gos -n '__gos_using_command env' -l fish -d 'Emit fish shell syntax'
 complete -c gos -n '__gos_using_command env' -l auto -d 'Emit opt-in auto-switch hook'
+complete -c gos -n '__gos_using_command env' -l direnv -d 'Emit direnv use_gos helper'
 complete -c gos -n '__gos_using_command use' -a '(__fish_complete_directories)' -d 'Project directory'
 complete -c gos -n '__gos_using_command completions' -a 'bash zsh fish' -d 'Shell'
 complete -c gos -n '__gos_using_command completions' -l install -d 'Write the completion to the standard per-user directory'
@@ -10534,21 +10830,21 @@ latest|latest [--pre]|Install the latest stable Go version (or newest pre-releas
 install|install <version> [--from-file <archive> [--sha256 <hex>]]|Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest|Install & switch
 rollback|rollback [--dry-run]|Restore the previous Go installation, if available; --dry-run only previews the swap|Install & switch
 uninstall|uninstall <version or --inactive> [--dry-run]|Remove an installed version (side-by-side mode); --inactive removes all but the active and rollback|Install & switch
-use|use [--print [--json]] [version or path]|Switch to a version or install the Go version from .go-version, .tool-versions, go.work, or go.mod; --print only resolves it|Project
+use|use [--print] [version or path]|Switch to a version or install the Go version from .go-version, .tool-versions, go.work, or go.mod; --print only resolves it|Project
 pin|pin [version]|Write .go-version in the current directory (active version by default)|Project
 run|run [version] [--] <command> [args...]|Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version|Project
 each|each [--toolchain <local/inherit>] <v1,v2,...> [--] <command> [args...]|Run a command against several side-by-side Go versions and report a pass/fail summary (defaults to GOTOOLCHAIN=local)|Project
 bisect|bisect --good <v1> --bad <v2> [--pre] [--toolchain <local/inherit>] [--] <command> [args...]|Binary search Go versions in side-by-side mode to find the first release where a command fails (defaults to GOTOOLCHAIN=local)|Project
 check|check|Check whether newer stable Go or gos releases are available (no install)|Inspect
 current|current|Show the currently active Go version|Inspect
-list|list [--installed] [--minor]|List available Go versions (or locally installed ones); --minor keeps the newest per minor|Inspect
+list|list [--installed] [--minor] [--supported]|List available Go versions (or locally installed ones); --minor keeps the newest per minor, --supported limits to security-supported lines|Inspect
 platforms|platforms [version]|List supported OS/arch archives for a Go version|Inspect
 status|status|Show an offline dashboard for gos and the active Go|Inspect
 which|which [version]|Show the active or side-by-side Go binary path|Inspect
 verify|verify [version]|Re-verify an installed Go file by file against the official go.dev archive and its checksum|Inspect
 prune|prune [--rollback] [--dry-run]|Remove cached Go archives; --rollback also removes the rollback copy, --dry-run only previews|Maintain
 doctor|doctor [--fix]|Diagnose gos, Go, PATH, and local tool dependencies; --fix creates safe missing directories and prints the shell setup line|Maintain
-env|env [--fish] [--auto]|Print the PATH setup line or an opt-in per-shell auto-switch hook|Maintain
+env|env [--fish] [--auto] [--direnv]|Print the PATH setup line, per-shell auto-switch hook, or direnv helper|Maintain
 completions|completions <shell> [--install]|Print a Bash, Zsh, or Fish completion script (or install it with --install)|Maintain
 self-update|self-update|Update gos itself to the latest verified release|Maintain
 self-verify|self-verify|Verify the running gos script against its release checksums and build attestation|Maintain
@@ -10601,6 +10897,7 @@ GOS_ALLOW_UNSUPPORTED_OS|gos|unset|Set to 1 to bypass macOS minimum-version chec
 GOS_REQUIRE_ATTESTATION|gos,install.sh,install.ps1|unset|Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update, gos self-verify, and installs with install.sh or install.ps1. When unset or 0, unavailable attestation verification warns during self-update and installs and reports unavailable in self-verify. An explicit verification failure always aborts: gos exits 4, install.sh exits 1, and install.ps1 stops with an error. Setting 1 also makes unpinned installers from main fail, and checks a local install.ps1 package, which is otherwise not checked.
 GOS_FEED_TTL|gos|600|Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata.
 GOS_LOCK_WAIT|gos|0|Non-negative integer seconds mutating commands wait for each held mutation lock (per lock, not per command) before failing with exit 5. Set to 0 (default) to fail fast; stale and foreign-host locks always fail fast. Invalid values fail with exit 2 and are reported by gos doctor.
+GOS_AUTO_SWITCH|gos|unset|Set to 0 to pause the gos env --auto hook in this shell and the shells it starts: at the next prompt the project's Go leaves PATH, and the version activated with gos use applies. Unset it, or set it to 1, to resume.
 GOS_NO_COLOR|gos|unset|Set to 1 to disable interactive color and symbol styling.
 NO_COLOR|gos|unset|The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS_NO_COLOR=1).
 TERM|gos|from the terminal|TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json.
@@ -10680,7 +10977,6 @@ _gos_json_commands_help() {
     esac
     names+=("$cmd")
   done
-  names+=("use --print")
   last_idx=$((${#names[@]} - 1))
   for ((i = 0; i <= last_idx; i++)); do
     if [ "$last_idx" -eq 0 ]; then
@@ -10745,7 +11041,8 @@ $(_gos_json_commands_help)
 EXIT CODES:
   0 success  1 failure  2 invalid arguments or configuration
   3 download or feed fetch failed  4 checksum or release not verifiable
-  5 another gos holds the lock  (with --json, a failed command prints
+  5 another gos holds the lock  6 sudo needed to write the lock failed or is
+  unavailable  (with --json, a failed command prints
   {"error":{"code":...,"message":...}} on stdout; doctor --json keeps
   its diagnostic report and exits 1 when it reports problems)
 
@@ -10924,7 +11221,7 @@ _gos_suggest_command() {
 # for the others it used to be swallowed silently (disabling color and
 # progress, then printing human text), and it bypassed run/each's own
 # rejection of the flag.
-GOS_JSON_COMMANDS=" check current list platforms status which verify self-verify env doctor prune version __commands __env "
+GOS_JSON_COMMANDS=" latest install rollback use check current list platforms status which verify self-verify env doctor prune version __commands __env "
 
 # Preconditions a command needs before it runs, named so every dispatcher
 # line reads as a list. The mutation lock is not among them for commands
@@ -10965,7 +11262,7 @@ _gos_brief_status() {
   if [ "$project_status" -eq 0 ]; then
     version="${resolved%%|*}"
     version="${version#go}"
-    source="${resolved#*|}"
+    source="${resolved#*|*|}"
     project_resolved=$(_gos_resolve_installed_version "$version")
     local brief_matches="false"
     active="${installed:-$active}"
@@ -10987,6 +11284,35 @@ _gos_brief_status() {
     _gos_print_unusable_project 'Project: ' "$project_status" "$resolved"
   fi
   printf "Run 'gos help' for the commands and 'gos status' for the full dashboard.\n"
+}
+
+# Wrap install/latest/use/rollback so --json keeps all human output on stderr
+# and emits one result (or error, via _gos_finish_status) on fd 9.
+_gos_run_activation() {
+  if ! _gos_json_enabled; then
+    "$@"
+    return
+  fi
+  exec 9>&1 1>&2
+  _GOS_JSON_FD=9
+  local rc=0
+  "$@"
+  rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  local ver prev changed="false" ver_json="null" prev_json="null" dir_json doc
+  ver=$(_gos_slot_version)
+  if [ "$_GOS_RESULT_ACTION" = "unchanged" ]; then
+    prev="$ver"
+  else
+    prev="$_GOS_RESULT_PREVIOUS"
+    changed="true"
+  fi
+  [ -z "$ver" ] || ver_json=$(_gos_json_string "$ver")
+  [ -z "$prev" ] || prev_json=$(_gos_json_string "$prev")
+  dir_json=$(_gos_json_string "$GOS_INSTALL_DIR")
+  doc="{\"action\":\"${_GOS_RESULT_ACTION}\",\"changed\":${changed},\"previous_version\":${prev_json},\"version\":${ver_json},\"install_dir\":${dir_json}}"
+  GOS_JSON_REPORT_EMITTED=1
+  printf '%s\n' "$doc" >&9
 }
 
 main() {
@@ -11056,7 +11382,7 @@ main() {
   # argument can fail. Never scan run/each: their remaining arguments belong
   # to the child command, whose --json must pass through unchanged.
   case "$cmd" in
-    use | --version | -V | -v) _gos_detect_json_args "$@" ;;
+    --version | -V | -v) _gos_detect_json_args "$@" ;;
     *)
       case "$GOS_JSON_COMMANDS" in
         *" ${cmd} "*) _gos_detect_json_args "$@" ;;
@@ -11065,34 +11391,23 @@ main() {
   esac
 
   if [ "$leading_json" = "true" ]; then
-    if [ "$cmd" = "use" ]; then
-      local use_print="false" arg
-      for arg in "$@"; do
-        [ "$arg" = "--print" ] && use_print="true"
-      done
-      if [ "$use_print" != "true" ]; then
-        _gos_fail usage "gos use supports --json only together with --print."
+    case "$GOS_JSON_COMMANDS" in
+      *" ${cmd} "*) ;;
+      *)
+        _gos_fail usage "gos ${cmd} does not support --json."
         return 1
-      fi
-    else
-      case "$GOS_JSON_COMMANDS" in
-        *" ${cmd} "*) ;;
-        *)
-          _gos_fail usage "gos ${cmd} does not support --json."
-          return 1
-          ;;
-      esac
-    fi
+        ;;
+    esac
   fi
 
   case "$cmd" in
     latest)
       _gos_preflight arch checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
-      cmd_latest "$@"
+      _gos_run_activation cmd_latest "$@"
       ;;
     install)
       _gos_preflight arch checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
-      cmd_install "$@"
+      _gos_run_activation cmd_install "$@"
       ;;
     run)
       GOS_PROGRESS_FD=2
@@ -11112,12 +11427,20 @@ main() {
       ;;
     use)
       _gos_preflight arch checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
-      cmd_use "$@"
+      local use_print="false" use_arg
+      for use_arg in "$@"; do
+        [ "$use_arg" = "--print" ] && use_print="true"
+      done
+      if [ "$use_print" = "true" ]; then
+        cmd_use "$@"
+      else
+        _gos_run_activation cmd_use "$@"
+      fi
       ;;
     pin) cmd_pin "$@" ;;
     rollback)
       _gos_preflight install-dir versions-dir || return 1
-      cmd_rollback "$@"
+      _gos_run_activation cmd_rollback "$@"
       ;;
     prune)
       _gos_preflight install-dir cache-dir || return 1

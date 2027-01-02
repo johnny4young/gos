@@ -28,14 +28,14 @@ Sections, in file order, with the functions that matter:
 | Section | What lives there |
 |---|---|
 | Configuration | `GOS_*` defaults from the environment (including Unix `GOS_HOME` single-knob derivation); trailing-slash normalization. Every user-facing knob is an env var (see README "Configuration"). |
-| Helpers | `_gos_cleanup_tmp` (the EXIT trap), lazy `_gos_os`/`_gos_arch`/`_gos_macos_version` (arch honors `GOS_ARCH` and detects macOS Rosetta 2), minimum macOS guard (`_gos_min_macos_for_go`, `_gos_platform_supports`, `GOS_ALLOW_UNSUPPORTED_OS`), JSON escaping, color gating (`_gos_color_enabled` is TTY-only and off under `--json`/`NO_COLOR`), `_gos_error`/`_gos_warning`/`_gos_progress`, path validation (`_gos_reject_unsafe_path`, `_gos_validate_install_dir`, `_gos_validate_versions_dir`, `_gos_validate_cache_dir`), download helpers (`_gos_download`, `_gos_download_stdout`, BusyBox `wget` detection). |
+| Helpers | `_gos_cleanup_tmp` (the EXIT trap), lazy `_gos_os`/`_gos_arch`/`_gos_macos_version` (arch honors `GOS_ARCH` and detects macOS Rosetta 2), minimum macOS guard (`_gos_min_macos_for_go`, `_gos_platform_supports`, `GOS_ALLOW_UNSUPPORTED_OS`), JSON escaping, color gating (`_gos_color_enabled` is TTY-only and off under `--json`/`NO_COLOR`), `_gos_error`/`_gos_warning`/`_gos_progress`, version normalization (`_gos_normalize_version`), path validation (`_gos_reject_unsafe_path`, `_gos_validate_install_dir`, `_gos_validate_versions_dir`, `_gos_validate_cache_dir`), download helpers (`_gos_download`, `_gos_download_stdout`, BusyBox `wget` detection). |
 | Go downloads feed | `_gos_feed_json` (memoized per run, optional on-disk TTL cache), the jq → python3 → grep parser cascade (`_gos_feed_versions`, `_gos_fetch_checksum`, `_gos_platforms_for_version`), `_gos_resolve_latest` (macOS-compatible latest selection), `_gos_resolve_bare_minor`. |
 | Checksums and cache | `_gos_sha256` (`sha256sum`, `shasum`, BSD `sha256 -q`, NetBSD `cksum -a sha256 -q`), `_gos_try_cache`, `_gos_store_cache`, per-archive `.partial.lock` concurrency guard, fail-closed checksum policy (`GOS_REQUIRE_CHECKSUM` / `GOS_ALLOW_UNVERIFIED`), the `.sha256` companion fallback. |
 | Privilege and locking | `_gos_needs_sudo` / `_gos_sudo` / `_gos_sudo_for` (escalation decided per target path), `_gos_check_tree_ownership`, `_gos_acquire_lock` / `_gos_release_lock` / `_gos_lock_state`. |
-| Activation | `_gos_activate_install` (move or link), `_gos_activate_rollback`, `_gos_restore_backup`, `_gos_rollback_state`, `_gos_obtain_archive` (package name, checksum, cache/download/local file, verification; shared with `gos verify`), `_gos_install_version` (the whole install pipeline), `_gos_warn_path_go` (warns when the user's shell will not run the activated Go; `_gos_predict_path_go` is the one place that predicts what the auto-switch hook does next, so change it together with the hooks). |
+| Activation | `_gos_activate_install` (move or link), `_gos_activate_rollback`, `_gos_restore_backup`, `_gos_rollback_state`, `_gos_obtain_archive` (package name, checksum, cache/download/local file, verification; shared with `gos verify`), `_gos_install_version` (the whole install pipeline), `_gos_warn_path_go` (warns when the user's shell will not run the activated Go; `_gos_predict_path_go` is the one place that predicts what the auto-switch hook or direnv does next, so change it together with the hooks and `use_gos`, which exports `GOS_DIRENV_DIR` and `GOS_DIRENV_BIN` for it and for `gos doctor`). |
 | Project resolution | `.go-version` / `.tool-versions` / `go.work` (`GOWORK`) / `go.mod` readers, `_gos_find_go_work`, `_gos_find_go_mod`, `_gos_resolve_project_version` (returns 1 when nothing is declared, 2 when a manifest has no version, 3 when gos does not accept the version, cut with a `...` mark when it is long), `_gos_resolve_installed_version`, `_gos_newest_installed_patch` (offline choice for a bare `X.Y`), `_gos_select_minor` (the choice `run` and `each` make, which may read the feed). An explicit `GOWORK` file with a version loses only to pins at or below the nearest `go.mod` or, without one, in the start directory; the auto-switch hooks keep their cache key wide enough to notice a `go.mod` appearing above an ancestor pin. |
 | Version ordering | `_gos_sort_versions` (awk, semantic: beta < rc < release), `_gos_go_version_is_newer`, `_gos_newest_per_minor`, `_gos_semver_is_newer` for gos's own version. |
-| Commands | one `cmd_<name>` per command in the manifest, plus hidden `cmd___commands`, `cmd___versions`, `cmd___project_version` used by completions and the auto-switch hook. |
+| Commands | one `cmd_<name>` per command in the manifest, plus hidden `cmd___commands`, `cmd___versions`, `cmd___project_version` used by completions, the auto-switch hook and `use_gos`. |
 | Completions | the three shell completions embedded as heredocs between `# gos-completions:<shell>:begin/end` markers (generated, never edited by hand). |
 | Manifest and help | `_gos_command_manifest` (the source of truth), `cmd_help`, `_gos_suggest_command`. |
 | Entrypoint | `main`: leading `--json` gate, per-command preconditions (validations, lock), dispatch. |
@@ -43,8 +43,8 @@ Sections, in file order, with the functions that matter:
 ## The command manifest
 
 `_gos_command_manifest` reads a heredoc of `name|usage|description|group` lines and
-formats effective usage by appending JSON options from `GOS_JSON_COMMANDS`.
-The conditional `use [--print [--json]]` form stays in its manifest entry.
+formats effective usage by appending JSON options from `GOS_JSON_COMMANDS`
+(including `use`, which supports `--json` with or without `--print`).
 Entries are ordered by task group for help and generated command lists.
 `__commands --details` retains the three-field `name|usage|description` format;
 `__commands --details --json` includes the additive `group` field.
@@ -118,7 +118,8 @@ one:
    server cannot downgrade the check. Any mismatch or fetch error aborts with
    exit `4` without caching or touching `GOS_INSTALL_DIR`. Preflight rejects
    credentials in either URL (they would show in `ps`); only endpoints changed
-   from the public defaults pass `--netrc-optional` to `curl`.
+   from the public defaults turn `~/.netrc` on (`--netrc-optional` for
+   `curl`), and every other request passes `-e netrc=off` to `wget`.
 5. Activate. Flat layout: rename the staged tree into `GOS_INSTALL_DIR`.
    Side-by-side layout (`GOS_VERSIONS_DIR` or Unix `GOS_HOME` set): move it to
    `GOS_VERSIONS_DIR/go<version>` and point the `GOS_INSTALL_DIR` symlink at it.
@@ -158,6 +159,14 @@ switches, and rollbacks fail fast instead of racing (or wait up to
 `GOS_LOCK_WAIT` seconds per lock while another process holds it locally; stale and
 foreign-host locks always fail fast). On release, `_gos_release_lock` verifies
 the lock still belongs to this process (`pid` and `host`) before removing it.
+`mkdir` excludes everyone once the directory exists, but creating `pid` with
+`O_EXCL` (`noclobber`) decides who owns the lock, because uutils `mkdir` can
+report success to two racing callers; `.partial.lock` and its `.reclaim`
+guard work the same way. Release
+deletes `pid` last and then calls `rmdir`, so it cannot remove a claim made in
+between. If neither the user nor `sudo` can write `pid`, a mutation lock still
+relies on `mkdir` alone. `prune` and `self-uninstall` clear a `.reclaim` guard
+whose process is dead or that is at least 60 seconds old.
 Locks and parent directories created through `sudo` get explicit `0755`/`0644`
 modes, so a strict root umask cannot hide them from the user; release reads its
 own lock with `sudo cat` if it still cannot be read. Parent directories that gos
@@ -184,12 +193,7 @@ exit 1 if the target disappeared mid-switch. Stale detection checks the
 lock's pid on the local host only, so sharing one tree across containers or
 hosts is not supported; locks whose recorded `host` differs from the local host
 are reported as `unknown` (never `stale`) so `status`/`doctor` do not suggest
-removing a live foreign lock. Sharing `GOS_CACHE_DIR` across containers or hosts
-is likewise unsupported: per-archive `*.partial.lock` and
-`*.partial.lock.reclaim` locks remain pid-only so crashed local downloads and
-reclaims stay reclaimable after a host rename or container restart, and
-`*.partial.lock.reclaim` records per-owner `pid.<pid>` files so `prune` and
-`self-uninstall` never strip an active guard. A lock this user cannot read is `unreadable`: it
+removing a live foreign lock. A lock this user cannot read is `unreadable`: it
 blocks and waits like a held one, and `_gos_lock_state` never calls `sudo` to
 look inside. A parent directory this user cannot enter is reported the same way,
 and taking a lock there fails with exit 1 before creating it. Version discovery
@@ -233,7 +237,11 @@ path being written is not writable, retrying with `sudo` once when a plain
 attempt fails with a permission error. The decision is made per target path
 (`_gos_sudo_for`): the install slot may be root-owned while the versions tree
 is the user's, and vice versa. No user-controlled string is ever interpolated
-into a `sudo sh -c`.
+into a `sudo sh -c`. `gos` invokes plain `sudo` (never `sudo -n`) so piped
+stdin in an interactive terminal, `SUDO_ASKPASS`, `sudo.conf` askpass helpers,
+and passwordless PAM methods (such as Touch ID) keep working; when taking a
+mutation lock or creating its parent directory fails because `sudo` failed or
+is missing, `_gos_fail_unwritable` classifies it as `permission` (exit `6`).
 
 When a Go tree's target needs `sudo`, or gos already runs as root
 (`_gos_target_is_root_owned`, also used by `_gos_check_tree_ownership`),
@@ -453,7 +461,7 @@ gos has no database; its state is the filesystem:
 | `<resolved gos script>.gos-lock/{pid,host}` | The path-scoped self-update lock. |
 | `$GOS_VERSIONS_DIR/go<version>/` | Installed versions in side-by-side mode. |
 | `$GOS_VERSIONS_DIR/go<version>.gos-backup.<pid>` | Transient backup of a version directory being replaced in place; crash residue if left behind (`gos status`/`doctor` report it, `gos list --installed` ignores it, and `gos prune --rollback` removes it only when its matching `go<version>` has `VERSION`, `src` and `pkg` and its `bin/go` reports a valid local version). |
-| `$GOS_CACHE_DIR/go*.tar.gz`, `go*.zip`, `*.partial`, `*.partial.*`, `*.partial.lock`, `*.partial.lock.reclaim` | Verified archive cache, resumable partial downloads, pid-only per-archive partial locks and per-owner `pid.<pid>` reclaim guards, and temporary cache publication files (also reclaimed by prune). |
+| `$GOS_CACHE_DIR/go*.tar.gz`, `go*.zip`, `*.partial`, `*.partial.*`, `*.partial.lock` | Verified archive cache, resumable partial downloads, per-archive partial locks, and temporary cache publication files (also reclaimed by prune). |
 | `$GOS_CACHE_DIR/feed-default.json`, `feed-all.json` | Discovery feed cache. |
 | `./.go-version` | Written by `gos pin`, read (with `.tool-versions`, `go.work`, and `go.mod`) by `gos use`, `gos run --`, `gos status`, `gos doctor`, and the auto-switch hook. |
 
@@ -465,8 +473,9 @@ Invariant, enforced by `tests/workflows.bash`: every function that writes under
 - stdout is data; stderr is diagnostics. Errors are `Error: ...` on stderr;
   warnings are `Warning: ...` on stderr. Exit 1 is a generic failure; 2 is
   invalid arguments/configuration, 3 a download/feed failure, 4 a verification
-  failure, and 5 a blocking mutation lock. `gos each` keeps exit 1 when any
-  version fails; `gos run` passes through its child command's exit status.
+  failure, 5 a blocking mutation lock, and 6 a `sudo` failure or absence when
+  writing the mutation lock or its parent directory. `gos each` keeps exit 1
+  when any version fails; `gos run` passes through its child command's exit status.
 - Text gos did not write (manifests, paths, arguments, lock files) may hold
   terminal escapes. The shared printers mask it with `_gos_printable`; a direct
   `printf` or `echo` of such text must call it too. Data on stdout (`which`,
@@ -476,7 +485,7 @@ Invariant, enforced by `tests/workflows.bash`: every function that writes under
   commands listed in `gos help`; fields are only ever added. Every document is
   described by a JSON Schema in `docs/schema/` and `tests/json-schema.bash`
   validates the real outputs against them. Failures print
-  one `{"error":{"code":"usage|network|verification|lock|failure","message":"..."}}`
+  one `{"error":{"code":"usage|network|verification|lock|permission|failure","message":"..."}}`
   document. Doctor retains its diagnostic report and exit 1 for problems;
   invalid doctor arguments still produce a usage error document.
 - `_gos_fail` records a class in the parent process and the EXIT trap promotes
@@ -486,8 +495,9 @@ Invariant, enforced by `tests/workflows.bash`: every function that writes under
   before preflight, but never scan child arguments of `run` or `each`.
 - Bare `gos` is an offline three-line status, including an explicit Project
   line when no manifest is found. `gos help` remains the full command listing.
-- Install progress goes to stdout for `install`/`latest`/`use` and to stderr
-  for `run`/`each`, whose stdout belongs to the command they run.
+- Install progress goes to stdout for `install`/`latest`/`use`, and to stderr
+  under `--json` (for `install`/`latest`/`use`/`rollback`) or for `run`/`each`,
+  whose stdout belongs to the command they run.
 - Color and progress bars appear only on a TTY and never under `--json`,
   `NO_COLOR`, `GOS_NO_COLOR=1`, or `TERM=dumb`.
 
@@ -513,8 +523,9 @@ and fails the run only under `--fail-on-partial`.
 failures, and kills gos between the two renames of a rollback, to prove the
 saga above. `tests/workflows.bash` asserts repository invariants (pinned
 actions, job timeouts, CI concurrency groups, generated surfaces, doc
-fragments). The nightly canary workflow is the only thing that talks to the
-real go.dev.
+fragments). Outside the suites, the nightly canary workflow checks the live
+go.dev, sum.golang.org, and proxy.golang.org endpoints, and the `action` job in
+CI installs a real Go from go.dev.
 
 `tests/windows-lifecycle.ps1`, invoked by the PowerShell installer suite, covers
 shared-directory ownership, legacy installs, invalid receipts, link refusal,

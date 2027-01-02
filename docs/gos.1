@@ -12,19 +12,19 @@ SHA256 checksum, installs it transactionally, and can roll back. It needs
 nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .SH COMMANDS
 .TP
-.B gos latest [\-\-pre]
+.B gos latest [\-\-pre] [\-\-json]
 \&Install the latest stable Go version (or newest pre-release with \-\-pre)
 .TP
-.B gos install <version> [\-\-from-file <archive> [\-\-sha256 <hex>]]
+.B gos install <version> [\-\-from-file <archive> [\-\-sha256 <hex>]] [\-\-json]
 \&Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest
 .TP
-.B gos rollback [\-\-dry-run]
+.B gos rollback [\-\-dry-run] [\-\-json]
 \&Restore the previous Go installation, if available; \-\-dry-run only previews the swap
 .TP
 .B gos uninstall <version or \-\-inactive> [\-\-dry-run]
 \&Remove an installed version (side-by-side mode); \-\-inactive removes all but the active and rollback
 .TP
-.B gos use [\-\-print [\-\-json]] [version or path]
+.B gos use [\-\-print] [version or path] [\-\-json]
 \&Switch to a version or install the Go version from .go-version, .tool-versions, go.work, or go.mod; \-\-print only resolves it
 .TP
 .B gos pin [version]
@@ -45,8 +45,8 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .B gos current [\-\-json]
 \&Show the currently active Go version
 .TP
-.B gos list [\-\-installed] [\-\-minor] [\-\-json]
-\&List available Go versions (or locally installed ones); \-\-minor keeps the newest per minor
+.B gos list [\-\-installed] [\-\-minor] [\-\-supported] [\-\-json]
+\&List available Go versions (or locally installed ones); \-\-minor keeps the newest per minor, \-\-supported limits to security-supported lines
 .TP
 .B gos platforms [version] [\-\-json]
 \&List supported OS/arch archives for a Go version
@@ -66,8 +66,8 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .B gos doctor [\-\-fix] [\-\-json]
 \&Diagnose gos, Go, PATH, and local tool dependencies; \-\-fix creates safe missing directories and prints the shell setup line
 .TP
-.B gos env [\-\-fish] [\-\-auto] [\-\-json]
-\&Print the PATH setup line or an opt-in per-shell auto-switch hook
+.B gos env [\-\-fish] [\-\-auto] [\-\-direnv] [\-\-json]
+\&Print the PATH setup line, per-shell auto-switch hook, or direnv helper
 .TP
 .B gos completions <shell> [\-\-install]
 \&Print a Bash, Zsh, or Fish completion script (or install it with \-\-install)
@@ -133,6 +133,9 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .B GOS_LOCK_WAIT
 \&Non-negative integer seconds mutating commands wait for each held mutation lock (per lock, not per command) before failing with exit 5. Set to 0 (default) to fail fast; stale and foreign-host locks always fail fast. Invalid values fail with exit 2 and are reported by gos doctor. Default: 0.
 .TP
+.B GOS_AUTO_SWITCH
+\&Set to 0 to pause the gos env \-\-auto hook in this shell and the shells it starts: at the next prompt the project's Go leaves PATH, and the version activated with gos use applies. Unset it, or set it to 1, to resume. Default: unset.
+.TP
 .B GOS_NO_COLOR
 \&Set to 1 to disable interactive color and symbol styling. Default: unset.
 .TP
@@ -163,7 +166,7 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .B GOS_HOME
 \&On Unix (when set, e.g. $HOME/.gos), derives GOS_INSTALL_DIR=$GOS_HOME/go, GOS_VERSIONS_DIR=$GOS_HOME/versions (side-by-side mode), and GOS_CACHE_DIR=$GOS_HOME/cache unless individually overridden. On Windows, sets where install.ps1 puts gos and what uninstall.ps1 removes. Default: %LOCALAPPDATA%\ePrograms\egos.
 .SH EXIT STATUS
-0 on success, 1 on a generic failure, 2 for invalid arguments or configuration, 3 when a download or feed fetch failed, 4 when a checksum or release could not be verified, and 5 when another gos holds the mutation lock. With \fB\-\-json\fR a failed command prints one {"error":{"code":...,"message":...}} document on standard output. The doctor command keeps its diagnostic report and exits 1 when it reports problems; invalid doctor arguments still produce a usage error document.
+0 on success, 1 on a generic failure, 2 for invalid arguments or configuration, 3 when a download or feed fetch failed, 4 when a checksum or release could not be verified, 5 when another gos holds the mutation lock, and 6 when writing the lock needs sudo and sudo failed or is unavailable. With \fB\-\-json\fR a failed command prints one {"error":{"code":...,"message":...}} document on standard output. The doctor command keeps its diagnostic report and exits 1 when it reports problems; invalid doctor arguments still produce a usage error document.
 .SH SEE ALSO
 .BR go (1)
 .SH HOMEPAGE

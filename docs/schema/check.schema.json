@@ -30,6 +30,21 @@
       ],
       "description": "Whether the active Go minor still receives security patches according to the go.dev feed; null when unknown or no Go is active."
     },
+    "latest_patch": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^go[0-9]+\\.[0-9]+(\\.[0-9]+)?$",
+      "description": "Newest stable release in the active Go minor according to the go.dev default feed; null when no Go is active, the feed is unavailable, or it lists no stable release of the active minor (the default feed covers only the supported lines)."
+    },
+    "patch_behind": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "True when a newer stable patch exists in the active Go minor according to the go.dev default feed; null when no Go is active, the feed is unavailable, or it lists no stable release of the active minor (the default feed covers only the supported lines)."
+    },
     "gos": {
       "type": "object",
       "additionalProperties": false,
@@ -67,6 +82,8 @@
     "latest",
     "up_to_date",
     "supported",
+    "latest_patch",
+    "patch_behind",
     "gos"
   ]
 }

@@ -433,6 +433,114 @@ if ln -s "$script" "$shared_symlink_probe" 2>/dev/null && [ -L "$shared_symlink_
     [ -L "${root_b}.gos-rollback" ] || fail "prune --rollback removed the rollback before failing on the versions lock"
     pass "a read-only shared tree allows switching without the versions lock; tree writers still take it"
 
+    # Taking the lock needs sudo, and sudo fails or is absent: class permission, exit 6.
+    perm_case="${test_root}/lock-permission-class"
+    ro_parent="${perm_case}/ro-parent"
+    perm_bin="${perm_case}/bin"
+    mkdir -p "$ro_parent" "$perm_bin" "${perm_case}/ro-app"
+    cp "$script" "${perm_case}/ro-app/gos"
+    chmod 555 "$ro_parent"
+    fake_sudo() {
+      printf '#!/usr/bin/env bash\n%s\n' "$1" >"${perm_bin}/sudo"
+      chmod +x "${perm_bin}/sudo"
+    }
+    # Usage: run_perm <install-dir> <script> [args...]
+    run_perm() {
+      local install_dir="$1"
+      shift
+      GOS_TEST_INSTALL_DIR="$install_dir" GOS_TEST_STDERR_FILE="${perm_case}/stderr" \
+        run_gos "$perm_case" env PATH="${perm_path:-${perm_bin}:${fake_bin}:${original_path}}" \
+        GOS_TEST_REAL_CHMOD="$real_chmod" GOS_TEST_RO_PARENT="$ro_parent" GOS_TEST_LOCK_PID="$$" \
+        GOS_TEST_SUDO_LOG="${perm_case}/sudo.log" SUDO_ASKPASS=/fake/askpass bash "$@"
+      perm_err=$(<"${perm_case}/stderr")
+    }
+    assert_refused() {
+      assert_status 6 "$status" "$1" "$perm_err"
+      [ "$(grep -c '^Error:' <<<"$perm_err")" -eq 1 ] || fail "$1: expected exactly one Error: line, got: ${perm_err}"
+      assert_contains "$perm_err" "$2" "$1 detail"
+      assert_contains "$perm_err" "export GOS_HOME=\"\$HOME/.gos\"" "$1 names GOS_HOME way out"
+      assert_contains "$perm_err" "terminal where sudo can ask for your password" "$1 names terminal way out"
+    }
+
+    # The last sudo line is the refusal. sudo never gets -n, which would stop askpass.
+    # shellcheck disable=SC2016 # Expanded by the fake sudo.
+    fake_sudo 'printf "%s askpass=%s\n" "$*" "${SUDO_ASKPASS:-}" >>"$GOS_TEST_SUDO_LOG"
+echo "sudo: unable to resolve host box" >&2
+echo "sudo: a password is required" >&2
+exit 1'
+    run_perm "${ro_parent}/go" "$script" install 1.21.6
+    assert_refused "refused sudo" "(sudo: a password is required)"
+    [ "$(<"${perm_case}/sudo.log")" = "mkdir -m 0755 ${ro_parent}/go.gos-lock askpass=/fake/askpass" ] \
+      || fail "unexpected sudo call: $(<"${perm_case}/sudo.log")"
+    run_perm "${ro_parent}/sub/go" "$script" install 1.21.6
+    assert_refused "refused sudo for a missing parent" "(sudo: a password is required)"
+    chmod 555 "${perm_case}/ro-app"
+    run_perm "${perm_case}/go" "${perm_case}/ro-app/gos" self-update
+    chmod 755 "${perm_case}/ro-app"
+    assert_refused "refused sudo for self-update" "(sudo: a password is required)"
+    run_perm "${ro_parent}/go" "$script" install 1.21.6 --json
+    assert_status 6 "$status" "refused sudo --json" "$output"
+    assert_json "$output" "refused sudo --json"
+    assert_contains "$output" '"code":"permission"' "refused sudo --json code"
+
+    perm_path="${fake_bin}:${tools_bin}" run_perm "${ro_parent}/go" "$script" install 1.21.6
+    assert_refused "missing sudo" "(sudo is not installed)"
+
+    # A parent that only looks writable: plain mkdir fails first, then sudo refuses.
+    mkdir "${perm_case}/eperm-bin"
+    cat >"${perm_case}/eperm-bin/mkdir" <<FAKE_MKDIR
+#!/usr/bin/env bash
+case "\$*" in
+  *gos-lock*) echo "mkdir: gos-lock: Operation not permitted" >&2; exit 1 ;;
+esac
+exec "$(command -v mkdir)" "\$@"
+FAKE_MKDIR
+    chmod +x "${perm_case}/eperm-bin/mkdir"
+    perm_path="${perm_case}/eperm-bin:${perm_bin}:${fake_bin}:${original_path}" \
+      run_perm "${perm_case}/go" "$script" install 1.21.6
+    assert_refused "refused sudo after a failed plain mkdir" "(sudo: a password is required)"
+
+    # JSON must be UTF-8 whatever the encoding of sudo's message.
+    fake_sudo "printf 'sudo: contrase\\361a requerida\\n' >&2; exit 1"
+    run_perm "${ro_parent}/go" "$script" install 1.21.6 --json
+    assert_contains "$output" "(sudo: contrase?a requerida)" "Latin-1 sudo message"
+    fake_sudo "printf 'sudo: contrase\\303\\261a requerida\\n' >&2; exit 1"
+    run_perm "${ro_parent}/go" "$script" install 1.21.6 --json
+    assert_contains "$output" "$(printf '(sudo: contrase\303\261a requerida)')" "UTF-8 sudo message"
+
+    # When mkdir itself ran, its own diagnostic is the cause, not sudo.
+    fake_sudo 'echo "sudo: unable to resolve host box" >&2
+echo "mkdir: cannot create directory: Read-only file system" >&2
+exit 1'
+    run_perm "${ro_parent}/go" "$script" install 1.21.6
+    assert_status 1 "$status" "sudo ran mkdir on a read-only fs" "$perm_err"
+    assert_contains "$perm_err" "go.gos-lock: mkdir: cannot create directory: Read-only file system." "quotes mkdir diagnostic"
+
+    # Another gos takes the lock while sudo runs.
+    # shellcheck disable=SC2016 # Expanded by the fake sudo.
+    fake_sudo '"$GOS_TEST_REAL_CHMOD" u+w "$GOS_TEST_RO_PARENT"
+mkdir "${GOS_TEST_RO_PARENT}/go.gos-lock"
+printf "%s\n" "$GOS_TEST_LOCK_PID" >"${GOS_TEST_RO_PARENT}/go.gos-lock/pid"
+exit 1'
+    run_perm "${ro_parent}/go" "$script" install 1.21.6
+    assert_status 5 "$status" "lock taken during escalated mkdir" "$perm_err"
+    rm -rf "${ro_parent}/go.gos-lock"
+    chmod 555 "$ro_parent"
+
+    # shellcheck disable=SC2016 # Expanded by the fake sudo.
+    fake_sudo '"$GOS_TEST_REAL_CHMOD" u+w "$GOS_TEST_RO_PARENT"
+"$@"
+rc=$?
+"$GOS_TEST_REAL_CHMOD" u-w "$GOS_TEST_RO_PARENT"
+exit "$rc"'
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${perm_bin}/chown"
+    chmod +x "${perm_bin}/chown"
+    run_perm "${ro_parent}/go" "$script" install 1.21.6
+    chmod 755 "$ro_parent"
+    assert_status 0 "$status" "passwordless sudo install" "$perm_err"
+    [ "$(<"${ro_parent}/go/VERSION_MARKER")" = "new-1.21.6" ] || fail "passwordless sudo did not install Go"
+    pass "a lock that needs sudo fails with exit 6 when sudo refuses or is absent, and keeps the real cause otherwise"
+
     # A missing tree under a read-only parent: commands that write nothing into
     # the tree neither create it nor ask for sudo.
     missing_versions="${case_dir}/ro-parent/versions"
@@ -953,296 +1061,6 @@ run_gos "$case_dir" bash -c '
 assert_status 0 "$status" "exported HOSTNAME does not make a local lock foreign" "$output"
 pass "lock helpers keep replacement locks, retry released locks, reclaim crashed partials, and ignore an exported HOSTNAME"
 
-# Partial reclaim guards: per-owner pid.<pid> files prevent concurrent prune or
-# rival reclaimers from stripping an active .reclaim mutex, stale/aged guards
-# recover safely, TERM cleans up via the EXIT trap, and _gos_release_partial_lock
-# keeps a replacement lock without a pid once its own pid was written.
-case_dir="${test_root}/partial-reclaim-guards"
-mkdir -p "${case_dir}/cache"
-lock="${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial.lock"
-partial="${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial"
-mkdir -p "$lock"
-printf '99999999\n' >"${lock}/pid"
-printf 'resumable-bytes\n' >"$partial"
-run_gos "$case_dir" bash -c '
-  . "$1"
-  gos_script="$2"
-  lock="$3"
-  partial="$4"
-  case_dir="$5"
-  fired="false"
-  eval "$(declare -f _gos_lock_state | sed "1s/_gos_lock_state/_gos_real_lock_state/")"
-  _gos_lock_state() {
-    if [ "$fired" = "false" ] && [ "$1" = "$lock" ]; then
-      fired="true"
-      bash "$gos_script" prune >"${case_dir}/prune.log" 2>&1
-      printf "%s\n" "$?" >"${case_dir}/prune.status"
-      [ -d "${lock}.reclaim" ] && printf "yes\n" >"${case_dir}/reclaim-after-prune" || printf "no\n" >"${case_dir}/reclaim-after-prune"
-      [ -f "$partial" ] && printf "yes\n" >"${case_dir}/partial-after-prune" || printf "no\n" >"${case_dir}/partial-after-prune"
-      bash -c ". \"\$1\"; _gos_reclaim_stale_partial_lock \"\$2\"" bash "$sourceable_script" "$lock" >"${case_dir}/rival.log" 2>&1
-      printf "%s\n" "$?" >"${case_dir}/rival.status"
-    fi
-    _gos_real_lock_state "$@"
-  }
-  sourceable_script="$1"
-  _gos_reclaim_stale_partial_lock "$lock"
-' bash "$sourceable_script" "$script" "$lock" "$partial" "$case_dir"
-assert_status 0 "$status" "reclaim succeeds despite concurrent prune and rival reclaimer" "$output"
-[ "$(cat "${case_dir}/prune.status" 2>/dev/null || true)" = "0" ] || fail "concurrent prune failed: $(cat "${case_dir}/prune.log" 2>/dev/null || true)"
-[ "$(cat "${case_dir}/reclaim-after-prune" 2>/dev/null || true)" = "yes" ] || fail "concurrent prune stripped active .reclaim guard"
-[ "$(cat "${case_dir}/partial-after-prune" 2>/dev/null || true)" = "yes" ] || fail "concurrent prune deleted .partial while .reclaim was active"
-[ "$(cat "${case_dir}/rival.status" 2>/dev/null || true)" != "0" ] || fail "rival reclaimer unexpectedly succeeded while .reclaim was active"
-[ ! -d "$lock" ] && [ ! -d "${lock}.reclaim" ] || fail "reclaim left stale lock or .reclaim directory behind"
-[ -f "$partial" ] || fail "reclaim deleted .partial file"
-
-run_gos "$case_dir" bash -c '
-  . "$1"
-  reclaim_dir="$2/race-swap.partial.lock.reclaim"
-  mkdir -p "$reclaim_dir"
-  printf "99999999\n" >"${reclaim_dir}/pid.99999999"
-  _gos_reclaim_lock_state() {
-    rm -f "${1}/pid.99999999"
-    rmdir "$1"
-    mkdir "$1"
-    printf "%s\n" "$$" >"${1}/pid.$$"
-    printf "stale|99999999\n"
-  }
-  if _gos_clean_stale_reclaim_lock "$reclaim_dir"; then
-    echo "unexpectedly cleaned live replacement reclaim dir"
-    exit 1
-  fi
-  [ -f "${reclaim_dir}/pid.$$" ] || { echo "live replacement pid file was deleted"; exit 1; }
-  rm -rf "$reclaim_dir"
-' bash "$sourceable_script" "$case_dir"
-assert_status 0 "$status" "stale reclaim cleaner does not delete a live replacement pid.<live> guard" "$output"
-
-run_gos "$case_dir" bash -c '
-  . "$1"
-  lock="$2/sole-owner.partial.lock"
-  rival_pid="$3"
-  real_mkdir="$4"
-  mkdir -p "$lock"
-  printf "99999999\n" >"${lock}/pid"
-  mkdir() {
-    "$real_mkdir" "$@" || return $?
-    if [ "$1" = "${lock}.reclaim" ]; then
-      printf "%s\n" "$rival_pid" >"${1}/pid.${rival_pid}"
-    fi
-  }
-  if _gos_reclaim_stale_partial_lock "$lock"; then
-    echo "reclaim succeeded despite another pid.<live> in .reclaim"
-    exit 1
-  fi
-  [ -d "$lock" ] || { echo "reclaim deleted lock after backing off"; exit 1; }
-  [ -f "${lock}.reclaim/pid.${rival_pid}" ] || { echo "reclaim deleted rival pid file"; exit 1; }
-  [ ! -e "${lock}.reclaim/pid.$$" ] || { echo "reclaim leaked its own pid file on back-off"; exit 1; }
-  rm -rf "$lock" "${lock}.reclaim"
-' bash "$sourceable_script" "$case_dir" "$$" "$real_mkdir"
-assert_status 0 "$status" "post-write sole-owner scan backs off without disturbing rival pid or lock" "$output"
-
-run_gos "$case_dir" bash -c '
-  . "$1"
-  # Cross-host recovery from a stale pid.<dead> .reclaim stays pid-only.
-  lock="$2/cross-host-reclaim.partial.lock"
-  mkdir -p "$lock" "${lock}.reclaim"
-  printf "99999999\n" >"${lock}/pid"
-  printf "99999998\n" >"${lock}.reclaim/pid.99999998"
-  _gos_lock_host() { printf "other-container\n"; }
-  _gos_reclaim_stale_partial_lock "$lock"
-  [ ! -d "$lock" ] && [ ! -d "${lock}.reclaim" ] || exit 1
-
-  # Fresh empty .reclaim beside a stale lock is kept; aged (>=60s) is recovered.
-  lock2="$2/empty-reclaim.partial.lock"
-  mkdir -p "$lock2" "${lock2}.reclaim"
-  printf "99999999\n" >"${lock2}/pid"
-  if _gos_reclaim_stale_partial_lock "$lock2"; then
-    echo "reclaimed fresh empty .reclaim"
-    exit 1
-  fi
-  [ -d "$lock2" ] && [ -d "${lock2}.reclaim" ] || exit 1
-  touch -t 202001010000 "${lock2}.reclaim"
-  _gos_reclaim_stale_partial_lock "$lock2"
-  [ ! -d "$lock2" ] && [ ! -d "${lock2}.reclaim" ] || exit 1
-' bash "$sourceable_script" "$case_dir"
-assert_status 0 "$status" "stale pid.<dead> and aged empty .reclaim recover while fresh empty .reclaim is kept" "$output"
-
-term_lock="${case_dir}/term-mid-reclaim.partial.lock"
-mkdir -p "$term_lock"
-printf '99999999\n' >"${term_lock}/pid"
-run_gos "$case_dir" bash -c '
-  . "$1"
-  lock="$2"
-  _gos_lock_state() {
-    kill -TERM "$$"
-  }
-  _gos_reclaim_stale_partial_lock "$lock"
-' bash "$sourceable_script" "$term_lock"
-assert_status 143 "$status" "TERM mid-reclaim exits 143" "$output"
-[ ! -d "${term_lock}.reclaim" ] || fail "TERM mid-reclaim leaked ${term_lock}.reclaim"
-[ -d "$term_lock" ] || fail "TERM mid-reclaim removed lock before probe finished"
-rm -rf "$term_lock"
-
-run_gos "$case_dir" bash -c '
-  . "$1"
-  # After pid was written, release preserves a replacement lock with no pid yet.
-  lock="$2/replaced-partial.partial.lock"
-  _gos_acquire_partial_lock "$lock"
-  rm -rf "$lock"
-  mkdir "$lock"
-  _gos_release_partial_lock
-  [ -d "$lock" ] || { echo "deleted replacement pid-less lock"; exit 1; }
-  rm -rf "$lock"
-
-  # After pid was written, release also preserves a replacement lock with an empty pid file.
-  _gos_acquire_partial_lock "$lock"
-  : >"${lock}/pid"
-  _gos_release_partial_lock
-  [ -d "$lock" ] || { echo "deleted replacement empty-pid lock"; exit 1; }
-  rm -rf "$lock"
-
-  # When pid was never written (e.g. ENOSPC), release still cleans its own empty/0-byte lock.
-  mkdir "$lock"
-  : >"${lock}/pid"
-  _GOS_PARTIAL_LOCK_DIR="$lock"
-  _GOS_PARTIAL_LOCK_PID_WRITTEN="false"
-  _gos_release_partial_lock
-  [ ! -d "$lock" ] || { echo "leaked own 0-byte pid lock when pid was unwritten"; exit 1; }
-
-  mkdir "$lock"
-  _GOS_PARTIAL_LOCK_DIR="$lock"
-  _GOS_PARTIAL_LOCK_PID_WRITTEN="false"
-  _gos_release_partial_lock
-  [ ! -d "$lock" ] || { echo "leaked own pid-less lock when pid was unwritten"; exit 1; }
-' bash "$sourceable_script" "$case_dir"
-assert_status 0 "$status" "_gos_release_partial_lock preserves replacement locks and cleans unwritten locks" "$output"
-
-# Handoff & check order: cmd_prune checks .reclaim before .lock so a reclaim->lock
-# handoff cannot drop an active .partial, and _gos_acquire_partial_lock keeps
-# .reclaim held across the replacement mkdir "$lock".
-handoff_dir="${case_dir}/handoff"
-mkdir -p "${handoff_dir}/cache"
-XDG_DATA_HOME="${handoff_dir}/xdg-data" XDG_CONFIG_HOME="${handoff_dir}/xdg-config" \
-  run_gos "$handoff_dir" bash -c '
-  . "$1"
-  partial="$GOS_CACHE_DIR/go1.22.0.darwin-arm64.tar.gz.partial"
-  mkdir -p "${partial}.lock" "${partial}.lock.reclaim"
-  printf "99999999\n" >"${partial}.lock/pid"
-  printf "%s\n" "$$" >"${partial}.lock.reclaim/pid.$$"
-  printf "resumable\n" >"$partial"
-  _gos_lock_state() {
-    if [ "$1" = "${partial}.lock" ]; then
-      rm -rf "${partial}.lock" "${partial}.lock.reclaim"
-      mkdir "${partial}.lock"
-      printf "%s\n" "$$" >"${partial}.lock/pid"
-      printf "stale|99999999|\n"
-      return 0
-    fi
-    printf "none||\n"
-  }
-  cmd_prune >/dev/null
-  [ -f "$partial" ] || { echo "cmd_prune deleted .partial across reclaim->lock handoff"; exit 1; }
-  _gos_self_path() { printf "%s/fake-gos\n" "$GOS_CACHE_DIR"; }
-  cmd_self_uninstall --dry-run >/dev/null
-  cmd_self_uninstall >/dev/null
-  [ -f "$partial" ] || { echo "cmd_self_uninstall deleted .partial across reclaim->lock handoff"; exit 1; }
-  rm -rf "${partial}.lock" "${partial}.lock.reclaim" "$partial"
-' bash "$sourceable_script"
-assert_status 0 "$status" "cmd_prune and cmd_self_uninstall check .reclaim before .lock across handoff" "$output"
-
-run_gos "$handoff_dir" bash -c '
-  . "$1"
-  lock="$2/acquire-handoff.partial.lock"
-  real_mkdir="$3"
-  mkdir -p "$lock"
-  printf "99999999\n" >"${lock}/pid"
-  lock_mkdir_calls=0
-  reclaim_held_on_handoff="no"
-  mkdir() {
-    if [ "$1" = "$lock" ]; then
-      lock_mkdir_calls=$((lock_mkdir_calls + 1))
-      if [ "$lock_mkdir_calls" -eq 2 ] && [ -f "${lock}.reclaim/pid.$$" ]; then
-        reclaim_held_on_handoff="yes"
-      fi
-    fi
-    "$real_mkdir" "$@"
-  }
-  _gos_acquire_partial_lock "$lock"
-  [ "$reclaim_held_on_handoff" = "yes" ] || { echo "reclaim guard dropped before replacement mkdir"; exit 1; }
-  [ -d "$lock" ] && [ ! -d "${lock}.reclaim" ] || { echo "handoff left unexpected lock state"; exit 1; }
-  _gos_release_partial_lock
-' bash "$sourceable_script" "$handoff_dir" "$real_mkdir"
-assert_status 0 "$status" "_gos_acquire_partial_lock holds .reclaim across replacement mkdir" "$output"
-
-# Multiple dead pid.<dead> files in .reclaim are cleaned in one pass while
-# aborting immediately if a live pid.<live> coexists.
-run_gos "$case_dir" bash -c '
-  . "$1"
-  lock="$2/multi-dead.partial.lock"
-  mkdir -p "$lock" "${lock}.reclaim"
-  printf "99999999\n" >"${lock}/pid"
-  printf "99999997\n" >"${lock}.reclaim/pid.99999997"
-  printf "99999998\n" >"${lock}.reclaim/pid.99999998"
-  _gos_reclaim_stale_partial_lock "$lock"
-  [ ! -d "$lock" ] && [ ! -d "${lock}.reclaim" ] || { echo "multi-dead reclaim left lock or .reclaim behind"; exit 1; }
-
-  mixed="$2/mixed-reclaim.partial.lock.reclaim"
-  mkdir -p "$mixed"
-  printf "99999997\n" >"${mixed}/pid.99999997"
-  printf "%s\n" "$$" >"${mixed}/pid.$$"
-  if _gos_clean_stale_reclaim_lock "$mixed"; then
-    echo "cleaned .reclaim with live pid present"
-    exit 1
-  fi
-  [ -f "${mixed}/pid.$$" ] || { echo "live pid removed from mixed .reclaim"; exit 1; }
-  rm -rf "$mixed"
-' bash "$sourceable_script" "$case_dir"
-assert_status 0 "$status" "_gos_clean_stale_reclaim_lock drains multiple dead pid files and preserves live ones" "$output"
-
-# Pre-write failure cleans empty .reclaim immediately when pid.$$ was never
-# written, while preserving a replacement empty .reclaim after pid.$$ was written.
-run_gos "$case_dir" bash -c '
-  . "$1"
-  reclaim="$2/unwritten.partial.lock.reclaim"
-  mkdir "$reclaim"
-  _GOS_PARTIAL_RECLAIM_DIR="$reclaim"
-  _GOS_PARTIAL_RECLAIM_PID_WRITTEN="false"
-  _gos_release_partial_reclaim_lock
-  [ ! -d "$reclaim" ] || { echo "leaked empty .reclaim when pid.$$ was unwritten"; exit 1; }
-
-  mkdir "$reclaim"
-  _GOS_PARTIAL_RECLAIM_DIR="$reclaim"
-  _GOS_PARTIAL_RECLAIM_PID_WRITTEN="true"
-  _gos_release_partial_reclaim_lock
-  [ -d "$reclaim" ] || { echo "removed replacement empty .reclaim after pid.$$ was written"; exit 1; }
-  rmdir "$reclaim"
-' bash "$sourceable_script" "$case_dir"
-assert_status 0 "$status" "_gos_release_partial_reclaim_lock respects _GOS_PARTIAL_RECLAIM_PID_WRITTEN" "$output"
-
-if readonly_bit_enforced "$case_dir"; then
-  run_gos "$case_dir" bash -c '
-    . "$1"
-    lock="$2/prewrite-fail.partial.lock"
-    real_mkdir="$3"
-    mkdir -p "$lock"
-    printf "99999999\n" >"${lock}/pid"
-    mkdir() {
-      if [ "$1" = "${lock}.reclaim" ]; then
-        "$real_mkdir" -m 0500 "$1"
-        return $?
-      fi
-      "$real_mkdir" "$@"
-    }
-    if _gos_reclaim_stale_partial_lock "$lock"; then
-      echo "reclaim unexpectedly succeeded on 0500 .reclaim dir"
-      exit 1
-    fi
-    [ ! -d "${lock}.reclaim" ] || { echo "leaked empty 0500 .reclaim dir after pre-write failure"; exit 1; }
-    rm -rf "$lock"
-  ' bash "$sourceable_script" "$case_dir" "$real_mkdir"
-  assert_status 0 "$status" "pre-write failure on 0500 .reclaim cleans directory immediately" "$output"
-fi
-pass "partial reclaim guards serialize prune/reclaimers, recover stale/aged guards, clean up on TERM, and protect replacement partial locks"
-
 # Locks created through sudo under a strict root umask. The fake sudo leaves the
 # user only the "other" permission bits, as for files owned by root.
 case_dir="${test_root}/lock-sudo-umask"
@@ -1517,3 +1335,257 @@ run_gos "$case_dir" bash -c '
 ' bash "$sourceable_script" "$case_dir"
 assert_status 0 "$status" "a lock released before its pid is read is not reported without one" "$output"
 pass "stale and pid-less locks are confirmed before being reported or reclaimed"
+
+# Lock metadata is read with builtins, and the host is asked for once.
+case_dir="${test_root}/helper-perf"
+mkdir -p "${case_dir}/bin"
+printf 'first-line\r\nsecond-line\n' >"${case_dir}/crlf.txt"
+printf 'no-newline' >"${case_dir}/nonl.txt"
+printf '12\00034\n' >"${case_dir}/nul.txt"
+printf '%0300d\n' 0 >"${case_dir}/long.txt"
+: >"${case_dir}/empty.txt"
+
+run_gos "$case_dir" bash -c '
+  . "$1"
+  _gos_read_first_line "$2/crlf.txt"
+  [ "$_GOS_FIRST_LINE" = "first-line" ] || { echo "crlf=$_GOS_FIRST_LINE"; exit 1; }
+  _gos_read_first_line "$2/nonl.txt"
+  [ "$_GOS_FIRST_LINE" = "no-newline" ] || { echo "nonl=$_GOS_FIRST_LINE"; exit 1; }
+  _gos_read_first_line "$2/nul.txt"
+  [ "$_GOS_FIRST_LINE" = "1234" ] || { echo "nul=$_GOS_FIRST_LINE"; exit 1; }
+  _gos_read_first_line "$2/long.txt"
+  [ "${#_GOS_FIRST_LINE}" -eq 256 ] || { echo "long=${#_GOS_FIRST_LINE}"; exit 1; }
+  ! _gos_read_first_line "$2/empty.txt" || { echo "empty succeeded"; exit 1; }
+  ! _gos_read_first_line "$2/missing.txt" || { echo "missing succeeded"; exit 1; }
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "builtin _gos_read_first_line handles CRLF, no-newline, NUL, oversized, empty, and missing files" "$output"
+
+cat >"${case_dir}/bin/uname" <<'COUNT_UNAME'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GOS_TEST_UNAME_LOG"
+case "${1:-}" in
+  -n) printf 'memo-host\n' ;;
+  -m) printf 'arm64\n' ;;
+  *) printf 'Darwin\n' ;;
+esac
+COUNT_UNAME
+cat >"${case_dir}/bin/sed" <<'COUNT_SED'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GOS_TEST_SED_LOG"
+exit 1
+COUNT_SED
+chmod +x "${case_dir}/bin/uname" "${case_dir}/bin/sed"
+: >"${case_dir}/uname.log"
+: >"${case_dir}/sed.log"
+run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_TEST_UNAME_LOG="${case_dir}/uname.log" GOS_TEST_SED_LOG="${case_dir}/sed.log" bash -c '
+  . "$1"
+  _gos_acquire_lock_path "$2/one.gos-lock" install true
+  _gos_acquire_lock_path "$2/two.gos-lock" versions true
+  case "$(_gos_lock_state "$2/one.gos-lock")" in "held|$$|"*) ;; *) exit 1 ;; esac
+  _gos_release_lock
+  _gos_acquire_partial_lock "$2/feed.partial.lock"
+  _gos_release_partial_lock
+  [ ! -e "$2/one.gos-lock" ] && [ ! -e "$2/two.gos-lock" ] && [ ! -e "$2/feed.partial.lock" ]
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "locks are taken, read, and released without sed" "$output"
+[ ! -s "${case_dir}/sed.log" ] || fail "lock metadata was read with sed: $(cat "${case_dir}/sed.log")"
+uname_n_count="$(grep -cx -- '-n' "${case_dir}/uname.log" || true)"
+[ "$uname_n_count" -eq 1 ] || fail "expected uname -n once across dual-lock acquire, read, and release, got ${uname_n_count}"
+pass "lock metadata is read without sed and the lock host is resolved once"
+
+: >"${case_dir}/uname.log"
+run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_TEST_UNAME_LOG="${case_dir}/uname.log" GOS_LOCK_WAIT=1 bash -c '
+  . "$1"
+  mkdir "$2/held.gos-lock"
+  printf "%s\n" "$$" >"$2/held.gos-lock/pid"
+  printf "memo-host\n" >"$2/held.gos-lock/host"
+  _gos_acquire_lock_path "$2/held.gos-lock" install true
+' bash "$sourceable_script" "$case_dir"
+assert_status 5 "$status" "a held lock still fails after GOS_LOCK_WAIT" "$output"
+uname_n_count="$(grep -cx -- '-n' "${case_dir}/uname.log" || true)"
+[ "$uname_n_count" -eq 1 ] || fail "expected uname -n once while waiting for a held lock, got ${uname_n_count}"
+pass "waiting for a held lock resolves the host once"
+
+# uutils mkdir can report success to two callers racing for one directory. This
+# mkdir always does, so only the pid file can decide who owns the lock.
+case_dir="${test_root}/lock-mkdir-race"
+mkdir -p "${case_dir}/bin" "${case_dir}/release-bin" "${case_dir}/cache" "${case_dir}/go.gos-lock"
+cat >"${case_dir}/bin/mkdir" <<'RACY_MKDIR'
+#!/usr/bin/env bash
+case "${!#}" in
+  *.gos-lock | *.partial.lock | *.partial.lock.reclaim) [ ! -d "${!#}" ] || exit 0 ;;
+esac
+exec "$GOS_TEST_REAL_MKDIR" "$@"
+RACY_MKDIR
+# Another process claims the lock just before its directory is removed.
+cat >"${case_dir}/release-bin/rmdir" <<'RACY_RMDIR'
+#!/usr/bin/env bash
+printf '4242\n' >"${!#}/pid"
+exec "$GOS_TEST_REAL_RMDIR" "$@"
+RACY_RMDIR
+chmod +x "${case_dir}/bin/mkdir" "${case_dir}/release-bin/rmdir"
+run_racing() {
+  local racing_bin="$1"
+  shift
+  run_gos "$case_dir" env PATH="${case_dir}/${racing_bin}:${fake_bin}:${original_path}" \
+    GOS_TEST_REAL_MKDIR="$real_mkdir" GOS_TEST_REAL_RMDIR="$(command -v rmdir)" "$@"
+}
+
+printf '%s\n' "$$" >"${case_dir}/go.gos-lock/pid"
+run_racing bin bash "$script" install 1.21.6
+assert_status 5 "$status" "install that loses the mkdir race" "$output"
+assert_contains "$output" "another gos operation is running (pid $$)" "the mkdir race loser names the holder"
+[ "$(<"${case_dir}/go.gos-lock/pid")" = "$$" ] || fail "the mkdir race loser replaced the holder's pid"
+[ ! -s "${case_dir}/urls.log" ] || fail "the mkdir race loser accessed the network"
+
+run_racing bin bash -c '
+  . "$1"
+  holder="$3"
+  check_lost() {
+    local lock="$1"
+    shift
+    mkdir -p "$lock"
+    printf "%s\n" "$holder" >"$lock/pid"
+    if "$@" 2>/dev/null; then echo "$lock: claimed twice"; fi
+    _gos_release_partial_lock
+    _gos_release_lock
+    [ "$(cat "$lock/pid")" = "$holder" ] || echo "$lock: holder lost its pid"
+  }
+  GOS_VERSIONS_DIR="$2/versions"
+  check_lost "$2/versions/.gos-lock" _gos_acquire_versions_lock
+  check_lost "$2/cache/go.tar.gz.partial.lock" _gos_acquire_partial_lock "$2/cache/go.tar.gz.partial.lock"
+' bash "$sourceable_script" "$case_dir" "$$"
+assert_status 0 "$status" "versions and partial locks that lose the mkdir race" "$output"
+[ -z "$output" ] || fail "versions and partial locks that lose the mkdir race: ${output}"
+
+run_racing release-bin bash -c '
+  . "$1"
+  for pid_written in true false; do
+    lock="$2/release-${pid_written}.gos-lock"
+    mkdir "$lock"
+    [ "$pid_written" = false ] || printf "%s\n" "$$" >"$lock/pid"
+    _gos_release_lock_dir "$lock" "$pid_written"
+    [ "$(cat "$lock/pid" 2>/dev/null)" = 4242 ] || echo "pid_written=$pid_written deleted another claim"
+  done
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "release during another claim" "$output"
+[ -z "$output" ] || fail "release during another claim: ${output}"
+
+# The holder may delete its pid right after our claim failed. That is a release
+# in progress, not a directory nobody can write to.
+run_racing bin bash -c '
+  . "$1"
+  eval "real$(declare -f _gos_claim_pid_file)"
+  _gos_claim_pid_file() {
+    local claim_status=0
+    printf "4242\n" >"$1"
+    real_gos_claim_pid_file "$1" || claim_status=$?
+    rm -f "$1"
+    return "$claim_status"
+  }
+  mkdir "$2/releasing.gos-lock"
+  _gos_acquire_lock_path "$2/releasing.gos-lock" install true
+' bash "$sourceable_script" "$case_dir"
+assert_status 5 "$status" "claim lost to a holder that is releasing" "$output"
+
+# A full disk leaves no pid, but the lock is still taken and released.
+run_gos "$case_dir" bash -c '
+  . "$1"
+  _gos_claim_pid_file() { return 3; }
+  _gos_acquire_lock_path "$2/full-disk.gos-lock" install true
+  [ "$GOS_LOCK_DIR" = "$2/full-disk.gos-lock" ] && [ -d "$GOS_LOCK_DIR" ] || exit 1
+  _gos_release_lock
+  [ ! -e "$2/full-disk.gos-lock" ]
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "lock without room for a pid" "$output"
+
+# The lock can come and go between both mkdir attempts and the check after them.
+mkdir -p "${case_dir}/brief-bin"
+cat >"${case_dir}/brief-bin/mkdir" <<'BRIEF_MKDIR'
+#!/usr/bin/env bash
+case "${!#}" in
+  *.gos-lock)
+    printf 'x' >>"$GOS_TEST_MKDIR_CALLS"
+    if [ "$(wc -c <"$GOS_TEST_MKDIR_CALLS" | tr -d ' ')" -le 2 ]; then
+      echo "mkdir: ${!#}: File exists" >&2
+      exit 1
+    fi
+    ;;
+esac
+exec "$GOS_TEST_REAL_MKDIR" "$@"
+BRIEF_MKDIR
+chmod +x "${case_dir}/brief-bin/mkdir"
+run_racing brief-bin env GOS_TEST_MKDIR_CALLS="${case_dir}/mkdir-calls" \
+  bash -c '. "$1"; _gos_acquire_lock_path "$2" install true; [ -s "$2/pid" ]' \
+  bash "$sourceable_script" "${case_dir}/brief.gos-lock"
+assert_status 0 "$status" "lock released between two mkdir attempts" "$output"
+
+# Two processes that find the same crashed download must not both reclaim it.
+run_racing bin bash -c '
+  . "$1"
+  lock="$2/cache/go1.21.6.tar.gz.partial.lock"
+  mkdir -p "$lock" "$lock.reclaim"
+  printf "99999999\n" >"$lock/pid"
+  printf "%s\n" "$3" >"$lock.reclaim/pid"
+  if _gos_reclaim_stale_partial_lock "$lock"; then echo "reclaimed during another reclaim"; fi
+  [ "$(cat "$lock/pid")" = 99999999 ] || echo "the crashed lock changed"
+' bash "$sourceable_script" "$case_dir" "$$"
+assert_status 0 "$status" "partial lock reclaimed by another process" "$output"
+[ -z "$output" ] || fail "partial lock reclaimed by another process: ${output}"
+reclaim_guard="${case_dir}/cache/go1.21.6.tar.gz.partial.lock.reclaim"
+run_gos "$case_dir" bash "$script" prune
+[ "$(<"${reclaim_guard}/pid")" = "$$" ] || fail "prune removed a live reclaim guard: ${output}"
+printf '99999999\n' >"${reclaim_guard}/pid"
+run_gos "$case_dir" bash "$script" prune
+[ ! -e "$reclaim_guard" ] || fail "prune kept a crashed reclaim guard: ${output}"
+# A crash can leave an empty pid, and a later process can reuse a recorded one.
+mkdir "$reclaim_guard"
+: >"${reclaim_guard}/pid"
+run_gos "$case_dir" bash "$script" prune
+[ -e "${reclaim_guard}/pid" ] || fail "prune removed a new reclaim guard with no pid yet: ${output}"
+for guard_pid in "" "$$"; do
+  mkdir -p "$reclaim_guard"
+  printf '%s' "$guard_pid" >"${reclaim_guard}/pid"
+  touch -t 202001010000 "$reclaim_guard"
+  run_gos "$case_dir" bash "$script" prune
+  [ ! -e "$reclaim_guard" ] || fail "prune kept an old reclaim guard with pid '${guard_pid}': ${output}"
+done
+
+# The winner records its pid after our own write failed, right before sudo runs.
+mkdir -p "${case_dir}/sudo-bin" "${case_dir}/sudo-probe"
+if ! readonly_bit_enforced "${case_dir}/sudo-probe"; then
+  skip_assertion "root-owned mkdir race skipped: this filesystem does not enforce the read-only bit"
+else
+  cat >"${case_dir}/sudo-bin/sudo" <<'RACY_SUDO'
+#!/usr/bin/env bash
+"$GOS_TEST_REAL_CHMOD" 755 "$GOS_TEST_RACED_LOCK"
+printf '%s\n' "$GOS_TEST_HOLDER" >"${GOS_TEST_RACED_LOCK}/pid"
+"$@"
+status=$?
+if [ -n "${GOS_TEST_HOLDER_RELEASES:-}" ]; then
+  rm -f "${GOS_TEST_RACED_LOCK}/pid"
+  "$GOS_TEST_REAL_CHMOD" 555 "$GOS_TEST_RACED_LOCK"
+fi
+exit "$status"
+RACY_SUDO
+  chmod +x "${case_dir}/sudo-bin/sudo"
+  raced_lock="${case_dir}/sudo.gos-lock"
+  mkdir "$raced_lock"
+  chmod 555 "$raced_lock"
+  run_racing sudo-bin env PATH="${case_dir}/sudo-bin:${case_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_TEST_REAL_CHMOD="$real_chmod" GOS_TEST_RACED_LOCK="$raced_lock" GOS_TEST_HOLDER="$$" \
+    bash -c '. "$1"; _gos_acquire_lock_path "$2" install true' bash "$sourceable_script" "$raced_lock"
+  [ "$status" -ne 0 ] || fail "a root-owned lock was claimed twice: ${output}"
+  assert_contains "$output" "another gos operation is running (pid $$)" "root-owned mkdir race"
+  [ "$(<"${raced_lock}/pid")" = "$$" ] || fail "sudo replaced the holder's pid"
+  rm -f "${raced_lock}/pid"
+  chmod 555 "$raced_lock"
+  run_racing sudo-bin env PATH="${case_dir}/sudo-bin:${case_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_TEST_REAL_CHMOD="$real_chmod" GOS_TEST_RACED_LOCK="$raced_lock" GOS_TEST_HOLDER="$$" GOS_TEST_HOLDER_RELEASES=1 \
+    bash -c '. "$1"; _gos_acquire_lock_path "$2" install true' bash "$sourceable_script" "$raced_lock"
+  assert_status 5 "$status" "sudo claim lost to a holder that is releasing" "$output"
+  chmod 755 "$raced_lock"
+fi
+pass "a lock has one owner even when mkdir succeeds for two callers"

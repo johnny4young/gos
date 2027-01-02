@@ -10,6 +10,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 script="${repo_root}/gos.sh"
 # shellcheck source=tests/lib-features.bash
 . "${repo_root}/tests/lib-features.bash"
+unset GOS_AUTO_SWITCH GOS_AUTO_PWD GOS_AUTO_MANIFEST GOS_AUTO_INSTALLED GOS_AUTO_STATE GOS_AUTO_BIN GOS_AUTO_HINTED
 
 # `gos env` output is meant to be run with `eval "$(gos env)"`, so a path
 # carrying shell metacharacters must be single-quoted, never interpolated raw,
@@ -539,6 +540,7 @@ GOWORK="${case_dir}/external/other.work" run_gos "$case_dir" bash "$script" use 
 assert_status 0 "$status" "use --print --json with explicit GOWORK" "$output"
 assert_contains "$output" '"version":"go1.26.2"' "explicit GOWORK version"
 assert_contains "$output" "\"source\":\"${case_dir}/external/other.work\"" "explicit GOWORK source"
+assert_contains "$output" '"directive":"go"' "explicit GOWORK directive"
 
 GOWORK="${case_dir}/external/other.work" run_gos "$case_dir" bash "$script" doctor --json
 assert_status 0 "$status" "doctor --json with explicit GOWORK" "$output"
@@ -583,7 +585,7 @@ assert_status 0 "$status" "go.work toolchain default falls back to go" "$output"
 # does; within one minor, a bare go line accepts any toolchain, rc included.
 newer_dir="${case_dir}/newer-directive"
 mkdir -p "${newer_dir}/mod" "${newer_dir}/work"
-while read -r go_line toolchain_line expected; do
+while read -r go_line toolchain_line expected expected_directive; do
   printf 'module example.com/newer\n\ngo %s\ntoolchain %s\n' "$go_line" "$toolchain_line" >"${newer_dir}/mod/go.mod"
   printf 'go %s\ntoolchain %s\n' "$go_line" "$toolchain_line" >"${newer_dir}/work/go.work"
   for newer_kind in mod work; do
@@ -591,20 +593,25 @@ while read -r go_line toolchain_line expected; do
     assert_status 0 "$status" "go.${newer_kind} go ${go_line} + toolchain ${toolchain_line}" "$output"
     [ "$output" = "go${expected}" ] \
       || fail "go.${newer_kind} with go ${go_line} + toolchain ${toolchain_line}: expected go${expected}, got: ${output}"
+    run_gos "$case_dir" bash "$script" use --print --json "${newer_dir}/${newer_kind}"
+    assert_status 0 "$status" "go.${newer_kind} --json go ${go_line} + toolchain ${toolchain_line}" "$output"
+    assert_contains "$output" "\"directive\":\"${expected_directive}\"" \
+      "go.${newer_kind} directive for go ${go_line} + toolchain ${toolchain_line}"
   done
 done <<'NEWER_DIRECTIVE_CASES'
-1.99.3 go1.98.0 1.99.3
-1.98.0 go1.99.3 1.99.3
-1.99.10 go1.99.9 1.99.10
-1.99 go1.98.5 1.99
-1.99 go1.99.0 1.99.0
-1.99 go1.99rc2 1.99rc2
-1.99.0 go1.99rc2 1.99.0
-1.99rc2 go1.99rc1 1.99rc2
-1.99rc1 go1.99.0 1.99.0
-1.99.3 go1.99 1.99.3
-1.99.3 go1.98.0-custom 1.99.3
-1.99.3 default 1.99.3
+1.99.3 go1.98.0 1.99.3 go
+1.98.0 go1.99.3 1.99.3 toolchain
+1.99.0 go1.99.0 1.99.0 toolchain
+1.99.10 go1.99.9 1.99.10 go
+1.99 go1.98.5 1.99 go
+1.99 go1.99.0 1.99.0 toolchain
+1.99 go1.99rc2 1.99rc2 toolchain
+1.99.0 go1.99rc2 1.99.0 go
+1.99rc2 go1.99rc1 1.99rc2 go
+1.99rc1 go1.99.0 1.99.0 toolchain
+1.99.3 go1.99 1.99.3 go
+1.99.3 go1.98.0-custom 1.99.3 go
+1.99.3 default 1.99.3 go
 NEWER_DIRECTIVE_CASES
 pass "go.mod and go.work resolve to the newer of toolchain and go"
 
@@ -634,6 +641,7 @@ run_gos "$case_dir" bash "$script" use --print --json "${case_dir}/above/ws/chil
 assert_status 0 "$status" "child .go-version wins over parent go.work" "$output"
 assert_contains "$output" '"version":"go1.25.4"' "child .go-version version"
 assert_contains "$output" "\"source\":\"${case_dir}/above/ws/child/.go-version\"" "child .go-version source"
+assert_contains "$output" '"directive":null' "child .go-version directive is null"
 rm -f "${case_dir}/above/ws/child/.go-version"
 
 printf 'golang 1.25.2\n' >"${case_dir}/above/ws/child/.tool-versions"
@@ -641,6 +649,7 @@ run_gos "$case_dir" bash "$script" use --print --json "${case_dir}/above/ws/chil
 assert_status 0 "$status" "child .tool-versions wins over parent go.work" "$output"
 assert_contains "$output" '"version":"go1.25.2"' "child .tool-versions version"
 assert_contains "$output" "\"source\":\"${case_dir}/above/ws/child/.tool-versions\"" "child .tool-versions source"
+assert_contains "$output" '"directive":null' "child .tool-versions directive is null"
 
 # Non-Go .tool-versions in child still defers to parent go.work.
 printf 'nodejs 24.0.0\n' >"${case_dir}/above/ws/child/.tool-versions"
@@ -1276,3 +1285,385 @@ for locale in C en_US.UTF-8; do
   done
 done
 pass "ordinary manifests and UTF-8 paths are unaffected by masking"
+
+# GOS_AUTO_SWITCH=0 pauses the auto-switch hook, strips any previously injected
+# version bin once, and resumes on unset or GOS_AUTO_SWITCH=1.
+case_dir="${test_root}/auto-switch-opt-out"
+mkdir -p "${case_dir}/project" "${case_dir}/missing" "${case_dir}/neutral" \
+  "${case_dir}/versions/go1.21.6/bin" "${case_dir}/bin" "${case_dir}/count-bin"
+printf '1.21.6\n' >"${case_dir}/project/.go-version"
+printf '1.99.0\n' >"${case_dir}/missing/.go-version"
+cat >"${case_dir}/versions/go1.21.6/bin/go" <<'OPT_OUT_GO'
+#!/usr/bin/env bash
+echo "go version go1.21.6 darwin/arm64"
+OPT_OUT_GO
+chmod +x "${case_dir}/versions/go1.21.6/bin/go"
+ln -s "$script" "${case_dir}/bin/gos"
+cat >"${case_dir}/count-bin/gos" <<COUNT_GOS
+#!/usr/bin/env bash
+printf 'call\n' >>"${case_dir}/gos-calls"
+exec bash "${script}" "\$@"
+COUNT_GOS
+chmod +x "${case_dir}/count-bin/gos"
+run_gos "$case_dir" bash "$script" env --auto
+assert_status 0 "$status" "env --auto for opt-out" "$output"
+printf '%s\n' "$output" >"${case_dir}/hook.sh"
+
+for hook_shell in bash zsh; do
+  if ! command -v "$hook_shell" >/dev/null 2>&1; then
+    skip_assertion "${hook_shell} auto-switch opt-out checks skipped: ${hook_shell} unavailable"
+    continue
+  fi
+  hook_flags=(-c)
+  [ "$hook_shell" != zsh ] || hook_flags=(-fc)
+
+  # a. Paused before sourcing: PATH unchanged, no hint and no gos call in any dir.
+  rm -f "${case_dir}/gos-calls"
+  # shellcheck disable=SC2016 # Expanded inside the child shell.
+  opt_out_err=$(
+    PATH="${case_dir}/count-bin:${fake_bin}:${original_path}" \
+      GOS_INSTALL_DIR="${case_dir}/go" \
+      GOS_VERSIONS_DIR="${case_dir}/versions" \
+      GOS_AUTO_SWITCH=0 \
+      "$hook_shell" "${hook_flags[@]}" '
+        set -eu
+        source "$1"
+        before_path="$PATH"
+        for d in "$2" "$3" "$4"; do
+          cd "$d"
+          __gos_auto_switch
+          [ "$PATH" = "$before_path" ] || exit 11
+          [ "${GOS_AUTO_STATE:-}" = "paused" ] || exit 12
+        done
+      ' "$hook_shell" "${case_dir}/hook.sh" "${case_dir}/project" "${case_dir}/missing" "${case_dir}/neutral" 2>&1
+  ) || fail "${hook_shell} paused before entering project/missing failed (exit $?): ${opt_out_err}"
+  [ -z "$opt_out_err" ] || fail "${hook_shell} paused hook wrote to stderr: ${opt_out_err}"
+  [ ! -s "${case_dir}/gos-calls" ] \
+    || fail "${hook_shell} paused hook invoked gos: $(cat "${case_dir}/gos-calls")"
+
+  # b & c. Pause while switched strips injected dir and preserves user PATH edits;
+  # unset GOS_AUTO_SWITCH and GOS_AUTO_SWITCH=1 both resume in the same directory.
+  # shellcheck disable=SC2016 # Expanded inside the child shell.
+  PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="${case_dir}/go" \
+    GOS_VERSIONS_DIR="${case_dir}/versions" \
+    "$hook_shell" "${hook_flags[@]}" '
+      set -eu
+      source "$1"
+      cd "$2"
+      __gos_auto_switch
+      [ "${GOS_AUTO_BIN:-}" = "$3" ] || exit 21
+      export PATH="/custom/venv/bin:$PATH"
+      GOS_AUTO_SWITCH=0
+      __gos_auto_switch
+      case ":$PATH:" in *":$3:"*) exit 22 ;; esac
+      case ":$PATH:" in *":/custom/venv/bin:"*) ;; *) exit 23 ;; esac
+      [ -z "${GOS_AUTO_BIN+x}" ] || exit 24
+      [ -z "${GOS_AUTO_PWD+x}" ] || exit 25
+      [ "${GOS_AUTO_STATE:-}" = "paused" ] || exit 26
+      unset GOS_AUTO_SWITCH
+      __gos_auto_switch
+      [ "${GOS_AUTO_BIN:-}" = "$3" ] || exit 27
+      [ "${GOS_AUTO_STATE:-}" = "switched" ] || exit 28
+      GOS_AUTO_SWITCH=0
+      __gos_auto_switch
+      [ "${GOS_AUTO_STATE:-}" = "paused" ] || exit 29
+      GOS_AUTO_SWITCH=1
+      __gos_auto_switch
+      [ "${GOS_AUTO_BIN:-}" = "$3" ] || exit 30
+      [ "${GOS_AUTO_STATE:-}" = "switched" ] || exit 31
+    ' "$hook_shell" "${case_dir}/hook.sh" "${case_dir}/project" "${case_dir}/versions/go1.21.6/bin" \
+    || fail "${hook_shell} pause/resume cycle failed (exit $?)"
+
+done
+
+# Fish opt-out: a, b, and c.
+run_gos "$case_dir" bash "$script" env --auto --fish
+assert_status 0 "$status" "env --auto --fish for opt-out" "$output"
+assert_contains "$output" 'GOS_AUTO_SWITCH' "env auto fish checks GOS_AUTO_SWITCH"
+assert_contains "$output" '__gos_auto_unswitch' "env auto fish defines __gos_auto_unswitch"
+if command -v fish >/dev/null 2>&1; then
+  fish_opt_out="${case_dir}/hook.fish"
+  printf '%s\n' "$output" >"$fish_opt_out"
+  fish --no-config --no-execute "$fish_opt_out" \
+    || fail "env --auto --fish opt-out output is not valid fish syntax"
+  # shellcheck disable=SC2016 # Fish expands $argv/$PATH/$GOS_AUTO_*, not Bash.
+  fish_opt_err=$(
+    PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+      GOS_INSTALL_DIR="${case_dir}/go" \
+      GOS_VERSIONS_DIR="${case_dir}/versions" \
+      fish --no-config -c '
+        source "$argv[1]"
+        set -l before_path (string join : -- $PATH)
+        set -gx GOS_AUTO_SWITCH 0
+        cd "$argv[2]"
+        __gos_auto_switch
+        test (string join : -- $PATH) = "$before_path"; or exit 61
+        test "$GOS_AUTO_STATE" = paused; or exit 62
+        cd "$argv[3]"
+        __gos_auto_switch
+        test (string join : -- $PATH) = "$before_path"; or exit 63
+        test "$GOS_AUTO_STATE" = paused; or exit 64
+        set -e GOS_AUTO_SWITCH
+        cd "$argv[2]"
+        __gos_auto_switch
+        test "$GOS_AUTO_BIN" = "$argv[4]"; or exit 65
+        set -gx PATH /custom/venv/bin $PATH
+        set -gx GOS_AUTO_SWITCH 0
+        __gos_auto_switch
+        not contains -- "$argv[4]" $PATH; or exit 66
+        contains -- /custom/venv/bin $PATH; or exit 67
+        not set -q GOS_AUTO_BIN; or exit 68
+        not set -q GOS_AUTO_PWD; or exit 69
+        test "$GOS_AUTO_STATE" = paused; or exit 70
+        set -e GOS_AUTO_SWITCH
+        __gos_auto_switch
+        test "$GOS_AUTO_BIN" = "$argv[4]"; or exit 71
+        set -gx GOS_AUTO_SWITCH 0
+        __gos_auto_switch
+        test "$GOS_AUTO_STATE" = paused; or exit 72
+        set -gx GOS_AUTO_SWITCH 1
+        __gos_auto_switch
+        test "$GOS_AUTO_BIN" = "$argv[4]"; or exit 73
+      ' "$fish_opt_out" "${case_dir}/project" "${case_dir}/missing" \
+      "${case_dir}/versions/go1.21.6/bin" 2>&1
+  ) || fail "fish env --auto opt-out failed (exit $?): ${fish_opt_err}"
+  [ -z "$fish_opt_err" ] || fail "fish paused hook wrote to stderr: ${fish_opt_err}"
+else
+  skip_assertion "env --auto --fish opt-out check skipped: fish unavailable"
+fi
+pass "GOS_AUTO_SWITCH=0 pauses the auto-switch hook and resumes cleanly"
+
+# SemVer pre-releases in .go-version, .tool-versions, pin, and use.
+case_dir="${test_root}/semver-prerelease-project"
+semver_versions="${case_dir}/versions"
+mkdir -p "${semver_versions}/go1.22rc1/bin"
+printf '#!/usr/bin/env bash\necho "go version go1.22rc1 darwin/arm64"\n' >"${semver_versions}/go1.22rc1/bin/go"
+chmod +x "${semver_versions}/go1.22rc1/bin/go"
+
+semver_idx=0
+for spec in \
+  ".go-version|1.22.0-rc.1" \
+  ".tool-versions|golang go1.22.0-rc.1"; do
+  semver_idx=$((semver_idx + 1))
+  manifest="${spec%%|*}"
+  content="${spec#*|}"
+  proj="${case_dir}/proj-${semver_idx}"
+  mkdir -p "$proj"
+  printf '%s\n' "$content" >"${proj}/${manifest}"
+
+  run_in "$proj" use --print
+  assert_status 0 "$status" "use --print for ${manifest} (${content})" "$output"
+  [ "$output" = "go1.22rc1" ] || fail "use --print for ${manifest} (${content}): got '${output}'"
+
+  run_in "$proj" use --print --json
+  assert_status 0 "$status" "use --print --json for ${manifest} (${content})" "$output"
+  assert_contains "$output" '"version":"go1.22rc1"' "use --print --json canonical version (${manifest})"
+
+  run_in "$proj" __project-version
+  assert_status 0 "$status" "__project-version for ${manifest} (${content})" "$output"
+  [ "$output" = "1.22rc1" ] || fail "__project-version for ${manifest} (${content}): got '${output}'"
+
+  run_in "$proj" status --json
+  assert_status 0 "$status" "status --json for ${manifest} (${content})" "$output"
+  assert_contains "$output" '"version":"go1.22rc1"' "status --json canonical project version (${manifest})"
+
+  GOS_TEST_VERSIONS_DIR="$semver_versions" run_in "$proj" run -- go version
+  assert_status 0 "$status" "run -- for ${manifest} (${content})" "$output"
+  assert_contains "$output" "go version go1.22rc1 darwin/arm64" "run -- runs canonical go1.22rc1 (${manifest})"
+done
+
+run_in "${case_dir}/proj-1" doctor
+assert_contains "$output" "project requests go1.22rc1" "doctor accepts .go-version 1.22.0-rc.1"
+
+pin_dir="${case_dir}/pin-semver"
+mkdir -p "$pin_dir"
+run_in "$pin_dir" pin 1.22.0-rc.1
+assert_status 0 "$status" "pin 1.22.0-rc.1" "$output"
+[ "$(cat "${pin_dir}/.go-version")" = "1.22rc1" ] || fail "pin 1.22.0-rc.1 wrote '$(cat "${pin_dir}/.go-version")'"
+
+run_in "$pin_dir" use --print 1.22.0-rc.1
+assert_status 2 "$status" "use --print rejects explicit SemVer pre-release" "$output"
+assert_contains "$output" "resolves a project directory, not an explicit version" "use --print explicit SemVer message"
+
+for bad_pre in 1.22.1-rc.1 1.22.0-alpha.1 1.22.0-RC.1; do
+  run_in "$pin_dir" use "$bad_pre"
+  assert_status 2 "$status" "use rejects ${bad_pre} with exit 2" "$output"
+  assert_contains "$output" "'${bad_pre}'" "use error names ${bad_pre}"
+  run_in "$pin_dir" use --print "$bad_pre"
+  assert_status 2 "$status" "use --print rejects ${bad_pre} with exit 2" "$output"
+  assert_contains "$output" "'${bad_pre}'" "use --print error names ${bad_pre}"
+done
+
+# Guards: existing directory named like a SemVer pre-release, go.mod/go.work
+# syntax, missing paths, and double-go prefix in run.
+dir_named_pre="${case_dir}/dir-named-pre"
+mkdir -p "${dir_named_pre}/1.22.0-rc.1"
+printf '1.21.6\n' >"${dir_named_pre}/1.22.0-rc.1/.go-version"
+run_in "$dir_named_pre" use --print 1.22.0-rc.1
+assert_status 0 "$status" "existing directory 1.22.0-rc.1 still resolves as directory" "$output"
+[ "$output" = "go1.21.6" ] || fail "existing directory 1.22.0-rc.1 resolved to '${output}'"
+
+for modfile in go.mod go.work; do
+  mod_dir="${case_dir}/mod-${modfile}"
+  mkdir -p "$mod_dir"
+  if [ "$modfile" = "go.mod" ]; then
+    printf 'module example.com/app\n\ngo 1.22.0-rc.1\n' >"${mod_dir}/${modfile}"
+  else
+    printf 'go 1.22.0-rc.1\n' >"${mod_dir}/${modfile}"
+  fi
+  run_in "$mod_dir" use --print
+  assert_status 2 "$status" "${modfile} still rejects SemVer pre-release" "$output"
+done
+
+for missing_path in nosuchdir 1.26-app/sub 1.26-app; do
+  run_in "$pin_dir" use "$missing_path"
+  assert_status 1 "$status" "use missing path ${missing_path} exits 1" "$output"
+  assert_contains "$output" "no .go-version, .tool-versions, go.work, or go.mod found" "use missing path ${missing_path} message"
+done
+
+GOS_TEST_VERSIONS_DIR="$semver_versions" run_in "$pin_dir" run gogo1.21.6 go version
+assert_status 2 "$status" "run gogo1.21.6 exits 2" "$output"
+assert_contains "$output" "invalid version format 'go1.21.6'" "run strips only one leading go"
+pass "SemVer pre-releases work in project files, pin, and use while keeping existing guards"
+
+# `gos env --direnv` emits a self-contained use_gos() helper for direnvrc / lib.
+case_dir="${test_root}/env-direnv"
+mkdir -p "${case_dir}/bin" "${case_dir}/exact" "${case_dir}/minor" "${case_dir}/missing" \
+  "${case_dir}/invalid" "${case_dir}/none" "${case_dir}/parent/child" "${case_dir}/home-root"
+for fixture_version in 1.21.6 1.24.2 1.24.5; do
+  mkdir -p "${case_dir}/versions/go${fixture_version}/bin"
+  printf '#!/usr/bin/env bash\necho "go version go%s darwin/arm64"\n' "$fixture_version" \
+    >"${case_dir}/versions/go${fixture_version}/bin/go"
+  chmod +x "${case_dir}/versions/go${fixture_version}/bin/go"
+done
+cp -R "${case_dir}/versions" "${case_dir}/home-root/versions"
+ln -s "$script" "${case_dir}/bin/gos"
+printf '1.21.6\n' >"${case_dir}/exact/.go-version"
+printf 'module example.com/minor\n\ngo 1.24\n' >"${case_dir}/minor/go.mod"
+printf '1.99.0\n' >"${case_dir}/missing/.go-version"
+printf 'latest-ish\n' >"${case_dir}/invalid/.go-version"
+printf 'go 1.21.6\n' >"${case_dir}/parent/.tool-versions"
+printf 'nodejs 20.0.0\n' >"${case_dir}/parent/child/.tool-versions"
+printf 'go 1.24.5\n' >"${case_dir}/custom.work"
+
+run_gos "$case_dir" bash "$script" env --direnv
+assert_status 0 "$status" "env --direnv exits 0" "$output"
+[ ! -s "${case_dir}/urls.log" ] || fail "env --direnv must be offline"
+[ ! -e "${case_dir}/go" ] || fail "env --direnv must not create GOS_INSTALL_DIR"
+direnv_snippet="${case_dir}/gos-direnv.sh"
+printf '%s\n' "$output" >"$direnv_snippet"
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck "$direnv_snippet" || fail "env --direnv output failed shellcheck"
+else
+  skip_assertion "env --direnv shellcheck skipped: shellcheck unavailable"
+fi
+
+for bad_combo in "--direnv --fish" "--fish --direnv" "--direnv --auto" "--auto --direnv"; do
+  # shellcheck disable=SC2086 # intentional word splitting for CLI args
+  run_gos "$case_dir" bash "$script" env $bad_combo
+  assert_status 2 "$status" "env ${bad_combo} is a usage error" "$output"
+done
+for bad_combo in "env --direnv --json" "--json env --direnv"; do
+  # shellcheck disable=SC2086 # intentional word splitting for CLI args
+  GOS_TEST_STDERR_FILE="${case_dir}/json.err" run_gos "$case_dir" bash "$script" $bad_combo
+  assert_status 2 "$status" "${bad_combo} is a usage error" "$output"
+  assert_contains "$output" '"code":"usage"' "${bad_combo} reports the usage code"
+done
+pass "env --direnv emits a standalone helper and rejects incompatible flags"
+
+# Run use_gos in $1 with stubbed direnv functions and the given env arguments.
+# Sets status, direnv_path, direnv_watch and direnv_err.
+run_use_gos() {
+  local work_dir="$1"
+  shift
+  rm -f "${case_dir}/path.log" "${case_dir}/watch.log"
+  set +e
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  direnv_err=$(cd "$work_dir" && env -u GOS_HOME -u GOS_VERSIONS_DIR -u GOWORK -u GOS_AUTO_BIN \
+    PATH="${case_dir}/bin:${fake_bin}:${original_path}" GOS_INSTALL_DIR="${case_dir}/go" \
+    GOS_TEST_URL_LOG="${case_dir}/urls.log" "$@" bash -c '
+      set -euo pipefail
+      log_dir="$1"
+      watch_file() { printf "%s\n" "$@" >>"${log_dir}/watch.log"; }
+      PATH_add() { printf "%s\n" "$@" >>"${log_dir}/path.log"; }
+      . "$2"
+      [ ! -e "${log_dir}/watch.log" ] || exit 9
+      [ -z "${SHELL_ONLY_VERSIONS_DIR:-}" ] || GOS_VERSIONS_DIR="$SHELL_ONLY_VERSIONS_DIR"
+      use_gos ${USE_GOS_ARG:+"$USE_GOS_ARG"}
+    ' bash "$case_dir" "$direnv_snippet" 2>&1)
+  status=$?
+  set -e
+  direnv_path=$(cat "${case_dir}/path.log" 2>/dev/null || true)
+  direnv_watch=$(cat "${case_dir}/watch.log" 2>/dev/null || true)
+}
+
+# assert_use_gos LABEL STATUS PATH_ADDED STDERR
+assert_use_gos() {
+  assert_status "$2" "$status" "use_gos: $1" "$direnv_err"
+  [ "$direnv_path" = "$3" ] || fail "use_gos: $1: PATH_add got '${direnv_path}', expected '$3'"
+  [ "$direnv_err" = "$4" ] || fail "use_gos: $1: stderr was '${direnv_err}', expected '$4'"
+}
+
+versions="${case_dir}/versions"
+run_use_gos "${case_dir}/exact" GOS_VERSIONS_DIR="$versions"
+assert_use_gos "exact version" 0 "${versions}/go1.21.6/bin" ""
+run_use_gos "${case_dir}/minor" GOS_VERSIONS_DIR="$versions"
+assert_use_gos "bare minor" 0 "${versions}/go1.24.5/bin" ""
+run_use_gos "${case_dir}/minor" SHELL_ONLY_VERSIONS_DIR="$versions"
+assert_use_gos "GOS_VERSIONS_DIR set but not exported" 0 "${versions}/go1.24.5/bin" ""
+run_use_gos "${case_dir}/exact" GOS_HOME="${case_dir}/home-root/"
+assert_use_gos "GOS_HOME" 0 "${case_dir}/home-root/versions/go1.21.6/bin" ""
+run_use_gos "${case_dir}/missing" GOS_VERSIONS_DIR="$versions"
+assert_use_gos "missing version" 0 "" "gos: go1.99.0 is not installed; run: gos use"
+run_use_gos "${case_dir}/invalid" GOS_VERSIONS_DIR="$versions"
+assert_use_gos "invalid pin" 0 "" "gos: invalid version format 'latest-ish' in ${case_dir}/invalid/.go-version."
+run_use_gos "${case_dir}/exact" GOS_HOME="${case_dir}/home-root" GOS_VERSIONS_DIR=""
+assert_use_gos "flat mode" 0 "" "gos: set GOS_HOME or GOS_VERSIONS_DIR for per-project switching"
+run_use_gos "${case_dir}/exact" GOS_VERSIONS_DIR="$versions" PATH="$tools_bin"
+assert_use_gos "gos not on PATH" 0 "" "gos: command not found"
+run_use_gos "${case_dir}/exact" GOS_VERSIONS_DIR="$versions" USE_GOS_ARG=1.24.5
+assert_use_gos "version argument" 1 "" \
+  "gos: use_gos does not take arguments; set the version in .go-version, .tool-versions, go.work, or go.mod"
+
+# Every level is watched, so a pin added to a parent later reloads the project.
+run_use_gos "${case_dir}/none" GOS_VERSIONS_DIR="$versions"
+assert_use_gos "no manifest" 0 "" "gos: no .go-version, .tool-versions, go.work, or go.mod found from ${case_dir}/none upward."
+for manifest in .go-version .tool-versions go.work go.mod; do
+  for manifest_dir in "${case_dir}/none" "$case_dir" ""; do
+    assert_contains "
+${direnv_watch}
+" "
+${manifest_dir}/${manifest}
+" "use_gos watches ${manifest_dir}/${manifest}"
+  done
+done
+run_use_gos "${case_dir}/parent/child" GOS_VERSIONS_DIR="$versions"
+assert_use_gos "pin in a parent" 0 "${versions}/go1.21.6/bin" ""
+run_use_gos "${case_dir}/minor" GOS_VERSIONS_DIR="$versions" GOWORK="${case_dir}/custom.work"
+assert_use_gos "explicit GOWORK" 0 "${versions}/go1.24.5/bin" ""
+assert_contains "$direnv_watch" "${case_dir}/custom.work" "use_gos watches an explicit GOWORK"
+assert_contains "$direnv_watch" "
+${versions}" "use_gos watches the versions directory"
+
+# direnv puts back a hook entry it found on PATH, even if the hook is about to
+# pause. Without that entry, inherited hook variables mean nothing.
+for auto_switch in "" 0; do
+  run_use_gos "${case_dir}/exact" GOS_VERSIONS_DIR="$versions" GOS_AUTO_STATE=switched GOS_AUTO_SWITCH="$auto_switch" \
+    GOS_AUTO_BIN="${versions}/go1.24.5/bin" PATH="${versions}/go1.24.5/bin:${case_dir}/bin:${fake_bin}:${original_path}"
+  assert_status 0 "$status" "use_gos with the hook's entry on PATH" "$direnv_err"
+  [ "$direnv_path" = "${versions}/go1.21.6/bin" ] || fail "use_gos with the hook's entry on PATH must still add Go"
+  assert_contains "$direnv_err" "gos: the gos env --auto hook had already put a Go on PATH" "use_gos reports the hook's entry"
+done
+run_use_gos "${case_dir}/exact" GOS_VERSIONS_DIR="$versions" GOS_AUTO_STATE=switched GOS_AUTO_BIN="${versions}/go1.24.5/bin"
+assert_use_gos "inherited hook variables" 0 "${versions}/go1.21.6/bin" ""
+
+hostile_versions="${case_dir}/dir space/it's \$x;touch ${case_dir}/pwned;v"
+mkdir -p "${hostile_versions%/*}"
+cp -R "$versions" "$hostile_versions"
+run_use_gos "${case_dir}/exact" GOS_VERSIONS_DIR="$hostile_versions"
+assert_use_gos "versions directory with shell characters" 0 "${hostile_versions}/go1.21.6/bin" ""
+[ ! -e "${case_dir}/pwned" ] || fail "use_gos ran a command from GOS_VERSIONS_DIR"
+[ ! -s "${case_dir}/urls.log" ] || fail "use_gos must stay offline"
+[ ! -e "${case_dir}/go" ] || fail "use_gos must not touch GOS_INSTALL_DIR"
+pass "use_gos adds the project Go, watches its manifests, and reports what is missing"
