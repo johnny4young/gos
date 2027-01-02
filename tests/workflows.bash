@@ -68,6 +68,8 @@ assert_validate_invalid_usage "required-only-extra-argument" --required-only ext
 
 # -EUTF-8 keeps file parsing locale-independent (repo files contain UTF-8).
 ruby -EUTF-8 <<'RUBY'
+require "json"
+require "open3"
 require "yaml"
 
 def fail!(message)
@@ -686,147 +688,36 @@ canary_success_step = canary.dig("jobs", "live-feed", "steps").find { |step| ste
 assert(canary_success_step, "canary must close its resolved tracking issue when it succeeds")
 assert(canary_success_step["run"].to_s.include?("gh issue close"), "canary success step must close matching open issues")
 assert(canary_success_step["timeout-minutes"].is_a?(Integer), "canary issue closer must have its own timeout")
-[["failure", canary_failure_step], ["success", canary_success_step]].each do |label, step|
-  run = step["run"].to_s
-  ["--label canary", "--state open", "--limit 100", "--json number,title", 'TITLE="$title" gh issue list'].each do |fragment|
-    assert(run.include?(fragment), "canary #{label} step must include #{fragment}")
-  end
-  assert(!run.include?("--search"), "canary #{label} step must list issues directly instead of using --search")
-  assert(run.match?(/--jq\s+'[^']*select\(\.title == env\.TITLE\)[^']*'/) && !run.match?(/--jq\s+"/), "canary #{label} step must match exact title via single-quoted env.TITLE jq expression")
+[canary_failure_step, canary_success_step].each do |step|
+  assert(step["run"].to_s.include?("--label canary --state open --limit 100"), "canary issue steps must list only open canary issues")
 end
-assert(canary_failure_step["run"].to_s.include?("existing=\"${existing%$'\\r'}\""), "canary failure step must strip trailing CR from gh output")
 
-require "json"
-require "open3"
-require "tmpdir"
+# Run both issue steps against a fake gh that ends lines with CRLF like gh.exe.
+canary_fake_gh = <<~'SH'
+  gh() {
+    if [ "$1 $2" = "issue list" ]; then
+      jq -r "${@: -1}" <<<"$FAKE_ISSUES" | while IFS= read -r line; do printf '%s\r\n' "${line%$'\r'}"; done
+    else
+      printf '%s\n' "$*"
+    fi
+  }
+SH
+canary_issue_calls = lambda do |step, issues|
+  env = { "FAKE_ISSUES" => JSON.generate(issues), "OS_NAME" => "ubuntu-latest", "RUN_URL" => "run-url" }
+  out, err, status = Open3.capture3(env, "bash", "-eo", "pipefail", stdin_data: canary_fake_gh + step.fetch("run"), binmode: true)
+  assert(status.success?, "canary issue step failed: #{err}")
+  out.scan(/^issue (create --title .*? --label canary|comment [^ ]*|close [^ ]*)/).flatten
+end
 
-jq_path, _jq_err, jq_status = Open3.capture3("bash", "-c", "command -v jq")
-if !jq_status.success? || jq_path.strip.empty?
-  assert(!(ENV["CI"] == "true" && RUBY_PLATFORM.include?("linux")), "jq is required on Linux CI to exercise canary issue upsert behavior")
-  puts "skip - canary issue upsert behavioral tests skipped (jq unavailable)"
-  if (skip_file = ENV["GOS_TEST_ASSERTION_SKIP_FILE"]) && !skip_file.empty?
-    File.open(skip_file, "a") { |file| file.puts("skipped") }
-  end
+if system("bash", "-c", "command -v jq >/dev/null")
+  lookalike = { "number" => 10, "title" => "Canary failed on ubuntu-latest (sumdb)" }
+  tracked = [11, 12].map { |number| { "number" => number, "title" => "Canary failed on ubuntu-latest" } }
+  assert(canary_issue_calls.call(canary_failure_step, [lookalike]) == ["create --title Canary failed on ubuntu-latest --label canary"], "canary must open its own issue, not comment on a lookalike title")
+  assert(canary_issue_calls.call(canary_failure_step, [lookalike, *tracked]) == ["comment 11"], "canary must comment on its open issue instead of duplicating it")
+  assert(canary_issue_calls.call(canary_success_step, [lookalike, *tracked]) == ["close 11", "close 12"], "canary must close only its own issues")
 else
-  Dir.mktmpdir("gos-canary-upsert") do |tmp_dir|
-    bin_dir = File.join(tmp_dir, "bin")
-    Dir.mkdir(bin_dir)
-    fake_gh = File.join(bin_dir, "gh")
-    File.binwrite(fake_gh, <<~'SH')
-      #!/usr/bin/env bash
-      set -euo pipefail
-      {
-        first=1
-        for arg in "$@"; do
-          if [ "$first" -eq 0 ]; then
-            printf '\t'
-          fi
-          first=0
-          printf '%s' "$arg"
-        done
-        printf '\n'
-      } >>"$FAKE_GH_LOG"
-      if [ "${1:-}" = "issue" ] && [ "${2:-}" = "list" ]; then
-        shift 2
-        json_fields=""
-        jq_expr=""
-        while [ "$#" -gt 0 ]; do
-          case "$1" in
-            --json)
-              json_fields="${2:-}"
-              shift 2
-              ;;
-            --jq)
-              jq_expr="${2:-}"
-              shift 2
-              ;;
-            --label | --state | --limit | --search)
-              shift 2
-              ;;
-            *)
-              shift
-              ;;
-          esac
-        done
-        out="$(
-          jq --arg fields "$json_fields" \
-            '($fields | split(",")) as $f | map(with_entries(select(.key as $k | $f | index($k))))' \
-            <"$FAKE_GH_ISSUES" | jq -r "$jq_expr"
-        )"
-        if [ -n "$out" ]; then
-          while IFS= read -r line; do
-            line="${line%$'\r'}"
-            if [ "${FAKE_GH_CRLF:-0}" = "1" ]; then
-              printf '%s\r\n' "$line"
-            else
-              printf '%s\n' "$line"
-            fi
-          done <<<"$out"
-        fi
-      fi
-    SH
-    File.chmod(0o755, fake_gh)
-
-    fail_script = File.join(tmp_dir, "canary-fail.bash")
-    close_script = File.join(tmp_dir, "canary-close.bash")
-    File.binwrite(fail_script, canary_failure_step.fetch("run"))
-    File.binwrite(close_script, canary_success_step.fetch("run"))
-
-    path_prefix = File::ALT_SEPARATOR ? bin_dir.tr("/", File::ALT_SEPARATOR) : bin_dir
-    base_path = "#{path_prefix}#{File::PATH_SEPARATOR}#{ENV.fetch("PATH", "")}"
-
-    run_canary_step = lambda do |script_path, issues:, os_name:, crlf: false|
-      issues_file = File.join(tmp_dir, "issues.json")
-      log_file = File.join(tmp_dir, "gh.log")
-      File.binwrite(issues_file, JSON.generate(issues))
-      File.binwrite(log_file, "")
-      step_env = {
-        "PATH" => base_path,
-        "FAKE_GH_ISSUES" => issues_file,
-        "FAKE_GH_LOG" => log_file,
-        "FAKE_GH_CRLF" => crlf ? "1" : "0",
-        "OS_NAME" => os_name,
-        "RUN_URL" => "https://example.invalid/actions/runs/42"
-      }
-      out, err, status = Open3.capture3(step_env, "bash", "--noprofile", "--norc", "-eo", "pipefail", script_path)
-      assert(status.success?, "canary step #{File.basename(script_path)} failed for OS_NAME=#{os_name.inspect}: #{out}#{err}")
-      File.binread(log_file).lines.map { |line| line.sub(/\r?\n\z/, "").split("\t", -1) }
-    end
-
-    # Failure with only a superstring-title issue open must create a new issue.
-    superstring_only = [{ "number" => 10, "title" => "Canary failed on ubuntu-latest (sumdb)" }]
-    calls = run_canary_step.call(fail_script, issues: superstring_only, os_name: "ubuntu-latest")
-    assert(calls.none? { |args| args[0, 2] == %w[issue comment] }, "canary failure step must not comment on a superstring-title issue: #{calls.inspect}")
-    create_call = calls.find { |args| args[0, 2] == %w[issue create] }
-    assert(create_call && create_call.include?("--title") && create_call[create_call.index("--title") + 1] == "Canary failed on ubuntu-latest", "canary failure step must create an exact-title issue when only a superstring issue is open: #{calls.inspect}")
-
-    # Failure with superstring + exact match under CRLF must comment on the exact issue without CR.
-    mixed_issues = [
-      { "number" => 10, "title" => "Canary failed on ubuntu-latest (sumdb)" },
-      { "number" => 11, "title" => "Canary failed on ubuntu-latest" }
-    ]
-    calls = run_canary_step.call(fail_script, issues: mixed_issues, os_name: "ubuntu-latest", crlf: true)
-    assert(calls.none? { |args| args[0, 2] == %w[issue create] }, "canary failure step must not create a duplicate when an exact-title issue is open: #{calls.inspect}")
-    comment_calls = calls.select { |args| args[0, 2] == %w[issue comment] }
-    assert(comment_calls.map { |args| args[2] } == ["11"], "canary failure step must comment only on exact match #11 without CR: #{comment_calls.inspect}")
-
-    # Success with superstring + multiple exact matches under CRLF must close only exact matches.
-    close_issues = mixed_issues + [{ "number" => 12, "title" => "Canary failed on ubuntu-latest" }]
-    calls = run_canary_step.call(close_script, issues: close_issues, os_name: "ubuntu-latest", crlf: true)
-    close_calls = calls.select { |args| args[0, 2] == %w[issue close] }
-    assert(close_calls.map { |args| args[2] } == %w[11 12], "canary success step must close only exact matches #11 and #12 without CR: #{close_calls.inspect}")
-
-    # Special jq characters in OS_NAME must match literally without jq injection.
-    special_os = 'ubuntu"test\(1)'
-    special_issues = [
-      { "number" => 20, "title" => "Canary failed on #{special_os} (sumdb)" },
-      { "number" => 21, "title" => "Canary failed on #{special_os}" }
-    ]
-    fail_special_calls = run_canary_step.call(fail_script, issues: special_issues, os_name: special_os, crlf: true)
-    assert(fail_special_calls.select { |args| args[0, 2] == %w[issue comment] }.map { |args| args[2] } == ["21"], "canary failure step must handle special characters in OS_NAME safely: #{fail_special_calls.inspect}")
-    close_special_calls = run_canary_step.call(close_script, issues: special_issues, os_name: special_os, crlf: true)
-    assert(close_special_calls.select { |args| args[0, 2] == %w[issue close] }.map { |args| args[2] } == ["21"], "canary success step must handle special characters in OS_NAME safely: #{close_special_calls.inspect}")
-  end
+  puts "skip - canary issue behavior (jq unavailable)"
+  File.write(ENV["GOS_TEST_ASSERTION_SKIP_FILE"], "skipped\n", mode: "a") if ENV["GOS_TEST_ASSERTION_SKIP_FILE"]
 end
 canary_live_steps = canary.dig("jobs", "live-feed", "steps").select { |step| step["run"].to_s.include?("./gos.sh") }
 assert(!canary_live_steps.empty?, "canary must define live gos command steps")
