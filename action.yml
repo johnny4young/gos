@@ -7,7 +7,7 @@ branding:
 
 inputs:
   go-version:
-    description: 'Go version to install: exact (1.26.1), a minor (1.26 installs its newest patch), or latest. Empty resolves it from .go-version, .tool-versions, go.work, or go.mod in project-dir.'
+    description: 'Go version to install: exact (1.26.1, 1.28rc1, or 1.28.0-rc.1), a minor (1.26 installs its newest patch), or latest. Empty resolves it from .go-version, .tool-versions, go.work, or go.mod in project-dir.'
     required: false
     default: ''
   project-dir:
@@ -159,10 +159,16 @@ runs:
           case "$manifest_file" in
             *$'\n'* | *$'\r'* | *:* | *,* | *%*) manifest_file="" ;;
           esac
+        else
+          # Same rule as _gos_normalize_version in gos.sh: 1.28.0-rc.1 is 1.28rc1.
+          semver_pre='^([0-9]+\.[0-9]+)(\.0)?-(rc|beta)\.?([0-9]+)$'
+          if [[ "$requested" =~ $semver_pre ]]; then
+            requested="${BASH_REMATCH[1]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+          fi
         fi
         version_pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
         if [ "$requested" != latest ] && ! [[ "$requested" =~ $version_pattern ]]; then
-          echo '::error::go-version must be latest or a Go version X.Y[.Z][rcN|betaN]'
+          echo '::error::go-version must be latest or a Go version X.Y[.Z][rcN|betaN] (or SemVer pre-release X.Y[.0]-(rc|beta)[.]N)'
           exit 1
         fi
         # Pin the cache key to an exact version so a bare minor or latest
