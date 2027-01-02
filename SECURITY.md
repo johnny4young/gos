@@ -129,17 +129,19 @@ For Go toolchain installs:
   Go 1.21-1.23, rely on the archive checksum alone. Any missing tool,
   pre-1.21 version, fetch error, hash mismatch, or file discrepancy aborts
   fail-closed with exit `4`; `python3` is the exception described next.
-- With a working `python3`, `GOS_VERIFY=sumdb` also checks the Ed25519 signature
-  of the response against the `sum.golang.org` key built into `gos`, and a
-  Merkle inclusion proof that the record is in the signed tree, with tiles from
-  `GOS_SUMDB_URL`. A missing or invalid signature or proof exits `4`, so a
-  database signed with another key and a mirror without `/tile/` are rejected.
-  Without a working `python3`, `gos` says that the signature was not checked
-  and the hash relies on HTTPS to `GOS_SUMDB_URL`;
-  `GOS_REQUIRE_SUMDB_SIGNATURE=1` exits `4` instead. `gos` looks for `python3`
-  from `/`, so a version pinned only in the current directory is not used. `gos`
-  does not check the database's second signature (ML-DSA-44), which recent Go
-  releases also require, or that the tree is consistent between runs.
+- With a working `python3`, `GOS_VERIFY=sumdb` also checks both the Ed25519 and
+  ML-DSA-44 signatures of the response against the `sum.golang.org` keys built
+  into `gos` (matching Go 1.26.12+, 1.27.5+, and 1.28+), and a Merkle inclusion
+  proof that the record is in the signed tree, with tiles from `GOS_SUMDB_URL`.
+  A missing or invalid signature or proof exits `4`, so a database signed with
+  another key, a mirror that strips the ML-DSA-44 signature or serves a stale
+  cached lookup without it, and a mirror without `/tile/` are rejected (refresh
+  the mirror cache or point `GOS_SUMDB_URL` at `sum.golang.org`). Without a
+  working `python3`, `gos` says that the signature was not checked and the hash
+  relies on HTTPS to `GOS_SUMDB_URL`; `GOS_REQUIRE_SUMDB_SIGNATURE=1` exits `4`
+  instead. `gos` looks for `python3` from `/`, so a version pinned only in the
+  current directory is not used. `gos` does not check that the tree is
+  consistent between runs.
 - `GOS_SUMDB_URL` and `GOS_GOPROXY_URL` reject an embedded user, password, or
   token with exit `2` before any network access, without printing it: it would
   be visible to other local users in the `curl` or `wget` command line. Private

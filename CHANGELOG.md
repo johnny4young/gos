@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- **Security:** `GOS_VERIFY=sumdb` now verifies the post-quantum ML-DSA-44 (`subtree/v1`) signature of `sum.golang.org` alongside its Ed25519 signature (matching Go 1.26.12+, 1.27.5+, and 1.28+). A `GOS_SUMDB_URL` mirror that strips the ML-DSA-44 signature or serves a stale cached lookup without it now fails with exit `4`: refresh the mirror cache or point `GOS_SUMDB_URL` at `sum.golang.org`.
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.
 
 ## [1.14.0] - 2026-12-25

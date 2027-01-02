@@ -528,16 +528,31 @@ assert_contains "$output" '"ok":true' "Windows verify snapshot"
 pass "Windows verification reads private cache snapshots and reports JSON success"
 
 # tests/sumdb.bash does not run on Windows, so check here that Git Bash can run
-# the python3 path that the sumdb signature check resolves.
-if (cd / && python3 -I -c 'import hashlib') >/dev/null 2>&1 </dev/null; then
+# the resolved python3 and verify a recorded dual-signed sum.golang.org lookup.
+if (cd / && python3 -I -c 'import hashlib; hashlib.shake_128(); hashlib.shake_256()') >/dev/null 2>&1 </dev/null; then
   sed '$d' "$script" >"${test_root}/gos-lib.sh"
+  sumdb_win_dir="${test_root}/sumdb-win"
+  mkdir -p "$sumdb_win_dir"
+  cat >"${sumdb_win_dir}/sumdb-lookup" <<'LOOKUP'
+49871717
+golang.org/toolchain v0.0.1-go1.26.0.linux-amd64 h1:1p2G5COR51f8Q3EQ4HLJQDDL2ytLEqfL/yTawB0Jr8w=
+golang.org/toolchain v0.0.1-go1.26.0.linux-amd64/go.mod h1:8wlg68NqwW7eMnI1aABk/C2pDYXj8mrMY4TyRfiLeS0=
+
+go.sum database tree
+75561737
+A8mmsuQY6+6Y9tj++fZka2vH5qQWrOkkntFox+Lm2vQ=
+
+— sum.golang.org Az3grnOeAuaP4o0gUIhHUHmgg3REiIonW3YIkizwphhuVzsRGwNHvpSBfhk3gKUN/4M5CRIiW+sVMHPLIWY4cMmQCAo=
+— sum.golang.org yYdAfwAAAABrOFzkHlRlIElY1+gId/5LYDHCHMfugZX62X4cILQfgBkrX82b/ASXB84bjS/zwgNVc3ySS15zuODtUAkPTG16R6uLDU57PHRjwkaMlOwSE+LV/EHTJ3t9ppPpps5A5fQy3XGgC/UsXMU1AU+GwuMhOlzqTyhHZPFTwKNBnLKrAVKFWC0PLgtOi3duulPtdFkNaau92VnqT2PQ/UMgKN4NCmxKoEPTjlcMce+nZAwIqRY7np3rYgdyyz5MZTp+OzUg27xqx0UxPBIPegxDujzwLbcYFCCI9MBTILKSYy4Ml983JcxcnGwSudBpmReYPT94uUs8R7eeWo0SUVTnjlzyQiHxXdAVZ7cACAkIezG41PbHQvoJFXb6JYLUJfSdsyKJdqQroCR9KoqgS7ZSyMTpn+5VANQPrv1KdMdvuzsinqW8Kr69r6dili75/A/6m6Ke7wsCu2hXVsdoB8d9cub3o+dw3pw7kynj0Cb9pF74/4SdcRDWx+FCjzRN/brUT4W1LaN2g6ER99P99HjsxVJFk13BPyNnAp1MaHtdCVeLHQa4uVqpTJcCu+x/vRExETdKO6Qo09aiAqGh4Tt0avQ+BRCVI0NPpjT9dKEOw6Sv82vTgKoIWInPg35ehcpckyJCWDunO/O+rhlaEUs8vDuLT7BlynCIlRz88zqmio7JTAnB4J6TqyIn0uyHOpREThLovSc0Szlny2398/6q/umMdD4D96RC9YzWM9UzUFO4Uan/5SiOAgEh3HPvoGbIJ3kwGaNDwB21hvvBfhZQSg2ALmDE1miEeT3M+ahdjmwao1GmlLdp3JNxyvY6nrGgi9vnFh4Xd0Ov8LKivSpmV9IzRyej5Bfe6qypsD2tO85Jt1ric+BXTTjIYO5kIBljvkKsoJEt/lgmokIvoo2I+pyPaK9Jyrxe8ifCPUE8WBbCdxDufkYP2zAgrlV9kkt1gG5QwHWJulmXT6Ee3B19w7sZQDZzUxGhYjsAC5Zf8oIHN0/ObTNJKvyyAC9mTeBwJD8IMcSEo6GJadUkcoLebITFE3N06KMzHJl1cwTopPpUD0fQiBsC8zCXgRehlF4olN46Q+fq259BQ4K5IXEYnQ/B3OVyIzHYlnYhopBr6CRb8l0ICgnxNLg3QCi4T+rxBOoPwYxNF0hTgk7bWCt3vrmoL+N+1c0XcOs4Q+FO6NezfNm4nC21IHRVS3mzX4/qzMFq2rAt3dG60KxtB8XQXoh/b5/doLI8k3J0AceXXsTespUY9zuRAa/uWU9kZpCtZepPV7WWDifk9Nowi4ePppYaHxJ7uLj4X8GgWQXVzwSLyd91EcRYeWp5jn83VwlHj3aiW1wN8mHkgRnunE6CZTLziPzX6R9KWf34JtW8weg4CQ9RWo4vf12NZIQiXs5NfkBXRFg9iSRJ8LZ8ms2X1bOYd9d9IMCO/HYIb0/uOOterYiv/UymSjGSEGqnGIPMTJXOQYC3QKdPLc9r/eHSImYzfh0eU/VTRdechChvYywx2GYfnU6hVBhxSI31hCLZHandsOOzjNFqz3kEje06nXTNURkaWJ0Hfewe9Vhuvx0T4dQ5rDpZUhOWe4ug/tqnvNDS9TPVS7Z/yZJ6YRTKJQCx+T/y2g3+OJyRzOtFHq2ye7oV/hLBbIiLpd1Av54rRForWn+mVx8pdayJroNsKmMJSOh4RTcTw+xQfokYL/FCURBaW20TkQUcZoSUdm34XnYm2khgwwE76hn+m9+I3Bds6j9pGNUWk3MhWRO3q+48NsprsZK/oHfrrhH66vtd5badKHjIQvZaZyc+YIo0HcdsU/rqDw6ixN8loIY+zCmj3zXN/znwLt9h761hJUXb/Oa0yYX+U34NzkEdf0UVk2oFL1SIMJa3mqDZOGj5e829N0BEDMzA4m6hHkY7IoxL6tiHCMu7hxz3+Pu4A0fwBulbhvRceMvye4vb+m13BUbutSMiPVjArhCEA4SpUcfWU2Wp5eOzL9pqj9m25hkk2lDuXvnxLeQwi9LO//X9A8PNdagFCYiqNBKNsmQDTQykK2/Pnf70S3TI+IcMbPoeA15jJ6AV/L4N19+R5xBm1fyPj4SikvQY1vEt6tuBlEpaPT6j0kaUpKebOrubPeuPY+qT2QZIQSWDrcYV/poVp78uvvPL0UNLDnPxXRcZMWws59+MPJ6yKAKzpImdbOqtUlP+g346vHscSfMttew4V2wSZ/cMSqaDiSUSbLHRFkV7ERh3EXbwCT2d9Wk8yPLI1pj0DhwBcn+YD2Hg159IFHc9CiqHGcUgLLvWTPsCmvbp6Iq6M28l4UmPfhF4G3sYTgeCFSbUuYsGTZ6x9mS0kCsBSdAuAdMlj6VbkDlJ2Pp3h2mVEnkkc8jgNQNRyL4DloCYwl9XchsUKbYF/rCsNNaoRgKX3J7Xy4wVkWZkYh+FenhUQIUhDyL7jwTrOqZk3QSwqi5fMPRrfoOgYiHonu3fTSeT9Emvafzb5AjvoUXW/fYmYcXGSMsH1bwl94AUne9E7BXLAFdEqWYxBQ7oGL6+ECkfJ2Rfzp/Fjyel/xVXubLfKo70ORXDZty/mkNwKHrMd5wbaIC9mR4DJp59rh9ifcbcLnwLYFb7vIjdUREsWpcLpEtLMotlq+TztBDsSkq64H7PNj0C2WEV+UrU67RNkmNp4XOS2nj25nEXn93vLE+beRlzan0D5sJGBefi0ZSWLjnoxol41tqCXZcMh4vrEOiLViyv/zIFqq93I//abwmPBPE5S3qTpE8qHfm1GMxJWd1H66u/8mjtJ0pT28JPK4Xk2I7m1Ey7WKQwzbiVwOVEN2JkXMcrJ9lmjRdEfsUt6z67bRqvBPT02QldoBW8q8Xuq3aMVnyiGjHMsTourbpGc5+xbE1kUfjm3OcBRUTGLGCo0ZBAu1ZwpKIXIlNa5DQyBDkaVIl19gipEJPy/51Zw78yR6WbA1ZyeZvQ7WxsLJt4JIZL1uCyIBsGshoZ6SJ+v6HthkP6qIIFvjbuItugqLz8l02AuknBYEGVciA+9UnP3nXv4fVqyKpoA6v1trPWD8kmeuVBHATN8MkN8pP0fMy4r/Rkql+sj6wsermBWRZKFrPrbNCRJGdAuLEk1MEYsN8OEBtIW3d8i5CfoKaqwcfX4e/4DQ4bHiIvNj1JSnKYpsDUDx1MVlldZGhyioyVnKDc3fP7/CgvQJTW4un4+gAAAAAAAAAAAAAAAAAAAAAAABMiNT4=
+LOOKUP
   status=0
   # shellcheck disable=SC2016
-  output=$(bash -c '. "$1"; python=$(_gos_sumdb_python) && "$python" -I -c "print(\"ran\")"' \
-    bash "${test_root}/gos-lib.sh" 2>&1) || status=$?
-  assert_status 0 "$status" "resolved python3" "$output"
-  [ "${output%$'\r'}" = "ran" ] || fail "resolved python3 did not run: ${output}"
-  pass "the python3 resolved for the sumdb signature can run"
+  output=$(bash -c '. "$1"; python=$(_gos_sumdb_python) && cd "$2" && _gos_sumdb_note_helper "$python" tiles' \
+    bash "${test_root}/gos-lib.sh" "$sumdb_win_dir" 2>&1) || status=$?
+  assert_status 0 "$status" "resolved python3 dual-signed sumdb check" "$output"
+  output="${output//$'\r'/}"
+  [ "${output##*$'\n'}" = "ok" ] || fail "resolved python3 did not verify recorded sumdb lookup: ${output}"
+  pass "the python3 resolved for the sumdb signature verifies Ed25519 and ML-DSA-44"
 else
   skip_assertion "the resolved python3 check needs a working python3"
 fi
