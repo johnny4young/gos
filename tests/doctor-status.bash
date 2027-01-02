@@ -482,6 +482,15 @@ assert_contains "$output" "ok - path-order: PATH resolves go from ${case_dir}/pi
 GOS_TEST_AUTO_BIN="${case_dir}/pinned/bin" run_gos "$case_dir" \
   env PATH="${case_dir}/pinned/bin:${fake_bin}:${case_dir}/go/bin:${original_path}" bash "$script" doctor
 assert_contains "$output" "problem - path-order: outside the pinned project, PATH resolves go from ${fake_bin}/go, not ${case_dir}/go/bin" "doctor path-order auto-switch hides another go"
+GOS_TEST_DIRENV_BIN="${case_dir}/pinned/bin" run_gos "$case_dir" \
+  env PATH="${case_dir}/pinned/bin:${case_dir}/go/bin:${fake_bin}:${original_path}" bash "$script" doctor
+assert_contains "$output" "ok - path-order: PATH resolves go from ${case_dir}/pinned/bin (set by direnv)" "doctor path-order direnv"
+GOS_TEST_AUTO_BIN="${case_dir}/pinned/bin" GOS_TEST_DIRENV_BIN="${case_dir}/pinned/bin" run_gos "$case_dir" \
+  env PATH="${case_dir}/pinned/bin:${case_dir}/pinned/bin:${fake_bin}:${case_dir}/go/bin:${original_path}" bash "$script" doctor
+assert_contains "$output" "problem - path-order: outside the pinned project, PATH resolves go from ${fake_bin}/go, not ${case_dir}/go/bin" "doctor path-order direnv and hook hide another go"
+GOS_TEST_DIRENV_BIN="${case_dir}/pinned/bin" run_gos "$case_dir" \
+  env PATH="${fake_bin}:${case_dir}/go/bin:${original_path}" bash "$script" doctor
+assert_contains "$output" "problem - path-order: PATH resolves go from ${fake_bin}/go, not ${case_dir}/go/bin" "doctor path-order ignores a stale direnv entry"
 mkdir -p "${case_dir}/bin"
 if ln -s "${case_dir}/go/bin/go" "${case_dir}/bin/go" 2>/dev/null && [ -L "${case_dir}/bin/go" ]; then
   run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" bash "$script" doctor
@@ -497,7 +506,7 @@ GOS_TEST_PARSERS=none GOS_TEST_AUTO_BIN="${case_dir}/pinned/bin" run_gos "$case_
   env PATH="${case_dir}/pinned/bin:${fake_bin}:${tools_bin}" bash "$script" doctor
 mv "${test_root}/go.aside" "${fake_bin}/go"
 assert_contains "$output" "problem - path-order: ${case_dir}/go/bin exists but go is not on PATH outside the pinned project" "doctor path-order auto-switch hides a missing go"
-pass "doctor path-order accepts a link to the managed Go and the auto-switch hook"
+pass "doctor path-order accepts a link to the managed Go, the auto-switch hook, and direnv"
 
 for mode in text json; do
   args=()

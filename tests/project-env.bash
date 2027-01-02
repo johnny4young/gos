@@ -1530,7 +1530,7 @@ pass "SemVer pre-releases work in project files, pin, and use while keeping exis
 # `gos env --direnv` emits a self-contained use_gos() helper for direnvrc / lib.
 case_dir="${test_root}/env-direnv"
 mkdir -p "${case_dir}/bin" "${case_dir}/exact" "${case_dir}/minor" "${case_dir}/missing" \
-  "${case_dir}/none" "${case_dir}/parent/child" "${case_dir}/home-root"
+  "${case_dir}/invalid" "${case_dir}/none" "${case_dir}/parent/child" "${case_dir}/home-root"
 for fixture_version in 1.21.6 1.24.2 1.24.5; do
   mkdir -p "${case_dir}/versions/go${fixture_version}/bin"
   printf '#!/usr/bin/env bash\necho "go version go%s darwin/arm64"\n' "$fixture_version" \
@@ -1542,6 +1542,7 @@ ln -s "$script" "${case_dir}/bin/gos"
 printf '1.21.6\n' >"${case_dir}/exact/.go-version"
 printf 'module example.com/minor\n\ngo 1.24\n' >"${case_dir}/minor/go.mod"
 printf '1.99.0\n' >"${case_dir}/missing/.go-version"
+printf 'latest-ish\n' >"${case_dir}/invalid/.go-version"
 printf 'go 1.21.6\n' >"${case_dir}/parent/.tool-versions"
 printf 'nodejs 20.0.0\n' >"${case_dir}/parent/child/.tool-versions"
 printf 'go 1.24.5\n' >"${case_dir}/custom.work"
@@ -1579,7 +1580,7 @@ run_use_gos() {
   rm -f "${case_dir}/path.log" "${case_dir}/watch.log"
   set +e
   # shellcheck disable=SC2016 # expanded by the inner shell
-  direnv_err=$(cd "$work_dir" && env -u GOS_HOME -u GOS_VERSIONS_DIR -u GOWORK -u GOS_AUTO_STATE -u GOS_AUTO_SWITCH \
+  direnv_err=$(cd "$work_dir" && env -u GOS_HOME -u GOS_VERSIONS_DIR -u GOWORK -u GOS_AUTO_BIN \
     PATH="${case_dir}/bin:${fake_bin}:${original_path}" GOS_INSTALL_DIR="${case_dir}/go" \
     GOS_TEST_URL_LOG="${case_dir}/urls.log" "$@" bash -c '
       set -euo pipefail
@@ -1615,6 +1616,8 @@ run_use_gos "${case_dir}/exact" GOS_HOME="${case_dir}/home-root/"
 assert_use_gos "GOS_HOME" 0 "${case_dir}/home-root/versions/go1.21.6/bin" ""
 run_use_gos "${case_dir}/missing" GOS_VERSIONS_DIR="$versions"
 assert_use_gos "missing version" 0 "" "gos: go1.99.0 is not installed; run: gos use"
+run_use_gos "${case_dir}/invalid" GOS_VERSIONS_DIR="$versions"
+assert_use_gos "invalid pin" 0 "" "gos: invalid version format 'latest-ish' in ${case_dir}/invalid/.go-version."
 run_use_gos "${case_dir}/exact" GOS_HOME="${case_dir}/home-root" GOS_VERSIONS_DIR=""
 assert_use_gos "flat mode" 0 "" "gos: set GOS_HOME or GOS_VERSIONS_DIR for per-project switching"
 run_use_gos "${case_dir}/exact" GOS_VERSIONS_DIR="$versions" PATH="$tools_bin"
@@ -1625,7 +1628,7 @@ assert_use_gos "version argument" 1 "" \
 
 # Every level is watched, so a pin added to a parent later reloads the project.
 run_use_gos "${case_dir}/none" GOS_VERSIONS_DIR="$versions"
-assert_use_gos "no manifest" 0 "" ""
+assert_use_gos "no manifest" 0 "" "gos: no .go-version, .tool-versions, go.work, or go.mod found from ${case_dir}/none upward."
 for manifest in .go-version .tool-versions go.work go.mod; do
   for manifest_dir in "${case_dir}/none" "$case_dir" ""; do
     assert_contains "
@@ -1643,15 +1646,17 @@ assert_contains "$direnv_watch" "${case_dir}/custom.work" "use_gos watches an ex
 assert_contains "$direnv_watch" "
 ${versions}" "use_gos watches the versions directory"
 
-# The prompt hook and direnv both rewrite PATH; only a paused hook is safe.
-run_use_gos "${case_dir}/exact" GOS_VERSIONS_DIR="$versions" GOS_AUTO_STATE=switched
-assert_status 0 "$status" "use_gos with the hook active" "$direnv_err"
-[ "$direnv_path" = "${versions}/go1.21.6/bin" ] || fail "use_gos with the hook active must still add Go"
-assert_contains "$direnv_err" "gos env --auto hook is active too" "use_gos reports an active hook"
-run_use_gos "${case_dir}/exact" GOS_VERSIONS_DIR="$versions" GOS_AUTO_STATE=paused GOS_AUTO_SWITCH=0
-assert_use_gos "hook paused" 0 "${versions}/go1.21.6/bin" ""
-run_use_gos "${case_dir}/exact" GOS_VERSIONS_DIR="$versions" GOS_AUTO_STATE=switched GOS_AUTO_SWITCH=0
-assert_use_gos "hook pausing at the next prompt" 0 "${versions}/go1.21.6/bin" ""
+# direnv puts back a hook entry it found on PATH, even if the hook is about to
+# pause. Without that entry, inherited hook variables mean nothing.
+for auto_switch in "" 0; do
+  run_use_gos "${case_dir}/exact" GOS_VERSIONS_DIR="$versions" GOS_AUTO_STATE=switched GOS_AUTO_SWITCH="$auto_switch" \
+    GOS_AUTO_BIN="${versions}/go1.24.5/bin" PATH="${versions}/go1.24.5/bin:${case_dir}/bin:${fake_bin}:${original_path}"
+  assert_status 0 "$status" "use_gos with the hook's entry on PATH" "$direnv_err"
+  [ "$direnv_path" = "${versions}/go1.21.6/bin" ] || fail "use_gos with the hook's entry on PATH must still add Go"
+  assert_contains "$direnv_err" "gos: the gos env --auto hook had already put a Go on PATH" "use_gos reports the hook's entry"
+done
+run_use_gos "${case_dir}/exact" GOS_VERSIONS_DIR="$versions" GOS_AUTO_STATE=switched GOS_AUTO_BIN="${versions}/go1.24.5/bin"
+assert_use_gos "inherited hook variables" 0 "${versions}/go1.21.6/bin" ""
 
 hostile_versions="${case_dir}/dir space/it's \$x;touch ${case_dir}/pwned;v"
 mkdir -p "${hostile_versions%/*}"

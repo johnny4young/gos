@@ -751,9 +751,9 @@ gos env --direnv > ~/.config/direnv/lib/gos.sh
 
 Then put `use gos` in a project's `.envrc` and run `direnv allow`. Like the hook,
 `use_gos` stays offline, needs `GOS_HOME` or `GOS_VERSIONS_DIR`, and prints a hint
-when the project version is not installed. direnv reloads the project when a
-version file, here or in a parent directory, or the set of installed versions
-changes.
+when it finds no usable version file or the version is not installed. direnv reloads
+the project when a version file, here or in a parent directory, or the set of
+installed versions changes.
 
 Use the hook or direnv, not both: each restores `PATH` on its own, so a project's Go
 can stay on `PATH` after you leave it. To keep the hook line in your shell profile,
