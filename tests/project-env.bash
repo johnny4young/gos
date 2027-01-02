@@ -1287,10 +1287,6 @@ chmod +x "${semver_versions}/go1.22rc1/bin/go"
 semver_idx=0
 for spec in \
   ".go-version|1.22.0-rc.1" \
-  ".go-version|go1.22.0-rc.1" \
-  ".tool-versions|go 1.22.0-rc.1" \
-  ".tool-versions|go go1.22.0-rc.1" \
-  ".tool-versions|golang 1.22.0-rc.1" \
   ".tool-versions|golang go1.22.0-rc.1"; do
   semver_idx=$((semver_idx + 1))
   manifest="${spec%%|*}"

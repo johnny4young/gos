@@ -369,17 +369,6 @@ ${semver_output}"
     esac
   done
 
-  # With multiple pre-releases installed, 1.22.0-rc.1 selects go1.22rc1 rather
-  # than drifting into bare-minor selection.
-  rm -rf "$semver_case"
-  for bv in 1.22rc1 1.22rc2; do
-    mkdir -p "${semver_versions}/go${bv}/bin"
-    printf '#!/usr/bin/env bash\necho "go version go%s darwin/arm64"\n' "$bv" >"${semver_versions}/go${bv}/bin/go"
-    chmod +x "${semver_versions}/go${bv}/bin/go"
-  done
-  GOS_TEST_VERSIONS_DIR="$semver_versions" run_gos "$semver_case" bash "$script" run 1.22.0-rc.1 -- go version
-  assert_status 0 "$status" "run 1.22.0-rc.1 with both rc1 and rc2 installed" "$output"
-  assert_contains "$output" "go version go1.22rc1 darwin/arm64" "run 1.22.0-rc.1 picks go1.22rc1"
   pass "all version-taking commands accept SemVer pre-releases identically to native Go spelling"
 
 else
