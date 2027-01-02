@@ -115,6 +115,15 @@ run_gos "$case_dir" bash "$script" install 1.21.6
 run_json check --json
 [ "$status" -eq 0 ] || fail "check --json failed: ${output} $(cat "${case_dir}/stderr")"
 assert_schema check "$output" "check"
+assert_contains "$output" '"latest_patch":"go1.20.0","patch_behind":true' "check schema patch fields (default 1.20rc1)"
+GOS_TEST_GO_VERSION="1.21.6" run_json check --json
+[ "$status" -eq 0 ] || fail "check --json current failed: ${output} $(cat "${case_dir}/stderr")"
+assert_schema check "$output" "check (patch current)"
+assert_contains "$output" '"latest_patch":"go1.21.6","patch_behind":false' "check schema patch fields (current)"
+GOS_TEST_GO_VERSION="1.21.0" run_json check --json
+[ "$status" -eq 0 ] || fail "check --json behind failed: ${output} $(cat "${case_dir}/stderr")"
+assert_schema check "$output" "check (patch behind)"
+assert_contains "$output" '"latest_patch":"go1.21.6","patch_behind":true' "check schema patch fields (behind)"
 run_json current --json
 assert_schema current "$output" "current (found)"
 GOS_TEST_GO_BROKEN=1 run_json current --json
@@ -154,6 +163,7 @@ assert_schema doctor "$output" "doctor (rosetta)"
 GOS_TEST_GO_VERSION="1.19.9" run_json check --json
 assert_schema check "$output" "check (unsupported)"
 assert_contains "$output" '"supported":false' "check unsupported flag"
+assert_contains "$output" '"latest_patch":null,"patch_behind":null' "check unsupported patch fields"
 GOS_TEST_GO_VERSION="1.19.9" run_json current --json
 assert_schema current "$output" "current (unsupported)"
 assert_contains "$output" '"supported":false' "current unsupported flag"
@@ -196,6 +206,7 @@ assert_contains "$output" '"layout":"side-by-side"' "status side-by-side layout"
 assert_contains "$output" '"project":{"version":"go1.21"' "status project object"
 GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json use --print --json
 assert_schema use-print "$output" "use --print"
+assert_contains "$output" '"directive":null' "use --print schema directive for .go-version"
 printf '1.24\033[31mINJ\n' >"${project_dir}/.go-version"
 GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json status --json
 assert_schema status "$output" "status (invalid pin)"
@@ -218,6 +229,15 @@ cd "${ws_project}/child"
 GOWORK="" GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json use --print --json
 assert_schema use-print "$output" "use --print (go.work)"
 assert_contains "$output" '"source":"'"${ws_project}/go.work"'"' "use --print schema cites go.work"
+assert_contains "$output" '"directive":"go"' "use --print schema directive for go.work"
+tc_project="${case_dir}/tc-project"
+mkdir -p "$tc_project"
+printf 'module example.com/tc\n\ngo 1.21.0\ntoolchain go1.21.6\n' >"${tc_project}/go.mod"
+cd "$tc_project"
+GOWORK=off GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json use --print --json
+assert_schema use-print "$output" "use --print (go.mod toolchain)"
+assert_contains "$output" '"directive":"toolchain"' "use --print schema directive for toolchain"
+cd "${ws_project}/child"
 GOWORK="" GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json status --json
 assert_schema status "$output" "status (go.work)"
 assert_contains "$output" '"source":"'"${ws_project}/go.work"'"' "status schema cites go.work"
@@ -492,6 +512,7 @@ for bad in 1.10.0-corrupt 1.10.0suffix; do
       python3 - "$field" "$bad" <<'PY'
 import json, sys
 obj = {"current": "go1.21.6", "latest": "go1.21.6", "up_to_date": True, "supported": True,
+       "latest_patch": "go1.21.6", "patch_behind": False,
        "gos": {"current": "v1.10.0", "latest": "v1.10.0", "up_to_date": True}}
 obj["gos"][sys.argv[1]] = "v" + sys.argv[2]
 print(json.dumps(obj))
