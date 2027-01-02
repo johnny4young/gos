@@ -165,11 +165,13 @@ report success to two racing callers; `.partial.lock` and its `.reclaim`
 guard work the same way. Release
 deletes `pid` last and then calls `rmdir`, so it cannot remove a claim made in
 between. If neither the user nor `sudo` can write `pid`, a mutation lock still
-relies on `mkdir` alone. A `.reclaim` guard whose process is dead or that is at
-least 60 seconds old is cleared by `prune`, `self-uninstall` and the next install
-that needs it. Whoever clears it first puts a `clear.<pid>` file inside, so the
-guard cannot be replaced between the check and the removal of its `pid`.
-`prune` and `self-uninstall` hold `.partial.lock` while they delete a `.partial`.
+relies on `mkdir` alone. A `.partial.lock` or `.reclaim` guard is
+left from a crash if its process is dead or if it has had no `pid` for 60 seconds,
+and the next install that needs it clears it. Only `prune` and `self-uninstall`
+also clear a guard that old whose `pid` is alive, because it may be a reused one.
+A process reclaims a crashed lock from inside its guard (`cd`), so if the guard was
+cleared meanwhile, moving the lock's `pid` into it fails and the lock stays.
+`prune` and `self-uninstall` delete a `.partial` only while they hold its lock.
 Partial locks record no `host`, so a crashed download can still be reclaimed after
 the host is renamed; this is why `GOS_CACHE_DIR` must not be shared across hosts
 or containers.

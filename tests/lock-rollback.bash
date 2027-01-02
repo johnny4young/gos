@@ -1575,42 +1575,120 @@ for guard_pid in "" "$$"; do
   rm -rf "$reclaim_guard"
 done
 
-# A crash while reclaiming, even one while clearing that guard, does not stop the
-# next install from resuming, and a single prune removes everything.
+# A crash while reclaiming does not stop the next install from resuming, and a
+# single prune removes everything.
 # shellcheck disable=SC2016 # The child shell expands them.
 for clean_command in '_gos_acquire_partial_lock "$2.lock" && [ "$(cat "$2.lock/pid")" = "$$" ]' \
   'cmd_prune && [ ! -e "$2" ] && [ ! -e "$2.lock" ]'; do
   mkdir -p "$reclaim_guard" "${partial}.lock"
-  printf '99999999\n' | tee "${partial}.lock/pid" "${reclaim_guard}/pid" >"${reclaim_guard}/clear.99999999"
+  printf '99999999\n' | tee "${partial}.lock/pid" "${reclaim_guard}/pid" >"${reclaim_guard}/old"
   printf 'part1-' >"$partial"
   run_gos "$case_dir" bash -c '. "$1"; eval "$3"' bash "$sourceable_script" "$partial" "$clean_command"
   assert_status 0 "$status" "crashed reclaim guard: ${clean_command}" "$output"
   [ ! -e "$reclaim_guard" ] || fail "crashed reclaim guard left behind: ${clean_command}"
 done
 
-# Another process clears the crashed guard and takes it right after our check.
-mkdir "$reclaim_guard"
-printf '99999999\n' >"${reclaim_guard}/pid"
-run_gos "$case_dir" bash -c '
-  . "$1"
-  eval "real$(declare -f _gos_reclaim_guard_is_stale)"
-  _gos_reclaim_guard_is_stale() {
-    real_gos_reclaim_guard_is_stale "$1" || return 1
-    [ "$(cat "$1/pid")" = 99999999 ] && [ ! -e "$1/clear.$$" ] || return 0
-    printf "%s\n" "$holder" >"$1/pid"
-  }
-  holder="$3"
-  ! _gos_remove_stale_reclaim_guard "$2" && [ "$(cat "$2/pid")" = "$holder" ]
-' bash "$sourceable_script" "$reclaim_guard" "$$"
-assert_status 0 "$status" "late removal of a crashed reclaim guard" "$output"
-[ "$(ls "$reclaim_guard")" = pid ] || fail "late removal left its marker in the guard"
-rm -rf "$reclaim_guard"
+# run_partial <commands>: run them with $lock, $guard, $partial and the pid of a
+# live process in $live. after_check changes the files right after a lock or guard
+# was seen to be left from a crash.
+run_partial() {
+  rm -rf "$reclaim_guard" "$partial" "${partial}.lock"
+  # shellcheck disable=SC2016 # The child shell expands them.
+  run_gos "$case_dir" env GOS_TEST_REAL_MKDIR="$real_mkdir" bash -c '
+    . "$1"
+    partial="$2" lock="$2.lock" guard="$2.lock.reclaim" live="$3"
+    after_check() {
+      checked="$1" change="$2"
+      eval "real$(declare -f _gos_partial_lock_is_crashed)"
+      _gos_partial_lock_is_crashed() {
+        real_gos_partial_lock_is_crashed "$@" || return 1
+        [ "$1" != "$checked" ] || eval "$change"
+      }
+    }
+    put() { mkdir -p "$1"; printf "%s\n" "$2" >"$1/pid"; }
+    has() { [ "$(cat "$1/pid")" = "$2" ]; }
+    '"$1" bash "$sourceable_script" "$partial" "$$"
+}
 
-# Without room for a lock, prune must still free the space.
-printf 'part1-' >"$partial"
-run_gos "$case_dir" bash -c '. "$1"; _gos_claim_pid_file() { return 3; }; cmd_prune && [ ! -e "$2" ]' \
-  bash "$sourceable_script" "$partial"
-assert_status 0 "$status" "prune on a full disk" "$output"
+# shellcheck disable=SC2016
+{
+  # The guard is cleared and replaced while we reclaim, as after a long suspend.
+  run_partial '
+    put "$lock" 99999999
+    after_check "$lock" "rm -rf \"\$guard\" \"\$lock\"; put \"\$guard\" \$live; put \"\$lock\" \$live"
+    ! _gos_acquire_partial_lock "$lock" && has "$lock" "$live" && has "$guard" "$live"'
+  assert_status 0 "$status" "a reclaimer that lost its guard leaves the new lock alone" "$output"
+
+  # gos 1.14 takes the guard, which it keeps empty, right after our check.
+  run_partial '
+    put "$guard" 99999999
+    after_check "$guard" "rm \"\$guard/pid\""
+    ! _gos_clear_crashed_reclaim_guard "$guard" && [ -d "$guard" ]'
+  assert_status 0 "$status" "a late cleaner leaves a new guard alone" "$output"
+
+  # Only prune and self-uninstall clear an old guard whose process is alive.
+  run_partial '
+    put "$lock" 99999999; put "$guard" "$live"
+    touch -t 202001010000 "$guard/pid" "$guard"
+    ! _gos_acquire_partial_lock "$lock" && has "$guard" "$live" && cmd_prune && [ ! -e "$guard" ] && [ ! -e "$lock" ]'
+  assert_status 0 "$status" "an install keeps an old guard whose process is alive" "$output"
+
+  # The holder releases the lock right after prune failed to take it.
+  for clean_command in cmd_prune cmd_self_uninstall; do
+    run_partial '
+      put "$lock" "$live"; : >"$partial"
+      eval "real$(declare -f _gos_acquire_partial_lock)"
+      _gos_acquire_partial_lock() {
+        real_gos_acquire_partial_lock "$1" || { rm -rf "$lock"; return 1; }
+      }
+      _gos_self_path() { return 1; }
+      '"$clean_command"' && [ -e "$partial" ]'
+    assert_status 0 "$status" "${clean_command} deletes a .partial only under its lock" "$output"
+    assert_contains "$output" "Skipping active download: ${partial}" "${clean_command} reports a .partial in use"
+  done
+
+  # A lock without a pid is in use at first and a crash after 60 seconds.
+  run_partial '
+    mkdir "$lock"
+    ! _gos_acquire_partial_lock "$lock" || exit 1
+    _GOS_PARTIAL_LOCK_DIR="$lock"
+    _gos_release_partial_lock
+    [ -d "$lock" ] || exit 1
+    touch -t 203801010000 "$lock"
+    ! _gos_acquire_partial_lock "$lock" && [ -d "$lock" ] || exit 1
+    touch -t 202001010000 "$lock"
+    _gos_acquire_partial_lock "$lock" && has "$lock" "$$"'
+  assert_status 0 "$status" "partial lock without a pid" "$output"
+  run_partial 'mkdir "$lock"; : >"$partial"; touch -t 202001010000 "$lock"; cmd_prune; [ ! -e "$lock" ] && [ ! -e "$partial" ]'
+  assert_status 0 "$status" "prune clears an old partial lock without a pid" "$output"
+  # Ctrl-C reaches every process: the one that runs mkdir and gos itself.
+  run_partial '
+    mkdir() { "$GOS_TEST_REAL_MKDIR" "$@" && sh -c "kill -TERM \$PPID $$"; }
+    _gos_acquire_partial_lock "$lock"
+    sleep 5'
+  assert_status 143 "$status" "interrupt while taking a partial lock" "$output"
+  [ ! -e "${partial}.lock" ] || fail "an interrupt left a partial lock behind"
+
+  run_partial '
+    put "$lock" 99999999; put "$partial.elsewhere" 99999999; ln -s "$partial.elsewhere" "$guard"
+    ! _gos_acquire_partial_lock "$lock" && cmd_prune && [ -L "$guard" ] && has "$partial.elsewhere" 99999999'
+  assert_status 0 "$status" "a symlinked reclaim guard is not followed" "$output"
+  rm -rf "${partial}.elsewhere"
+
+  # Without room for a pid, cleaning must still free the space, as the dry run says.
+  for clean_command in cmd_prune cmd_self_uninstall; do
+    run_partial '
+      _gos_claim_pid_file() { return 3; }
+      _gos_self_path() { return 1; }
+      put "$lock" 99999999; put "$guard" 99999999; : >"$partial"
+      '"$clean_command"' --dry-run | sed "s/Would remove/Removed/" >"$1.dry"
+      '"$clean_command"' >"$1.real" || exit 1
+      [ ! -e "$partial" ] && [ ! -e "$lock" ] && [ ! -e "$guard" ] || exit 1
+      ! diff "$1.dry" "$1.real" | grep "go1.21.6"'
+    assert_status 0 "$status" "${clean_command} on a full disk" "$output"
+  done
+}
+pass "partial locks survive late cleaners, lost guards, interrupts and full disks"
 
 # The winner records its pid after our own write failed, right before sudo runs.
 mkdir -p "${case_dir}/sudo-bin" "${case_dir}/sudo-probe"
