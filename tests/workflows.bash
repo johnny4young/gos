@@ -163,6 +163,22 @@ workflows.each do |path, config|
   end
 end
 
+# A persisted checkout token stays readable by every later step, so only the
+# jobs that push with it may keep it.
+jobs_pushing_with_checkout_token = { ".github/workflows/release.yml" => %w[version-bump update-aur] }
+[".github/workflows/release.yml"].each do |path|
+  workflows.fetch(path).fetch("jobs").each do |job_name, job|
+    next if jobs_pushing_with_checkout_token.fetch(path, []).include?(job_name)
+
+    (job["steps"] || []).select { |step| step["uses"].to_s.start_with?("actions/checkout@") }.each do |checkout|
+      assert(checkout.dig("with", "persist-credentials") == false, "#{path} #{job_name} checkout must set persist-credentials: false")
+    end
+    (job["steps"] || []).flat_map { |step| step["run"].to_s.lines }.grep(/^(?!\s*#).*\bgit\b.*\bpush\b/).each do |line|
+      assert(line.include?("credential.helper='!gh auth git-credential' push"), "#{path} #{job_name} keeps no checkout token, so its git push must use the gh helper")
+    end
+  end
+end
+
 # Any workflow step that downloads files with curl must verify a pinned SHA-256
 # digest before unpacking or installing them. The sole exception is release.yml's
 # update-formula step, which hashes this repository's own just-tagged source
@@ -376,6 +392,8 @@ assert(validate_job.dig("permissions", "pull-requests") == "read", "validate-rel
 assert(validate_job.dig("outputs", "version") == "${{ steps.release-ref.outputs.version }}", "validate-release-ref must expose version output")
 assert(validate_job.dig("outputs", "tag") == "${{ steps.release-ref.outputs.tag }}", "validate-release-ref must expose tag output")
 validate_steps = steps_for(release_jobs, "validate-release-ref")
+validate_checkout = validate_steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
+assert(validate_checkout&.dig("with", "fetch-depth") == 0, "validate-release-ref must checkout full history so origin/main is available without a post-checkout fetch")
 validate_step = step_named(validate_steps, "Validate release ref")
 assert(validate_step, "validate-release-ref must validate the release ref")
 validate_env = validate_step["env"] || {}
@@ -395,6 +413,7 @@ validate_run = validate_step["run"].to_s
 ].each do |fragment|
   assert(validate_run.include?(fragment), "validate-release-ref must include #{fragment}")
 end
+assert(!validate_run.include?("git fetch"), "validate-release-ref must rely on checkout fetch-depth: 0 instead of an unauthenticated post-checkout git fetch")
 
 release_run_blocks = release_jobs.values.flat_map { |job| (job["steps"] || []).map { |step| step["run"].to_s } }.join("\n")
 assert(!release_run_blocks.match?(/\$\{\{[^}]*\binputs\./), "release run scripts must not interpolate workflow inputs directly")
@@ -510,6 +529,13 @@ update_formula_steps = steps_for(release_jobs, "update-formula")
 update_formula_checkout = update_formula_steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
 assert(update_formula_checkout, "update-formula must checkout the released gos source for the bump script and template")
 assert(update_formula_checkout.dig("with", "ref").nil?, "update-formula must checkout the pushed tag through the event, which fails if it moved")
+publish_formula_step = step_named(update_formula_steps, "Publish the formula to the central Homebrew tap")
+assert(publish_formula_step, "update-formula must define the formula publish step")
+assert(publish_formula_step.dig("env", "GH_TOKEN") == "${{ secrets.GITHUB_TOKEN }}", "update-formula publish step must pass GH_TOKEN for tag-SHA verification")
+assert(
+  publish_formula_step["run"].to_s.lines.any? { |line| line.lstrip.start_with?(%q(curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --retry 2 -fsSL "$ARCHIVE_URL")) },
+  "update-formula must download the release tarball over HTTPS only, with TLS 1.2+, timeouts and retries"
+)
 update_formula_runs = update_formula_steps.map { |step| step["run"].to_s }.join("\n")
 assert(update_formula_runs.include?('TAG:?missing release tag'), "update-formula must use the validated release tag")
 assert(update_formula_runs.include?("scripts/update-homebrew-tap.sh"), "update-formula must use the in-repo central-tap bump script")
@@ -535,9 +561,14 @@ update_aur_runs = steps_for(release_jobs, "update-aur").map { |step| step["run"]
 update_aur_checkout = steps_for(release_jobs, "update-aur").find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
 assert(!update_aur_checkout.fetch("with").key?("fetch-depth") && !update_aur_checkout.fetch("with").key?("fetch-tags"), "update-aur must not fetch tags, or tests/packaging.bash accepts an older release")
 assert(update_aur_runs.include?("scripts/update-aur.bash"), "update-aur must use scripts/update-aur.bash")
-{ "release" => [publish_release_step["run"], "--method PATCH"], "update-aur" => [update_aur_runs, "scripts/update-aur.bash"] }.each do |job_name, (run, action)|
-  tag_check = run.index('commits/refs/tags/${TAG}" --jq .sha)" != "$GITHUB_SHA"')
-  assert(tag_check && tag_check < run.index(action), "#{job_name} must require the tag to still point at the validated commit before #{action}")
+{
+  "release" => [publish_release_step["run"].to_s, "--method PATCH"],
+  "update-formula" => [publish_formula_step["run"].to_s, "curl "],
+  "update-aur" => [update_aur_runs, "scripts/update-aur.bash"]
+}.each do |job_name, (run, action)|
+  tag_check = run.index(%r{^[ \t]*if [^\n]*commits/refs/tags/\$\{TAG\}" --jq \.sha\)" != "\$GITHUB_SHA" \]; then\n[ \t]*printf [^\n]*\n[ \t]*exit 1$})
+  action_idx = run.index(action)
+  assert(tag_check && action_idx && tag_check < action_idx, "#{job_name} must require the tag to still point at the validated commit before #{action}")
 end
 assert(update_aur_runs.include?("bash tests/packaging.bash"), "update-aur must verify the bumped files before committing")
 assert(update_aur_runs.include?("gh pr create"), "update-aur must open a PR instead of pushing directly to protected main")
@@ -1317,7 +1348,11 @@ major_tag_step = release_jobs.fetch("release").fetch("steps").find { |step| step
 assert(major_tag_step, "release job must move the major version tag for uses: johnny4young/gos@v1")
 assert(major_tag_step["if"].to_s.include?("is_prerelease != 'true'"), "the major tag must only follow stable releases")
 assert(major_tag_step["run"].include?('git tag -f "$major" "$GITHUB_SHA"'), "the major tag must point at the validated release commit")
-assert(major_tag_step["run"].include?('git push -f origin "refs/tags/${major}"'), "the major tag step must push the tag explicitly")
+assert(major_tag_step.dig("env", "GH_TOKEN") == "${{ secrets.GITHUB_TOKEN }}", "the major tag step must give gh the job token")
+assert(
+  major_tag_step["run"].lines.map(&:strip).include?(%q(git -c credential.helper= -c credential.helper='!gh auth git-credential' push -f origin "refs/tags/${major}")),
+  "the major tag push must take its credential from gh, since the checkout persists none"
+)
 
 # Shared Windows PowerShell helpers duplicated between install.ps1 and
 # packaging/windows/uninstall.ps1 must stay identical so receipt/registry logic never drifts.
