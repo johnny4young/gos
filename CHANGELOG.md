@@ -27,6 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Two `gos` processes started at the same moment can no longer both hold the install, versions, self-update or partial-download lock on systems whose `mkdir` reports success to both, such as Ubuntu 26.04 with uutils coreutils.
+- A command no longer fails with "could not create gos lock" and exit 1 when another `gos` takes and releases the lock while it is being created; it tries again.
 - Offline support-window lookups (`gos status`, `gos current`, and `gos doctor`) now use a fresh `feed-all.json` cache when it is newer than `feed-default.json`, instead of an older or stale window.
 - `gos self-update` and `gos self-verify` now handle `gh`'s Sigstore cache as `install.sh` does: root and `HOME`-less runs use a temporary cache, so `sudo gos self-update` leaves no root-owned files under the user's `HOME`, and other runs retry with a temporary cache when their own cannot load the trust root; a retry that cannot reach GitHub keeps that failure, in `install.sh` too.
 - Non-root `install.sh` runs now verify the release attestation with the caller's `gh` Sigstore cache first instead of starting with a cold temporary cache on every install, falling back to an isolated temporary cache when the caller's cache cannot load Sigstore's trust root; root runs still isolate the cache so `sudo` never writes root-owned files into the user's `HOME`, and so do runs without `HOME`, where `gh` would write to a shared temporary directory and the current one.
