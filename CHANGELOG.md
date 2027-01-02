@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
-- Non-root `install.sh` runs now verify the release attestation with the caller's `gh` Sigstore cache first instead of starting with a cold temporary cache on every install, falling back to an isolated temporary cache when the caller's cache cannot load Sigstore's trust root; root runs still isolate the cache so `sudo` never writes root-owned files into the user's `HOME`.
+- Non-root `install.sh` runs now verify the release attestation with the caller's `gh` Sigstore cache first instead of starting with a cold temporary cache on every install, falling back to an isolated temporary cache when the caller's cache cannot load Sigstore's trust root; root runs still isolate the cache so `sudo` never writes root-owned files into the user's `HOME`, and so do runs without `HOME`, where `gh` would write to a shared temporary directory and the current one.
 
 ## [1.14.0] - 2026-12-25
 

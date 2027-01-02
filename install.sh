@@ -233,15 +233,17 @@ _gh_lacks_trust_root() {
 
 # Prove that the release workflow built the download. Scripts from main have no attestation.
 _verify_attestation() {
-  local file="$1" detail uid
+  local file="$1" detail uid isolate=0
 
   [ "$GOS_RELEASE_TAG" != "UPDATE_ON_RELEASE" ] || return 0
 
   ! command -v gh &>/dev/null || echo "Verifying the release attestation..."
-  # Root must not leave files in the user's HOME; others fall back if their cache fails.
+  # Root must not write to the user's HOME, and without HOME gh writes to the shared
+  # temp and current directories. Others fall back if their own cache fails.
   uid=$(id -u 2>/dev/null) || uid="${EUID:-}"
-  [ "$uid" = "0" ] || _gos_verify_release_attestation "$file"
-  if [ "$uid" = "0" ] || _gh_lacks_trust_root; then
+  if [ "$uid" = "0" ] || [ -z "${HOME:-}" ]; then isolate=1; fi
+  [ "$isolate" = "1" ] || _gos_verify_release_attestation "$file"
+  if [ "$isolate" = "1" ] || _gh_lacks_trust_root; then
     XDG_CACHE_HOME="${GOS_TMP_DIR}/gh" XDG_STATE_HOME="${GOS_TMP_DIR}/gh" \
       _gos_verify_release_attestation "$file"
   fi

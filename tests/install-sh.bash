@@ -569,6 +569,15 @@ assert_contains "$output" "Attestation verified" "root gh cache"
 assert_isolated_gh_env "$(cat "$gh_env_log")"
 pass "root installer keeps the gh cache in its temporary directory"
 
+# Without HOME, gh falls back to a shared temp cache and a state dir under the current one.
+HOME='' GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 \
+  XDG_CACHE_HOME="$caller_cache" XDG_STATE_HOME="" \
+  run_installer "attestation_cache_no_home" "existing"
+assert_status 0 "$status" "gh cache without HOME" "$output"
+[ "$(wc -l <"$gh_log" | tr -d ' ')" = "1" ] || fail "installer without HOME must run gh once: $(cat "$gh_log")"
+assert_isolated_gh_env "$(cat "$gh_env_log")"
+pass "installer without HOME keeps the gh cache in its temporary directory"
+
 for mode in failed wrong-signer; do
   GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 \
     XDG_CACHE_HOME="$caller_cache" XDG_STATE_HOME="$caller_state" \
