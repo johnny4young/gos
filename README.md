@@ -609,32 +609,18 @@ gos use          # installs/switches to that version
 
 ### Agent-ready CLI
 
-Coding agents (Claude Code, Codex, and custom automation) can drive `gos` directly through its `--json` contract without running a daemon, installing plugins, or configuring a separate MCP server. All 16 JSON-capable public commands — plus `gos __commands --json` and `gos __env --json` for surface discovery — emit a single JSON document validated in CI against strict [JSON Schemas](docs/schema/README.md), with typed [exit codes](#exit-codes) (`0`–`6`) and structured `{"error":{"code":"...","message":"..."}}` output on stdout whenever a command fails.
-
-```bash
-# 0. Point gos at a user-owned root so mutating commands never need sudo,
-#    and put its bin dir on PATH (without this line, `go` won't find the new install;
-#    if your agent starts a fresh shell per call, run both lines in each call)
-export GOS_HOME="$HOME/.gos"
-eval "$(gos env)"
-
-# 1. Inspect local state and project pin offline, without mutating toolchains
-gos status --json
-gos use --print --json
-gos doctor --json
-
-# 2. Check for Go updates and security-support status without installing
-gos check --json
-
-# 3. Install or switch to the project's pinned version with structured output
-gos use --json
-
-# 4. Run commands against the project's pinned version (or a matrix) without changing the active Go
-gos run -- go test ./...
-gos each 1.24,1.25 -- go test ./...
-```
+Coding agents (Claude Code, Codex, and custom automation) can drive `gos` directly through its `--json` contract without running a daemon, requiring a plugin, or configuring a separate MCP server. All 16 JSON-capable public commands — plus `gos __commands --json` and `gos __env --json` for surface discovery — emit a single JSON document validated in CI against strict [JSON Schemas](docs/schema/README.md), with typed [exit codes](#exit-codes) (`0`–`6`) and structured `{"error":{"code":"...","message":"..."}}` output on stdout whenever a command fails.
 
 Read-only commands (`status`, `current`, `which`, `use --print`, `list`, `platforms`, `check`, `doctor`, `verify`, `self-verify`, `env`, `version`, and `prune --dry-run`) never modify your active toolchain; mutating commands (`install`, `latest`, `use`, `rollback`, `uninstall`, `prune`) take `.gos-lock` so concurrent agents fail fast with exit `5` instead of racing, and fail with exit `6` when writing the lock needs `sudo` and `sudo` fails or is unavailable (the JSON error document with `"code":"lock"` or `"code":"permission"` is emitted whenever `--json` is passed; `uninstall` does not take `--json`). After any failure or interruption (`SIGINT`/`SIGTERM` emit no JSON document, and some post-switch errors can happen after the new Go is already active), run `gos status --json` before retrying.
+
+Step-by-step agent usage lives in [skills/gos/SKILL.md](skills/gos/SKILL.md) for any coding agent. For Claude Code, you can optionally install that guide as a skill:
+
+```text
+/plugin marketplace add johnny4young/gos
+/plugin install gos@gos
+```
+
+The plugin adds only that guide: no hook, no pre-approved permissions, and it does not install `gos`.
 
 ---
 
