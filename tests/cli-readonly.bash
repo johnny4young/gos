@@ -322,6 +322,22 @@ GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" \
 [ "$status" -eq 0 ] || fail "status with versions dir on PATH failed: ${output}"
 assert_contains "$output" "Go path:      ${versions_dir}/go1.21.6/bin/go (managed)" "status versions dir human go path"
 
+# A symlink on either side does not change whose go it is.
+mkdir -p "${case_dir}/go/bin" "${case_dir}/user-bin"
+cp "${versions_dir}/go1.21.6/bin/go" "${case_dir}/go/bin/go"
+# Git Bash copies instead of linking.
+if ln -s "$versions_dir" "${case_dir}/versions-link" 2>/dev/null && [ -L "${case_dir}/versions-link" ] \
+  && ln -s "${case_dir}/go/bin/go" "${case_dir}/user-bin/go" 2>/dev/null && [ -L "${case_dir}/user-bin/go" ]; then
+  for linked in "${case_dir}/versions-link|${versions_dir}/go1.21.6/bin" "|${case_dir}/user-bin"; do
+    GOS_TEST_VERSIONS_DIR="${linked%|*}" run_gos "$case_dir" \
+      env PATH="${linked#*|}:${fake_bin}:${original_path}" bash "$script" which --json
+    [ "$status" -eq 0 ] || fail "which --json through a symlink failed: ${output}"
+    assert_contains "$output" "\"path\":\"${linked#*|}/go\",\"managed\":true" "which managed through a symlink"
+  done
+else
+  skip_assertion "which managed through a symlink: symlinks unavailable on this filesystem"
+fi
+
 # GOS_HOME-derived side-by-side mode treats binaries under $GOS_HOME/versions as managed.
 gos_home_dir="${case_dir}/gos-home"
 mkdir -p "${gos_home_dir}/versions/go1.21.6/bin"

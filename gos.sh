@@ -5367,26 +5367,31 @@ _gos_json_array_from_lines() {
 
 _gos_path_is_under() {
   local path="$1" dir="$2"
-  while [ -n "$dir" ] && [ "$dir" != "${dir%/}" ]; do
-    dir="${dir%/}"
-  done
-  [ -n "$dir" ] || return 1
+  dir="${dir%/}"
   case "$path" in
     "$dir" | "$dir"/*) return 0 ;;
     *) return 1 ;;
   esac
 }
 
+# True when the go at $1 is the one in GOS_INSTALL_DIR/bin, also via a symlink.
+_gos_is_install_go() {
+  local bin="${GOS_INSTALL_DIR}/bin"
+  [ "$1" = "${bin}/go" ] || [ "$1" = "${bin}/go.exe" ] || [ "$1" -ef "${bin}/go" ]
+}
+
+# True when the go at $1 belongs to gos: under GOS_INSTALL_DIR or
+# GOS_VERSIONS_DIR, by name or through a symlink. An invalid directory owns none.
 _gos_path_is_managed() {
-  local path="$1"
+  local path="$1" root="${1%/bin/*}"
   [ -n "$path" ] || return 1
-  if _gos_path_is_under "$path" "$GOS_INSTALL_DIR" && _gos_install_dir_is_valid; then
+  if { _gos_path_is_under "$path" "$GOS_INSTALL_DIR" || _gos_is_install_go "$path"; } \
+    && _gos_install_dir_is_valid; then
     return 0
   fi
-  if _gos_versions_mode && _gos_path_is_under "$path" "$GOS_VERSIONS_DIR" && _gos_versions_dir_is_valid; then
-    return 0
-  fi
-  return 1
+  _gos_versions_mode \
+    && { _gos_path_is_under "$path" "$GOS_VERSIONS_DIR" || [ "${root%/*}" -ef "$GOS_VERSIONS_DIR" ]; } \
+    && _gos_versions_dir_is_valid
 }
 
 _gos_active_go_path() {
@@ -5397,12 +5402,11 @@ _gos_active_go_path() {
 # missing, ok (the managed one) or shadowed. Always returns 0: callers run
 # under errexit.
 _gos_check_path_go() {
-  local bin="${GOS_INSTALL_DIR}/bin" PATH="$1"
+  local PATH="$1"
   _gos_path_go=$(_gos_active_go_path) || _gos_path_go=""
   if [ -z "$_gos_path_go" ]; then
     _gos_path_state="missing"
-  elif [ "$_gos_path_go" = "${bin}/go" ] || [ "$_gos_path_go" = "${bin}/go.exe" ] \
-    || [ "$_gos_path_go" -ef "${bin}/go" ]; then
+  elif _gos_is_install_go "$_gos_path_go"; then
     _gos_path_state="ok"
   else
     _gos_path_state="shadowed"
