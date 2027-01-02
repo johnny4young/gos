@@ -174,6 +174,7 @@ printf 'not ok - hang marker\n'
 exit 3
 SUITE
 git -C "$fixture" add tests/hang-wait.bash tests/hang-fail.bash
+# shellcheck disable=SC2094 # The first suite reads the live output on purpose.
 GOS_TEST_HANG_OUTPUT="${pool_dir}/hang.log" GITHUB_STEP_SUMMARY='' \
   "$BASH" "${fixture}/scripts/run-tests.bash" --os linux --jobs 2 hang-wait hang-fail >"${pool_dir}/hang.log" 2>&1 || :
 assert_file_contains "${pool_dir}/hang.log" '=== tests/hang-wait.bash (ok) ==='
