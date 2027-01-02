@@ -990,6 +990,32 @@ assert_status 1 "$status" "doctor without go on PATH still exits 1 for missing g
 assert_contains "$output" "warn - inactive-support: 1 inactive Go toolchain(s) no longer receive security patches: go1.25.9 (supported: 1.27, 1.26)" "doctor without go on PATH still audits inactive EOL"
 assert_not_contains "$output" "go1.26.12" "doctor without go on PATH skips GOS_INSTALL_DIR target via -ef"
 [ ! -s "${sbs_eol_dir}/urls.log" ] || fail "doctor without go on PATH must stay offline"
+
+# Active PATH version (e.g. gos env --auto) differs from GOS_INSTALL_DIR:
+# never suggest gos uninstall --inactive because it would delete the PATH version.
+create_old_install "${sbs_eol_dir}/versions/go1.24.0" "1.24.0"
+create_old_install "${sbs_eol_dir}/versions/go1.27.5" "1.27.5"
+: >"${sbs_eol_dir}/urls.log"
+set +e
+output="$(
+  PATH="${sbs_eol_dir}/versions/go1.27.5/bin:${sbs_eol_dir}/go/bin:${fake_bin}:${original_path}" \
+    GOS_AUTO_BIN="${sbs_eol_dir}/versions/go1.27.5/bin" \
+    GOS_INSTALL_DIR="${sbs_eol_dir}/go" \
+    GOS_VERSIONS_DIR="${sbs_eol_dir}/versions" \
+    GOS_CACHE_DIR="${sbs_eol_dir}/cache" \
+    GOS_TEST_URL_LOG="${sbs_eol_dir}/urls.log" \
+    GOS_TEST_UNAME_M="arm64" \
+    GOS_TEST_PROC_TRANSLATED="0" \
+    GOS_TEST_HW_ARM64="0" \
+    bash "$script" doctor 2>&1
+)"
+status=$?
+set -e
+assert_status 0 "$status" "doctor with auto-switched PATH version differing from GOS_INSTALL_DIR" "$output"
+assert_contains "$output" "warn - inactive-support: 2 inactive Go toolchain(s) no longer receive security patches: go1.24.0, go1.25.9 (supported: 1.27, 1.26)" "doctor warns on EOL inactive versions under auto-switch"
+assert_contains "$output" "fix - Remove unsupported versions with: gos uninstall <version> (e.g. gos uninstall 1.24.0)" "doctor avoids --inactive when PATH version differs from GOS_INSTALL_DIR"
+assert_not_contains "$output" "gos uninstall --inactive" "doctor must not suggest --inactive when it would delete the active PATH toolchain"
+[ ! -s "${sbs_eol_dir}/urls.log" ] || fail "doctor under auto-switch must stay offline"
 pass "doctor audits inactive side-by-side toolchains for EOL status offline"
 
 # install-ownership: only a tree that other accounts can write inside a

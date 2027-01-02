@@ -9395,16 +9395,17 @@ cmd_doctor() {
 
   if [ "$versions_dir_valid" = "true" ]; then
     local inactive_rollback_dir="" installed_versions="" installed_ver="" inactive_ver_dir="" inactive_status="" inactive_fix=""
-    local inactive_count=0 unsupported_count=0 unknown_count=0 unsupported_list="" first_unsupported="" unsupported_has_rollback="false"
+    local inactive_count=0 unsupported_count=0 unknown_count=0 unsupported_list="" first_unsupported="" unsupported_has_rollback="false" inactive_active_excluded="false"
     inactive_rollback_dir=$(_gos_rollback_dir)
     installed_versions=$(_gos_installed_versions | _gos_sort_versions) || installed_versions=""
     while IFS= read -r installed_ver; do
       [ -n "$installed_ver" ] || continue
       inactive_ver_dir=$(_gos_version_dir_for "$installed_ver")
-      if [ -n "$active_go_ver" ] && [ "$installed_ver" = "$active_go_ver" ]; then
+      if [ "$GOS_INSTALL_DIR" -ef "$inactive_ver_dir" ]; then
         continue
       fi
-      if [ "$GOS_INSTALL_DIR" -ef "$inactive_ver_dir" ]; then
+      if [ -n "$active_go_ver" ] && [ "$installed_ver" = "$active_go_ver" ]; then
+        inactive_active_excluded="true"
         continue
       fi
       inactive_count=$((inactive_count + 1))
@@ -9427,7 +9428,9 @@ cmd_doctor() {
       if [ "$unsupported_count" -gt 0 ]; then
         if [ "$unsupported_count" -eq 1 ]; then
           inactive_fix="Remove it with: gos uninstall ${first_unsupported}"
-        elif [ "$unsupported_count" -eq "$inactive_count" ] && [ "$unsupported_has_rollback" = "false" ]; then
+        elif [ "$unsupported_count" -eq "$inactive_count" ] \
+          && [ "$unsupported_has_rollback" = "false" ] \
+          && [ "$inactive_active_excluded" = "false" ]; then
           inactive_fix="Remove them with: gos uninstall --inactive"
         else
           inactive_fix="Remove unsupported versions with: gos uninstall <version> (e.g. gos uninstall ${first_unsupported})"
