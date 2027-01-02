@@ -528,7 +528,7 @@ assert_contains "$output" '"ok":true' "Windows verify snapshot"
 pass "Windows verification reads private cache snapshots and reports JSON success"
 
 # tests/sumdb.bash does not run on Windows, so check here that Git Bash can run
-# the python3 path that the sumdb signature check resolves.
+# the resolved python3 and one full sumdb signature and inclusion check.
 if (cd / && python3 -I -c 'import hashlib') >/dev/null 2>&1 </dev/null; then
   sed '$d' "$script" >"${test_root}/gos-lib.sh"
   status=0
@@ -538,6 +538,44 @@ if (cd / && python3 -I -c 'import hashlib') >/dev/null 2>&1 </dev/null; then
   assert_status 0 "$status" "resolved python3" "$output"
   [ "${output%$'\r'}" = "ran" ] || fail "resolved python3 did not run: ${output}"
   pass "the python3 resolved for the sumdb signature can run"
+
+  # Signed with the tests/sumdb.bash test key: a 2-record tree whose record 0 is
+  # go1.24.0.windows-amd64. The space in the directory name is on purpose.
+  auth_dir="${test_root}/sumdb auth"
+  mkdir -p "$auth_dir"
+  cat >"${auth_dir}/sumdb-lookup" <<'LOOKUP'
+0
+golang.org/toolchain v0.0.1-go1.24.0.windows-amd64 h1:3Pq4MkdmsP+OJ9fMYl7UkmKBjORjaTJ/nzTt2s+Br+g=
+golang.org/toolchain v0.0.1-go1.24.0.windows-amd64/go.mod h1:8wlg68NqwW7eMnI1aABk/C2pDYXj8mrMY4TyRfiLeS0=
+
+go.sum database tree
+2
+rABDxAqVWcQTTvcYAmk2O51k/S7zePaoe5qRbBe0Xws=
+
+— sum.golang.org EWTJt1I6bWV70CKK6OWTuS8ErAOI8cOEVNOUFLKUAVkR9Nbe4AB5Ots5Lkl23/SVRrn+aHGgR932WLxn6gbgNJwJBwA=
+LOOKUP
+  status=0
+  # shellcheck disable=SC2016
+  output=$(
+    bash -c '
+      . "$1"
+      _GOS_SUMDB_KEY="sum.golang.org+1164c9b7+AYqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29c"
+      python=$(_gos_sumdb_python) || exit 1
+      case "$python" in
+        /*) ;;
+        *) echo "not a POSIX path: $python"; exit 1 ;;
+      esac
+      _gos_sumdb_download() {
+        [ "$1" = "https://sum.golang.org/tile/8/0/000.p/2" ] || return 2
+        "$python" -I -c "import base64, sys; sys.stdout.buffer.write(base64.b64decode(sys.argv[1]))" \
+          wjBihCI648HHHRZvxjfKfvT1g7dnUjh14YrlPAeQJT2AztKL+e6pNFZXu74zdB0kU7lIIaDBZ4bIti0ufxu4Lw== >"$2"
+      }
+      _gos_sumdb_authenticate "$2" https://sum.golang.org no-netrc \
+        golang.org/toolchain@v0.0.1-go1.24.0.windows-amd64 false "$python"
+    ' bash "${test_root}/gos-lib.sh" "$auth_dir" 2>&1
+  ) || status=$?
+  assert_status 0 "$status" "sumdb signature and inclusion check" "$output"
+  pass "the sumdb signature and inclusion proof check out with the resolved python3"
 else
   skip_assertion "the resolved python3 check needs a working python3"
 fi
