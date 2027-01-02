@@ -57,7 +57,7 @@ function Format-SafeUri {
     }
   } elseif (-not [string]::IsNullOrEmpty($RawUri)) {
     $display = ($RawUri -split '[?#]', 2)[0]
-    $display = $display -replace '^(([A-Za-z][A-Za-z0-9+.-]*://)?)[^/]*@', '$1'
+    $display = $display -replace '^([\s\x00-\x1F\x7F]*(?:(?:[A-Za-z][A-Za-z0-9+.-]*:)?//)?)[^/\\]*@', '$1'
   }
   return ($display -replace '[\x00-\x1F\x7F]', '?')
 }

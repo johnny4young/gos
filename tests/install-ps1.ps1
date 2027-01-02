@@ -592,6 +592,8 @@ try {
         'ftp://alice:redacted-cred@example.com/a?q=redacted-query',
         'ssh://alice:redacted-cred@example.com/a?q=redacted-query',
         'http://alice:redacted-cred@[bad/a?q=redacted-query',
+        "`nhttps://alice:redacted-cred@github.com/a",
+        '//alice:redacted-cred@github.com/a?q=redacted-query',
         'file:///C:/a',
         'https:///missing-host',
         'not-a-uri'
