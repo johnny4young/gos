@@ -9363,26 +9363,85 @@ cmd_doctor() {
     _gos_doctor_check "problem" "go" "go is not on PATH" "Run gos latest or add ${GOS_INSTALL_DIR}/bin to PATH after installing Go."
   fi
 
-  if [ -n "$active_go_ver" ]; then
-    local support_minors="" support_status="unknown" support_newest="" support_older="" support_minor=""
+  local support_minors="" support_newest="" support_older="" versions_dir_valid="false"
+  if _gos_versions_dir_is_valid; then
+    versions_dir_valid="true"
+  fi
+  if [ -n "$active_go_ver" ] || [ "$versions_dir_valid" = "true" ]; then
     support_minors=$(_gos_supported_minors) || support_minors=""
-    support_status=$(_gos_version_support "$active_go_ver" "$support_minors")
-    if [ "$support_status" = "unsupported" ]; then
+    if [ -n "$support_minors" ]; then
       support_newest="${support_minors%%|*}"
       support_older="${support_minors#*|}"
       support_older="${support_older%|stale}"
+    fi
+  fi
+
+  if [ -n "$active_go_ver" ]; then
+    local support_status="unknown" support_minor=""
+    support_status=$(_gos_version_support "$active_go_ver" "$support_minors")
+    if [ "$support_status" = "unsupported" ]; then
       support_minor=$(_gos_version_minor_line "$active_go_ver")
       _gos_doctor_check "warn" "support" \
         "Go ${support_minor} (active: go${active_go_ver}) no longer receives security patches (supported: ${support_newest}, ${support_older})" \
         "Upgrade with: gos latest (or gos install ${support_older})"
     elif [ "$support_status" = "supported" ]; then
-      support_newest="${support_minors%%|*}"
-      support_older="${support_minors#*|}"
       _gos_doctor_check "ok" "support" \
         "go${active_go_ver} receives security patches (supported: ${support_newest}, ${support_older})"
     else
       _gos_doctor_check "ok" "support" \
         "support status unknown (no fresh feed metadata; run 'gos check' or 'gos list' to refresh)"
+    fi
+  fi
+
+  if [ "$versions_dir_valid" = "true" ]; then
+    local inactive_rollback_dir="" installed_versions="" installed_ver="" inactive_ver_dir="" inactive_status="" inactive_fix=""
+    local inactive_count=0 unsupported_count=0 unknown_count=0 unsupported_list="" first_unsupported="" unsupported_has_rollback="false"
+    inactive_rollback_dir=$(_gos_rollback_dir)
+    installed_versions=$(_gos_installed_versions | _gos_sort_versions) || installed_versions=""
+    while IFS= read -r installed_ver; do
+      [ -n "$installed_ver" ] || continue
+      inactive_ver_dir=$(_gos_version_dir_for "$installed_ver")
+      if [ -n "$active_go_ver" ] && [ "$installed_ver" = "$active_go_ver" ]; then
+        continue
+      fi
+      if [ "$GOS_INSTALL_DIR" -ef "$inactive_ver_dir" ]; then
+        continue
+      fi
+      inactive_count=$((inactive_count + 1))
+      inactive_status=$(_gos_version_support "$installed_ver" "$support_minors")
+      case "$inactive_status" in
+        unsupported)
+          unsupported_count=$((unsupported_count + 1))
+          [ -n "$first_unsupported" ] || first_unsupported="$installed_ver"
+          unsupported_list="${unsupported_list:+${unsupported_list}, }go${installed_ver}"
+          if [ -e "$inactive_rollback_dir" ] && [ "$inactive_rollback_dir" -ef "$inactive_ver_dir" ]; then
+            unsupported_has_rollback="true"
+          fi
+          ;;
+        unknown)
+          unknown_count=$((unknown_count + 1))
+          ;;
+      esac
+    done <<<"$installed_versions"
+    if [ "$inactive_count" -gt 0 ]; then
+      if [ "$unsupported_count" -gt 0 ]; then
+        if [ "$unsupported_count" -eq 1 ]; then
+          inactive_fix="Remove it with: gos uninstall ${first_unsupported}"
+        elif [ "$unsupported_count" -eq "$inactive_count" ] && [ "$unsupported_has_rollback" = "false" ]; then
+          inactive_fix="Remove them with: gos uninstall --inactive"
+        else
+          inactive_fix="Remove unsupported versions with: gos uninstall <version> (e.g. gos uninstall ${first_unsupported})"
+        fi
+        _gos_doctor_check "warn" "inactive-support" \
+          "${unsupported_count} inactive Go toolchain(s) no longer receive security patches: ${unsupported_list} (supported: ${support_newest}, ${support_older})" \
+          "$inactive_fix"
+      elif [ "$unknown_count" -gt 0 ]; then
+        _gos_doctor_check "ok" "inactive-support" \
+          "inactive support status unknown for ${inactive_count} toolchain(s) (no fresh feed metadata; run 'gos check' or 'gos list' to refresh)"
+      else
+        _gos_doctor_check "ok" "inactive-support" \
+          "all ${inactive_count} inactive Go toolchain(s) receive security patches (supported: ${support_newest}, ${support_older})"
+      fi
     fi
   fi
 

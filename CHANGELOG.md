@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `gos doctor` now audits inactive installed Go toolchains in side-by-side mode (`GOS_VERSIONS_DIR`) against cached release metadata (`inactive-support` check), warning offline on end-of-life toolchains with safe removal hints while staying silent when no inactive toolchains exist or feed metadata is missing.
 - `--json` output for `gos latest`, `gos install`, `gos use`, and `gos rollback` (leading or trailing flag), emitting a single `docs/schema/activation.schema.json` document on stdout (`action`, `changed`, `previous_version`, `version`, `install_dir`) while routing human progress to stderr and closing the JSON stdout fd across `go version` probes. `gos rollback --dry-run --json` exits `2` and points to `gos status --json`.
 
 ### Changed

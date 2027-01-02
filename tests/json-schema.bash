@@ -224,6 +224,13 @@ assert_contains "$output" '"source":"'"${ws_project}/go.work"'"' "status schema 
 GOWORK="" GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json doctor --json
 assert_schema doctor "$output" "doctor (go.work)"
 assert_contains "$output" '"name":"project","status":"ok"' "doctor schema includes project check"
+create_old_install "${versions_case}/versions/go1.19.9" "1.19.9"
+mkdir -p "${versions_case}/cache"
+printf '[{"version":"go1.20.0"},{"version":"go1.21.6"}]\n' >"${versions_case}/cache/feed-default.json"
+GOWORK="" GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json doctor --json
+assert_schema doctor "$output" "doctor (side-by-side, inactive-support warn)"
+assert_contains "$output" '"name":"inactive-support","status":"warn"' "doctor schema includes inactive-support warn"
+rm -rf "${versions_case}/versions/go1.19.9"
 cd "$project_dir"
 GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json which 1.21.6 --json
 assert_schema which "$output" "which <version>"
