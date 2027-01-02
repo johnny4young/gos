@@ -1240,7 +1240,9 @@ end
 support_step = action_steps.find { |step| step["id"] == "support" }
 assert(support_step && support_step["run"].include?("check --json") && support_step["run"].include?("INPUT_FAIL_ON_UNSUPPORTED"), "action.yml must check Go support status and honor fail-on-unsupported")
 assert(action.dig("inputs", "fail-on-unsupported", "default") == "false", "action.yml fail-on-unsupported must default to false")
+assert(action.dig("inputs", "latest-patch", "default") == "false", "action.yml latest-patch must default to false")
 assert(action.dig("outputs", "supported", "value") == "${{ steps.support.outputs.supported }}", "action.yml must expose the supported output")
+assert(action.dig("outputs", "patch-behind", "value") == "${{ steps.support.outputs.patch-behind }}", "action.yml must expose the patch-behind output")
 action_inputs = action.fetch("inputs").keys
 action_inputs.each do |name|
   assert(readme.include?("`#{name}`"), "README must document the action input #{name}")

@@ -19,14 +19,22 @@ case "$1" in
   use)
     case "${2:-}" in
       --print)
+        use_ver="${GOS_TEST_USE_VERSION:-1.25}"
+        use_file="${GOS_TEST_USE_FILE:-.go-version}"
+        use_dir="${GOS_TEST_USE_DIRECTIVE:-null}"
         if [ "${3:-}" = "--json" ]; then
-          if [ "${GOS_TEST_SOURCE_NULL:-}" = "1" ]; then
-            printf '{"version":"go1.25","source":null}\n'
+          if [ "$use_dir" = "null" ]; then
+            dir_json="null"
           else
-            printf '{"version":"go1.25","source":"%s/.go-version"}\n' "$PWD"
+            dir_json="\"${use_dir}\""
+          fi
+          if [ "${GOS_TEST_SOURCE_NULL:-}" = "1" ]; then
+            printf '{"version":"go%s","source":null,"directive":%s}\n' "$use_ver" "$dir_json"
+          else
+            printf '{"version":"go%s","source":"%s/%s","directive":%s}\n' "$use_ver" "$PWD" "$use_file" "$dir_json"
           fi
         else
-          printf 'go1.25\n'
+          printf 'go%s\n' "$use_ver"
         fi
         ;;
     esac
@@ -36,10 +44,28 @@ case "$1" in
       "${GOS_TEST_SUPPORT_VERSION:-1.25.7}" "${GOS_TEST_SUPPORT_VERSION:-1.25.7}" "${GOS_TEST_CURRENT_SUPPORTED:-null}"
     ;;
   check)
-    printf '{"current":"go%s","latest":"go1.27.5","up_to_date":false,"supported":%s,"gos":{"current":"v1.12.0","latest":"v1.12.0","up_to_date":true}}\n' \
-      "${GOS_TEST_SUPPORT_VERSION:-1.25.7}" "${GOS_TEST_SUPPORTED:-false}"
+    if [ "${GOS_TEST_CHECK_EMPTY:-}" = "1" ]; then
+      exit 3
+    fi
+    lp="${GOS_TEST_LATEST_PATCH:-null}"
+    if [ "$lp" = "null" ]; then
+      lp_json="null"
+    else
+      lp_json="\"go${lp}\""
+    fi
+    printf '{"current":"go%s","latest":"go1.27.5","up_to_date":false,"supported":%s,"latest_patch":%s,"patch_behind":%s,"gos":{"current":"v1.12.0","latest":"v1.12.0","up_to_date":true}}\n' \
+      "${GOS_TEST_SUPPORT_VERSION:-1.25.7}" "${GOS_TEST_SUPPORTED:-false}" "$lp_json" "${GOS_TEST_PATCH_BEHIND:-null}"
     ;;
-  list) printf 'Fetching available Go versions...\ngo1.24.9\ngo1.25.7\ngo1.26.2\n' ;;
+  list)
+    if [ "${GOS_TEST_LIST_FAIL:-}" = "1" ]; then
+      exit 3
+    fi
+    if [ "${GOS_TEST_LIST_OUTPUT+set}" = "set" ]; then
+      printf 'Fetching available Go versions...\n%s\n' "$GOS_TEST_LIST_OUTPUT"
+    else
+      printf 'Fetching available Go versions...\ngo1.24.9\ngo1.25.7\ngo1.26.2\n'
+    fi
+    ;;
   install)
     case "$GOS_INSTALL_DIR" in /*) ;; *) exit 23 ;; esac
     [ "$GOS_CACHE_DIR" = "$HOME/.cache/gos" ] || exit 24
@@ -115,7 +141,7 @@ CYG
 chmod +x "$test_root/bin/cygpath"
 export GITHUB_ACTION_PATH="$test_root/action" GITHUB_OUTPUT="$test_root/output"
 export GITHUB_ENV="$test_root/env" GITHUB_PATH="$test_root/path" HOME="$test_root/home"
-export INPUT_PROJECT_DIR="$test_root/project" INPUT_INSTALL_DIR="" RUNNER_OS=Linux RUNNER_ARCH=X64
+export INPUT_PROJECT_DIR="$test_root/project" INPUT_INSTALL_DIR="" INPUT_LATEST_PATCH="false" GO_LINE="false" RUNNER_OS=Linux RUNNER_ARCH=X64
 resolve() {
   : >"$GITHUB_OUTPUT"
   status=0
@@ -335,3 +361,204 @@ grep -Fq "::error::fail-on-unsupported must be 'true' or 'false'" "$test_root/lo
   || fail "invalid fail-on-unsupported did not emit clear error: $(cat "$test_root/log")"
 [ ! -s "$GITHUB_OUTPUT" ] || fail "invalid fail-on-unsupported wrote to GITHUB_OUTPUT"
 pass "action support step reports supported output, emits annotations, and honors fail-on-unsupported"
+
+# latest-patch input and old-patch warning for go X.Y.Z directives.
+export RUNNER_OS=Linux RUNNER_ARCH=X64 GITHUB_WORKSPACE="$test_root"
+export INPUT_GO_VERSION="" INPUT_PROJECT_DIR="$test_root/project" INPUT_INSTALL_DIR="" INPUT_LATEST_PATCH="false"
+
+# go 1.26.0 default: keeps 1.26.0, marks go-line=true.
+GOS_TEST_USE_VERSION="1.26.0" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="go" resolve
+assert_status 0 "$status" "resolve go 1.26.0 default" "$(cat "$test_root/log")"
+grep -Fxq "version=1.26.0" "$GITHUB_OUTPUT" || fail "default go 1.26.0 changed version: $(cat "$GITHUB_OUTPUT")"
+grep -Fxq "go-line=true" "$GITHUB_OUTPUT" || fail "default go 1.26.0 did not set go-line=true: $(cat "$GITHUB_OUTPUT")"
+grep -Fxq "cache-key=gos-go1.26.0-Linux-X64" "$GITHUB_OUTPUT" || fail "default go 1.26.0 cache-key wrong: $(cat "$GITHUB_OUTPUT")"
+
+# go 1.26.0 with latest-patch=true: upgrades to 1.26.2 and updates cache-key.
+INPUT_LATEST_PATCH="true" GOS_TEST_USE_VERSION="1.26.0" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="go" resolve
+assert_status 0 "$status" "resolve go 1.26.0 latest-patch=true" "$(cat "$test_root/log")"
+grep -Fxq "version=1.26.2" "$GITHUB_OUTPUT" || fail "latest-patch did not upgrade 1.26.0 to 1.26.2: $(cat "$GITHUB_OUTPUT")"
+grep -Fxq "go-line=true" "$GITHUB_OUTPUT" || fail "latest-patch lost go-line=true: $(cat "$GITHUB_OUTPUT")"
+grep -Fxq "cache-key=gos-go1.26.2-Linux-X64" "$GITHUB_OUTPUT" || fail "latest-patch cache-key did not follow 1.26.2: $(cat "$GITHUB_OUTPUT")"
+
+# go 1.26.9 with latest-patch=true: never downgrades below the declared minimum.
+INPUT_LATEST_PATCH="true" GOS_TEST_USE_VERSION="1.26.9" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="go" resolve
+assert_status 0 "$status" "resolve go 1.26.9 latest-patch=true" "$(cat "$test_root/log")"
+grep -Fxq "version=1.26.9" "$GITHUB_OUTPUT" || fail "latest-patch downgraded 1.26.9: $(cat "$GITHUB_OUTPUT")"
+if grep -Fq "::warning" "$test_root/log"; then
+  fail "no-downgrade case must not warn: $(cat "$test_root/log")"
+fi
+
+# A multi-digit patch compares as a number, not as text.
+INPUT_LATEST_PATCH="true" GOS_TEST_LIST_OUTPUT="go1.26.10" GOS_TEST_USE_VERSION="1.26.9" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="go" resolve
+assert_status 0 "$status" "resolve multi-digit patch latest-patch=true" "$(cat "$test_root/log")"
+grep -Fxq "version=1.26.10" "$GITHUB_OUTPUT" || fail "latest-patch did not take 1.26.10 over 1.26.9: $(cat "$GITHUB_OUTPUT")"
+
+# CRLF-emitting jq (as on native Windows) must not clear manifest-file.
+mkdir -p "$test_root/crlf-jq-bin"
+cat >"$test_root/crlf-jq-bin/jq" <<CRLF_JQ
+#!/usr/bin/env bash
+printf '%s/project/go.mod\r\n' "$test_root"
+CRLF_JQ
+chmod +x "$test_root/crlf-jq-bin/jq"
+PATH="$test_root/crlf-jq-bin:$PATH" INPUT_LATEST_PATCH="false" GOS_TEST_USE_VERSION="1.26.0" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="go" resolve
+assert_status 0 "$status" "resolve with CRLF jq output" "$(cat "$test_root/log")"
+grep -Fxq "manifest-file=project/go.mod" "$GITHUB_OUTPUT" || fail "CRLF jq output cleared manifest-file: $(cat "$GITHUB_OUTPUT")"
+
+# go 1.27rc1: exact and silent in both modes (not a patch line).
+for lp_mode in false true; do
+  INPUT_LATEST_PATCH="$lp_mode" GOS_TEST_USE_VERSION="1.27rc1" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="go" resolve
+  assert_status 0 "$status" "resolve go 1.27rc1 latest-patch=${lp_mode}" "$(cat "$test_root/log")"
+  grep -Fxq "version=1.27rc1" "$GITHUB_OUTPUT" || fail "go 1.27rc1 changed version under latest-patch=${lp_mode}: $(cat "$GITHUB_OUTPUT")"
+  grep -Fxq "go-line=false" "$GITHUB_OUTPUT" || fail "go 1.27rc1 set go-line=true under latest-patch=${lp_mode}: $(cat "$GITHUB_OUTPUT")"
+done
+
+# toolchain directive, .go-version (directive null), and explicit go-version stay exact in both modes.
+for lp_mode in false true; do
+  INPUT_LATEST_PATCH="$lp_mode" GOS_TEST_USE_VERSION="1.26.0" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="toolchain" resolve
+  assert_status 0 "$status" "resolve toolchain 1.26.0 latest-patch=${lp_mode}" "$(cat "$test_root/log")"
+  grep -Fxq "version=1.26.0" "$GITHUB_OUTPUT" || fail "toolchain pin upgraded under latest-patch=${lp_mode}"
+  grep -Fxq "go-line=false" "$GITHUB_OUTPUT" || fail "toolchain pin set go-line=true"
+
+  INPUT_LATEST_PATCH="$lp_mode" GOS_TEST_USE_VERSION="1.26.0" GOS_TEST_USE_FILE=".go-version" GOS_TEST_USE_DIRECTIVE="null" resolve
+  assert_status 0 "$status" "resolve .go-version 1.26.0 latest-patch=${lp_mode}" "$(cat "$test_root/log")"
+  grep -Fxq "version=1.26.0" "$GITHUB_OUTPUT" || fail ".go-version pin upgraded under latest-patch=${lp_mode}"
+  grep -Fxq "go-line=false" "$GITHUB_OUTPUT" || fail ".go-version pin set go-line=true"
+
+  INPUT_LATEST_PATCH="$lp_mode" INPUT_GO_VERSION="1.26.0" resolve
+  assert_status 0 "$status" "resolve explicit go-version 1.26.0 latest-patch=${lp_mode}" "$(cat "$test_root/log")"
+  grep -Fxq "version=1.26.0" "$GITHUB_OUTPUT" || fail "explicit go-version upgraded under latest-patch=${lp_mode}"
+  grep -Fxq "go-line=false" "$GITHUB_OUTPUT" || fail "explicit go-version set go-line=true"
+done
+
+# latest-patch=true with failing list: installs declared version, warns, exits 0.
+INPUT_LATEST_PATCH="true" GOS_TEST_LIST_FAIL="1" GOS_TEST_USE_VERSION="1.26.0" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="go" resolve
+assert_status 0 "$status" "resolve latest-patch=true list failure" "$(cat "$test_root/log")"
+grep -Fxq "version=1.26.0" "$GITHUB_OUTPUT" || fail "list failure lost declared version: $(cat "$GITHUB_OUTPUT")"
+grep -Fxq "::warning::Could not find the newest 1.26 patch; installing the declared 1.26.0." "$test_root/log" \
+  || fail "list failure did not emit fallback warning: $(cat "$test_root/log")"
+
+# latest-patch=true for 1.20.5 when feed only lists bare go1.20: must not treat 20 as patch number.
+INPUT_LATEST_PATCH="true" GOS_TEST_LIST_OUTPUT="go1.20" GOS_TEST_USE_VERSION="1.20.5" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="go" resolve
+assert_status 0 "$status" "resolve latest-patch=true bare 1.20 only" "$(cat "$test_root/log")"
+grep -Fxq "version=1.20.5" "$GITHUB_OUTPUT" || fail "bare go1.20 corrupted 1.20.5: $(cat "$GITHUB_OUTPUT")"
+grep -Fxq "::warning::Could not find the newest 1.20 patch; installing the declared 1.20.5." "$test_root/log" \
+  || fail "bare go1.20 did not emit fallback warning: $(cat "$test_root/log")"
+
+# Invalid latest-patch fails closed before writing outputs.
+INPUT_LATEST_PATCH="yes" resolve
+assert_status 1 "$status" "resolve rejects invalid latest-patch" "$(cat "$test_root/log")"
+grep -Fq "::error::" "$test_root/log" || fail "invalid latest-patch did not emit ::error::"
+[ ! -s "$GITHUB_OUTPUT" ] || fail "invalid latest-patch wrote to GITHUB_OUTPUT"
+pass "action resolve handles latest-patch, go-line detection, fallbacks, and invalid input"
+
+# Support step patch-behind output and annotations.
+export INPUT_FAIL_ON_UNSUPPORTED="false" INPUT_LATEST_PATCH="false"
+export GOS_INSTALLED_VERSION="1.26.0" MANIFEST_FILE="go.mod" GO_LINE="true"
+
+: >"$GITHUB_OUTPUT"
+GOS_TEST_SUPPORTED=true GOS_TEST_LATEST_PATCH=1.26.12 GOS_TEST_PATCH_BEHIND=true \
+  bash "$test_root/support.bash" >"$test_root/log" 2>&1 || fail "support patch-behind with file failed: $(cat "$test_root/log")"
+grep -Fxq "patch-behind=true" "$GITHUB_OUTPUT" || fail "support did not write patch-behind=true"
+grep -Fxq "::warning file=go.mod::Go 1.26.0 installed; the newest 1.26 patch is 1.26.12. Set latest-patch: true to install it, or pin 1.26.0 in .go-version to keep it without this warning." "$test_root/log" \
+  || fail "support patch-behind warning mismatch: $(cat "$test_root/log")"
+
+: >"$GITHUB_OUTPUT"
+MANIFEST_FILE="" GOS_TEST_SUPPORTED=true GOS_TEST_LATEST_PATCH=1.26.12 GOS_TEST_PATCH_BEHIND=true \
+  bash "$test_root/support.bash" >"$test_root/log" 2>&1 || fail "support patch-behind without file failed: $(cat "$test_root/log")"
+grep -Fxq "::warning::Go 1.26.0 installed; the newest 1.26 patch is 1.26.12. Set latest-patch: true to install it, or pin 1.26.0 in .go-version to keep it without this warning." "$test_root/log" \
+  || fail "support patch-behind warning without file mismatch: $(cat "$test_root/log")"
+
+# Behind + go-line + latest-patch=true (e.g. list failed in resolve): fact only, no advice.
+: >"$GITHUB_OUTPUT"
+INPUT_LATEST_PATCH="true" GOS_TEST_SUPPORTED=true GOS_TEST_LATEST_PATCH=1.26.12 GOS_TEST_PATCH_BEHIND=true \
+  bash "$test_root/support.bash" >"$test_root/log" 2>&1 || fail "support patch-behind latest-patch=true failed: $(cat "$test_root/log")"
+grep -Fxq "patch-behind=true" "$GITHUB_OUTPUT" || fail "support latest-patch=true did not write patch-behind=true"
+grep -Fxq "::warning file=go.mod::Go 1.26.0 installed; the newest 1.26 patch is 1.26.12." "$test_root/log" \
+  || fail "support latest-patch=true warning should state fact only: $(cat "$test_root/log")"
+
+# Behind + pin (go-line=false): no annotation, still emits patch-behind=true.
+: >"$GITHUB_OUTPUT"
+GO_LINE="false" GOS_TEST_SUPPORTED=true GOS_TEST_LATEST_PATCH=1.26.12 GOS_TEST_PATCH_BEHIND=true \
+  bash "$test_root/support.bash" >"$test_root/log" 2>&1 || fail "support patch-behind pin failed: $(cat "$test_root/log")"
+grep -Fxq "patch-behind=true" "$GITHUB_OUTPUT" || fail "support pin did not write patch-behind=true"
+if grep -Eq '::(warning|error)' "$test_root/log"; then
+  fail "pinned version behind on patch must not emit annotation: $(cat "$test_root/log")"
+fi
+
+# Not behind: no annotation, emits patch-behind=false.
+: >"$GITHUB_OUTPUT"
+GO_LINE="true" GOS_INSTALLED_VERSION="1.26.12" GOS_TEST_SUPPORTED=true GOS_TEST_LATEST_PATCH=1.26.12 GOS_TEST_PATCH_BEHIND=false \
+  bash "$test_root/support.bash" >"$test_root/log" 2>&1 || fail "support not behind failed: $(cat "$test_root/log")"
+grep -Fxq "patch-behind=false" "$GITHUB_OUTPUT" || fail "support did not write patch-behind=false"
+if grep -Eq '::(warning|error)' "$test_root/log"; then
+  fail "up-to-date patch must not emit annotation: $(cat "$test_root/log")"
+fi
+
+# Empty check output (offline): patch-behind=unknown, silent, exit 0.
+: >"$GITHUB_OUTPUT"
+GOS_INSTALLED_VERSION="1.26.0" GOS_TEST_CHECK_EMPTY=1 GOS_TEST_CURRENT_SUPPORTED=null \
+  bash "$test_root/support.bash" >"$test_root/log" 2>&1 || fail "support empty check failed: $(cat "$test_root/log")"
+grep -Fxq "patch-behind=unknown" "$GITHUB_OUTPUT" || fail "empty check did not write patch-behind=unknown"
+if grep -Eq '::(warning|error)' "$test_root/log"; then
+  fail "empty check with fail-on-unsupported=false must stay silent: $(cat "$test_root/log")"
+fi
+
+# fail-on-unsupported=true exit 1 still writes patch-behind.
+: >"$GITHUB_OUTPUT"
+status=0
+INPUT_FAIL_ON_UNSUPPORTED="true" GOS_INSTALLED_VERSION="1.24.0" GOS_TEST_SUPPORTED=false GOS_TEST_LATEST_PATCH=null GOS_TEST_PATCH_BEHIND=null \
+  bash "$test_root/support.bash" >"$test_root/log" 2>&1 || status=$?
+assert_status 1 "$status" "support fail-on-unsupported exits 1" "$(cat "$test_root/log")"
+grep -Fxq "supported=false" "$GITHUB_OUTPUT" || fail "fail-on-unsupported exit did not write supported=false"
+grep -Fxq "patch-behind=unknown" "$GITHUB_OUTPUT" || fail "fail-on-unsupported exit did not write patch-behind=unknown"
+pass "action support emits patch-behind and old-patch warning for go lines only"
+
+# Class guard against the real gos.sh so stub drift cannot hide a renamed field.
+real_ws="${test_root}/real-ws"
+mkdir -p "${real_ws}/real-go" "${real_ws}/real-tc" "${test_root}/real-home/.cache/gos" "${test_root}/real-go-root/bin" "${test_root}/no-net-bin"
+printf 'module example.com/realgo\n\ngo 1.26.0\n' >"${real_ws}/real-go/go.mod"
+printf 'module example.com/realtc\n\ngo 1.26.0\ntoolchain go1.26.2\n' >"${real_ws}/real-tc/go.mod"
+for tool in curl wget; do
+  printf '#!/usr/bin/env bash\nexit 7\n' >"${test_root}/no-net-bin/${tool}"
+  chmod +x "${test_root}/no-net-bin/${tool}"
+done
+cat >"${test_root}/real-go-root/bin/go" <<'REAL_GO_STUB'
+#!/usr/bin/env bash
+printf 'go version go1.26.0 linux/amd64\n'
+REAL_GO_STUB
+chmod +x "${test_root}/real-go-root/bin/go"
+cat >"${test_root}/real-home/.cache/gos/feed-default.json" <<'REAL_FEED'
+[
+  {"version": "go1.27.5", "files": []},
+  {"version": "go1.26.12", "files": []}
+]
+REAL_FEED
+
+: >"$GITHUB_OUTPUT"
+HOME="${test_root}/real-home" GITHUB_ACTION_PATH="$repo_root" GITHUB_WORKSPACE="$real_ws" \
+  INPUT_GO_VERSION="" INPUT_PROJECT_DIR="${real_ws}/real-go" INPUT_INSTALL_DIR="" INPUT_LATEST_PATCH="false" \
+  RUNNER_OS=Linux RUNNER_ARCH=X64 GOWORK=off \
+  bash "$test_root/resolve.bash" >"$test_root/log" 2>&1 || fail "real gos.sh resolve (go line) failed: $(cat "$test_root/log")"
+grep -Fxq "version=1.26.0" "$GITHUB_OUTPUT" || fail "real gos.sh resolve (go line) wrong version: $(cat "$GITHUB_OUTPUT")"
+grep -Fxq "go-line=true" "$GITHUB_OUTPUT" || fail "real gos.sh resolve (go line) missed go-line=true: $(cat "$GITHUB_OUTPUT")"
+grep -Fxq "manifest-file=real-go/go.mod" "$GITHUB_OUTPUT" || fail "real gos.sh resolve (go line) wrong manifest-file: $(cat "$GITHUB_OUTPUT")"
+
+: >"$GITHUB_OUTPUT"
+HOME="${test_root}/real-home" GITHUB_ACTION_PATH="$repo_root" GITHUB_WORKSPACE="$real_ws" \
+  INPUT_GO_VERSION="" INPUT_PROJECT_DIR="${real_ws}/real-tc" INPUT_INSTALL_DIR="" INPUT_LATEST_PATCH="false" \
+  RUNNER_OS=Linux RUNNER_ARCH=X64 GOWORK=off \
+  bash "$test_root/resolve.bash" >"$test_root/log" 2>&1 || fail "real gos.sh resolve (toolchain) failed: $(cat "$test_root/log")"
+grep -Fxq "version=1.26.2" "$GITHUB_OUTPUT" || fail "real gos.sh resolve (toolchain) wrong version: $(cat "$GITHUB_OUTPUT")"
+grep -Fxq "go-line=false" "$GITHUB_OUTPUT" || fail "real gos.sh resolve (toolchain) set go-line=true: $(cat "$GITHUB_OUTPUT")"
+
+: >"$GITHUB_OUTPUT"
+PATH="${test_root}/no-net-bin:${PATH}" HOME="${test_root}/real-home" GITHUB_ACTION_PATH="$repo_root" \
+  GOS_INSTALL_DIR="${test_root}/real-go-root" GOS_INSTALLED_VERSION="1.26.0" \
+  MANIFEST_FILE="real-go/go.mod" GO_LINE="true" INPUT_FAIL_ON_UNSUPPORTED="false" INPUT_LATEST_PATCH="false" \
+  GOS_FEED_TTL=3600 GOS_ALLOW_UNSUPPORTED_OS=1 \
+  bash "$test_root/support.bash" >"$test_root/log" 2>&1 || fail "real gos.sh support failed: $(cat "$test_root/log")"
+grep -Fxq "supported=true" "$GITHUB_OUTPUT" || fail "real gos.sh support wrong supported: $(cat "$GITHUB_OUTPUT")"
+grep -Fxq "patch-behind=true" "$GITHUB_OUTPUT" || fail "real gos.sh support wrong patch-behind: $(cat "$GITHUB_OUTPUT")"
+grep -Fxq "::warning file=real-go/go.mod::Go 1.26.0 installed; the newest 1.26 patch is 1.26.12. Set latest-patch: true to install it, or pin 1.26.0 in .go-version to keep it without this warning." "$test_root/log" \
+  || fail "real gos.sh support warning mismatch: $(cat "$test_root/log")"
+pass "action resolve and support steps integrate end-to-end with real gos.sh"

@@ -539,6 +539,7 @@ GOWORK="${case_dir}/external/other.work" run_gos "$case_dir" bash "$script" use 
 assert_status 0 "$status" "use --print --json with explicit GOWORK" "$output"
 assert_contains "$output" '"version":"go1.26.2"' "explicit GOWORK version"
 assert_contains "$output" "\"source\":\"${case_dir}/external/other.work\"" "explicit GOWORK source"
+assert_contains "$output" '"directive":"go"' "explicit GOWORK directive"
 
 GOWORK="${case_dir}/external/other.work" run_gos "$case_dir" bash "$script" doctor --json
 assert_status 0 "$status" "doctor --json with explicit GOWORK" "$output"
@@ -583,7 +584,7 @@ assert_status 0 "$status" "go.work toolchain default falls back to go" "$output"
 # does; within one minor, a bare go line accepts any toolchain, rc included.
 newer_dir="${case_dir}/newer-directive"
 mkdir -p "${newer_dir}/mod" "${newer_dir}/work"
-while read -r go_line toolchain_line expected; do
+while read -r go_line toolchain_line expected expected_directive; do
   printf 'module example.com/newer\n\ngo %s\ntoolchain %s\n' "$go_line" "$toolchain_line" >"${newer_dir}/mod/go.mod"
   printf 'go %s\ntoolchain %s\n' "$go_line" "$toolchain_line" >"${newer_dir}/work/go.work"
   for newer_kind in mod work; do
@@ -591,20 +592,25 @@ while read -r go_line toolchain_line expected; do
     assert_status 0 "$status" "go.${newer_kind} go ${go_line} + toolchain ${toolchain_line}" "$output"
     [ "$output" = "go${expected}" ] \
       || fail "go.${newer_kind} with go ${go_line} + toolchain ${toolchain_line}: expected go${expected}, got: ${output}"
+    run_gos "$case_dir" bash "$script" use --print --json "${newer_dir}/${newer_kind}"
+    assert_status 0 "$status" "go.${newer_kind} --json go ${go_line} + toolchain ${toolchain_line}" "$output"
+    assert_contains "$output" "\"directive\":\"${expected_directive}\"" \
+      "go.${newer_kind} directive for go ${go_line} + toolchain ${toolchain_line}"
   done
 done <<'NEWER_DIRECTIVE_CASES'
-1.99.3 go1.98.0 1.99.3
-1.98.0 go1.99.3 1.99.3
-1.99.10 go1.99.9 1.99.10
-1.99 go1.98.5 1.99
-1.99 go1.99.0 1.99.0
-1.99 go1.99rc2 1.99rc2
-1.99.0 go1.99rc2 1.99.0
-1.99rc2 go1.99rc1 1.99rc2
-1.99rc1 go1.99.0 1.99.0
-1.99.3 go1.99 1.99.3
-1.99.3 go1.98.0-custom 1.99.3
-1.99.3 default 1.99.3
+1.99.3 go1.98.0 1.99.3 go
+1.98.0 go1.99.3 1.99.3 toolchain
+1.99.0 go1.99.0 1.99.0 toolchain
+1.99.10 go1.99.9 1.99.10 go
+1.99 go1.98.5 1.99 go
+1.99 go1.99.0 1.99.0 toolchain
+1.99 go1.99rc2 1.99rc2 toolchain
+1.99.0 go1.99rc2 1.99.0 go
+1.99rc2 go1.99rc1 1.99rc2 go
+1.99rc1 go1.99.0 1.99.0 toolchain
+1.99.3 go1.99 1.99.3 go
+1.99.3 go1.98.0-custom 1.99.3 go
+1.99.3 default 1.99.3 go
 NEWER_DIRECTIVE_CASES
 pass "go.mod and go.work resolve to the newer of toolchain and go"
 
@@ -634,6 +640,7 @@ run_gos "$case_dir" bash "$script" use --print --json "${case_dir}/above/ws/chil
 assert_status 0 "$status" "child .go-version wins over parent go.work" "$output"
 assert_contains "$output" '"version":"go1.25.4"' "child .go-version version"
 assert_contains "$output" "\"source\":\"${case_dir}/above/ws/child/.go-version\"" "child .go-version source"
+assert_contains "$output" '"directive":null' "child .go-version directive is null"
 rm -f "${case_dir}/above/ws/child/.go-version"
 
 printf 'golang 1.25.2\n' >"${case_dir}/above/ws/child/.tool-versions"
@@ -641,6 +648,7 @@ run_gos "$case_dir" bash "$script" use --print --json "${case_dir}/above/ws/chil
 assert_status 0 "$status" "child .tool-versions wins over parent go.work" "$output"
 assert_contains "$output" '"version":"go1.25.2"' "child .tool-versions version"
 assert_contains "$output" "\"source\":\"${case_dir}/above/ws/child/.tool-versions\"" "child .tool-versions source"
+assert_contains "$output" '"directive":null' "child .tool-versions directive is null"
 
 # Non-Go .tool-versions in child still defers to parent go.work.
 printf 'nodejs 24.0.0\n' >"${case_dir}/above/ws/child/.tool-versions"
