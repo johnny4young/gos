@@ -194,16 +194,19 @@ _GOS_ATTESTATION_DETAIL=""
 
 # Create a lock's pid file with O_EXCL. This, not mkdir, decides who owns the
 # lock: uutils mkdir can report success to two callers racing for one directory.
+# Returns 1 if the file could not be created and 3 if it could not be written.
 _gos_claim_pid_file() {
   (
     # An interrupt must not leave an empty pid file, which no process owns.
     trap '' HUP INT TERM
     set -o noclobber
-    : >"$1" || exit 1
-    printf '%s\n' "$$" >|"$1" || {
-      rm -f "$1"
-      exit 1
-    }
+    # shellcheck disable=SC2094 # rm deletes the file; nothing reads it.
+    {
+      printf '%s\n' "$$" || {
+        rm -f "$1"
+        exit 3
+      }
+    } >"$1"
   ) 2>/dev/null
 }
 
@@ -224,13 +227,22 @@ _gos_reclaim_stale_partial_lock() {
   return "$reclaimed"
 }
 
-# Remove a reclaim guard left by a crash. One with a live pid is not empty, so
-# rmdir keeps it.
+# Remove a reclaim guard left by a crash; rmdir keeps one that still has a pid.
+# A guard lasts milliseconds, so an old one is a crash even if its pid is empty
+# or now belongs to another process.
 _gos_remove_stale_reclaim_guard() {
-  case "$(_gos_lock_state "$1")" in
-    stale\|*) rm -f "${1}/pid" 2>/dev/null || true ;;
+  local guard="$1" state mtime now
+  state=$(_gos_lock_state "$guard")
+  mtime=$(_gos_file_mtime "$guard") || mtime=""
+  now=$(date +%s 2>/dev/null) || now=""
+  case "$mtime$now" in
+    *[!0-9]*) ;;
+    *) [ -z "$mtime" ] || [ -z "$now" ] || [ "$((now - mtime))" -lt 60 ] || state="stale|" ;;
   esac
-  rmdir "$1" 2>/dev/null
+  case "$state" in
+    stale\|*) rm -f "${guard}/pid" 2>/dev/null || true ;;
+  esac
+  rmdir "$guard" 2>/dev/null
 }
 
 _gos_acquire_partial_lock() {
@@ -2691,10 +2703,11 @@ _gos_report_existing_lock() {
 }
 
 # Claim the directory mkdir just reported as created, and record it as held so
-# the EXIT trap can release it. Returns 1 if another process owns it.
+# the EXIT trap can release it. Returns 1 if another process owns it or did
+# until just now, so a missing pid file alone never means the lock is free.
 _gos_claim_lock() {
   local lock_dir="$1" slot="$2" pid_file="${1}/pid" host_file="${1}/host"
-  local local_host="" lock_var="GOS_LOCK_DIR" pid_written_var="_GOS_LOCK_PID_WRITTEN"
+  local local_host="" claim_status=0 lock_var="GOS_LOCK_DIR" pid_written_var="_GOS_LOCK_PID_WRITTEN"
   if [ "$slot" = "versions" ]; then
     lock_var="GOS_VERSIONS_LOCK_DIR"
     pid_written_var="_GOS_VERSIONS_LOCK_PID_WRITTEN"
@@ -2702,7 +2715,8 @@ _gos_claim_lock() {
   printf -v "$pid_written_var" false
   printf -v "$lock_var" '%s' "$lock_dir"
   local_host=$(_gos_lock_host)
-  if _gos_claim_pid_file "$pid_file"; then
+  _gos_claim_pid_file "$pid_file" || claim_status=$?
+  if [ "$claim_status" -eq 0 ]; then
     printf -v "$pid_written_var" true
     if [ -n "$local_host" ]; then
       # The group silences bash's own error about a failed redirection.
@@ -2710,20 +2724,26 @@ _gos_claim_lock() {
     fi
     return 0
   fi
-  _gos_init_os
-  if [ -d "$lock_dir" ] && [ ! -e "$pid_file" ] \
-    && [ "$(_gos_os)" != "windows" ] && command -v sudo &>/dev/null; then
-    # Root created the directory. One call with a fixed umask, so an interrupt
-    # never leaves files this user cannot read and release.
-    # shellcheck disable=SC2016
-    if sudo sh -c 'trap "" HUP INT TERM; umask 022; set -C; : >"$1" || exit 1; [ -z "$3" ] || printf "%s\n" "$3" >|"$2"; printf "%s\n" "$4" >|"$1" || { rm -f "$1"; exit 1; }' \
-      sh "$pid_file" "$host_file" "$local_host" "$$" >/dev/null 2>&1; then
-      printf -v "$pid_written_var" true
-      return 0
+  if [ "$claim_status" -ne 3 ] && [ -d "$lock_dir" ] && [ ! -w "$lock_dir" ]; then
+    claim_status=2
+    _gos_init_os
+    if [ ! -e "$pid_file" ] && [ "$(_gos_os)" != "windows" ] && command -v sudo &>/dev/null; then
+      # Root created the directory. One call with a fixed umask, so an interrupt
+      # never leaves files this user cannot read and release. Status 17 means
+      # sudo worked but the pid file could not be created.
+      # shellcheck disable=SC2016
+      sudo sh -c 'trap "" HUP INT TERM; umask 022; set -C; { printf "%s\n" "$4" || { rm -f "$1"; exit 3; }; } >"$1" || exit 17; [ -z "$3" ] || printf "%s\n" "$3" >|"$2" || :' \
+        sh "$pid_file" "$host_file" "$local_host" "$$" >/dev/null 2>&1 && claim_status=0 || claim_status=$?
+      if [ "$claim_status" -eq 0 ]; then
+        printf -v "$pid_written_var" true
+        return 0
+      fi
     fi
+    # With no answer from sudo, only a pid file shows that the race was lost.
+    [ "$claim_status" -eq 17 ] || [ ! -x "$lock_dir" ] || [ -e "$pid_file" ] || claim_status=3
   fi
   # Nobody could write a pid: keep the lock on mkdir's word.
-  [ ! -x "$lock_dir" ] || [ -e "$pid_file" ] || return 0
+  [ "$claim_status" -ne 3 ] || return 0
   printf -v "$lock_var" '%s' ''
   return 1
 }
@@ -2764,6 +2784,10 @@ _gos_acquire_lock_path() {
       if mkdir_output=$(_gos_sudo_for "$lock_dir" mkdir -m 0755 "$lock_dir" 2>&1); then
         _gos_claim_lock "$lock_dir" "$slot" && return 0
       elif [ ! -d "$lock_dir" ]; then
+        # Another process took the lock and released it since our attempts.
+        if [ ! -e "$lock_dir" ] && [ ! -L "$lock_dir" ]; then
+          case "$mkdir_output" in *"File exists") continue ;; esac
+        fi
         _gos_fail_unwritable "$lock_dir" "could not create gos lock at ${lock_dir}" "$mkdir_output"
         return 1
       fi

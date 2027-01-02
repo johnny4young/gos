@@ -1473,6 +1473,55 @@ run_racing release-bin bash -c '
 assert_status 0 "$status" "release during another claim" "$output"
 [ -z "$output" ] || fail "release during another claim: ${output}"
 
+# The holder may delete its pid right after our claim failed. That is a release
+# in progress, not a directory nobody can write to.
+run_racing bin bash -c '
+  . "$1"
+  eval "real$(declare -f _gos_claim_pid_file)"
+  _gos_claim_pid_file() {
+    local claim_status=0
+    printf "4242\n" >"$1"
+    real_gos_claim_pid_file "$1" || claim_status=$?
+    rm -f "$1"
+    return "$claim_status"
+  }
+  mkdir "$2/releasing.gos-lock"
+  _gos_acquire_lock_path "$2/releasing.gos-lock" install true
+' bash "$sourceable_script" "$case_dir"
+assert_status 5 "$status" "claim lost to a holder that is releasing" "$output"
+
+# A full disk leaves no pid, but the lock is still taken and released.
+run_gos "$case_dir" bash -c '
+  . "$1"
+  _gos_claim_pid_file() { return 3; }
+  _gos_acquire_lock_path "$2/full-disk.gos-lock" install true
+  [ "$GOS_LOCK_DIR" = "$2/full-disk.gos-lock" ] && [ -d "$GOS_LOCK_DIR" ] || exit 1
+  _gos_release_lock
+  [ ! -e "$2/full-disk.gos-lock" ]
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "lock without room for a pid" "$output"
+
+# The lock can come and go between both mkdir attempts and the check after them.
+mkdir -p "${case_dir}/brief-bin"
+cat >"${case_dir}/brief-bin/mkdir" <<'BRIEF_MKDIR'
+#!/usr/bin/env bash
+case "${!#}" in
+  *.gos-lock)
+    printf 'x' >>"$GOS_TEST_MKDIR_CALLS"
+    if [ "$(wc -c <"$GOS_TEST_MKDIR_CALLS" | tr -d ' ')" -le 2 ]; then
+      echo "mkdir: ${!#}: File exists" >&2
+      exit 1
+    fi
+    ;;
+esac
+exec "$GOS_TEST_REAL_MKDIR" "$@"
+BRIEF_MKDIR
+chmod +x "${case_dir}/brief-bin/mkdir"
+run_racing brief-bin env GOS_TEST_MKDIR_CALLS="${case_dir}/mkdir-calls" \
+  bash -c '. "$1"; _gos_acquire_lock_path "$2" install true; [ -s "$2/pid" ]' \
+  bash "$sourceable_script" "${case_dir}/brief.gos-lock"
+assert_status 0 "$status" "lock released between two mkdir attempts" "$output"
+
 # Two processes that find the same crashed download must not both reclaim it.
 run_racing bin bash -c '
   . "$1"
@@ -1491,6 +1540,18 @@ run_gos "$case_dir" bash "$script" prune
 printf '99999999\n' >"${reclaim_guard}/pid"
 run_gos "$case_dir" bash "$script" prune
 [ ! -e "$reclaim_guard" ] || fail "prune kept a crashed reclaim guard: ${output}"
+# A crash can leave an empty pid, and a later process can reuse a recorded one.
+mkdir "$reclaim_guard"
+: >"${reclaim_guard}/pid"
+run_gos "$case_dir" bash "$script" prune
+[ -e "${reclaim_guard}/pid" ] || fail "prune removed a new reclaim guard with no pid yet: ${output}"
+for guard_pid in "" "$$"; do
+  mkdir -p "$reclaim_guard"
+  printf '%s' "$guard_pid" >"${reclaim_guard}/pid"
+  touch -t 202001010000 "$reclaim_guard"
+  run_gos "$case_dir" bash "$script" prune
+  [ ! -e "$reclaim_guard" ] || fail "prune kept an old reclaim guard with pid '${guard_pid}': ${output}"
+done
 
 # The winner records its pid after our own write failed, right before sudo runs.
 mkdir -p "${case_dir}/sudo-bin" "${case_dir}/sudo-probe"
@@ -1502,6 +1563,12 @@ else
 "$GOS_TEST_REAL_CHMOD" 755 "$GOS_TEST_RACED_LOCK"
 printf '%s\n' "$GOS_TEST_HOLDER" >"${GOS_TEST_RACED_LOCK}/pid"
 "$@"
+status=$?
+if [ -n "${GOS_TEST_HOLDER_RELEASES:-}" ]; then
+  rm -f "${GOS_TEST_RACED_LOCK}/pid"
+  "$GOS_TEST_REAL_CHMOD" 555 "$GOS_TEST_RACED_LOCK"
+fi
+exit "$status"
 RACY_SUDO
   chmod +x "${case_dir}/sudo-bin/sudo"
   raced_lock="${case_dir}/sudo.gos-lock"
@@ -1513,5 +1580,12 @@ RACY_SUDO
   [ "$status" -ne 0 ] || fail "a root-owned lock was claimed twice: ${output}"
   assert_contains "$output" "another gos operation is running (pid $$)" "root-owned mkdir race"
   [ "$(<"${raced_lock}/pid")" = "$$" ] || fail "sudo replaced the holder's pid"
+  rm -f "${raced_lock}/pid"
+  chmod 555 "$raced_lock"
+  run_racing sudo-bin env PATH="${case_dir}/sudo-bin:${case_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_TEST_REAL_CHMOD="$real_chmod" GOS_TEST_RACED_LOCK="$raced_lock" GOS_TEST_HOLDER="$$" GOS_TEST_HOLDER_RELEASES=1 \
+    bash -c '. "$1"; _gos_acquire_lock_path "$2" install true' bash "$sourceable_script" "$raced_lock"
+  assert_status 5 "$status" "sudo claim lost to a holder that is releasing" "$output"
+  chmod 755 "$raced_lock"
 fi
 pass "a lock has one owner even when mkdir succeeds for two callers"

@@ -163,7 +163,9 @@ the lock still belongs to this process (`pid` and `host`) before removing it.
 report success to two racing callers; `.partial.lock` and its `.reclaim`
 guard work the same way. Release
 deletes `pid` last and then calls `rmdir`, so it cannot remove a claim made in
-between. If nobody can write `pid`, a mutation lock still relies on `mkdir` alone.
+between. If neither the user nor `sudo` can write `pid`, a mutation lock still
+relies on `mkdir` alone. `prune` and `self-uninstall` clear a `.reclaim` guard
+whose process is dead or that is at least 60 seconds old.
 Locks and parent directories created through `sudo` get explicit `0755`/`0644`
 modes, so a strict root umask cannot hide them from the user; release reads its
 own lock with `sudo cat` if it still cannot be read. Parent directories that gos
