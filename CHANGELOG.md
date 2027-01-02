@@ -28,6 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **Security:** `GOS_DOWNLOAD_MIRROR` with a query, fragment, whitespace or control byte is now rejected before an archive is requested (exit `2`) without printing the URL, multiple trailing slashes are stripped, and `gos doctor` (text and `--json`) hides the configured mirror. A `user:password@` in the URL is still accepted, and `curl` no longer expands `[]{}` in URLs, which made it print a mirror URL and its password when they did not balance.
 - On Windows, `install`, `verify` and `platforms` no longer keep the CRLF line endings of native `jq.exe` or `python3`, which caused false checksum mismatches, and a `null` or mistyped go.dev feed field is skipped instead of crashing a feed query or printing `null` or `None`.
 - **Security:** On hosts without `curl`, `gos` and `install.sh` now run `wget` with `-e netrc=off` for every download except overridden `GOS_SUMDB_URL` and `GOS_GOPROXY_URL` endpoints, matching `curl`, so `~/.netrc` credentials are no longer offered to `go.dev`, `dl.google.com`, `GOS_DOWNLOAD_MIRROR` or GitHub. A private `GOS_DOWNLOAD_MIRROR` that relied on `~/.netrc` under `wget` now fails with exit `3`, as it already did with `curl` unless `~/.curlrc` enables netrc.
 - Two `gos` processes started at the same moment can no longer both hold the install, versions, self-update or partial-download lock on systems whose `mkdir` reports success to both, such as Ubuntu 26.04 with uutils coreutils.

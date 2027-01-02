@@ -1086,25 +1086,32 @@ _gos_version_dir_for() {
   printf '%s/go%s' "$GOS_VERSIONS_DIR" "$1"
 }
 
-# Validate the optional archive download mirror. HTTPS is required because the
-# download helpers refuse plaintext HTTP, and a malformed value should fail
-# fast instead of producing confusing 404s.
+# Validate the optional archive download mirror without echoing it: the value may
+# hold a secret. user:password@ stays accepted, unlike GOS_SUMDB_URL, because gos
+# does not turn ~/.netrc on for the mirror.
 _gos_validate_mirror() {
   [ -z "$GOS_DOWNLOAD_MIRROR" ] && return 0
+  local LC_ALL=C authority
   case "$GOS_DOWNLOAD_MIRROR" in
-    https://*[!/]*) ;;
-    *)
-      _gos_fail usage "GOS_DOWNLOAD_MIRROR='${GOS_DOWNLOAD_MIRROR}' must be an https:// URL."
-      return 1
+    *[[:space:][:cntrl:]?#]*) ;;
+    https://*)
+      authority="${GOS_DOWNLOAD_MIRROR#https://}"
+      authority="${authority%%/*}"
+      case "$authority" in
+        *@*@*) ;; # an unescaped '@' in the password; curl cuts at the first
+        *) _gos_is_valid_https_base_url "https://${authority##*@}" && return 0 ;;
+      esac
       ;;
   esac
+  _gos_fail usage "GOS_DOWNLOAD_MIRROR must be an https:// base URL without a query, a fragment, spaces, or control characters; percent-encode special characters in the password."
+  return 1
 }
 
 # Base URL that Go archives are downloaded from. The mirror only replaces the
 # archive source; the version feed and checksum metadata still come from go.dev.
 _gos_archive_base_url() {
   if [ -n "$GOS_DOWNLOAD_MIRROR" ]; then
-    printf '%s' "${GOS_DOWNLOAD_MIRROR%/}"
+    _gos_strip_trailing_slashes "$GOS_DOWNLOAD_MIRROR"
   else
     printf '%s' "https://go.dev/dl"
   fi
@@ -1154,7 +1161,8 @@ _gos_http_get() {
   local url="$1" output="${2:-}" mode="${3:-}"
   if command -v curl &>/dev/null; then
     local -a args
-    args=(--proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15)
+    # Unbalanced []{} would otherwise make curl print the URL, password included.
+    args=(--globoff --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15)
     [ "$mode" = "netrc" ] && args=("${args[@]}" --netrc-optional)
     if [ -n "$output" ]; then
       args=("${args[@]}" --speed-limit 1024 --speed-time 30 --compressed)
@@ -10061,9 +10069,9 @@ cmd_doctor() {
 
   if [ -n "$GOS_DOWNLOAD_MIRROR" ]; then
     if mirror_error=$(_gos_validate_mirror 2>&1); then
-      _gos_doctor_check "ok" "mirror" "archive downloads use ${GOS_DOWNLOAD_MIRROR}"
+      _gos_doctor_check "ok" "mirror" "custom HTTPS mirror configured via GOS_DOWNLOAD_MIRROR (value hidden)"
     else
-      _gos_doctor_check "problem" "mirror" "$mirror_error" "Set GOS_DOWNLOAD_MIRROR to an https:// URL or unset it."
+      _gos_doctor_check "problem" "mirror" "$mirror_error" "Set GOS_DOWNLOAD_MIRROR to an https:// base URL without a query or fragment, or unset it."
     fi
   fi
 
@@ -10974,7 +10982,7 @@ GOS_INSTALL_DIR|gos|/usr/local/go|Where Go gets installed. Override to install w
 GOS_VERSIONS_DIR|gos|unset|Opt-in side-by-side layout (e.g. $HOME/.gos/versions). Each version installs to $GOS_VERSIONS_DIR/go<version> and GOS_INSTALL_DIR becomes a symlink to the active one, so switching is instant. The versions root must not be /, equal to, or inside GOS_INSTALL_DIR. Requires symlink support (macOS, Linux, WSL).
 GOS_CACHE_DIR|gos|$XDG_CACHE_HOME/gos or $HOME/.cache/gos|Where verified Go archives, resumable partial downloads, and discovery-only feed metadata are cached. Must be an absolute path. Clear it with gos prune.
 GOS_ARCH|gos|auto-detected|Override the target Go architecture (amd64, arm64, 386, armv6l, ppc64le, ppc64, s390x, riscv64, loong64). By default gos detects the architecture from uname -m, and selects arm64 on macOS when running under Rosetta 2, or amd64 on Apple Silicon for Go releases before 1.16, which have no arm64 build. When set, gos install, gos use and gos latest replace an installed version of another architecture, while gos run, gos each and gos bisect refuse it with exit 2.
-GOS_DOWNLOAD_MIRROR|gos|unset|HTTPS base URL to download Go archives from (e.g. https://golang.google.cn/dl behind restrictive networks). Checksums are still resolved from go.dev, and mirror downloads fail closed when they cannot be verified.
+GOS_DOWNLOAD_MIRROR|gos|unset|HTTPS base URL to download Go archives from (e.g. https://golang.google.cn/dl behind restrictive networks). Checksums are still resolved from go.dev, and mirror downloads fail closed when they cannot be verified. Must not contain a query, fragment, or spaces; a user:password@ is visible to other local users in ps.
 GOS_REQUIRE_CHECKSUM|gos,install.sh,install.ps1|unset|Checksum verification is fail-closed by default in gos. Set to 1 to enforce strict verification explicitly (disallowing GOS_ALLOW_UNVERIFIED=1) and to make unpinned install.sh/install.ps1 runs fail closed. Set to feed to additionally require the digest to come from the go.dev downloads feed (cross-origin), rejecting the same-origin .sha256 fallback.
 GOS_ALLOW_UNVERIFIED|gos|unset|Set to 1 to allow installing an archive when checksum metadata or a local SHA256 tool is unavailable. Cannot be combined with GOS_REQUIRE_CHECKSUM; never applies to GOS_DOWNLOAD_MIRROR, gos verify, or gos self-update.
 GOS_VERIFY|gos|unset|Optional independent toolchain verification mode for Go 1.21+. Set to sumdb to fetch the h1: dirhash over HTTPS from sum.golang.org and verify the proxy.golang.org toolchain module zip and extracted files byte-for-byte before activation and during gos verify. With python3, also checks the Ed25519 signature of sum.golang.org and that the record is in the signed tree; without it, gos says that the signature was not checked. Fails closed with exit 4 on any mismatch or fetch error.
