@@ -960,6 +960,12 @@ _gos_versions_mode() {
   [ -n "$GOS_VERSIONS_DIR" ]
 }
 
+# Validate GOS_INSTALL_DIR in a subshell so diagnostic callers do not mutate
+# classified error globals when GOS_INSTALL_DIR is invalid.
+_gos_install_dir_is_valid() {
+  (_gos_validate_install_dir "$GOS_INSTALL_DIR") >/dev/null 2>&1
+}
+
 # Validate GOS_VERSIONS_DIR in a subshell so diagnostic callers do not mutate
 # classified error globals when GOS_VERSIONS_DIR is invalid.
 _gos_versions_dir_is_valid() {
@@ -5182,11 +5188,26 @@ _gos_json_array_from_lines() {
 
 _gos_path_is_under() {
   local path="$1" dir="$2"
-  dir="${dir%/}"
+  while [ -n "$dir" ] && [ "$dir" != "${dir%/}" ]; do
+    dir="${dir%/}"
+  done
+  [ -n "$dir" ] || return 1
   case "$path" in
     "$dir" | "$dir"/*) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+_gos_path_is_managed() {
+  local path="$1"
+  [ -n "$path" ] || return 1
+  if _gos_path_is_under "$path" "$GOS_INSTALL_DIR" && _gos_install_dir_is_valid; then
+    return 0
+  fi
+  if _gos_versions_mode && _gos_path_is_under "$path" "$GOS_VERSIONS_DIR" && _gos_versions_dir_is_valid; then
+    return 0
+  fi
+  return 1
 }
 
 _gos_active_go_path() {
@@ -6841,7 +6862,7 @@ cmd_which() {
       _gos_error "no go binary found on PATH."
       return 1
     fi
-    if _gos_path_is_under "$go_path" "$GOS_INSTALL_DIR"; then
+    if _gos_path_is_managed "$go_path"; then
       managed="true"
     fi
   fi
@@ -7355,7 +7376,7 @@ cmd_status() {
   go_path=$(_gos_active_go_path 2>/dev/null) || go_path=""
   source="none"
   if [ -n "$go_path" ]; then
-    if _gos_path_is_under "$go_path" "$GOS_INSTALL_DIR"; then
+    if _gos_path_is_managed "$go_path"; then
       source="managed"
     else
       source="path"
@@ -9408,8 +9429,7 @@ cmd_doctor() {
       hw_arm64=$(_gos_sysctl -n hw.optional.arm64 2>/dev/null) || hw_arm64=""
     fi
     if [ "$hw_arm64" = "1" ]; then
-      if [ -n "$go_path" ] \
-        && { _gos_path_is_under "$go_path" "$GOS_INSTALL_DIR" || { _gos_versions_mode && _gos_path_is_under "$go_path" "$GOS_VERSIONS_DIR"; }; }; then
+      if _gos_path_is_managed "$go_path"; then
         [ "$go_valid" = "true" ] && managed_go_version="$go_version"
       elif [ -x "${go_bin}/go" ]; then
         managed_go_version=$(_gos_run_go_version "${go_bin}/go" 2>/dev/null) || managed_go_version=""

@@ -28,7 +28,7 @@
         "path",
         "none"
       ],
-      "description": "Where the active go comes from: managed (GOS_INSTALL_DIR), path (another go on PATH), or none."
+      "description": "Where the active go comes from: managed (GOS_INSTALL_DIR or GOS_VERSIONS_DIR), path (another go on PATH), or none."
     },
     "go_path": {
       "type": [
