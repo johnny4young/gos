@@ -1645,34 +1645,26 @@ _gos_supported_minors() {
   return 1
 }
 
+# Set _GOS_SUPPORTED_MINORS to a fresh support window, fetching the default feed
+# when no fresh cache has one. Call it in the parent shell: a command
+# substitution would lose the network exit code.
 _GOS_SUPPORTED_MINORS=""
-# Resolve a fresh "<newest>|<older>" support window into _GOS_SUPPORTED_MINORS.
-# Runs in the parent shell so network failures keep exit 3 classification.
 _gos_resolve_supported_minors() {
-  local window=""
-  _GOS_SUPPORTED_MINORS=""
   _gos_validate_feed_ttl || return 1
+  _GOS_SUPPORTED_MINORS=$(_gos_supported_minors) || _GOS_SUPPORTED_MINORS=""
+  case "$_GOS_SUPPORTED_MINORS" in
+    '' | *'|stale') ;;
+    *) return 0 ;;
+  esac
 
-  if window=$(_gos_supported_minors); then
-    case "$window" in
-      *'|stale') window="" ;;
-    esac
-  else
-    window=""
+  if ! _gos_feed_json false true >/dev/null; then
+    _gos_fail network "could not fetch the Go version list. Check your internet connection."
+    return 1
   fi
-
-  if [ -z "$window" ]; then
-    if ! _gos_feed_json false true >/dev/null; then
-      _gos_fail network "could not fetch the Go version list. Check your internet connection."
-      return 1
-    fi
-    window=$(_gos_supported_minors_from_json "$GOS_FEED_JSON_DEFAULT") || {
-      _gos_fail network "could not determine supported Go versions from the go.dev feed."
-      return 1
-    }
-  fi
-
-  _GOS_SUPPORTED_MINORS="$window"
+  _GOS_SUPPORTED_MINORS=$(_gos_supported_minors_from_json "$GOS_FEED_JSON_DEFAULT") || {
+    _gos_fail network "could not determine supported Go versions from the go.dev feed."
+    return 1
+  }
 }
 
 # Report whether a Go version falls within the two supported stable release
@@ -6799,30 +6791,15 @@ _gos_newest_per_minor() {
   '
 }
 
-# Keep only stable versions whose X.Y minor matches either supported release
-# line. Uses awk so zero matches exit 0 under pipefail, and skips blank lines.
+# Keep only stable versions in the "<newest>|<older>" window, which doubles as
+# the regex alternation. No match is an empty list, not a failure.
 _gos_filter_supported_versions() {
-  local newest="$1" older="$2"
-  LC_ALL=C awk -v newest="$newest" -v older="$older" '
-    {
-      line = $0
-      sub(/\r$/, "", line)
-      v = line
-      sub(/^go/, "", v)
-      if (v ~ /^[0-9]+\.[0-9]+(\.[0-9]+)?$/) {
-        split(v, parts, ".")
-        minor = parts[1] "." parts[2]
-        if (minor == newest || minor == older) {
-          print line
-        }
-      }
-    }
-  '
+  grep -E "^go(${1//./[.]})([.][0-9]+)?\$" || [ "$?" -eq 1 ]
 }
 
 cmd_list() {
   local versions installed="false" minor_only="false" supported="false"
-  local support_newest="" support_older="" supported_minors="" current arg
+  local supported_minors current arg
   for arg in "$@"; do
     case "$arg" in
       --json) GOS_OUTPUT_JSON=1 ;;
@@ -6840,18 +6817,14 @@ cmd_list() {
   if [ "$installed" = "true" ]; then
     if [ "$supported" = "true" ]; then
       _gos_resolve_supported_minors || return 1
-      support_newest="${_GOS_SUPPORTED_MINORS%%|*}"
-      support_older="${_GOS_SUPPORTED_MINORS#*|}"
+      supported_minors="$_GOS_SUPPORTED_MINORS"
     fi
-    versions=$(_gos_installed_versions | _gos_sort_versions)
-    if [ -n "$versions" ] && [ "$supported" = "true" ]; then
-      versions=$(printf '%s\n' "$versions" | _gos_filter_supported_versions "$support_newest" "$support_older")
+    versions=$(_gos_installed_versions | _gos_sort_versions | sed 's/^/go/')
+    if [ "$supported" = "true" ]; then
+      versions=$(printf '%s\n' "$versions" | _gos_filter_supported_versions "$supported_minors")
     fi
-    if [ -n "$versions" ] && [ "$minor_only" = "true" ]; then
+    if [ "$minor_only" = "true" ]; then
       versions=$(printf '%s\n' "$versions" | _gos_newest_per_minor)
-    fi
-    if [ -n "$versions" ]; then
-      versions=$(printf '%s\n' "$versions" | sed 's/^/go/')
     fi
     if _gos_json_enabled; then
       current=$(_gos_current)
@@ -6904,15 +6877,13 @@ EOF
       _gos_fail network "could not determine supported Go versions from the go.dev feed."
       return 1
     }
-    support_newest="${supported_minors%%|*}"
-    support_older="${supported_minors#*|}"
   fi
 
   versions=$(_gos_list_versions) || return 1
-  if [ -n "$versions" ] && [ "$supported" = "true" ]; then
-    versions=$(printf '%s\n' "$versions" | _gos_filter_supported_versions "$support_newest" "$support_older")
+  if [ "$supported" = "true" ]; then
+    versions=$(printf '%s\n' "$versions" | _gos_filter_supported_versions "$supported_minors")
   fi
-  if [ -n "$versions" ] && [ "$minor_only" = "true" ]; then
+  if [ "$minor_only" = "true" ]; then
     versions=$(printf '%s\n' "$versions" | _gos_newest_per_minor)
   fi
 

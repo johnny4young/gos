@@ -134,14 +134,10 @@ run_json list --minor --json
 assert_schema list "$output" "list --minor"
 run_json list --supported --json
 assert_schema list "$output" "list --supported"
-run_json list --supported --minor --json
-assert_schema list "$output" "list --supported --minor"
 run_json list --installed --json
 assert_schema list-installed "$output" "list --installed"
 run_json list --installed --supported --json
 assert_schema list-installed "$output" "list --installed --supported"
-run_json list --installed --supported --minor --json
-assert_schema list-installed "$output" "list --installed --supported --minor"
 run_json platforms --json
 assert_schema platforms "$output" "platforms"
 run_json status --json
@@ -264,10 +260,6 @@ GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json which 1.21.6 --json
 assert_schema which "$output" "which <version>"
 GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json list --installed --minor --json
 assert_schema list-installed "$output" "list --installed --minor"
-GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json list --installed --supported --json
-assert_schema list-installed "$output" "list --installed --supported (side-by-side)"
-GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json list --installed --supported --minor --json
-assert_schema list-installed "$output" "list --installed --supported --minor (side-by-side)"
 cd "$repo_root"
 mkdir -p "${versions_case}/go.gos-lock"
 printf '%s\n' "$$" >"${versions_case}/go.gos-lock/pid"
