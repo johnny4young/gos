@@ -486,6 +486,20 @@ exit 1'
     perm_path="${fake_bin}:${tools_bin}" run_perm "${ro_parent}/go" "$script" install 1.21.6
     assert_refused "missing sudo" "(sudo is not installed)"
 
+    # A parent that only looks writable: plain mkdir fails first, then sudo refuses.
+    mkdir "${perm_case}/eperm-bin"
+    cat >"${perm_case}/eperm-bin/mkdir" <<FAKE_MKDIR
+#!/usr/bin/env bash
+case "\$*" in
+  *gos-lock*) echo "mkdir: gos-lock: Operation not permitted" >&2; exit 1 ;;
+esac
+exec "$(command -v mkdir)" "\$@"
+FAKE_MKDIR
+    chmod +x "${perm_case}/eperm-bin/mkdir"
+    perm_path="${perm_case}/eperm-bin:${perm_bin}:${fake_bin}:${original_path}" \
+      run_perm "${perm_case}/go" "$script" install 1.21.6
+    assert_refused "refused sudo after a failed plain mkdir" "(sudo: a password is required)"
+
     # JSON must be UTF-8 whatever the encoding of sudo's message.
     fake_sudo "printf 'sudo: contrase\\361a requerida\\n' >&2; exit 1"
     run_perm "${ro_parent}/go" "$script" install 1.21.6 --json

@@ -2119,14 +2119,15 @@ _gos_fail_unwritable() {
   while IFS= read -r line; do
     case "$line" in
       mkdir:* | /*/mkdir:*) [ -n "$ran" ] || ran="$line" ;;
-      sudo:*) said="$line" ;;
+      # After a failed plain mkdir, sudo may refuse the retry.
+      sudo:*) said="$line" ran="" ;;
       *) [ -n "$first" ] || first="$line" ;;
     esac
   done <<<"$output"
   detail="${ran:-$first}"
   if [ -z "$ran" ] && ! _gos_is_root; then
     detail="${said:-$first}"
-    if _gos_needs_sudo "$path"; then
+    if [ -n "$said" ] || _gos_needs_sudo "$path"; then
       command -v sudo &>/dev/null || detail="sudo is not installed"
       if [ ! -e "$path" ] && [ ! -L "$path" ]; then permission="true"; fi
     fi
