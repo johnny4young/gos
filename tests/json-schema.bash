@@ -18,14 +18,15 @@ json_commands=$(sed -n 's/^GOS_JSON_COMMANDS="\(.*\)"$/\1/p' "$script")
 [ -n "$json_commands" ] || fail "could not read GOS_JSON_COMMANDS"
 schema_for_command() {
   case "$1" in
+    latest | install | rollback) echo "activation" ;;
     list) echo "list list-installed" ;;
-    use) echo "use-print" ;;
+    use) echo "use-print activation" ;;
     __commands) echo "commands" ;;
     __env) echo "env-reference" ;;
     *) echo "$1" ;;
   esac
 }
-for command_name in $json_commands use; do
+for command_name in $json_commands; do
   for schema_name in $(schema_for_command "$command_name"); do
     [ -f "${schema_dir}/${schema_name}.schema.json" ] || fail "gos ${command_name} --json has no schema docs/schema/${schema_name}.schema.json"
   done
@@ -114,6 +115,15 @@ run_gos "$case_dir" bash "$script" install 1.21.6
 run_json check --json
 [ "$status" -eq 0 ] || fail "check --json failed: ${output} $(cat "${case_dir}/stderr")"
 assert_schema check "$output" "check"
+assert_contains "$output" '"latest_patch":"go1.20.0","patch_behind":true' "check schema patch fields (default 1.20rc1)"
+GOS_TEST_GO_VERSION="1.21.6" run_json check --json
+[ "$status" -eq 0 ] || fail "check --json current failed: ${output} $(cat "${case_dir}/stderr")"
+assert_schema check "$output" "check (patch current)"
+assert_contains "$output" '"latest_patch":"go1.21.6","patch_behind":false' "check schema patch fields (current)"
+GOS_TEST_GO_VERSION="1.21.0" run_json check --json
+[ "$status" -eq 0 ] || fail "check --json behind failed: ${output} $(cat "${case_dir}/stderr")"
+assert_schema check "$output" "check (patch behind)"
+assert_contains "$output" '"latest_patch":"go1.21.6","patch_behind":true' "check schema patch fields (behind)"
 run_json current --json
 assert_schema current "$output" "current (found)"
 GOS_TEST_GO_BROKEN=1 run_json current --json
@@ -160,6 +170,7 @@ assert_schema doctor "$output" "doctor (rosetta)"
 GOS_TEST_GO_VERSION="1.19.9" run_json check --json
 assert_schema check "$output" "check (unsupported)"
 assert_contains "$output" '"supported":false' "check unsupported flag"
+assert_contains "$output" '"latest_patch":null,"patch_behind":null' "check unsupported patch fields"
 GOS_TEST_GO_VERSION="1.19.9" run_json current --json
 assert_schema current "$output" "current (unsupported)"
 assert_contains "$output" '"supported":false' "current unsupported flag"
@@ -202,6 +213,7 @@ assert_contains "$output" '"layout":"side-by-side"' "status side-by-side layout"
 assert_contains "$output" '"project":{"version":"go1.21"' "status project object"
 GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json use --print --json
 assert_schema use-print "$output" "use --print"
+assert_contains "$output" '"directive":null' "use --print schema directive for .go-version"
 printf '1.24\033[31mINJ\n' >"${project_dir}/.go-version"
 GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json status --json
 assert_schema status "$output" "status (invalid pin)"
@@ -224,6 +236,15 @@ cd "${ws_project}/child"
 GOWORK="" GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json use --print --json
 assert_schema use-print "$output" "use --print (go.work)"
 assert_contains "$output" '"source":"'"${ws_project}/go.work"'"' "use --print schema cites go.work"
+assert_contains "$output" '"directive":"go"' "use --print schema directive for go.work"
+tc_project="${case_dir}/tc-project"
+mkdir -p "$tc_project"
+printf 'module example.com/tc\n\ngo 1.21.0\ntoolchain go1.21.6\n' >"${tc_project}/go.mod"
+cd "$tc_project"
+GOWORK=off GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json use --print --json
+assert_schema use-print "$output" "use --print (go.mod toolchain)"
+assert_contains "$output" '"directive":"toolchain"' "use --print schema directive for toolchain"
+cd "${ws_project}/child"
 GOWORK="" GOS_TEST_VERSIONS_DIR="${versions_case}/versions" run_json status --json
 assert_schema status "$output" "status (go.work)"
 assert_contains "$output" '"source":"'"${ws_project}/go.work"'"' "status schema cites go.work"
@@ -288,6 +309,187 @@ assert_contains "$output" '"code":"lock"' "lock error code"
 rm -rf "${case_dir}/go.gos-lock"
 pass "error documents validate for the usage, network, verification, and lock classes"
 
+# Activation commands (install, latest, use, rollback) under --json.
+# Usage: assert_activation <label> <action> <previous-version> <version>
+assert_activation() {
+  local changed="true" previous="\"$3\"" version="\"$4\""
+  [ "$2" != "unchanged" ] || changed="false"
+  [ "$3" != "null" ] || previous="null"
+  [ "$4" != "null" ] || version="null"
+  assert_status 0 "$status" "$1" "$output"
+  assert_schema activation "$output" "$1"
+  [ "$output" = "{\"action\":\"$2\",\"changed\":${changed},\"previous_version\":${previous},\"version\":${version},\"install_dir\":\"${case_dir}/go\"}" ] \
+    || fail "$1: unexpected JSON: ${output}"
+}
+
+act_case="${test_root}/activation-flat"
+case_dir="$act_case"
+GOS_TEST_GO_BROKEN=1 run_json install 1.21.6 --json
+assert_activation "install 1.21.6 --json" installed null go1.21.6
+
+GOS_TEST_GO_VERSION=1.21.6 run_json install 1.21.6 --json
+assert_activation "repeat install 1.21.6 --json" unchanged go1.21.6 go1.21.6
+
+GOS_TEST_GO_VERSION=1.21.6 run_json --json install 1.20.0
+assert_activation "leading --json install 1.20.0" installed go1.21.6 go1.20.0
+
+run_json rollback --json
+assert_activation "rollback --json" rolled_back go1.20.0 go1.21.6
+
+run_json --json rollback
+assert_activation "leading --json rollback" rolled_back go1.21.6 go1.20.0
+
+latest_case="${test_root}/activation-latest"
+case_dir="$latest_case"
+GOS_TEST_GO_BROKEN=1 run_json latest --json
+assert_activation "latest --json" installed null go1.21.6
+
+inst_latest_case="${test_root}/activation-install-latest"
+case_dir="$inst_latest_case"
+GOS_TEST_GO_BROKEN=1 run_json install latest --json
+assert_activation "install latest --json" installed null go1.21.6
+
+GOS_TEST_GO_VERSION=1.21.6 run_json use 1.20.0 --json
+assert_activation "use 1.20.0 --json" installed go1.21.6 go1.20.0
+
+use_proj="${inst_latest_case}/proj"
+mkdir -p "$use_proj"
+printf '1.21.6\n' >"${use_proj}/.go-version"
+GOS_TEST_GO_VERSION=1.20.0 run_json use "$use_proj" --json
+assert_activation "use project --json" installed go1.20.0 go1.21.6
+
+# latest with an empty slot and a newer Go already on PATH: both versions null.
+newer_case="${test_root}/activation-newer-on-path"
+case_dir="$newer_case"
+GOS_TEST_GO_VERSION=1.99.0 run_json latest --json
+assert_activation "latest --json with newer go on PATH" unchanged null null
+
+# Side-by-side activation, relink, offline bare-minor, dangling link, and fd-9 leak.
+sxs_case="${test_root}/activation-sxs"
+case_dir="$sxs_case"
+GOS_TEST_VERSIONS_DIR="${sxs_case}/versions" GOS_TEST_GO_BROKEN=1 run_json install 1.20.0 --json
+assert_activation "sxs install 1.20.0 --json" installed null go1.20.0
+
+GOS_TEST_VERSIONS_DIR="${sxs_case}/versions" GOS_TEST_GO_VERSION=1.20.0 run_json install 1.21.6 --json
+assert_activation "sxs install 1.21.6 --json" installed go1.20.0 go1.21.6
+
+GOS_TEST_VERSIONS_DIR="${sxs_case}/versions" GOS_TEST_GO_VERSION=1.21.6 run_json use 1.20.0 --json
+assert_activation "sxs activate 1.20.0 --json" activated go1.21.6 go1.20.0
+
+# Force a relink of the already-active version by hiding it from PATH.
+GOS_TEST_VERSIONS_DIR="${sxs_case}/versions" GOS_TEST_GO_BROKEN=1 run_json use 1.20.0 --json
+assert_activation "sxs relink same version --json" unchanged go1.20.0 go1.20.0
+
+# Offline bare-minor branch in cmd_use: activated, then unchanged.
+GOS_TEST_VERSIONS_DIR="${sxs_case}/versions" GOS_TEST_DOWNLOAD_MODE=fail-all GOS_TEST_GO_VERSION=1.20.0 \
+  run_json use 1.21 --json
+assert_activation "sxs offline bare-minor activate --json" activated go1.20.0 go1.21.6
+
+GOS_TEST_VERSIONS_DIR="${sxs_case}/versions" GOS_TEST_DOWNLOAD_MODE=fail-all GOS_TEST_GO_VERSION=1.21.6 \
+  run_json use 1.21 --json
+assert_activation "sxs offline bare-minor unchanged --json" unchanged go1.21.6 go1.21.6
+
+# Install over a dangling slot symlink pointing to that same version.
+rm -rf "${sxs_case}/go" "${sxs_case}/versions/go1.20.0"
+ln -s "${sxs_case}/versions/go1.20.0" "${sxs_case}/go"
+GOS_TEST_VERSIONS_DIR="${sxs_case}/versions" GOS_TEST_GO_BROKEN=1 run_json install 1.20.0 --json
+assert_activation "install over dangling link --json" installed null go1.20.0
+
+# A process left behind by `go version` must not keep the JSON stdout open: then
+# the capture below would end only after the sidecar.
+leak_pids="${sxs_case}/sidecar.pids"
+cat >"${sxs_case}/versions/go1.20.0/bin/go" <<LEAK_GO
+#!/usr/bin/env bash
+sleep 30 </dev/null >/dev/null 2>&1 &
+printf '%s\n' "\$!" >>"${leak_pids}"
+echo "go version go1.20.0 darwin/arm64"
+LEAK_GO
+GOS_TEST_VERSIONS_DIR="${sxs_case}/versions" GOS_TEST_GO_VERSION=1.21.6 run_json use 1.20.0 --json
+# shellcheck disable=SC2046 # One pid per line.
+kill $(cat "$leak_pids") 2>/dev/null || fail "a child of go version kept the JSON stdout open"
+assert_status 0 "$status" "use 1.20.0 --json with a go sidecar" "$output"
+
+# Activation error documents (network, held lock, bad argument, activation
+# failure, rollback --dry-run --json, and an errexit abort inside the command).
+err_case="${test_root}/activation-errors"
+case_dir="$err_case"
+GOS_TEST_DOWNLOAD_MODE=fail-all run_json install 1.20.0 --json
+assert_status 3 "$status" "install --json network error" "$output"
+assert_schema error "$output" "install --json error (network)"
+assert_contains "$output" '"code":"network"' "install --json network code"
+
+mkdir -p "${err_case}/go.gos-lock"
+printf '%s\n' "$$" >"${err_case}/go.gos-lock/pid"
+run_json install 1.20.0 --json
+assert_status 5 "$status" "install --json held lock error" "$output"
+assert_schema error "$output" "install --json error (lock)"
+assert_contains "$output" '"code":"lock"' "install --json lock code"
+
+# use --print --json must keep working even while the mutation lock is held.
+mkdir -p "${err_case}/locked-proj"
+printf '1.21.6\n' >"${err_case}/locked-proj/.go-version"
+run_json use --print --json "${err_case}/locked-proj"
+assert_status 0 "$status" "use --print --json while locked" "$output"
+assert_schema use-print "$output" "use --print --json while locked"
+assert_contains "$output" '"version":"go1.21.6"' "use --print --json locked version"
+rm -rf "${err_case}/go.gos-lock"
+
+run_json install 1.21.6 --bogus --json
+assert_status 2 "$status" "install --json bad argument" "$output"
+assert_schema error "$output" "install --json error (usage)"
+assert_contains "$output" '"code":"usage"' "install --json usage code"
+
+GOS_TEST_EXTRACT_MODE=bad-go run_json install 1.20.0 --json
+assert_status 1 "$status" "install --json activation failure" "$output"
+assert_schema error "$output" "install --json error (failure)"
+assert_contains "$output" '"code":"failure"' "install --json failure code"
+
+for rb_args in "rollback --dry-run --json" "--json rollback --dry-run"; do
+  # shellcheck disable=SC2086 # Intentional word splitting for subcommand arguments.
+  run_json $rb_args
+  assert_status 2 "$status" "${rb_args}" "$output"
+  assert_schema error "$output" "${rb_args}"
+  assert_contains "$output" '"code":"usage"' "${rb_args} code"
+  assert_contains "$output" "gos status --json" "${rb_args} hints status"
+done
+
+# errexit inside a wrapped activation command still aborts mid-function and emits one error JSON document on stdout.
+# shellcheck disable=SC2016 # Variables expand inside the child shell.
+GOS_TEST_STDERR_FILE="${err_case}/errexit-stderr" run_gos "$err_case" bash -c '
+  . "$1"
+  _gos_boom() {
+    echo "progress before boom"
+    false
+    echo "should not run after boom"
+  }
+  GOS_OUTPUT_JSON=1
+  _gos_run_activation _gos_boom
+' bash "$sourceable_script"
+assert_status 1 "$status" "activation errexit error document" "$output"
+assert_schema error "$output" "activation errexit error"
+assert_contains "$output" '"code":"failure"' "activation errexit error code"
+assert_contains "$(cat "${err_case}/errexit-stderr")" "progress before boom" "activation errexit keeps progress on stderr"
+assert_not_contains "$(cat "${err_case}/errexit-stderr")" "should not run after boom" "activation keeps errexit active inside command"
+
+# Even when the caller suppresses errexit, a failing activation command must not emit false-success JSON.
+# shellcheck disable=SC2016 # Variables expand inside the child shell.
+GOS_TEST_STDERR_FILE="${err_case}/suppressed-errexit-stderr" run_gos "$err_case" bash -c '
+  . "$1"
+  _gos_fail_rc() {
+    echo "progress before return"
+    return 1
+  }
+  GOS_OUTPUT_JSON=1
+  rc=0
+  _gos_run_activation _gos_fail_rc || rc=$?
+  printf "rc=%s emitted=%s\n" "$rc" "$GOS_JSON_REPORT_EMITTED" >&2
+  exit 0
+' bash "$sourceable_script"
+assert_status 0 "$status" "suppressed errexit wrapper probe" "$output"
+[ -z "$output" ] || fail "suppressed errexit emitted false-success JSON on stdout: ${output}"
+assert_contains "$(cat "${err_case}/suppressed-errexit-stderr")" "rc=1 emitted=0" "suppressed errexit propagates failure without setting emitted"
+pass "activation --json commands, side-by-side paths, fd-9 isolation, and error documents validate"
+
 # The validator itself must reject drift, or the suite proves nothing.
 if printf '{"gos_version":"1.0.0","extra":true}\n' | python3 "$validator" "${schema_dir}/version.schema.json" >/dev/null 2>&1; then
   fail "the schema validator accepted an undeclared field"
@@ -317,6 +519,7 @@ for bad in 1.10.0-corrupt 1.10.0suffix; do
       python3 - "$field" "$bad" <<'PY'
 import json, sys
 obj = {"current": "go1.21.6", "latest": "go1.21.6", "up_to_date": True, "supported": True,
+       "latest_patch": "go1.21.6", "patch_behind": False,
        "gos": {"current": "v1.10.0", "latest": "v1.10.0", "up_to_date": True}}
 obj["gos"][sys.argv[1]] = "v" + sys.argv[2]
 print(json.dumps(obj))

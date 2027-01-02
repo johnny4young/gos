@@ -381,7 +381,7 @@ jobs:
       # for both stable releases and pre-releases.
       - name: Create GitHub Release
         id: create-release
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           tag_name: ${{ needs.validate-release-ref.outputs.tag }}
           draft: true
@@ -456,10 +456,10 @@ jobs:
     steps:
       - name: Checkout the released gos source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        # The vendored bump script and the formula template ship with the
+        # The in-repo bump script and the formula template ship with the
         # released source, so check out the pushed tag (not the tap).
 
-      # On a fork the missing secret is expected and the vendored script warns
+      # On a fork the missing secret is expected and the in-repo script warns
       # and exits 0. On the canonical repository it means the key was rotated
       # or removed, and a release that silently skipped the Homebrew bump
       # would look green while brew users stayed behind.
@@ -478,7 +478,7 @@ jobs:
           # Write-enabled deploy key for johnny4young/homebrew-tap (a repo secret).
           # The default GITHUB_TOKEN is scoped to this repository only, so the
           # cross-repo push uses the deploy key instead. Absent on forks: the
-          # vendored script then warns and exits 0 so the release still succeeds.
+          # in-repo script then warns and exits 0 so the release still succeeds.
           TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
           TAG: ${{ needs.validate-release-ref.outputs.tag }}
         run: |
@@ -492,9 +492,8 @@ jobs:
           rm /tmp/gos-release.tar.gz
 
           # Regenerate Formula/gos.rb in johnny4young/homebrew-tap from the in-repo
-          # template, validate it, and push over the deploy key. The reusable bump
-          # logic lives in scripts/update-homebrew-tap.sh (vendored verbatim from the
-          # same pattern vitrine uses); only the arguments differ per app.
+          # template, validate it, and push over the deploy key using the in-repo
+          # scripts/update-homebrew-tap.sh script.
           ./scripts/update-homebrew-tap.sh \
             --kind formula \
             --name gos \
