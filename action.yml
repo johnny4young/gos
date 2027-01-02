@@ -7,7 +7,7 @@ branding:
 
 inputs:
   go-version:
-    description: 'Go version to install: exact (1.26.1), a minor (1.26 installs its newest patch), or latest. Empty resolves it from .go-version, .tool-versions, go.work, or go.mod in project-dir.'
+    description: 'Go version to install: exact (1.26.1, 1.28rc1, or 1.28.0-rc.1), a minor (1.26 installs its newest patch), or latest. Empty resolves it from .go-version, .tool-versions, go.work, or go.mod in project-dir.'
     required: false
     default: ''
   project-dir:
@@ -42,6 +42,10 @@ inputs:
     description: 'Fail the job when the installed Go minor no longer receives security patches (outside the two newest stable release lines). Emits a warning instead of failing when support status is unknown (for example during a transient feed outage).'
     required: false
     default: 'false'
+  latest-patch:
+    description: 'Install the newest patch of the minor declared by a go.mod or go.work go X.Y.Z line. Ignored for go-version, toolchain, .go-version, and .tool-versions.'
+    required: false
+    default: 'false'
 
 outputs:
   go-version:
@@ -71,6 +75,9 @@ outputs:
   supported:
     description: 'Whether the installed Go minor still receives security patches: true, false, or unknown.'
     value: ${{ steps.support.outputs.supported }}
+  patch-behind:
+    description: 'Whether a newer stable patch exists for the installed Go minor: true, false, or unknown (unknown when the feed is unavailable or lists no stable release of the installed minor, as it covers only the supported lines).'
+    value: ${{ steps.support.outputs.patch-behind }}
 
 runs:
   using: 'composite'
@@ -82,8 +89,16 @@ runs:
         INPUT_GO_VERSION: ${{ inputs.go-version }}
         INPUT_PROJECT_DIR: ${{ inputs.project-dir }}
         INPUT_INSTALL_DIR: ${{ inputs.install-dir }}
+        INPUT_LATEST_PATCH: ${{ inputs.latest-patch }}
       run: |
         set -euo pipefail
+        case "$INPUT_LATEST_PATCH" in
+          true | false) ;;
+          *)
+            echo "::error::latest-patch must be 'true' or 'false'"
+            exit 1
+            ;;
+        esac
         gos="${GITHUB_ACTION_PATH}/gos.sh"
         # Values written to runner command files must be single-line. Validate
         # the version before using it as a regex or emitting cache-key outputs.
@@ -95,18 +110,28 @@ runs:
         export GOS_CACHE_DIR="${HOME}/.cache/gos" GOS_VERSIONS_DIR=""
         requested="${INPUT_GO_VERSION#go}"
         manifest_file=""
+        go_line="false"
         if [ -z "$requested" ]; then
           # The same resolver a developer runs locally: gos use --print.
           requested=$(cd -- "$INPUT_PROJECT_DIR" && bash "$gos" use --print)
           requested="${requested#go}"
           echo "Project ${INPUT_PROJECT_DIR} requests Go ${requested}."
           manifest_json=$(cd -- "$INPUT_PROJECT_DIR" && bash "$gos" use --print --json 2>/dev/null) || manifest_json=""
+          patch_pattern='^[0-9]+\.[0-9]+\.[0-9]+$'
+          case "$manifest_json" in
+            *',"directive":"go"'*)
+              if [[ "$requested" =~ $patch_pattern ]]; then
+                go_line="true"
+              fi
+              ;;
+          esac
           if [ -n "$manifest_json" ]; then
             if command -v jq >/dev/null 2>&1; then
               manifest_file=$(printf '%s\n' "$manifest_json" | jq -r '.source // empty' 2>/dev/null) || manifest_file=""
             elif command -v python3 >/dev/null 2>&1; then
               manifest_file=$(printf '%s\n' "$manifest_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("source") or "")' 2>/dev/null) || manifest_file=""
             fi
+            manifest_file="${manifest_file%$'\r'}"
           fi
           if [ -n "$manifest_file" ] && [ -n "${GITHUB_WORKSPACE:-}" ]; then
             ws="$GITHUB_WORKSPACE"
@@ -134,10 +159,16 @@ runs:
           case "$manifest_file" in
             *$'\n'* | *$'\r'* | *:* | *,* | *%*) manifest_file="" ;;
           esac
+        else
+          # Same rule as _gos_normalize_version in gos.sh: 1.28.0-rc.1 is 1.28rc1.
+          semver_pre='^([0-9]+\.[0-9]+)(\.0)?-(rc|beta)\.?([0-9]+)$'
+          if [[ "$requested" =~ $semver_pre ]]; then
+            requested="${BASH_REMATCH[1]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+          fi
         fi
         version_pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
         if [ "$requested" != latest ] && ! [[ "$requested" =~ $version_pattern ]]; then
-          echo '::error::go-version must be latest or a Go version X.Y[.Z][rcN|betaN]'
+          echo '::error::go-version must be latest or a Go version X.Y[.Z][rcN|betaN] (or SemVer pre-release X.Y[.0]-(rc|beta)[.]N)'
           exit 1
         fi
         # Pin the cache key to an exact version so a bare minor or latest
@@ -147,7 +178,19 @@ runs:
         }
         case "$requested" in
           latest) exact=$(stable_versions | tail -1 || true) ;;
-          *.*.* | *rc* | *beta*) exact="go${requested}" ;;
+          *.*.* | *rc* | *beta*)
+            exact="go${requested}"
+            if [ "$go_line" = "true" ] && [ "$INPUT_LATEST_PATCH" = "true" ]; then
+              minor="${requested%.*}"
+              newest=$(stable_versions | grep -E "^go${minor//./\\.}\.[0-9]+$" | tail -1 || true)
+              if [ -n "$newest" ]; then
+                # The go line is a minimum: a stale feed must not go below it.
+                exact=$(printf '%s\n' "$exact" "$newest" | sort -t. -k3,3n | tail -1)
+              else
+                echo "::warning::Could not find the newest ${minor} patch; installing the declared ${requested}."
+              fi
+            fi
+            ;;
           *) exact=$(stable_versions | grep -E "^go${requested//./\\.}(\.[0-9]+)?$" | tail -1 || true) ;;
         esac
         if [ -z "${exact:-}" ]; then
@@ -163,6 +206,7 @@ runs:
           printf 'install-dir=%s\n' "$install_dir"
           printf 'cache-key=gos-%s-%s-%s\n' "$exact" "$RUNNER_OS" "$RUNNER_ARCH"
           printf 'manifest-file=%s\n' "$manifest_file"
+          printf 'go-line=%s\n' "$go_line"
         } >>"$GITHUB_OUTPUT"
         echo "Installing ${exact} into ${install_dir}."
 
@@ -218,7 +262,9 @@ runs:
         GOS_INSTALL_DIR: ${{ steps.resolve.outputs.install-dir }}
         GOS_INSTALLED_VERSION: ${{ steps.install.outputs.go-version }}
         MANIFEST_FILE: ${{ steps.resolve.outputs.manifest-file }}
+        GO_LINE: ${{ steps.resolve.outputs.go-line }}
         INPUT_FAIL_ON_UNSUPPORTED: ${{ inputs.fail-on-unsupported }}
+        INPUT_LATEST_PATCH: ${{ inputs.latest-patch }}
       run: |
         set -euo pipefail
         case "$INPUT_FAIL_ON_UNSUPPORTED" in
@@ -237,6 +283,16 @@ runs:
           *'"supported":true'*) supported="true" ;;
           *'"supported":false'*) supported="false" ;;
         esac
+        patch_behind="unknown"
+        case "$support_json" in
+          *'"patch_behind":true'*) patch_behind="true" ;;
+          *'"patch_behind":false'*) patch_behind="false" ;;
+        esac
+        latest_patch=""
+        latest_patch_pattern='"latest_patch":"go([0-9]+\.[0-9]+(\.[0-9]+)?)"'
+        if [[ "$support_json" =~ $latest_patch_pattern ]]; then
+          latest_patch="${BASH_REMATCH[1]}"
+        fi
         if [ "$supported" = "unknown" ]; then
           current_json=$(PATH="${GOS_INSTALL_DIR}/bin:${PATH}" bash "$gos" current --json 2>/dev/null) || current_json=""
           case "$current_json" in
@@ -244,16 +300,19 @@ runs:
             *'"supported":false'*) supported="false" ;;
           esac
         fi
-        printf 'supported=%s\n' "$supported" >>"$GITHUB_OUTPUT"
+        {
+          printf 'supported=%s\n' "$supported"
+          printf 'patch-behind=%s\n' "$patch_behind"
+        } >>"$GITHUB_OUTPUT"
+        minor="${GOS_INSTALLED_VERSION%%beta*}"
+        minor="${minor%%rc*}"
+        IFS=. read -r v_maj v_min _ <<<"$minor"
+        file_param=""
+        if [ -n "${MANIFEST_FILE:-}" ]; then
+          file_param=" file=${MANIFEST_FILE}"
+        fi
         if [ "$supported" = "false" ]; then
-          minor="${GOS_INSTALLED_VERSION%%beta*}"
-          minor="${minor%%rc*}"
-          IFS=. read -r v_maj v_min _ <<<"$minor"
           msg="Go ${v_maj}.${v_min} no longer receives security patches"
-          file_param=""
-          if [ -n "${MANIFEST_FILE:-}" ]; then
-            file_param=" file=${MANIFEST_FILE}"
-          fi
           if [ "$INPUT_FAIL_ON_UNSUPPORTED" = "true" ]; then
             echo "::error${file_param}::${msg}"
             exit 1
@@ -261,6 +320,13 @@ runs:
           echo "::warning${file_param}::${msg}"
         elif [ "$supported" = "unknown" ] && [ "$INPUT_FAIL_ON_UNSUPPORTED" = "true" ]; then
           echo "::warning::Go support status could not be determined."
+        fi
+        if [ "$GO_LINE" = "true" ] && [ "$patch_behind" = "true" ] && [ -n "$latest_patch" ]; then
+          patch_msg="Go ${GOS_INSTALLED_VERSION} installed; the newest ${v_maj}.${v_min} patch is ${latest_patch}."
+          if [ "$INPUT_LATEST_PATCH" != "true" ]; then
+            patch_msg="${patch_msg} Set latest-patch: true to install it, or pin ${GOS_INSTALLED_VERSION} in .go-version to keep it without this warning."
+          fi
+          echo "::warning${file_param}::${patch_msg}"
         fi
 
     - name: Verify the installation
