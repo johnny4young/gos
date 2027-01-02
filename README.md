@@ -176,7 +176,7 @@ Add the last line to your shell profile too, after any other Go setup.
 - **Resumable downloads** — an interrupted archive download resumes from where it stopped instead of restarting the whole transfer
 - **Test and bisect across versions** — `gos each 1.22,1.23,1.24 -- go test ./...` runs a command across side-by-side versions, and `gos bisect --good 1.22 --bad 1.24 -- go test ./...` binary-searches for the first failing Go release
 - **TTY diagnostics styling** — interactive `gos doctor` plus stderr `Error:`/`Warning:` lines use color and symbols; pipes, `NO_COLOR`, `GOS_NO_COLOR=1`, and JSON stay plain
-- **Agent-ready machine-readable output** — `--json` is available across 13 public commands (`check`, `current`, `list`, `platforms`, `status`, `which`, `verify`, `self-verify`, `env`, `doctor`, `prune`, `version`, `use --print`) plus CLI introspection (`__commands`, `__env`); every document has a CI-validated [JSON Schema](docs/schema/README.md) with no daemon, plugins, or MCP server required (see [Agent-ready CLI](#agent-ready-cli))
+- **Agent-ready machine-readable output** — `--json` is available across 16 public commands (`latest`, `install`, `rollback`, `use`, `check`, `current`, `list`, `platforms`, `status`, `which`, `verify`, `self-verify`, `env`, `doctor`, `prune`, `version`) plus CLI introspection (`__commands`, `__env`); every document has a CI-validated [JSON Schema](docs/schema/README.md) with no daemon, plugins, or MCP server required (see [Agent-ready CLI](#agent-ready-cli))
 - **Helpful when you mistype** — unknown commands suggest close matches (`gos isntall` → `install`), and `<command> --help` or `gos help <command>` shows one command's usage
 - **Auto-detects everything** — OS (`darwin`, `linux`, `windows`, plus FreeBSD/OpenBSD/NetBSD/DragonFly) and architecture (`amd64`, `arm64`, `armv6l`, `386`, `riscv64`, `loong64`, `ppc64le`, `ppc64`, `s390x`)
 - **Cross-platform** — macOS, Linux, BSD, and Windows (Git Bash / WSL)
@@ -450,11 +450,11 @@ Bare `gos` prints a three-line status (active Go, project version or no manifest
 <!-- gos-commands:begin -->
 | Command | Description |
 |---|---|
-| `gos latest [--pre]` | Install the latest stable Go version (or newest pre-release with `--pre`) |
-| `gos install <version> [--from-file <archive> [--sha256 <hex>]]` | Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest |
-| `gos rollback [--dry-run]` | Restore the previous Go installation, if available; `--dry-run` only previews the swap |
+| `gos latest [--pre] [--json]` | Install the latest stable Go version (or newest pre-release with `--pre`) |
+| `gos install <version> [--from-file <archive> [--sha256 <hex>]] [--json]` | Install a specific Go version, optionally from a local archive (air-gapped) verified by an explicit digest |
+| `gos rollback [--dry-run] [--json]` | Restore the previous Go installation, if available; `--dry-run` only previews the swap |
 | `gos uninstall <version or --inactive> [--dry-run]` | Remove an installed version (side-by-side mode); `--inactive` removes all but the active and rollback |
-| `gos use [--print [--json]] [version or path]` | Switch to a version or install the Go version from `.go-version`, `.tool-versions`, `go.work`, or `go.mod`; `--print` only resolves it |
+| `gos use [--print] [version or path] [--json]` | Switch to a version or install the Go version from `.go-version`, `.tool-versions`, `go.work`, or `go.mod`; `--print` only resolves it |
 | `gos pin [version]` | Write `.go-version` in the current directory (active version by default) |
 | `gos run [version] [--] <command> [args...]` | Run a command with a side-by-side Go version without activating it globally; a bare -- uses the project version |
 | `gos each [--toolchain <local/inherit>] <v1,v2,...> [--] <command> [args...]` | Run a command against several side-by-side Go versions and report a pass/fail summary (defaults to GOTOOLCHAIN=local) |
@@ -607,9 +607,15 @@ gos use          # installs/switches to that version
 
 ### Agent-ready CLI
 
-Coding agents (Claude Code, Codex, and custom automation) can drive `gos` directly through its `--json` contract without running a daemon, installing plugins, or configuring a separate MCP server. All 13 JSON-capable public commands — plus `gos __commands --json` and `gos __env --json` for surface discovery — emit a single JSON document validated in CI against strict [JSON Schemas](docs/schema/README.md), with typed [exit codes](#exit-codes) (`0`–`5`) and structured `{"error":{"code":"...","message":"..."}}` output on stdout whenever a command fails.
+Coding agents (Claude Code, Codex, and custom automation) can drive `gos` directly through its `--json` contract without running a daemon, installing plugins, or configuring a separate MCP server. All 16 JSON-capable public commands — plus `gos __commands --json` and `gos __env --json` for surface discovery — emit a single JSON document validated in CI against strict [JSON Schemas](docs/schema/README.md), with typed [exit codes](#exit-codes) (`0`–`6`) and structured `{"error":{"code":"...","message":"..."}}` output on stdout whenever a command fails.
 
 ```bash
+# 0. Point gos at a user-owned root so mutating commands never need sudo,
+#    and put its bin dir on PATH (without this line, `go` won't find the new install;
+#    if your agent starts a fresh shell per call, run both lines in each call)
+export GOS_HOME="$HOME/.gos"
+eval "$(gos env)"
+
 # 1. Inspect local state and project pin offline, without mutating toolchains
 gos status --json
 gos use --print --json
@@ -618,12 +624,15 @@ gos doctor --json
 # 2. Check for Go updates and security-support status without installing
 gos check --json
 
-# 3. Run commands against the project's pinned version (or a matrix) without changing the active Go
+# 3. Install or switch to the project's pinned version with structured output
+gos use --json
+
+# 4. Run commands against the project's pinned version (or a matrix) without changing the active Go
 gos run -- go test ./...
 gos each 1.24,1.25 -- go test ./...
 ```
 
-Read-only commands (`status`, `current`, `which`, `use --print`, `list`, `platforms`, `check`, `doctor`, `verify`, `self-verify`, `env`, `version`, and `prune --dry-run`) never modify your active toolchain; mutating commands (`install`, `latest`, `use`, `rollback`, `uninstall`, `prune`) take `.gos-lock` so concurrent agents fail fast with exit `5` (`"code":"lock"`) instead of racing.
+Read-only commands (`status`, `current`, `which`, `use --print`, `list`, `platforms`, `check`, `doctor`, `verify`, `self-verify`, `env`, `version`, and `prune --dry-run`) never modify your active toolchain; mutating commands (`install`, `latest`, `use`, `rollback`, `uninstall`, `prune`) take `.gos-lock` so concurrent agents fail fast with exit `5` instead of racing, and fail with exit `6` when writing the lock needs `sudo` and `sudo` fails or is unavailable (the JSON error document with `"code":"lock"` or `"code":"permission"` is emitted whenever `--json` is passed; `uninstall` does not take `--json`). After any failure or interruption (`SIGINT`/`SIGTERM` emit no JSON document, and some post-switch errors can happen after the new Go is already active), run `gos status --json` before retrying.
 
 ---
 
@@ -653,8 +662,9 @@ Every failure exits non-zero; the code tells scripts what kind:
 | `3` | A download or feed fetch failed (network, go.dev, or the mirror unavailable) |
 | `4` | A checksum or release could not be verified (mismatch, missing checksum metadata or SHA256 tool without `GOS_ALLOW_UNVERIFIED=1`, unverifiable self-update) |
 | `5` | Another gos holds the mutation lock |
+| `6` | Writing the mutation lock (or its parent directory) requires `sudo`, which failed or is unavailable |
 
-With `--json`, a failed command prints one `{"error":{"code":"usage|network|verification|lock|failure","message":"..."}}` document on stdout (the human message still goes to stderr), so a parser never sees an empty stdout. `gos doctor --json` keeps printing its own report and exits `1` when it finds problems; invalid doctor arguments still produce a usage error document. JSON flags on supported commands are recognized before argument/configuration validation regardless of flag order. `gos run` passes through its child command's exit status and arguments (including the child's `--json`); `gos each` keeps exit `1` when any version fails.
+With `--json`, a failed command prints one `{"error":{"code":"usage|network|verification|lock|permission|failure","message":"..."}}` document on stdout (the human message still goes to stderr), so a parser never sees an empty stdout. `gos doctor --json` keeps printing its own report and exits `1` when it finds problems; invalid doctor arguments still produce a usage error document. JSON flags on supported commands are recognized before argument/configuration validation regardless of flag order. `gos run` passes through its child command's exit status and arguments (including the child's `--json`); `gos each` keeps exit `1` when any version fails.
 
 ## Configuration
 
@@ -983,6 +993,7 @@ scripts. It does not test network reachability or the Windows launcher. Use the 
 | `Rollback: broken link` | The side-by-side version the rollback pointed at was uninstalled | `gos prune --rollback`; the next install creates a new rollback |
 | `gos self-update` refuses: Homebrew, `managed by a system package manager`, or a git checkout | Whatever installed that script also updates it | Use the command it prints, or update the package or checkout. If you copied `gos` to `/usr/bin` by hand, remove it and run the [installer](#curl--bash) with `GOS_BIN_DIR=/usr/local/bin` |
 | Password prompt on every install | `GOS_INSTALL_DIR` is root-owned (`/usr/local/go`) | Set `GOS_INSTALL_DIR` under your home directory; gos only escalates for the directory it writes |
+| `writing there needs sudo, which failed or is not available` (exit 6) | Target directory requires `sudo`, but `sudo` is absent or could not authenticate (non-interactive shell, agent, CI) | Set `export GOS_HOME="$HOME/.gos"` and `eval "$(gos env)"` to install in a user-owned directory, or run `gos` from a terminal where `sudo` can prompt |
 | `checksum verification required ...` / `refusing to install unverified archive` (exit 4) | Checksum metadata or a local SHA256 tool is missing (fail-closed by default), or `GOS_REQUIRE_CHECKSUM` is enforced | Install `jq` or `python3` plus `sha256sum`/`shasum`/`sha256`/`cksum`, pass `--sha256` for offline `--from-file`, or explicitly set `GOS_ALLOW_UNVERIFIED=1` when `GOS_REQUIRE_CHECKSUM` is unset |
 | `could not fetch ...` (exit 3) | go.dev, the mirror, or a proxy is unreachable | Check `HTTPS_PROXY`; `GOS_DOWNLOAD_MIRROR` moves only archive downloads, metadata always comes from go.dev |
 | No network at all | Air-gapped host | Copy the archive over and run `gos install <version> --from-file <archive> --sha256 <digest>` (see [Air-gapped installs](#air-gapped-installs)) |

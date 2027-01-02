@@ -8,10 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `--json` output for `gos latest`, `gos install`, `gos use`, and `gos rollback` (leading or trailing flag), emitting a single `docs/schema/activation.schema.json` document on stdout (`action`, `changed`, `previous_version`, `version`, `install_dir`) while routing human progress to stderr and closing the JSON stdout fd across `go version` probes. `gos rollback --dry-run --json` exits `2` and points to `gos status --json`.
 - CLI commands (`install`, `use`, `pin`, `run`, `each`, `bisect`, `platforms`, `which`, `verify`, `uninstall`), `.go-version`, `.tool-versions`, and the GitHub Action `go-version` input now accept SemVer pre-release spellings (`1.28.0-rc.1`, `1.28-rc.1`, `1.28.0-rc1`, `1.28.0-beta.2`, with or without a leading `go`) and normalize them to Go's canonical spelling (`1.28rc1`, `1.28beta2`); `go.mod` and `go.work` keep Go's own version syntax, and rejected pre-release spellings passed to `gos use` (such as `1.22.1-rc.1`) now exit `2` as invalid versions instead of being treated as missing directories.
 
 ### Changed
 
+- Failed or unavailable `sudo` when taking a mutation lock or creating its parent directory now reports a single actionable error naming both `GOS_HOME="$HOME/.gos"` and running from an interactive terminal, with error class `"permission"` (added to `docs/schema/error.schema.json`) and exit code `6` (previously exit `1`; still non-zero, so only scripts comparing strictly against `1` are affected).
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.
 
 ### Fixed
