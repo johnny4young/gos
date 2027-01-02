@@ -1367,7 +1367,7 @@ for modfile in go.mod go.work; do
   assert_status 2 "$status" "${modfile} still rejects SemVer pre-release" "$output"
 done
 
-for missing_path in nosuchdir 1.26-app/sub; do
+for missing_path in nosuchdir 1.26-app/sub 1.26-app; do
   run_in "$pin_dir" use "$missing_path"
   assert_status 1 "$status" "use missing path ${missing_path} exits 1" "$output"
   assert_contains "$output" "no .go-version, .tool-versions, go.work, or go.mod found" "use missing path ${missing_path} message"

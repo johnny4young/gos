@@ -804,9 +804,9 @@ _gos_normalize_version() {
   printf -v "$1" '%s' "$_gos_version"
 }
 
-# True for a version with a "-suffix" (1.22.1-rc.1), but not for a path.
+# True for a version with a pre-release suffix (1.22.1-rc.1), but not for a path.
 _gos_version_looks_like_prerelease() {
-  local LC_ALL=C pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?-[^/]*$'
+  local LC_ALL=C pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?-([Rr][Cc]|[Bb][Ee][Tt][Aa]|[Aa][Ll][Pp][Hh][Aa]|[Pp][Rr][Ee])([^A-Za-z/][^/]*)?$'
   [[ "$1" =~ $pattern ]]
 }
 
