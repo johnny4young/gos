@@ -1095,10 +1095,8 @@ _gos_download_progress_enabled() {
 #
 # Usage: _gos_http_get <url> [<output-file> [resume|netrc|no-netrc]]
 # Without an output file the body goes to stdout under the metadata limits; "-"
-# keeps the archive limits. Both curl and GNU wget skip ~/.netrc unless mode is
-# "netrc" (when wget supports --no-netrc); "no-netrc" is an explicit alias.
+# keeps the archive limits. Only "netrc" lets curl or wget read ~/.netrc.
 _GOS_WGET_STRICT_TLS=""
-_GOS_WGET_NO_NETRC="no"
 
 _gos_wget_supports_strict_tls() {
   if [ -z "$_GOS_WGET_STRICT_TLS" ]; then
@@ -1112,8 +1110,6 @@ _gos_wget_supports_strict_tls() {
         _GOS_WGET_STRICT_TLS="no"
         ;;
     esac
-    # Older GNU wget lacks --no-netrc.
-    case "$help_out" in *netrc*) _GOS_WGET_NO_NETRC="yes" ;; esac
   fi
   [ "$_GOS_WGET_STRICT_TLS" = "yes" ]
 }
@@ -1145,7 +1141,8 @@ _gos_http_get() {
     fi
     local -a wget_args
     wget_args=(--https-only --secure-protocol=TLSv1_2 --timeout=15 --tries=3)
-    [ "$mode" != "netrc" ] && [ "$_GOS_WGET_NO_NETRC" = "yes" ] && wget_args=("${wget_args[@]}" --no-netrc)
+    # -e rather than --no-netrc, which GNU wget before 1.19.2 rejects.
+    [ "$mode" != "netrc" ] && wget_args=("${wget_args[@]}" -e netrc=off)
     if [ -n "$output" ]; then
       if _gos_download_progress_enabled; then
         wget "${wget_args[@]}" -q --show-progress -O "$output" "$url"

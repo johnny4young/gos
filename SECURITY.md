@@ -143,14 +143,12 @@ For Go toolchain installs:
 - `GOS_SUMDB_URL` and `GOS_GOPROXY_URL` reject an embedded user, password, or
   token with exit `2` before any network access, without printing it: it would
   be visible to other local users in the `curl` or `wget` command line. Private
-  endpoints authenticate through `~/.netrc`. Both `curl` and GNU Wget 1.19.2+ /
-  Wget2 (via `--no-netrc`) skip `~/.netrc` for all non-custom requests
-  (`go.dev`, `dl.google.com`, `GOS_DOWNLOAD_MIRROR`, GitHub releases, and
-  default `sum.golang.org` / `proxy.golang.org`), so a `default` entry never
-  reaches those hosts; only overridden `GOS_SUMDB_URL` and `GOS_GOPROXY_URL`
-  endpoints read `~/.netrc`. GNU Wget versions prior to 1.19.2 lack
-  `--no-netrc` and cannot be told to skip `~/.netrc` this way — use `curl` or
-  upgrade `wget` if `~/.netrc` is present.
+  endpoints authenticate through `~/.netrc`. Only `GOS_SUMDB_URL` and
+  `GOS_GOPROXY_URL` endpoints changed from the public defaults may read it:
+  `gos` passes `curl --netrc-optional` or leaves `wget` at its default. Every
+  other request, including `go.dev`, `dl.google.com`, `GOS_DOWNLOAD_MIRROR`,
+  GitHub releases, `sum.golang.org` and `proxy.golang.org`, skips it (`wget`
+  runs with `-e netrc=off`), so a `default` entry never reaches those hosts.
 - Go replacement is transactional: the new archive is staged, verified,
   activated, and rolled back if activation fails.
 
@@ -159,8 +157,7 @@ For `gos` installer assets:
 - The recommended macOS/Linux/Git Bash install path downloads
   `https://github.com/johnny4young/gos/releases/latest/download/install.sh`.
 - Release `install.sh` is patched with the expected `gos.sh` SHA256 before
-  publication, and applies the same `--no-netrc` guard when downloading with
-  GNU Wget 1.19.2+ / Wget2.
+  publication, and never reads `~/.netrc` with either `curl` or `wget`.
 - Release `install.ps1` is patched with the expected `gos-windows.zip` SHA256
   before publication.
 - The Windows bootstrap stages its owned files before publication and keeps

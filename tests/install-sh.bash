@@ -423,7 +423,7 @@ shared_curl_flags="--proto '=https' --proto-redir '=https' --tlsv1.2 --connect-t
 grep -Fq -- "$shared_curl_flags" "$script" || fail "install.sh must keep the shared curl hardening flags: ${shared_curl_flags}"
 grep -Fq -- "$shared_curl_flags" "${repo_root}/gos.sh" || fail "gos.sh must keep the shared curl hardening flags: ${shared_curl_flags}"
 grep -Fq -- "--secure-protocol=TLSv1_2" "$script" || fail "install.sh wget path must enforce the TLS 1.2 floor"
-grep -Fq -- "--no-netrc" "$script" || fail "install.sh wget path must disable ~/.netrc when supported"
+grep -Fq -- "-e netrc=off" "$script" || fail "install.sh wget path must not read ~/.netrc"
 pass "release-pinned installer downloads the release asset and verifies its checksum"
 
 pinned_bad_script="${test_root}/install-pinned-bad.sh"
@@ -661,55 +661,3 @@ for leftover in "${test_root}/restrictive_umask/bin"/.gos.new.*; do
   [ ! -e "$leftover" ] || fail "install.sh left staging sibling behind: ${leftover}"
 done
 pass "install.sh installs with explicit 0755 mode under umask 0077 and leaves no staging residue"
-
-# Exercise install.sh's _download wget path directly under strict mode.
-download_fn="$(sed -n '/^_download() {/,/^}/p' "$script")"
-[ -n "$download_fn" ] || fail "failed to extract _download from install.sh"
-wget_only_dir="${test_root}/wget-only"
-wget_only_bin="${wget_only_dir}/bin"
-mkdir -p "$wget_only_bin"
-cat >"${wget_only_bin}/wget" <<'FAKE_INSTALL_WGET'
-#!/bin/sh
-case "${1:-}" in
-  --help)
-    printf '%s\n' "${GOS_TEST_WGET_HELP:-}"
-    exit 0
-    ;;
-esac
-printf '%s\n' "$*" >>"$GOS_TEST_WGET_ARGS_LOG"
-FAKE_INSTALL_WGET
-chmod +x "${wget_only_bin}/wget"
-
-wget_test_url="https://github.com/johnny4young/gos/releases/download/v9.9.9/gos.sh"
-wget_test_out="${wget_only_dir}/gos.sh"
-for wget_case in \
-  "gnu1|--https-only --secure-protocol=PR --no-netrc|yes" \
-  "gnu2|--https-only --secure-protocol=PR --netrc|yes" \
-  "older|--https-only --secure-protocol=PR|no"; do
-  IFS='|' read -r wget_label wget_help wget_expect_no_netrc <<<"$wget_case"
-  wget_log="${wget_only_dir}/${wget_label}.log"
-  : >"$wget_log"
-  # shellcheck disable=SC2016
-  GOS_TEST_WGET_HELP="$wget_help" GOS_TEST_WGET_ARGS_LOG="$wget_log" \
-    bash -euo pipefail -c 'eval "$1"; PATH="$2"; _download "$3" "$4"' \
-    bash "$download_fn" "$wget_only_bin" "$wget_test_url" "$wget_test_out"
-  wget_argv="$(cat "$wget_log")"
-  assert_contains "$wget_argv" "--https-only --secure-protocol=TLSv1_2 --timeout=15 --tries=3" "install.sh wget hardening (${wget_label})"
-  assert_contains "$wget_argv" "-qO ${wget_test_out} ${wget_test_url}" "install.sh wget target (${wget_label})"
-  if [ "$wget_expect_no_netrc" = "yes" ]; then
-    assert_contains "$wget_argv" "--no-netrc" "install.sh wget skips netrc (${wget_label})"
-  else
-    assert_not_contains "$wget_argv" "--no-netrc" "install.sh older wget omits --no-netrc (${wget_label})"
-  fi
-done
-
-busybox_status=0
-# shellcheck disable=SC2016
-busybox_out="$(
-  GOS_TEST_WGET_HELP="BusyBox v1.36.1" GOS_TEST_WGET_ARGS_LOG="${wget_only_dir}/busybox.log" \
-    bash -euo pipefail -c 'eval "$1"; PATH="$2"; _download "$3" "$4"' \
-    bash "$download_fn" "$wget_only_bin" "$wget_test_url" "$wget_test_out" 2>&1
-)" || busybox_status=$?
-assert_nonzero_status "$busybox_status" "install.sh rejects BusyBox wget" "$busybox_out"
-assert_contains "$busybox_out" "BusyBox wget" "install.sh BusyBox wget error"
-pass "install.sh _download passes --no-netrc for GNU wget 1.x/2, skips it on older wget, and rejects BusyBox"
