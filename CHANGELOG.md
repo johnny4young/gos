@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Fixed
 
 - **Security:** `gos` and `install.sh` now pass `--no-netrc` to GNU `wget` (1.19.2+ and Wget2) on every download except overridden `GOS_SUMDB_URL` and `GOS_GOPROXY_URL` endpoints, matching `curl`'s opt-in `~/.netrc` behavior so a `~/.netrc` `default` or host entry is no longer sent to `go.dev`, `dl.google.com`, `GOS_DOWNLOAD_MIRROR`, or GitHub releases. Private `GOS_DOWNLOAD_MIRROR` endpoints that relied on `~/.netrc` under `wget` now fail with exit `3`, matching `curl`.
+- **Security:** `scripts/update-homebrew-tap.sh` now keeps `StrictHostKeyChecking=yes` by falling back to GitHub's pinned SSH host keys when `api.github.com/meta` is unreachable (removing the `accept-new` fallback), and skips with a warning instead of downgrading the Homebrew tap when an older release is republished.
 
 ## [1.14.0] - 2026-12-25
 
