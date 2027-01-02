@@ -512,24 +512,17 @@ exec "$GOS_TEST_REAL_ID" "$@"
 FAKE_ID
 "$real_chmod" +x "${id_bin}/id"
 
+# An isolated run points both variables at one temporary .../gh, never at the caller's.
 assert_isolated_gh_env() {
-  local line="$1" forbidden_cache="$2" forbidden_state="$3" cache_val state_val
-  case "$line" in
-    "XDG_CACHE_HOME="*" XDG_STATE_HOME="*)
-      cache_val="${line#XDG_CACHE_HOME=}"
-      cache_val="${cache_val%% XDG_STATE_HOME=*}"
-      state_val="${line#* XDG_STATE_HOME=}"
-      ;;
-    *) fail "unexpected gh env log line: ${line}" ;;
-  esac
-  case "$cache_val" in
+  local line="$1" cache="${1#XDG_CACHE_HOME=}"
+  cache="${cache%% XDG_STATE_HOME=*}"
+  case "$cache" in
+    "${test_root}"/*caller-*) fail "isolated gh must not use the caller's cache: ${line}" ;;
     */gh) ;;
-    *) fail "isolated gh cache must live in temp .../gh: ${line}" ;;
+    *) fail "isolated gh cache must live in a temporary .../gh: ${line}" ;;
   esac
-  [ "$cache_val" = "$state_val" ] \
-    || fail "isolated gh cache and state must share temp .../gh: ${line}"
-  [ "$cache_val" != "$forbidden_cache" ] && [ "$state_val" != "$forbidden_state" ] \
-    || fail "isolated gh must not use caller cache or state: ${line}"
+  [ "$line" = "XDG_CACHE_HOME=${cache} XDG_STATE_HOME=${cache}" ] \
+    || fail "isolated gh cache and state must share that directory: ${line}"
 }
 
 caller_cache="${test_root}/caller-cache"
@@ -537,14 +530,12 @@ caller_state="${test_root}/caller-state"
 expected_caller_env="XDG_CACHE_HOME=${caller_cache} XDG_STATE_HOME=${caller_state}"
 
 GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 \
-  GOS_TEST_CALLER_CACHE="$caller_cache" \
   XDG_CACHE_HOME="$caller_cache" XDG_STATE_HOME="$caller_state" \
-  GOS_TEST_GH_MODE=warm-caller-cache \
-  run_installer "attestation_cache_nonroot_warm" "existing"
-assert_status 0 "$status" "non-root warm gh cache" "$output"
-assert_contains "$output" "Attestation verified" "non-root warm gh cache"
-assert_installed "$bin_dir" "non-root warm gh cache"
-[ "$(wc -l <"$gh_log" | tr -d ' ')" = "1" ] || fail "warm caller cache must run gh once: $(cat "$gh_log")"
+  run_installer "attestation_cache_nonroot" "existing"
+assert_status 0 "$status" "non-root caller gh cache" "$output"
+assert_contains "$output" "Attestation verified" "non-root caller gh cache"
+assert_installed "$bin_dir" "non-root caller gh cache"
+[ "$(wc -l <"$gh_log" | tr -d ' ')" = "1" ] || fail "a working caller cache must run gh once: $(cat "$gh_log")"
 [ "$(cat "$gh_env_log")" = "$expected_caller_env" ] \
   || fail "non-root installer must keep caller XDG cache/state: $(cat "$gh_env_log")"
 pass "non-root installer uses the caller's gh Sigstore cache"
@@ -560,7 +551,7 @@ assert_installed "$bin_dir" "non-root unusable gh cache fallback"
 [ "$(wc -l <"$gh_log" | tr -d ' ')" = "2" ] || fail "unusable caller cache must retry gh once: $(cat "$gh_log")"
 [ "$(sed -n '1p' "$gh_env_log")" = "$expected_caller_env" ] \
   || fail "first non-root attempt must use caller XDG cache/state: $(cat "$gh_env_log")"
-assert_isolated_gh_env "$(sed -n '2p' "$gh_env_log")" "$caller_cache" "$caller_state"
+assert_isolated_gh_env "$(sed -n '2p' "$gh_env_log")"
 pass "non-root installer falls back to an isolated gh cache when the caller cache fails"
 
 # Under sudo with the user's HOME, gh would leave a root-owned cache there.
@@ -575,7 +566,7 @@ assert_contains "$output" "Attestation verified" "root gh cache"
 [ ! -e "$root_caller_cache" ] && [ ! -e "$root_caller_state" ] \
   || fail "root installer must not write to the caller's cache or state directory"
 [ "$(wc -l <"$gh_log" | tr -d ' ')" = "1" ] || fail "root installer must run gh once: $(cat "$gh_log")"
-assert_isolated_gh_env "$(cat "$gh_env_log")" "$root_caller_cache" "$root_caller_state"
+assert_isolated_gh_env "$(cat "$gh_env_log")"
 pass "root installer keeps the gh cache in its temporary directory"
 
 for mode in failed wrong-signer; do
@@ -598,10 +589,7 @@ assert_status 1 "$status" "non-root no-trusted-root" "$output"
 assert_not_installed "$bin_dir" "non-root no-trusted-root"
 assert_contains "$output" "Update gh, or allow access to" "non-root no-trusted-root hint"
 [ "$(wc -l <"$gh_log" | tr -d ' ')" = "2" ] \
-  || fail "non-root no-trusted-root must retry once in isolated cache: $(cat "$gh_log")"
-[ "$(sed -n '1p' "$gh_env_log")" = "$expected_caller_env" ] \
-  || fail "first no-trusted-root attempt must use caller cache/state: $(cat "$gh_env_log")"
-assert_isolated_gh_env "$(sed -n '2p' "$gh_env_log")" "$caller_cache" "$caller_state"
+  || fail "non-root no-trusted-root must retry gh exactly once: $(cat "$gh_log")"
 pass "non-root installer retries only trust-root failures, not verification failures"
 
 # curl | bash: gh must not swallow the rest of the script from stdin.

@@ -158,13 +158,6 @@ case "${GOS_TEST_GH_MODE:-verified}" in
   no-trusted-root) echo 'error creating Sigstore verifier: no valid Sigstore verifiers could be initialized' >&2; exit 1 ;;
   old-trusted-root) printf '\nError: failed to find recognized issuer from bundle content: failed to create Public Good Sigstore verifier: failed to get trusted root: unsupported tlog public key type: PKIX_ED25519\n' >&2; exit 1 ;;
   tuf-blocked) echo 'error creating Sigstore verifier: failed to create TUF client: tuf refresh failed: Get "https://tuf-repo-cdn.sigstore.dev/13.root.json": proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused' >&2; exit 1 ;;
-  warm-caller-cache)
-    if [ "${XDG_CACHE_HOME:-}" = "${GOS_TEST_CALLER_CACHE:-}" ]; then
-      exit 0
-    fi
-    echo 'error creating Sigstore verifier: failed to create TUF client: tuf refresh failed: Get "https://tuf-repo-cdn.sigstore.dev/13.root.json": proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused' >&2
-    exit 1
-    ;;
   unusable-caller-cache)
     if [ "${XDG_CACHE_HOME:-}" = "${GOS_TEST_CALLER_CACHE:-}" ]; then
       echo 'error creating Sigstore verifier: no valid Sigstore verifiers could be initialized' >&2

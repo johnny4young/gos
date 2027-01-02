@@ -255,12 +255,8 @@ _verify_attestation() {
     echo "Error: release attestation verification failed (${detail}). Aborting." >&2
     if _gh_lacks_trust_root; then
       echo "gh could not load Sigstore's trust root, so it checked nothing. Update gh, or allow access to tuf-repo-cdn.sigstore.dev and tuf-repo.github.com, then retry." >&2
-    else
-      case "$detail" in
-        *"open local artifact"*)
-          echo "gh cannot see the installer's temporary directory. Set TMPDIR to a directory gh can open, then retry." >&2
-          ;;
-      esac
+    elif [[ "$detail" == *"open local artifact"* ]]; then
+      echo "gh cannot see the installer's temporary directory. Set TMPDIR to a directory gh can open, then retry." >&2
     fi
     return 1
   fi
