@@ -128,6 +128,8 @@ assert_file_contains "$tmp_repo/packaging/chocolatey/tools/chocolateyInstall.ps1
 assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "PackageVersion: 9.8.7"
 assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "InstallerUrl: ${windows_url}"
 assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "InstallerSha256: ${test_sha}"
+assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "winget-manifest.singleton.1.28.0.schema.json"
+assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "ManifestVersion: 1.28.0"
 
 invalid_repo="${tmp_dir}/invalid-repo"
 mkdir -p "$invalid_repo"
@@ -203,6 +205,77 @@ after_duplicate_hash="$(metadata_hash "$duplicate_repo" after-duplicate)"
 [ "$before_duplicate_hash" = "$after_duplicate_hash" ] \
   || fail "duplicate update-packaging patterns must not partially mutate package metadata"
 
+# Fails or signals a staging flush or replacement inside the updaters' Ruby process.
+real_ruby="$(command -v ruby)"
+fake_ruby_bin="${tmp_dir}/fake-ruby-bin"
+mkdir -p "$fake_ruby_bin"
+cat >"${fake_ruby_bin}/ruby" <<'FAKE_RUBY'
+#!/usr/bin/env bash
+set -euo pipefail
+
+{
+  cat <<'RUBY_PRELUDE'
+class << File
+  alias gos_original_rename rename
+  def rename(source, target)
+    mode = ENV['GOS_TEST_RUBY_FAILURE']
+    abort "target absent before replacement: #{target}" unless File.exist?(target)
+    if File.basename(target) == ENV['GOS_TEST_RUBY_FAIL_FILE'] && source.include?('.gos-new.')
+      raise IOError, 'simulated metadata replacement failure' if mode == 'replace'
+    end
+    # TERM on that replacement, then again on every restore.
+    if mode == 'signal' && (source.include?('.gos-old.') ||
+                            File.basename(target) == ENV['GOS_TEST_RUBY_FAIL_FILE'])
+      Process.kill('TERM', Process.pid)
+      sleep 0.2
+    end
+    gos_original_rename(source, target)
+  end
+end
+class File
+  alias gos_original_fsync fsync
+  def fsync
+    if ENV['GOS_TEST_RUBY_FAILURE'] == 'stage' && path.include?("#{ENV['GOS_TEST_RUBY_FAIL_FILE']}.gos-new.")
+      raise IOError, 'simulated staged metadata flush failure'
+    end
+    gos_original_fsync
+  end
+end
+RUBY_PRELUDE
+  cat
+} | "$GOS_TEST_REAL_RUBY" "$@"
+FAKE_RUBY
+chmod +x "${fake_ruby_bin}/ruby"
+
+# A failure or signal on the last of the three manifests must restore the others.
+pkg_tx_repo="${tmp_dir}/pkg-tx-repo"
+mkdir -p "$pkg_tx_repo"
+cp -R LICENSE gos.sh packaging scripts "$pkg_tx_repo/"
+pkg_tx_before_hash="$(metadata_hash "$pkg_tx_repo" before-pkg-tx)"
+for pkg_failure in replace signal; do
+  set +e
+  pkg_tx_output="$(
+    cd "$pkg_tx_repo" \
+      && PATH="${fake_ruby_bin}:$PATH" \
+        GOS_TEST_REAL_RUBY="$real_ruby" \
+        GOS_TEST_RUBY_FAILURE="$pkg_failure" \
+        GOS_TEST_RUBY_FAIL_FILE=johnny4young.gos.yaml \
+        bash scripts/update-packaging.bash 9.8.8 "$test_sha" 2>&1
+  )"
+  pkg_tx_status=$?
+  set -e
+  if [ "$pkg_failure" = signal ]; then
+    [ "$pkg_tx_status" -eq 143 ] || fail "update-packaging must exit on TERM, got ${pkg_tx_status}: ${pkg_tx_output}"
+  else
+    [ "$pkg_tx_status" -ne 0 ] || fail "update-packaging should fail when the last replacement fails"
+    assert_contains "$pkg_tx_output" "could not update package metadata transactionally" "update-packaging transactional failure"
+  fi
+  [ "$(metadata_hash "$pkg_tx_repo" "after-pkg-tx-${pkg_failure}")" = "$pkg_tx_before_hash" ] \
+    || fail "update-packaging did not restore every manifest after ${pkg_failure}"
+  pkg_tx_residue="$(find "${pkg_tx_repo}/packaging" \( -name '*.gos-new.*' -o -name '*.gos-old.*' \) -print)"
+  [ -z "$pkg_tx_residue" ] || fail "update-packaging left transaction files behind: ${pkg_tx_residue}"
+done
+
 pass "Windows package asset and package metadata automation work"
 
 # The AUR PKGBUILD and its generated .SRCINFO must agree, point at a real
@@ -232,6 +305,14 @@ srcinfo_sha="$(awk '/^[[:space:]]*sha256sums =/ {print $NF}' "$aur_srcinfo")"
 [ "${#pkgbuild_sha}" -eq 64 ] || fail "AUR PKGBUILD sha256sums must be a 64-char hex digest"
 [ "$pkgbuild_sha" = "$srcinfo_sha" ] \
   || fail "AUR PKGBUILD and .SRCINFO sha256sums disagree"
+
+pkgbuild_optdepends="$(sed -n "/^optdepends=(/,/^)/s/^  '\(.*\)'$/\1/p" "$aur_pkgbuild")"
+srcinfo_optdepends="$(sed -n 's/^[[:space:]]*optdepends = //p' "$aur_srcinfo")"
+[ "$pkgbuild_optdepends" = "$srcinfo_optdepends" ] \
+  || fail "AUR PKGBUILD and .SRCINFO optdepends disagree"
+for optdep in python unzip github-cli; do
+  grep -q "^${optdep}: " <<<"$srcinfo_optdepends" || fail "AUR optdepends must list ${optdep}"
+done
 
 # PKGBUILD templates the tag through $pkgver; .SRCINFO carries the expanded URL.
 # shellcheck disable=SC2016 # the literal $pkgver is the string we grep for
@@ -289,43 +370,6 @@ assert_file_contains "$aur_tmp/.SRCINFO" "sha256sums = ${aur_sha}"
 
 # Inject a failure while replacing the second file. The first replacement must
 # be rolled back so callers never get mismatched AUR metadata.
-real_ruby="$(command -v ruby)"
-fake_ruby_bin="${tmp_dir}/fake-ruby-bin"
-mkdir -p "$fake_ruby_bin"
-cat >"${fake_ruby_bin}/ruby" <<'FAKE_RUBY'
-#!/usr/bin/env bash
-set -euo pipefail
-
-if [ "${GOS_TEST_AUR_FAILURE:-}" = "" ]; then
-  exec "$GOS_TEST_REAL_RUBY" "$@"
-fi
-
-{
-  cat <<'RUBY_PRELUDE'
-class << File
-  alias gos_original_rename rename
-  def rename(source, target)
-    if ENV['GOS_TEST_AUR_FAILURE'] == 'replace' &&
-       File.basename(target) == '.SRCINFO' && source.include?('.gos-new.')
-      raise IOError, 'simulated second AUR metadata replacement failure'
-    end
-    gos_original_rename(source, target)
-  end
-end
-class File
-  alias gos_original_fsync fsync
-  def fsync
-    if ENV['GOS_TEST_AUR_FAILURE'] == 'stage' && path.include?('.SRCINFO.gos-new.')
-      raise IOError, 'simulated staged metadata flush failure'
-    end
-    gos_original_fsync
-  end
-end
-RUBY_PRELUDE
-  cat
-} | "$GOS_TEST_REAL_RUBY" "$@"
-FAKE_RUBY
-chmod +x "${fake_ruby_bin}/ruby"
 aur_pkgbuild_before="$(sha256_file "$aur_tmp/PKGBUILD")"
 aur_srcinfo_before="$(sha256_file "$aur_tmp/.SRCINFO")"
 for aur_failure in stage replace; do
@@ -333,7 +377,8 @@ for aur_failure in stage replace; do
   aur_output="$(
     PATH="${fake_ruby_bin}:$PATH" \
       GOS_TEST_REAL_RUBY="$real_ruby" \
-      GOS_TEST_AUR_FAILURE="$aur_failure" \
+      GOS_TEST_RUBY_FAILURE="$aur_failure" \
+      GOS_TEST_RUBY_FAIL_FILE=.SRCINFO \
       bash scripts/update-aur.bash 9.8.8 "$aur_sha" --dir "$aur_tmp" 2>&1
   )"
   aur_status=$?
