@@ -488,7 +488,7 @@ if [ "${1:-}" = "--help" ]; then
   if [ "${GOS_TEST_WGET_BUSYBOX:-0}" = "1" ]; then
     printf 'BusyBox v1.36.1 multi-call binary.\nUsage: wget [-c|--continue] [-q|--quiet] [-O FILE] URL\n'
   else
-    printf 'GNU Wget 1.21\n  --https-only\n  --secure-protocol=PR\n'
+    printf 'GNU Wget 1.21\n  --https-only\n  --secure-protocol=PR\n  --no-netrc\n'
   fi
   exit 0
 fi
@@ -507,7 +507,7 @@ while [ "$#" -gt 0 ]; do
       to_stdout=1
       shift
       ;;
-    -q | --show-progress | --https-only | --secure-protocol=* | --timeout=* | --tries=*)
+    -q | --show-progress | --https-only | --secure-protocol=* | --timeout=* | --tries=* | --no-netrc)
       shift
       ;;
     *)

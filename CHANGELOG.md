@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.
 
+### Fixed
+
+- **Security:** `gos` and `install.sh` now pass `--no-netrc` to GNU `wget` (1.19.2+ and Wget2) on every download except overridden `GOS_SUMDB_URL` and `GOS_GOPROXY_URL` endpoints, matching `curl`'s opt-in `~/.netrc` behavior so a `~/.netrc` `default` or host entry is no longer sent to `go.dev`, `dl.google.com`, `GOS_DOWNLOAD_MIRROR`, or GitHub releases. Private `GOS_DOWNLOAD_MIRROR` endpoints that relied on `~/.netrc` under `wget` now fail with exit `3`, matching `curl`.
+
 ## [1.14.0] - 2026-12-25
 
 ### Added

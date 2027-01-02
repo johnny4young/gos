@@ -128,7 +128,10 @@ _download() {
         return 1
         ;;
     esac
-    wget --https-only --secure-protocol=TLSv1_2 --timeout=15 --tries=3 -qO "$output" "$url"
+    local -a wget_args
+    wget_args=(--https-only --secure-protocol=TLSv1_2 --timeout=15 --tries=3)
+    case "$help_out" in *netrc*) wget_args=("${wget_args[@]}" --no-netrc) ;; esac
+    wget "${wget_args[@]}" -qO "$output" "$url"
   else
     echo "Error: neither curl nor wget found. Install one and try again." >&2
     return 1

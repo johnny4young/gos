@@ -762,7 +762,8 @@ grep -qx "https://mirror.example/dl/go1.24.0.darwin-arm64.tar.gz" "${case_dir}/u
   || fail "mirror download must not read netrc: $(cat "${case_dir}/urls-netrc.log")"
 pass "custom endpoints accept '@' in the path and only they read netrc"
 
-# wget reads netrc by default, so it must be told not to for the public hosts.
+# GNU wget reads ~/.netrc by default, so it must pass --no-netrc for every
+# request except custom sumdb/goproxy (netrc mode) endpoints when supported.
 wget_bin="${test_root}/wget-bin"
 mkdir -p "$wget_bin"
 ln -s "$(command -v bash)" "${wget_bin}/bash"
@@ -772,7 +773,15 @@ cat >"${wget_bin}/wget" <<'FAKE_WGET'
 printf '%s ' "$@"
 FAKE_WGET
 chmod +x "${wget_bin}/wget"
-for wget_case in "--no-netrc|no-netrc|yes" "|no-netrc|no" "--no-netrc|netrc|no" "--no-netrc||no"; do
+for wget_case in \
+  "--no-netrc|no-netrc|yes" \
+  "--no-netrc||yes" \
+  "--no-netrc|resume|yes" \
+  "--netrc||yes" \
+  "|no-netrc|no" \
+  "||no" \
+  "|resume|no" \
+  "--no-netrc|netrc|no"; do
   IFS='|' read -r wget_help wget_mode wget_expected <<<"$wget_case"
   # shellcheck disable=SC2016
   wget_argv="$(PATH="$wget_bin" GOS_TEST_WGET_HELP="$wget_help" "${wget_bin}/bash" -c \
@@ -783,7 +792,12 @@ for wget_case in "--no-netrc|no-netrc|yes" "|no-netrc|no" "--no-netrc|netrc|no" 
     *--no-netrc*:no | *:yes) fail "wget --no-netrc expected=${wget_expected} (${wget_case}): ${wget_argv}" ;;
   esac
 done
-pass "wget skips netrc for the public endpoints when it supports --no-netrc"
+# shellcheck disable=SC2016
+wget_stdout_argv="$(PATH="$wget_bin" GOS_TEST_WGET_HELP="--no-netrc" "${wget_bin}/bash" -c \
+  '. "$1"; _gos_download_stdout https://go.dev/dl/?mode=json' bash "$sourceable_script" 2>&1)"
+assert_contains "$wget_stdout_argv" "https://go.dev/dl/?mode=json" "wget stdout request"
+assert_contains "$wget_stdout_argv" "--no-netrc" "wget stdout request skips netrc"
+pass "wget skips ~/.netrc for all non-custom requests when it supports --no-netrc"
 
 # ---- 5. Tampered zip (h1: mismatch) fails with exit 4 and never activates ---
 
