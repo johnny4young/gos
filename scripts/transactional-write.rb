@@ -1,11 +1,11 @@
 # frozen_string_literal: true
 
-# Replaces every path in +updates+ (path => content) or none of them: if a later
-# rename fails, the targets already replaced are restored from their backups.
+# Replaces every path in +updates+ (path => content) or none of them. A target is
+# never absent: each backup is a hard link and the new file is renamed over it.
 def write_transactionally(updates, label)
   staged = {}
   backups = {}
-  touched = []
+  stranded = []
   success = false
 
   begin
@@ -26,41 +26,33 @@ def write_transactionally(updates, label)
         file.fsync
       end
       File.chmod(mode, staged_path)
+      File.link(path, backup_path)
       backups[path] = backup_path
     end
 
-    updates.each_key do |path|
-      touched << path
-      File.rename(path, backups.fetch(path))
-      File.rename(staged.fetch(path), path)
-    end
+    staged.each { |path, staged_path| File.rename(staged_path, path) }
     success = true
   rescue => error
-    restore_errors = []
-    touched.reverse_each do |path|
-      begin
-        backup_path = backups.fetch(path)
-        if File.exist?(backup_path) || File.symlink?(backup_path)
-          File.delete(path) if File.exist?(path) || File.symlink?(path)
-          File.rename(backup_path, path)
-        end
-      rescue => restore_error
-        restore_errors << "#{path}: #{restore_error.message}"
-      end
-    end
     warn "could not update #{label} transactionally: #{error.message}"
-    unless restore_errors.empty?
-      warn "could not restore original #{label}: #{restore_errors.join('; ')}"
-    end
     exit 1
   ensure
-    staged.each_value do |path|
-      File.delete(path) if File.exist?(path) || File.symlink?(path)
-    end
-    if success
-      backups.each_value do |path|
-        File.delete(path) if File.exist?(path) || File.symlink?(path)
+    # Signals skip `rescue` but land here and keep their exit status; ignore
+    # further ones so they cannot cut the rollback short.
+    (%w[HUP INT QUIT TERM] & Signal.list.keys).each { |name| Signal.trap(name, 'IGNORE') }
+    unless success
+      backups.each do |path, backup_path|
+        begin
+          File.rename(backup_path, path)
+        rescue => restore_error
+          stranded << path
+          warn "could not restore #{path} from #{backup_path}: #{restore_error.message}"
+        end
       end
+    end
+    # An unrestored target keeps its backup for manual recovery.
+    leftovers = staged.values + backups.reject { |path, _| stranded.include?(path) }.values
+    leftovers.each do |leftover|
+      File.delete(leftover) if File.exist?(leftover) || File.symlink?(leftover)
     end
   end
 end

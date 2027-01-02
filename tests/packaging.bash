@@ -203,7 +203,7 @@ after_duplicate_hash="$(metadata_hash "$duplicate_repo" after-duplicate)"
 [ "$before_duplicate_hash" = "$after_duplicate_hash" ] \
   || fail "duplicate update-packaging patterns must not partially mutate package metadata"
 
-# Fails one staging flush or one replacement inside the updaters' Ruby process.
+# Fails or signals a staging flush or replacement inside the updaters' Ruby process.
 real_ruby="$(command -v ruby)"
 fake_ruby_bin="${tmp_dir}/fake-ruby-bin"
 mkdir -p "$fake_ruby_bin"
@@ -216,9 +216,16 @@ set -euo pipefail
 class << File
   alias gos_original_rename rename
   def rename(source, target)
-    if ENV['GOS_TEST_RUBY_FAILURE'] == 'replace' &&
-       File.basename(target) == ENV['GOS_TEST_RUBY_FAIL_FILE'] && source.include?('.gos-new.')
-      raise IOError, 'simulated metadata replacement failure'
+    mode = ENV['GOS_TEST_RUBY_FAILURE']
+    abort "target absent before replacement: #{target}" unless File.exist?(target)
+    if File.basename(target) == ENV['GOS_TEST_RUBY_FAIL_FILE'] && source.include?('.gos-new.')
+      raise IOError, 'simulated metadata replacement failure' if mode == 'replace'
+    end
+    # TERM on that replacement, then again on every restore.
+    if mode == 'signal' && (source.include?('.gos-old.') ||
+                            File.basename(target) == ENV['GOS_TEST_RUBY_FAIL_FILE'])
+      Process.kill('TERM', Process.pid)
+      sleep 0.2
     end
     gos_original_rename(source, target)
   end
@@ -238,28 +245,34 @@ RUBY_PRELUDE
 FAKE_RUBY
 chmod +x "${fake_ruby_bin}/ruby"
 
-# A failure on the last of the three manifests must restore the first two.
+# A failure or signal on the last of the three manifests must restore the others.
 pkg_tx_repo="${tmp_dir}/pkg-tx-repo"
 mkdir -p "$pkg_tx_repo"
 cp -R LICENSE gos.sh packaging scripts "$pkg_tx_repo/"
 pkg_tx_before_hash="$(metadata_hash "$pkg_tx_repo" before-pkg-tx)"
-set +e
-pkg_tx_output="$(
-  cd "$pkg_tx_repo" \
-    && PATH="${fake_ruby_bin}:$PATH" \
-      GOS_TEST_REAL_RUBY="$real_ruby" \
-      GOS_TEST_RUBY_FAILURE=replace \
-      GOS_TEST_RUBY_FAIL_FILE=johnny4young.gos.yaml \
-      bash scripts/update-packaging.bash 9.8.8 "$test_sha" 2>&1
-)"
-pkg_tx_status=$?
-set -e
-[ "$pkg_tx_status" -ne 0 ] || fail "update-packaging should fail when the last replacement fails"
-assert_contains "$pkg_tx_output" "could not update package metadata transactionally" "update-packaging transactional failure"
-[ "$(metadata_hash "$pkg_tx_repo" after-pkg-tx)" = "$pkg_tx_before_hash" ] \
-  || fail "update-packaging did not restore every manifest after a late failure"
-pkg_tx_residue="$(find "${pkg_tx_repo}/packaging" \( -name '*.gos-new.*' -o -name '*.gos-old.*' \) -print)"
-[ -z "$pkg_tx_residue" ] || fail "update-packaging left transaction files behind: ${pkg_tx_residue}"
+for pkg_failure in replace signal; do
+  set +e
+  pkg_tx_output="$(
+    cd "$pkg_tx_repo" \
+      && PATH="${fake_ruby_bin}:$PATH" \
+        GOS_TEST_REAL_RUBY="$real_ruby" \
+        GOS_TEST_RUBY_FAILURE="$pkg_failure" \
+        GOS_TEST_RUBY_FAIL_FILE=johnny4young.gos.yaml \
+        bash scripts/update-packaging.bash 9.8.8 "$test_sha" 2>&1
+  )"
+  pkg_tx_status=$?
+  set -e
+  if [ "$pkg_failure" = signal ]; then
+    [ "$pkg_tx_status" -eq 143 ] || fail "update-packaging must exit on TERM, got ${pkg_tx_status}: ${pkg_tx_output}"
+  else
+    [ "$pkg_tx_status" -ne 0 ] || fail "update-packaging should fail when the last replacement fails"
+    assert_contains "$pkg_tx_output" "could not update package metadata transactionally" "update-packaging transactional failure"
+  fi
+  [ "$(metadata_hash "$pkg_tx_repo" "after-pkg-tx-${pkg_failure}")" = "$pkg_tx_before_hash" ] \
+    || fail "update-packaging did not restore every manifest after ${pkg_failure}"
+  pkg_tx_residue="$(find "${pkg_tx_repo}/packaging" \( -name '*.gos-new.*' -o -name '*.gos-old.*' \) -print)"
+  [ -z "$pkg_tx_residue" ] || fail "update-packaging left transaction files behind: ${pkg_tx_residue}"
+done
 
 pass "Windows package asset and package metadata automation work"
 

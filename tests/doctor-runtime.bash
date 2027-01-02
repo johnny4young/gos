@@ -77,7 +77,7 @@ for mode in text json; do
     assert_contains "$output" 'Check PATH' "${mode} malformed recovery"
     assert_not_contains "$output" PRIVATE_OUTPUT "${mode} malformed runtime output hidden"
   done
-  for valid in 'go1.26.0' 'go1.27rc1' 'devel go1.28-abcdef 2026-10-06' 'go1.21.13 (Red Hat 1.21.13-2.el9_4)'; do
+  for valid in 'go1' 'go1.26.0' 'go1.27rc1' 'devel go1.28-abcdef 2026-10-06' 'go1.21.13 (Red Hat 1.21.13-2.el9_4)'; do
     GOTOOLCHAIN=go99.0.0+auto GOS_TEST_DOCTOR_OUTPUT="go version ${valid} linux/amd64" \
       run_gos "$case_dir" bash "$script" doctor ${args[@]+"${args[@]}"}
     assert_status 0 "$status" "${mode} valid Go output" "$output"
