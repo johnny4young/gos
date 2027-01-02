@@ -349,3 +349,60 @@ expected_sudo_stderr="$(printf '%s\n' direct-warning after-direct-err sudo-warni
 [ "$(cat "${sudo_case}/stdout")" = "$expected_sudo_stdout" ] || fail "sudo replay stdout lost line endings: $(cat "${sudo_case}/stdout")"
 [ "$(cat "${sudo_case}/stderr")" = "$expected_sudo_stderr" ] || fail "sudo replay stderr lost line endings: $(cat "${sudo_case}/stderr")"
 pass "sudo wrapper replays captured output with its line endings on every path"
+
+PATH="${fake_bin}:${original_path}" \
+  GOS_INSTALL_DIR="${test_root}/normalize/go" \
+  GOS_CACHE_DIR="${test_root}/normalize/cache" \
+  GOS_TEST_REAL_MV="$real_mv" \
+  bash -c '
+    set -euo pipefail
+    . "$1"
+
+    for pair in \
+      "1.28.0-rc.1=1.28rc1" \
+      "go1.28.0-rc.1=1.28rc1" \
+      "1.28.0-rc1=1.28rc1" \
+      "1.28-rc.1=1.28rc1" \
+      "1.28-rc1=1.28rc1" \
+      "1.28.0-beta.2=1.28beta2" \
+      "1.28rc1=1.28rc1" \
+      "1.27.5=1.27.5" \
+      "1.27=1.27" \
+      "latest=latest" \
+      "1.9.2rc2=1.9.2rc2"; do
+      input="${pair%%=*}"
+      expected="${pair#*=}"
+      _gos_normalize_version version "$input"
+      if [ "$version" != "$expected" ]; then
+        printf "normalize %s: got %s, want %s\n" "$input" "$version" "$expected" >&2
+        exit 1
+      fi
+      if [ "$expected" != "latest" ] && ! _gos_version_syntax_is_valid "$version"; then
+        printf "normalized %s -> %s was not valid\n" "$input" "$version" >&2
+        exit 1
+      fi
+    done
+
+    for bad in \
+      "1.28.1-rc.1" \
+      "1.28.0-alpha.1" \
+      "1.28.0-RC.1" \
+      "1.28.0-rc." \
+      "1.28.0-rc" \
+      "1.28.0-rc.1+x" \
+      "../1.28.0-rc.1"; do
+      _gos_normalize_version line "$bad"
+      if _gos_version_syntax_is_valid "$line"; then
+        printf "invalid %s normalized to valid %s\n" "$bad" "$line" >&2
+        exit 1
+      fi
+    done
+
+    nl_input=$'\''1.28.0-rc.1\n'\''
+    _gos_normalize_version out "$nl_input"
+    if _gos_version_syntax_is_valid "$out"; then
+      printf "trailing-newline input normalized to valid %s\n" "$out" >&2
+      exit 1
+    fi
+  ' bash "$sourceable_script" || fail "_gos_normalize_version unit checks failed"
+pass "_gos_normalize_version rewrites SemVer pre-releases and rejects unsupported forms"

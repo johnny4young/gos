@@ -147,19 +147,28 @@ resolve() {
   status=0
   bash "$test_root/resolve.bash" >"$test_root/log" 2>&1 || status=$?
 }
-for request in '' 1.25 go1.25.7 latest 1.27rc1; do
+for request in '' 1.25 go1.25.7 latest 1.27rc1 1.27.0-rc.1 go1.27.0-rc.1 1.27.0-beta.2; do
   export INPUT_GO_VERSION="$request"
   resolve
   assert_status 0 "$status" "action resolves $request" "$(cat "$test_root/log")"
-  case "$request" in latest) expected=1.26.2 ;; 1.27rc1) expected=1.27rc1 ;; *) expected=1.25.7 ;; esac
-  grep -Fxq "version=$expected" "$GITHUB_OUTPUT" || fail "action resolved wrong exact version"
+  case "$request" in
+    latest) expected=1.26.2 ;;
+    1.27rc1 | 1.27.0-rc.1 | go1.27.0-rc.1) expected=1.27rc1 ;;
+    1.27.0-beta.2) expected=1.27beta2 ;;
+    *) expected=1.25.7 ;;
+  esac
+  grep -Fxq "version=$expected" "$GITHUB_OUTPUT" || fail "action resolved wrong exact version for $request"
+  grep -Fxq "cache-key=gos-go${expected}-Linux-X64" "$GITHUB_OUTPUT" || fail "action emitted wrong cache-key for $request"
 done
-for invalid in '1.*' '--help' $'1.25.7\ncache-key=injected'; do
+for invalid in '1.*' '--help' '1.27.1-rc.1' $'1.25.7\ncache-key=injected'; do
   export INPUT_GO_VERSION="$invalid"
   resolve
   [ "$status" -ne 0 ] || fail "action accepted invalid version input"
   [ ! -s "$GITHUB_OUTPUT" ] || fail "invalid version reached runner outputs"
 done
+semver_pattern=$(sed -n "/^_gos_normalize_version()/,/^}/s/.*_gos_pattern='\\([^']*\\)'.*/\\1/p" "$repo_root/gos.sh")
+[ -n "$semver_pattern" ] || fail "could not extract _gos_pattern from gos.sh"
+grep -Fq -- "$semver_pattern" "$repo_root/action.yml" || fail "action.yml SemVer pre-release regex drifted from gos.sh"
 export INPUT_GO_VERSION=1.25.7 INPUT_INSTALL_DIR=$'/tmp/go\nversion=1.0.0'
 resolve
 [ "$status" -ne 0 ] && [ ! -s "$GITHUB_OUTPUT" ] || fail "multiline path reached runner outputs"
