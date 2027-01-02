@@ -215,6 +215,10 @@
       "minimum": 0,
       "description": "Leftover .gos-staging.* directories from interrupted protected installs. Directories a gos lock may still cover are not counted."
     },
+    "auto_switch_paused": {
+      "type": "boolean",
+      "description": "True when GOS_AUTO_SWITCH=0 is set in gos's environment; reflects the variable, not whether the shell hook is loaded."
+    },
     "gos_version": {
       "type": "string",
       "description": "Running gos version, without v prefix."

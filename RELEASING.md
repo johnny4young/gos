@@ -91,6 +91,14 @@ shfmt -d -i 2 -ci -bn .
 fish --no-config --no-execute completions/gos.fish
 ```
 
+9. Check that the GitHub SSH host keys pinned in `scripts/update-homebrew-tap.sh`
+   are current. No output means they match; otherwise update the script and the
+   fingerprints in `tests/homebrew-tap.bash` together before tagging.
+
+```bash
+diff <(sed -n 's/^github\.com //p' scripts/update-homebrew-tap.sh | sort) <(gh api meta --jq '.ssh_keys[]' | sort)
+```
+
 ## Release App (optional)
 
 CI on a PR opened with `GITHUB_TOKEN` waits for approval. To have a GitHub App
@@ -159,7 +167,9 @@ git fetch origin main && git tag vX.Y.Z "$(gh pr view release/vX.Y.Z --json merg
      publishes the immutable GitHub Release, and moves the `v1` major tag.
    - `update-formula` regenerates `Formula/gos.rb` from the in-repo template
      (`packaging/Formula/gos.rb`) and pushes it to `johnny4young/homebrew-tap`
-     over `TAP_DEPLOY_KEY` via `scripts/update-homebrew-tap.sh`.
+     over `TAP_DEPLOY_KEY` via `scripts/update-homebrew-tap.sh`. It skips with a
+     warning when the tap already serves a newer version (edit the tap by hand
+     to roll back on purpose).
    - `update-aur` opens the `chore/aur-vX.Y.Z` PR updating `PKGBUILD`/`.SRCINFO`;
      merge once green, approving its workflows first if CI has not started.
    - `publish-devcontainer-feature` publishes the Dev Container Feature to GHCR
@@ -295,7 +305,9 @@ oras manifest fetch ghcr.io/johnny4young/gos/gos:1 >/dev/null
   `scripts/update-packaging.bash`.
 - If the Homebrew update fails after the GitHub release is published, rerun only
   the repaired Homebrew update path or patch the tap with the same release
-  archive URL and SHA256.
+  archive URL and SHA256. Tags `v1.14.0` and earlier run the old tap script
+  without a downgrade guard, so do not rerun their `update-formula` job once a
+  newer version is published.
 - If `Create release App token` fails, check `RELEASE_APP_PRIVATE_KEY`,
   `RELEASE_APP_CLIENT_ID`, and the App's installation and permissions, then
   rerun the failed job. In `update-aur` this happens after the release is
