@@ -1326,17 +1326,35 @@ _gos_feed_parser() {
 _gos_feed_query() {
   local kind="$1" arg="${2:-}"
   _gos_feed_parser
+  case "$kind" in
+    versions | checksum | platforms) ;;
+    *)
+      _gos_error "internal: unknown feed query '${kind}' for parser '${GOS_FEED_PARSER}'."
+      return 1
+      ;;
+  esac
+  case "$GOS_FEED_PARSER" in
+    jq | python3 | grep) ;;
+    *)
+      _gos_error "internal: unknown feed query '${kind}' for parser '${GOS_FEED_PARSER}'."
+      return 1
+      ;;
+  esac
   case "${kind}:${GOS_FEED_PARSER}" in
     versions:jq)
-      jq -r '.[].version' | sed 's/^go//'
+      jq -r '.[] | select(type == "object") | .version | select(type == "string" and . != "")' \
+        | sed 's/^go//'
       ;;
     versions:python3)
       python3 -c '
 import json, sys
 
 for item in json.load(sys.stdin):
-    version = item.get("version", "")
-    print(version[2:] if version.startswith("go") else version)
+    if not isinstance(item, dict):
+        continue
+    version = item.get("version")
+    if isinstance(version, str) and version:
+        print(version[2:] if version.startswith("go") else version)
 '
       ;;
     versions:grep)
@@ -1346,22 +1364,30 @@ for item in json.load(sys.stdin):
         | sed 's/^go//'
       ;;
     checksum:jq)
-      # (.files // []) tolerates entries without a files array (the feed has
-      # published such entries); a bare .files[] aborts jq on the first one
-      # and silently turns a present checksum into "not found".
-      jq -r --arg pkg "$arg" '.[] | (.files // [])[] | select(.filename == $pkg) | .sha256'
+      # Tolerate entries whose files field is missing, null, or non-array so jq
+      # never aborts early and turns a later valid checksum into "not found".
+      jq -r --arg pkg "$arg" \
+        '.[] | select(type == "object") | (.files | if type == "array" then . else [] end)[] | select(type == "object" and .filename == $pkg) | .sha256 | select(type == "string" and . != "")'
       ;;
     checksum:python3)
-      python3 -c "
+      python3 -c '
 import json, sys
+
 pkg = sys.argv[1]
 data = json.load(sys.stdin)
 for v in data:
-    for f in v.get('files', []):
-        if f.get('filename') == pkg:
-            print(f.get('sha256', ''))
-            sys.exit(0)
-" "$arg"
+    if not isinstance(v, dict):
+        continue
+    files = v.get("files")
+    if not isinstance(files, list):
+        continue
+    for f in files:
+        if isinstance(f, dict) and f.get("filename") == pkg:
+            sha = f.get("sha256")
+            if isinstance(sha, str) and sha:
+                print(sha)
+                sys.exit(0)
+' "$arg"
       ;;
     checksum:grep)
       # The scrape does not read checksums; callers fall back to the .sha256
@@ -1370,7 +1396,7 @@ for v in data:
       ;;
     platforms:jq)
       jq -r --arg version "$arg" \
-        '.[] | select(.version == $version) | (.files // [])[] | select(.kind == "archive") | "\(.os)/\(.arch)"' \
+        '.[] | select(type == "object" and .version == $version) | (.files | if type == "array" then . else [] end)[] | select(type == "object" and .kind == "archive" and (.os | type) == "string" and (.arch | type) == "string" and .os != "" and .arch != "") | "\(.os)/\(.arch)"' \
         | sort -u
       ;;
     platforms:python3)
@@ -1382,11 +1408,17 @@ version = sys.argv[1]
 data = json.load(sys.stdin)
 platforms = set()
 for item in data:
-    if item.get("version") != version:
+    if not isinstance(item, dict) or item.get("version") != version:
         continue
-    for file in item.get("files", []):
-        if file.get("kind") == "archive":
-            platforms.add("%s/%s" % (file.get("os"), file.get("arch")))
+    files = item.get("files")
+    if not isinstance(files, list):
+        continue
+    for file in files:
+        if isinstance(file, dict) and file.get("kind") == "archive":
+            os_name = file.get("os")
+            arch_name = file.get("arch")
+            if isinstance(os_name, str) and os_name and isinstance(arch_name, str) and arch_name:
+                platforms.add("%s/%s" % (os_name, arch_name))
 for platform in sorted(platforms):
     print(platform)
 ' "$arg"
@@ -1400,11 +1432,7 @@ for platform in sorted(platforms):
         | grep -E '^[a-z0-9]+/[a-z0-9]+$' \
         | sort -u
       ;;
-    *)
-      _gos_error "internal: unknown feed query '${kind}' for parser '${GOS_FEED_PARSER}'."
-      return 1
-      ;;
-  esac
+  esac | LC_ALL=C tr -d '\r'
 }
 
 # Print bare version numbers (no "go" prefix) from feed JSON in feed order.
@@ -1545,7 +1573,6 @@ _gos_supported_minors_from_json() {
   local lines newest older
   lines=$(
     _gos_feed_versions "$1" 2>/dev/null \
-      | tr -d '\r' \
       | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?$' \
       | awk -F. '{ printf "%s.%s\n", $1, $2 }' \
       | _gos_sort_versions \

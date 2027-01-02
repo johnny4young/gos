@@ -22,6 +22,9 @@ case "$1" in
         if [ "${3:-}" = "--json" ]; then
           if [ "${GOS_TEST_SOURCE_NULL:-}" = "1" ]; then
             printf '{"version":"go1.25","source":null}\n'
+          elif [ "${GOS_TEST_SOURCE_EMBEDDED_CR:-}" = "1" ]; then
+            ws_phys=$(CDPATH='' cd -P -- "$GITHUB_WORKSPACE" && pwd -P)
+            printf '{"version":"go1.25","source":"%s/foo\\rbar/.go-version"}\n' "$ws_phys"
           else
             printf '{"version":"go1.25","source":"%s/.go-version"}\n' "$PWD"
           fi
@@ -260,6 +263,58 @@ GOS_TEST_SOURCE_NULL=1 resolve
 assert_status 0 "$status" "action resolve with null source" "$(cat "$test_root/log")"
 manifest_out=$(sed -n 's/^manifest-file=//p' "$GITHUB_OUTPUT")
 [ -z "$manifest_out" ] || fail "null source emitted non-empty manifest-file '${manifest_out}'"
+
+# Windows CRLF output from python3 or jq.exe must have its trailing CR stripped
+# while an embedded CR inside the manifest path is still rejected.
+# Use wrappers instead of symlinks: Git Bash's ln -s copies .exe binaries away
+# from their DLLs.
+action_tools_bin="${test_root}/action-tools-bin"
+mkdir -p "$action_tools_bin"
+for tool in bash sh env grep sed awk tail head tr cat dirname basename pwd; do
+  tool_path="$(command -v "$tool" 2>/dev/null)" || continue
+  case "$tool_path" in
+    /*)
+      cat >"${action_tools_bin}/${tool}" <<TOOL_WRAPPER
+#!/bin/sh
+exec "${tool_path}" "\$@"
+TOOL_WRAPPER
+      chmod +x "${action_tools_bin}/${tool}"
+      ;;
+  esac
+done
+action_crlf_run=0
+for action_parser in python3 jq; do
+  real_action_parser="$(command -v "$action_parser" 2>/dev/null || true)"
+  if [ -z "$real_action_parser" ]; then
+    if [ "${CI:-}" = "true" ]; then
+      fail "action CRLF parser ${action_parser} is required in CI"
+    fi
+    skip_assertion "action resolve CRLF ${action_parser} check skipped: ${action_parser} not installed on this host"
+    continue
+  fi
+  action_crlf_run=$((action_crlf_run + 1))
+  action_crlf_bin="${test_root}/action-crlf-${action_parser}"
+  mkdir -p "$action_crlf_bin"
+  cat >"${action_crlf_bin}/${action_parser}" <<ACTION_CRLF_WRAPPER
+#!/usr/bin/env bash
+set -euo pipefail
+"${real_action_parser}" "\$@" | awk '{ sub(/\r$/, ""); printf "%s\r\n", \$0 }'
+ACTION_CRLF_WRAPPER
+  chmod +x "${action_crlf_bin}/${action_parser}"
+
+  PATH="${action_crlf_bin}:${action_tools_bin}" resolve
+  assert_status 0 "$status" "action resolve CRLF ${action_parser}" "$(cat "$test_root/log")"
+  manifest_out=$(sed -n 's/^manifest-file=//p' "$GITHUB_OUTPUT")
+  [ "$manifest_out" = "project/.go-version" ] \
+    || fail "action resolve CRLF ${action_parser} lost manifest-file, got '${manifest_out}'"
+
+  PATH="${action_crlf_bin}:${action_tools_bin}" GOS_TEST_SOURCE_EMBEDDED_CR=1 resolve
+  assert_status 0 "$status" "action resolve embedded CR with CRLF ${action_parser}" "$(cat "$test_root/log")"
+  manifest_out=$(sed -n 's/^manifest-file=//p' "$GITHUB_OUTPUT")
+  [ -z "$manifest_out" ] \
+    || fail "action resolve embedded CR (${action_parser}) must clear manifest-file, got '${manifest_out}'"
+done
+[ "$action_crlf_run" -gt 0 ] || fail "at least one action CRLF parser check must run"
 
 # A restored ~/.cache/gos can hold a feed from long ago, so the networked
 # check --json decides and the offline current --json is only a fallback.

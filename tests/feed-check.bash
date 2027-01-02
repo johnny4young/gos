@@ -609,3 +609,157 @@ run_gos "$case_dir" bash "$script" install --pre 1.21.6
 assert_status 2 "$status" "install --pre rejects explicit version" "$output"
 assert_contains "$output" "--pre only applies" "install --pre explicit version error"
 pass "gos latest --pre and gos install --pre latest install the newest pre-release"
+
+# Windows native python3 and jq.exe emit CRLF line endings; _gos_feed_query
+# must strip CR centrally so versions, checksums, cache reuse, platforms, and
+# verify work identically under C locale without losing parser error exits.
+crlf_cases_run=0
+for crlf_parser in python3 jq; do
+  real_parser="${test_root}/parser-${crlf_parser}/${crlf_parser}"
+  if [ ! -x "$real_parser" ]; then
+    if [ "${CI:-}" = "true" ]; then
+      fail "CRLF feed parser ${crlf_parser} is required in CI"
+    fi
+    skip_assertion "CRLF ${crlf_parser} feed cases skipped: ${crlf_parser} not installed on this host"
+    continue
+  fi
+  crlf_cases_run=$((crlf_cases_run + 1))
+  case_dir="${test_root}/crlf-${crlf_parser}"
+  crlf_bin="${case_dir}/crlf-bin"
+  mkdir -p "$crlf_bin"
+  cat >"${crlf_bin}/${crlf_parser}" <<CRLF_WRAPPER
+#!/usr/bin/env bash
+set -euo pipefail
+"${real_parser}" "\$@" | awk '{ sub(/\r$/, ""); printf "%s\r\n", \$0 }'
+CRLF_WRAPPER
+  chmod +x "${crlf_bin}/${crlf_parser}"
+  crlf_path="${crlf_bin}:${fake_bin}:${tools_bin}"
+
+  run_gos "$case_dir" env LC_ALL=C PATH="$crlf_path" bash "$script" list --json
+  assert_status 0 "$status" "CRLF ${crlf_parser} list --json" "$output"
+  assert_json "$output" "CRLF ${crlf_parser} list --json"
+  assert_contains "$output" '"versions":["go1.20.0","go1.21rc1","go1.21.6","go1.22rc1"]' "CRLF ${crlf_parser} list --json versions"
+  case "$output" in
+    *$'\r'*) fail "CRLF ${crlf_parser} list --json leaked CR: ${output}" ;;
+  esac
+
+  run_gos "$case_dir" env LC_ALL=C PATH="$crlf_path" bash "$script" list
+  assert_status 0 "$status" "CRLF ${crlf_parser} list" "$output"
+  assert_contains "$output" "go1.21.6" "CRLF ${crlf_parser} list output"
+  case "$output" in
+    *$'\r'*) fail "CRLF ${crlf_parser} list leaked CR: ${output}" ;;
+  esac
+
+  GOS_TEST_GO_VERSION="1.20.0" run_gos "$case_dir" env LC_ALL=C PATH="$crlf_path" bash "$script" check --json
+  assert_status 0 "$status" "CRLF ${crlf_parser} check --json" "$output"
+  assert_json "$output" "CRLF ${crlf_parser} check --json"
+  assert_contains "$output" '"latest":"go1.21.6"' "CRLF ${crlf_parser} check latest"
+  assert_contains "$output" '"supported":true' "CRLF ${crlf_parser} check supported"
+
+  run_gos "$case_dir" env LC_ALL=C PATH="$crlf_path" bash "$script" platforms 1.21.6
+  assert_status 0 "$status" "CRLF ${crlf_parser} platforms" "$output"
+  assert_contains "$output" "darwin/arm64" "CRLF ${crlf_parser} platforms darwin/arm64"
+  assert_contains "$output" "linux/amd64" "CRLF ${crlf_parser} platforms linux/amd64"
+  case "$output" in
+    *$'\r'*) fail "CRLF ${crlf_parser} platforms leaked CR: ${output}" ;;
+  esac
+
+  run_gos "$case_dir" env LC_ALL=C PATH="$crlf_path" bash "$script" install 1.21.6
+  assert_status 0 "$status" "CRLF ${crlf_parser} initial install" "$output"
+  assert_contains "$output" "Checksum verified." "CRLF ${crlf_parser} initial install checksum"
+  [ "$(<"${case_dir}/go/VERSION_MARKER")" = "new-1.21.6" ] \
+    || fail "CRLF ${crlf_parser} initial install did not populate install dir"
+
+  rm -rf "${case_dir}/go"
+  run_gos "$case_dir" env LC_ALL=C PATH="$crlf_path" bash "$script" install 1.21.6
+  assert_status 0 "$status" "CRLF ${crlf_parser} cached install" "$output"
+  assert_contains "$output" "Using cached go1.21.6.darwin-arm64.tar.gz." "CRLF ${crlf_parser} cache reuse"
+  if grep -q 'dl/go1.21.6' "${case_dir}/urls.log"; then
+    fail "CRLF ${crlf_parser} cached install re-downloaded archive: $(cat "${case_dir}/urls.log")"
+  fi
+
+  run_gos "$case_dir" env LC_ALL=C PATH="$crlf_path" bash "$script" verify
+  assert_status 0 "$status" "CRLF ${crlf_parser} verify" "$output"
+  assert_contains "$output" "go1.21.6 at ${case_dir}/go matches the official release." "CRLF ${crlf_parser} verify verdict"
+done
+[ "$crlf_cases_run" -gt 0 ] || fail "at least one CRLF feed parser case must run"
+pass "CRLF output from Windows python3 and jq is stripped across all feed queries"
+
+# Null and non-object/non-string feed fields must be handled symmetrically by
+# python3 and jq without TypeError/AttributeError or leaking literal None/null.
+null_feed_file="${test_root}/null-fields-feed.json"
+cat >"$null_feed_file" <<'NULL_FEED'
+[
+  null,
+  "not-an-object",
+  42,
+  {"version": null, "files": null},
+  {"version": 123, "files": "not-an-array"},
+  {"version": "go1.20.0", "files": null},
+  {
+    "version": "go1.21.6",
+    "files": [
+      null,
+      "bad-file",
+      {"filename": "go1.21.6.nullsha.tar.gz", "os": "linux", "arch": "amd64", "kind": "archive", "sha256": null},
+      {"filename": "go1.21.6.numsha.tar.gz", "os": "linux", "arch": "amd64", "kind": "archive", "sha256": 12345},
+      {"filename": "go1.21.6.nullos.tar.gz", "os": null, "arch": "amd64", "kind": "archive", "sha256": "abc"},
+      {"filename": "go1.21.6.nullarch.tar.gz", "os": "linux", "arch": null, "kind": "archive", "sha256": "abc"},
+      {"filename": "go1.21.6.darwin-arm64.tar.gz", "os": "darwin", "arch": "arm64", "kind": "archive", "sha256": "expectedsha"},
+      {"filename": "go1.21.6.linux-amd64.tar.gz", "os": "linux", "arch": "amd64", "kind": "archive", "sha256": "linuxsha"}
+    ]
+  }
+]
+NULL_FEED
+
+null_cases_run=0
+for null_parser in python3 jq; do
+  if [ ! -x "${test_root}/parser-${null_parser}/${null_parser}" ]; then
+    if [ "${CI:-}" = "true" ]; then
+      fail "null-field feed parser ${null_parser} is required in CI"
+    fi
+    skip_assertion "null-field ${null_parser} feed cases skipped: ${null_parser} not installed on this host"
+    continue
+  fi
+  null_cases_run=$((null_cases_run + 1))
+  case_dir="${test_root}/null-fields-${null_parser}"
+
+  GOS_TEST_PARSERS="$null_parser" GOS_TEST_FEED_DEFAULT_FILE="$null_feed_file" GOS_TEST_FEED_ALL_FILE="$null_feed_file" \
+    run_gos "$case_dir" bash "$script" list --json
+  assert_status 0 "$status" "null-field ${null_parser} list --json" "$output"
+  assert_json "$output" "null-field ${null_parser} list --json"
+  assert_contains "$output" '"versions":["go1.20.0","go1.21.6"]' "null-field ${null_parser} list versions"
+
+  GOS_TEST_PARSERS="$null_parser" GOS_TEST_FEED_DEFAULT_FILE="$null_feed_file" GOS_TEST_FEED_ALL_FILE="$null_feed_file" \
+    run_gos "$case_dir" bash "$script" platforms 1.21.6
+  assert_status 0 "$status" "null-field ${null_parser} platforms" "$output"
+  assert_contains "$output" "darwin/arm64" "null-field ${null_parser} platforms darwin/arm64"
+  assert_contains "$output" "linux/amd64" "null-field ${null_parser} platforms linux/amd64"
+  assert_not_contains "$output" "None" "null-field ${null_parser} platforms must not leak None"
+  assert_not_contains "$output" "null" "null-field ${null_parser} platforms must not leak null"
+
+  GOS_TEST_PARSERS="$null_parser" GOS_TEST_FEED_DEFAULT_FILE="$null_feed_file" GOS_TEST_FEED_ALL_FILE="$null_feed_file" \
+    run_gos "$case_dir" bash "$script" install 1.21.6
+  assert_status 0 "$status" "null-field ${null_parser} install" "$output"
+  assert_contains "$output" "Checksum verified." "null-field ${null_parser} install checksum"
+
+  # Direct _gos_feed_query checks: null/non-string sha256 yields empty string
+  # (not literal None/null), and invalid JSON still exits non-zero.
+  # shellcheck disable=SC2016 # Child shell owns these variables/functions.
+  GOS_TEST_PARSERS="$null_parser" run_gos "$case_dir" bash -c '
+    . "$1"
+    null_sha=$(_gos_feed_query checksum go1.21.6.nullsha.tar.gz <"$2")
+    [ -z "$null_sha" ] || { printf "expected empty sha256 for null, got: %s\n" "$null_sha" >&2; exit 1; }
+    num_sha=$(_gos_feed_query checksum go1.21.6.numsha.tar.gz <"$2")
+    [ -z "$num_sha" ] || { printf "expected empty sha256 for number, got: %s\n" "$num_sha" >&2; exit 1; }
+    good_sha=$(_gos_feed_query checksum go1.21.6.darwin-arm64.tar.gz <"$2")
+    [ "$good_sha" = "expectedsha" ] || { printf "expected expectedsha, got: %s\n" "$good_sha" >&2; exit 1; }
+    if printf "{invalid" | _gos_feed_query versions >/dev/null 2>&1; then
+      printf "expected malformed JSON to fail\n" >&2
+      exit 1
+    fi
+  ' bash "$sourceable_script" "$null_feed_file"
+  assert_status 0 "$status" "null-field ${null_parser} direct _gos_feed_query" "$output"
+done
+[ "$null_cases_run" -gt 0 ] || fail "at least one null-field feed parser case must run"
+pass "null and non-object feed fields are guarded symmetrically in python3 and jq"

@@ -107,6 +107,7 @@ runs:
             elif command -v python3 >/dev/null 2>&1; then
               manifest_file=$(printf '%s\n' "$manifest_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("source") or "")' 2>/dev/null) || manifest_file=""
             fi
+            manifest_file="${manifest_file%$'\r'}"
           fi
           if [ -n "$manifest_file" ] && [ -n "${GITHUB_WORKSPACE:-}" ]; then
             ws="$GITHUB_WORKSPACE"
