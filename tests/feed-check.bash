@@ -736,6 +736,69 @@ assert_status 2 "$status" "install --pre rejects explicit version" "$output"
 assert_contains "$output" "--pre only applies" "install --pre explicit version error"
 pass "gos latest --pre and gos install --pre latest install the newest pre-release"
 
+# One feed with null and missing fields: the three parsers answer alike, never
+# with "null" or "None", and jq and python3 still do under Windows CRLF endings.
+null_feed="${test_root}/null-feed.json"
+cat >"$null_feed" <<'JSON'
+[
+  null,
+  {"version": null, "files": null},
+  {"version": 123, "files": "none"},
+  {"version": "go1.20.0"},
+  {"version": "go1.21.6", "files": [
+    null,
+    {"filename": null, "kind": "archive"},
+    {"filename": "go1.21.6.src.tar.gz", "os": null, "kind": "archive"},
+    {"filename": "go1.21.6.freebsd-386.tar.gz", "os": "freebsd", "arch": "386", "kind": "archive", "sha256": null},
+    {"filename": "go1.21.6.plan9-386.tar.gz", "os": "plan9", "arch": "386", "kind": "archive"},
+    {"filename": "go1.21.6.linux-amd64.tar.gz", "os": "linux", "arch": "amd64", "kind": "archive", "sha256": "linuxsha"}
+  ]}
+]
+JSON
+# feed_answers <parser> <PATH>: every feed query's output for the fixture.
+feed_answers() {
+  # shellcheck disable=SC2016 # Child shell owns these variables/functions.
+  PATH="$2" bash -c '
+    . "$1"
+    GOS_FEED_PARSER="$2"
+    _gos_feed_query versions <"$3"
+    for platform in freebsd-386 plan9-386 linux-amd64; do
+      _gos_feed_query checksum "go1.21.6.${platform}.tar.gz" <"$3"
+    done
+    _gos_feed_query platforms go1.21.6 <"$3"
+  ' bash "$sourceable_script" "$1" "$null_feed"
+}
+for parser in jq python3 grep; do
+  # The grep fallback never reads checksums.
+  expected=$'1.20.0\n1.21.6\nlinuxsha\nfreebsd/386\nlinux/amd64\nplan9/386'
+  [ "$parser" != grep ] || expected=$'1.20.0\n1.21.6\nfreebsd/386\nlinux/amd64\nplan9/386'
+  if [ "$parser" != grep ] && [ ! -x "${test_root}/parser-${parser}/${parser}" ]; then
+    skip_assertion "null and CRLF feed queries skipped for ${parser}: not installed"
+    continue
+  fi
+  answers="$(feed_answers "$parser" "$original_path")" || fail "null feed queries failed (${parser})"
+  [ "$answers" = "$expected" ] || fail "null feed answers (${parser}): ${answers}"
+  [ "$parser" != grep ] || continue
+  # Valid JSON that is not the release array fails; it is not an empty result.
+  for query in versions "checksum go1.21.6.linux-amd64.tar.gz" "platforms go1.21.6"; do
+    # shellcheck disable=SC2016 # Child shell owns these variables/functions.
+    if PATH="$original_path" bash -c '. "$1"; GOS_FEED_PARSER="$2"; echo "{\"error\":\"x\"}" | _gos_feed_query $3' \
+      bash "$sourceable_script" "$parser" "$query" >/dev/null 2>&1; then
+      fail "non-array feed accepted (${parser} ${query%% *})"
+    fi
+  done
+  mkdir -p "${test_root}/crlf-${parser}-bin"
+  cat >"${test_root}/crlf-${parser}-bin/${parser}" <<STUB
+#!/usr/bin/env bash
+"$(command -v "$parser")" "\$@" | awk '{ printf "%s\r\n", \$0 }'
+STUB
+  chmod +x "${test_root}/crlf-${parser}-bin/${parser}"
+  answers="$(feed_answers "$parser" "${test_root}/crlf-${parser}-bin:${original_path}")" \
+    || fail "CRLF feed queries failed (${parser})"
+  [ "$answers" = "$expected" ] || fail "CRLF feed answers (${parser}): $(printf '%q' "$answers")"
+done
+pass "feed queries agree on null fields, strip CRLF and reject a non-array feed"
+
 case_dir="${test_root}/list-supported"
 mkdir -p "${case_dir}/cache"
 supported_feed_all="${case_dir}/feed-all.json"
