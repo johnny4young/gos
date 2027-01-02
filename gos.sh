@@ -210,52 +210,140 @@ _gos_claim_pid_file() {
   ) 2>/dev/null
 }
 
-_gos_reclaim_stale_partial_lock() {
-  local lock_dir="$1" reclaim_dir="${1}.reclaim" reclaimed=1
-  [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || return 1
-  mkdir "$reclaim_dir" 2>/dev/null || return 1
-  if _gos_claim_pid_file "${reclaim_dir}/pid"; then
-    case "$(_gos_lock_state "$lock_dir")" in
-      stale\|*)
-        rm -f "${lock_dir}/pid" 2>/dev/null || true
-        ! rmdir "$lock_dir" 2>/dev/null || reclaimed=0
-        ;;
-    esac
-    rm -f "${reclaim_dir}/pid" 2>/dev/null || true
-  fi
-  rmdir "$reclaim_dir" 2>/dev/null || true
-  return "$reclaimed"
+# Create a lock directory and its pid file. Returns 1 if either could not be
+# created, and 3 (keeping the directory) if the disk has no room for the pid.
+_gos_create_partial_lock() {
+  local status=0
+  mkdir "$1" || return 1
+  _gos_claim_pid_file "${1}/pid" || status=$?
+  [ "$status" -ne 1 ] || rmdir "$1"
+  return "$status"
 }
 
-# Remove a reclaim guard left by a crash; rmdir keeps one that still has a pid.
-# A guard lasts milliseconds, so an old one is a crash even if its pid is empty
-# or now belongs to another process.
-_gos_remove_stale_reclaim_guard() {
-  local guard="$1" state mtime now
-  state=$(_gos_lock_state "$guard")
-  mtime=$(_gos_file_mtime "$guard") || mtime=""
+# Create a partial lock or guard, calling $2 to clear a crashed one. Ignoring
+# signals keeps an interrupt from leaving it without a pid. Returns 1 if another
+# process has it, 3 as above, and 4 if nobody can create it: the disk is full or
+# the cache is read-only.
+_gos_take_partial_lock() {
+  local status
+  while :; do
+    status=0
+    (
+      trap '' HUP INT TERM
+      _gos_create_partial_lock "$1" || status=$?
+      if [ "$status" -eq 1 ] && [ ! -e "$1" ] && [ ! -L "$1" ]; then
+        # It was released just after our mkdir, unless another name fails too.
+        status=5
+        _gos_create_partial_lock "${1}.$$" || [ "$?" -eq 3 ] || status=4
+        rm -f "${1}.$$/pid"
+        rmdir "${1}.$$"
+      fi
+      exit "$status"
+    ) 2>/dev/null || status=$?
+    case "$status" in
+      1)
+        [ -n "${2:-}" ] && "$2" "$1" || return 1
+        set -- "$1"
+        ;;
+      5) ;;
+      *) return "$status" ;;
+    esac
+  done
+}
+
+_gos_is_minute_old() {
+  local mtime now
+  mtime=$(_gos_file_mtime "$1") || mtime=""
   now=$(date +%s 2>/dev/null) || now=""
   case "$mtime$now" in
-    *[!0-9]*) ;;
-    *) [ -z "$mtime" ] || [ -z "$now" ] || [ "$((now - mtime))" -lt 60 ] || state="stale|" ;;
+    *[!0-9]*) return 1 ;;
   esac
-  case "$state" in
-    stale\|*) rm -f "${guard}/pid" 2>/dev/null || true ;;
+  [ -n "$mtime" ] && [ -n "$now" ] && [ "$((now - mtime))" -ge 60 ]
+}
+
+# A partial lock or guard is left from a crash if its process is dead, or if it
+# has had no pid for 60 seconds. Pass "aged" to apply the limit to a live pid too,
+# which may be a reused one, and to a guard this user cannot read.
+_gos_partial_lock_is_crashed() {
+  local file="$1"
+  [ ! -L "$1" ] || return 1
+  case "$(_gos_lock_state "$1")" in
+    stale\|*) return 0 ;;
+    # gos 1.14 and older never write a pid in a guard, and download even if they
+    # could not write the lock's.
+    'held||'*) [ ! -e "${1%.lock}" ] || _gos_is_minute_old "${1%.lock}" || return 1 ;;
+    held\|* | unreadable\|*) [ "${2:-}" = aged ] || return 1 ;;
+    *) return 1 ;;
   esac
+  [ ! -e "${1}/pid" ] || file="${1}/pid"
+  _gos_is_minute_old "$file"
+}
+
+# Files that gos did not create, such as .DS_Store, go too: they would keep the
+# guard, and nobody could reclaim its lock.
+_gos_clear_crashed_reclaim_guard() {
+  local guard="$1" pid_file="" file
+  [ ! -e "${guard}/pid" ] || pid_file="${guard}/pid"
+  _gos_partial_lock_is_crashed "$guard" "${2:-}" || return 1
+  # A late process can take a new owner's pid: harmless, it works inside its guard.
+  [ -z "$pid_file" ] || mv -f "$pid_file" "${guard}/old" 2>/dev/null || return 1
+  for file in "$guard"/* "$guard"/.[!.]*; do
+    # A pid that is here now belongs to a new owner.
+    [ "$file" = "${guard}/pid" ] || rm -f "$file" 2>/dev/null || true
+  done
   rmdir "$guard" 2>/dev/null
 }
 
+# Clear a crashed lock, or with $2 delete that .partial even if the lock cannot be
+# cleared. Returns 1 if in use, 2 if it could not be removed and 4 if nobody can
+# create the guard.
+_gos_reclaim_stale_partial_lock() {
+  local lock_dir="$1" partial="${2:-}" guard="${1}.reclaim" owner="$$" status=0 pid_file=""
+  [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || return 1
+  _gos_take_partial_lock "$guard" _gos_clear_crashed_reclaim_guard || status=$?
+  case "$status" in
+    0) ;;
+    3) owner="" ;;
+    *) return "$status" ;;
+  esac
+  # Work from inside the guard: if another process cleared it, mv cannot write
+  # "old" here and nothing is lost, even with a new guard at the same path.
+  (
+    cd "$guard" || exit 1
+    _gos_read_first_line pid || true
+    [ "$_GOS_FIRST_LINE" = "$owner" ] || exit 1
+    status=1
+    [ ! -e "${lock_dir}/pid" ] || pid_file="${lock_dir}/pid"
+    if _gos_partial_lock_is_crashed "$lock_dir"; then
+      status=2
+      # A full disk can refuse the mv but not the rm.
+      if [ -z "$partial" ] || mv -f "$partial" old \
+        || { [ . -ef "$guard" ] && rm -f "$partial" 2>&3; }; then
+        [ -z "$partial" ] || status=0
+        if [ -z "$pid_file" ] || mv -f "$pid_file" old; then
+          if rmdir "$lock_dir"; then
+            status=0
+          elif [ -n "$pid_file" ]; then
+            mv -f old "$pid_file"
+          fi
+        fi
+      fi
+    fi
+    rm -f old pid
+    if [ . -ef "$guard" ]; then cd / && rmdir "$guard"; else status=1; fi
+    exit "$status"
+  ) 3>&2 2>/dev/null
+}
+
 _gos_acquire_partial_lock() {
-  local lock_dir="$1"
-  if ! mkdir "$lock_dir" 2>/dev/null; then
-    _gos_reclaim_stale_partial_lock "$lock_dir" || return 1
-    mkdir "$lock_dir" 2>/dev/null || return 1
-  fi
-  _GOS_PARTIAL_LOCK_DIR="$lock_dir"
-  _gos_claim_pid_file "${lock_dir}/pid" && return 0
+  local status=0
+  # Recorded first, so the EXIT trap releases it after an interrupt.
+  _GOS_PARTIAL_LOCK_DIR="$1"
+  _gos_take_partial_lock "$1" _gos_reclaim_stale_partial_lock || status=$?
+  [ "$status" -ne 0 ] || return 0
   _GOS_PARTIAL_LOCK_DIR=""
-  rmdir "$lock_dir" 2>/dev/null || true
-  return 1
+  [ "$status" -ne 3 ] || rmdir "$1" 2>/dev/null || true
+  return "$status"
 }
 
 _GOS_FIRST_LINE=""
@@ -282,11 +370,59 @@ _gos_release_partial_lock() {
     if [ -f "${_GOS_PARTIAL_LOCK_DIR}/pid" ] && _gos_read_first_line "${_GOS_PARTIAL_LOCK_DIR}/pid"; then
       owner="$_GOS_FIRST_LINE"
     fi
-    [ "$owner" != "$$" ] || rm -f "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true
-    # Without our pid, only an empty directory may go: another claim may be in it.
-    rmdir "$_GOS_PARTIAL_LOCK_DIR" 2>/dev/null || true
+    if [ "$owner" = "$$" ]; then
+      (
+        # An interrupt between the two would leave a lock without a pid.
+        trap '' HUP INT TERM
+        rm -f "${_GOS_PARTIAL_LOCK_DIR}/pid"
+        # Only an empty directory may go: another claim may be in it.
+        rmdir "$_GOS_PARTIAL_LOCK_DIR"
+      ) 2>/dev/null || true
+    fi
   fi
   _GOS_PARTIAL_LOCK_DIR=""
+}
+
+# Remove a .partial, its lock or its reclaim guard. Returns 1 if it is in use and
+# 2 if it could not be removed.
+_gos_clean_partial() {
+  local file="$1" dry_run="$2" lock_dir="${1%.lock}.lock" status=0 removed=0
+  case "$file" in
+    *.reclaim)
+      _gos_partial_lock_is_crashed "$file" aged || return 1
+      [ "$dry_run" = "true" ] || _gos_clear_crashed_reclaim_guard "$file" aged || return 2
+      return 0
+      ;;
+  esac
+  if [ "$dry_run" = "true" ]; then
+    [ -e "$lock_dir" ] || return 0
+    _gos_partial_lock_is_crashed "$lock_dir" || return 1
+    [ ! -e "${lock_dir}.reclaim" ] || _gos_partial_lock_is_crashed "${lock_dir}.reclaim" aged
+    return
+  fi
+  if [ "$file" = "$lock_dir" ]; then
+    _gos_reclaim_stale_partial_lock "$lock_dir" || status=$?
+    [ "$status" -ne 4 ] || status=2
+    return "$status"
+  fi
+  # Delete only under the lock, or the guard of a crashed one: an install may be
+  # writing to the file. Status 4 means that no install can lock it either.
+  if _gos_partial_lock_is_crashed "$lock_dir"; then
+    _gos_reclaim_stale_partial_lock "$lock_dir" "$file" || status=$?
+    [ "$status" -eq 4 ] || return "$status"
+  else
+    _gos_acquire_partial_lock "$lock_dir" || status=$?
+    case "$status" in
+      0 | 4) ;;
+      # No room for a pid, so the empty directory is the lock.
+      3) mkdir "$lock_dir" 2>/dev/null || return 1 ;;
+      *) return 1 ;;
+    esac
+  fi
+  rm -f "$file" || removed=2
+  _gos_release_partial_lock
+  [ "$status" -ne 3 ] || rmdir "$lock_dir" 2>/dev/null || true
+  return "$removed"
 }
 
 _gos_discard_completed_partial() {
@@ -9323,49 +9459,35 @@ cmd_self_uninstall() {
   fi
 
   # 1. Remove known gos cache entries only, respecting active partial locks.
-  local file feed_file lock_dir reclaim_dir
+  local file feed_file kind active status
   if [ -d "$GOS_CACHE_DIR" ]; then
     for file in "$GOS_CACHE_DIR"/go[0-9]*.*.tar.gz "$GOS_CACHE_DIR"/go[0-9]*.*.zip \
-      "$GOS_CACHE_DIR"/go[0-9]*.*.partial "$GOS_CACHE_DIR"/go[0-9]*.*.partial.*; do
+      "$GOS_CACHE_DIR"/go[0-9]*.*.partial.*; do
       [ -f "$file" ] || continue
-      case "$file" in
-        *.partial)
-          if [ -d "${file}.lock" ] && [ ! -L "${file}.lock" ]; then
-            case "$(_gos_lock_state "${file}.lock")" in
-              held\|* | unreadable\|*)
-                echo "Skipping active download: ${file}"
-                continue
-                ;;
-            esac
-          fi
-          ;;
-      esac
       if [ "$dry_run" != "true" ]; then
         rm -f "$file" || return 1
       fi
       echo "${verb} cache file: ${file}"
     done
-    for lock_dir in "$GOS_CACHE_DIR"/go[0-9]*.*.partial.lock; do
-      [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || continue
-      case "$(_gos_lock_state "$lock_dir")" in
-        held\|* | unreadable\|*)
-          echo "Skipping active download lock: ${lock_dir}"
-          continue
+    for file in "$GOS_CACHE_DIR"/go[0-9]*.*.partial.lock.reclaim \
+      "$GOS_CACHE_DIR"/go[0-9]*.*.partial.lock "$GOS_CACHE_DIR"/go[0-9]*.*.partial; do
+      [ -f "$file" ] || { [ -d "$file" ] && [ ! -L "$file" ]; } || continue
+      case "$file" in
+        *.reclaim) kind="stale reclaim lock" active="reclaim lock" ;;
+        *.lock) kind="cache lock" active="download lock" ;;
+        *) kind="cache file" active="download" ;;
+      esac
+      status=0
+      _gos_clean_partial "$file" "$dry_run" || status=$?
+      case "$status" in
+        0) echo "${verb} ${kind}: ${file}" ;;
+        1) echo "Skipping active ${active}: ${file}" ;;
+        *)
+          [ ! -f "$file" ] || return 1
+          # Unless another gos removed it first.
+          [ ! -e "$file" ] || echo "Could not remove ${kind}: ${file}" >&2
           ;;
       esac
-      if [ "$dry_run" = "true" ]; then
-        echo "${verb} cache lock: ${lock_dir}"
-      elif _gos_reclaim_stale_partial_lock "$lock_dir"; then
-        echo "${verb} cache lock: ${lock_dir}"
-      fi
-    done
-    for reclaim_dir in "$GOS_CACHE_DIR"/go[0-9]*.*.partial.lock.reclaim; do
-      [ -d "$reclaim_dir" ] && [ ! -L "$reclaim_dir" ] || continue
-      if [ "$dry_run" = "true" ]; then
-        echo "${verb} stale reclaim lock: ${reclaim_dir}"
-      elif _gos_remove_stale_reclaim_guard "$reclaim_dir"; then
-        echo "${verb} stale reclaim lock: ${reclaim_dir}"
-      fi
     done
     for feed_file in "$(_gos_feed_cache_path false)" "$(_gos_feed_cache_path true)"; do
       [ -f "$feed_file" ] || continue
@@ -9540,35 +9662,34 @@ cmd_prune() {
 
   # Delete only files that look like cached Go archives, including .partial
   # files left by an interrupted (resumable) download. GOS_CACHE_DIR is
-  # user-controlled, so prune never runs rm -rf against it.
+  # user-controlled, so prune never runs rm -rf against it. Crashed guards go
+  # before the locks they block, and locks before their .partial.
   if [ -d "$GOS_CACHE_DIR" ]; then
-    for file in "$GOS_CACHE_DIR"/go*.tar.gz "$GOS_CACHE_DIR"/go*.zip "$GOS_CACHE_DIR"/go*.partial "$GOS_CACHE_DIR"/go*.partial.*; do
+    for file in "$GOS_CACHE_DIR"/go*.tar.gz "$GOS_CACHE_DIR"/go*.zip "$GOS_CACHE_DIR"/go*.partial.lock.reclaim \
+      "$GOS_CACHE_DIR"/go*.partial.lock "$GOS_CACHE_DIR"/go*.partial "$GOS_CACHE_DIR"/go*.partial.*; do
       if [ -L "$file" ] && [ -d "$file" ]; then
         continue
       fi
       if [ -d "$file" ]; then
         case "$file" in
-          *.partial.lock)
-            [ "$dry_run" = "true" ] || _gos_reclaim_stale_partial_lock "$file" || true
-            ;;
-          *.partial.lock.reclaim)
-            [ "$dry_run" = "true" ] || _gos_remove_stale_reclaim_guard "$file" || true
-            ;;
+          *.partial.lock | *.partial.lock.reclaim) _gos_clean_partial "$file" "$dry_run" || true ;;
         esac
         continue
       fi
       [ -f "$file" ] || continue
+      size=$(_gos_file_size_bytes "$file")
       case "$file" in
         *.partial)
-          if [ -d "${file}.lock" ] && [ ! -L "${file}.lock" ]; then
-            case "$(_gos_lock_state "${file}.lock")" in
-              held\|* | unreadable\|*) continue ;;
-            esac
+          status=0
+          _gos_clean_partial "$file" "$dry_run" || status=$?
+          [ "$status" -ne 2 ] || return 1
+          if [ "$status" -ne 0 ]; then
+            echo "Skipping active download: ${file}" >&2
+            continue
           fi
           ;;
+        *) [ "$dry_run" = "true" ] || rm -f "$file" ;;
       esac
-      size=$(_gos_file_size_bytes "$file")
-      [ "$dry_run" = "true" ] || rm -f "$file"
       removed=$((removed + 1))
       removed_bytes=$((removed_bytes + size))
     done

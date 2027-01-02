@@ -1548,10 +1548,272 @@ run_gos "$case_dir" bash "$script" prune
 for guard_pid in "" "$$"; do
   mkdir -p "$reclaim_guard"
   printf '%s' "$guard_pid" >"${reclaim_guard}/pid"
-  touch -t 202001010000 "$reclaim_guard"
+  touch -t 202001010000 "${reclaim_guard}/pid" "$reclaim_guard"
   run_gos "$case_dir" bash "$script" prune
   [ ! -e "$reclaim_guard" ] || fail "prune kept an old reclaim guard with pid '${guard_pid}': ${output}"
 done
+
+# gos 1.14 and older hold the guard as an empty directory. While any guard is
+# live, the .partial it protects stays, and the dry run says so.
+partial="${case_dir}/cache/go1.21.6.tar.gz.partial"
+for guard_pid in "" "$$"; do
+  mkdir -p "$reclaim_guard" "${partial}.lock"
+  printf '99999999\n' >"${partial}.lock/pid"
+  printf 'part1-' >"$partial"
+  [ -z "$guard_pid" ] || printf '%s\n' "$guard_pid" >"${reclaim_guard}/pid"
+  for clean_command in prune "self-uninstall --dry-run" self-uninstall; do
+    cp "$script" "${case_dir}/gos-copy"
+    # shellcheck disable=SC2086 # The command and its flag are two words.
+    run_gos "$case_dir" bash "${case_dir}/gos-copy" $clean_command
+    assert_status 0 "$status" "${clean_command} with a live reclaim guard" "$output"
+    [ -d "$reclaim_guard" ] && [ -f "$partial" ] && [ -f "${partial}.lock/pid" ] \
+      || fail "${clean_command} removed a live reclaim guard (pid '${guard_pid}') or its download: ${output}"
+    assert_not_contains "$output" "emove cache file" "${clean_command} with a live reclaim guard"
+    [ "$clean_command" = prune ] \
+      || assert_contains "$output" "Skipping active reclaim lock: ${reclaim_guard}" "${clean_command} reports a live reclaim guard"
+  done
+  rm -rf "$reclaim_guard"
+done
+
+# A crash while reclaiming does not stop the next install from resuming, and a
+# single prune removes everything.
+# shellcheck disable=SC2016 # The child shell expands them.
+for clean_command in '_gos_acquire_partial_lock "$2.lock" && [ "$(cat "$2.lock/pid")" = "$$" ]' \
+  'cmd_prune && [ ! -e "$2" ] && [ ! -e "$2.lock" ]'; do
+  mkdir -p "$reclaim_guard" "${partial}.lock"
+  printf '99999999\n' | tee "${partial}.lock/pid" "${reclaim_guard}/pid" >"${reclaim_guard}/old"
+  printf 'part1-' >"$partial"
+  run_gos "$case_dir" bash -c '. "$1"; eval "$3"' bash "$sourceable_script" "$partial" "$clean_command"
+  assert_status 0 "$status" "crashed reclaim guard: ${clean_command}" "$output"
+  [ ! -e "$reclaim_guard" ] || fail "crashed reclaim guard left behind: ${clean_command}"
+done
+
+# run_partial <commands>: run them with $lock, $guard, $partial and the pid of a
+# live process in $live. after_check changes the files right after a lock or guard
+# was seen to be left from a crash.
+run_partial() {
+  rm -rf "$reclaim_guard" "$partial" "${partial}.lock"
+  # shellcheck disable=SC2016 # The child shell expands them.
+  run_gos "$case_dir" env GOS_TEST_REAL_MKDIR="$real_mkdir" bash -c '
+    . "$1"
+    partial="$2" lock="$2.lock" guard="$2.lock.reclaim" live="$3"
+    after_check() {
+      checked="$1" change="$2"
+      eval "real$(declare -f _gos_partial_lock_is_crashed)"
+      _gos_partial_lock_is_crashed() {
+        real_gos_partial_lock_is_crashed "$@" || return 1
+        [ "$1" != "$checked" ] || eval "$change"
+      }
+    }
+    put() { mkdir -p "$1"; printf "%s\n" "$2" >"$1/pid"; }
+    has() { [ "$(cat "$1/pid")" = "$2" ]; }
+    '"$1" bash "$sourceable_script" "$partial" "$$"
+}
+
+# shellcheck disable=SC2016
+{
+  # The guard is cleared and replaced while we reclaim, as after a long suspend.
+  run_partial '
+    put "$lock" 99999999
+    after_check "$lock" "rm -rf \"\$guard\" \"\$lock\"; put \"\$guard\" \$live; put \"\$lock\" \$live"
+    ! _gos_acquire_partial_lock "$lock" && has "$lock" "$live" && has "$guard" "$live"'
+  assert_status 0 "$status" "a reclaimer that lost its guard leaves the new lock alone" "$output"
+
+  run_partial '
+    put "$lock" 99999999; : >"$partial"
+    after_check "$lock" "[ ! . -ef \"\$guard\" ] || { rm -rf \"\$guard\" \"\$lock\"; put \"\$guard\" \$live; put \"\$lock\" \$live; }"
+    ! _gos_clean_partial "$partial" false && [ -e "$partial" ] && has "$lock" "$live"'
+  assert_status 0 "$status" "a cleaner that lost its guard keeps the .partial" "$output"
+
+  # gos 1.14 takes the guard, which it keeps empty, right after our check.
+  run_partial '
+    put "$guard" 99999999
+    after_check "$guard" "rm \"\$guard/pid\""
+    ! _gos_clear_crashed_reclaim_guard "$guard" && [ -d "$guard" ]'
+  assert_status 0 "$status" "a late cleaner leaves a new guard alone" "$output"
+
+  # Only prune and self-uninstall clear an old guard whose process is alive.
+  run_partial '
+    put "$lock" 99999999; put "$guard" "$live"
+    touch -t 202001010000 "$guard/pid" "$guard"
+    ! _gos_acquire_partial_lock "$lock" && has "$guard" "$live" && cmd_prune && [ ! -e "$guard" ] && [ ! -e "$lock" ]'
+  assert_status 0 "$status" "an install keeps an old guard whose process is alive" "$output"
+
+  # The holder releases the lock right after prune failed to take it.
+  for clean_command in cmd_prune cmd_self_uninstall; do
+    run_partial '
+      put "$lock" "$live"; : >"$partial"
+      eval "real$(declare -f _gos_acquire_partial_lock)"
+      _gos_acquire_partial_lock() {
+        real_gos_acquire_partial_lock "$1" || { rm -rf "$lock"; return 1; }
+      }
+      _gos_self_path() { return 1; }
+      '"$clean_command"' && [ -e "$partial" ]'
+    assert_status 0 "$status" "${clean_command} deletes a .partial only under its lock" "$output"
+    assert_contains "$output" "Skipping active download: ${partial}" "${clean_command} reports a .partial in use"
+  done
+
+  # A lock without a pid is in use at first and a crash after 60 seconds.
+  run_partial '
+    mkdir "$lock"
+    ! _gos_acquire_partial_lock "$lock" || exit 1
+    _GOS_PARTIAL_LOCK_DIR="$lock"
+    _gos_release_partial_lock
+    [ -d "$lock" ] || exit 1
+    touch -t 203801010000 "$lock"
+    ! _gos_acquire_partial_lock "$lock" && [ -d "$lock" ] || exit 1
+    touch -t 202001010000 "$lock"
+    _gos_acquire_partial_lock "$lock" && has "$lock" "$$"'
+  assert_status 0 "$status" "partial lock without a pid" "$output"
+  run_partial 'mkdir "$lock"; : >"$partial"; touch -t 202001010000 "$lock" "$partial"; cmd_prune; [ ! -e "$lock" ] && [ ! -e "$partial" ]'
+  assert_status 0 "$status" "prune clears an old partial lock without a pid" "$output"
+  # Ctrl-C reaches every process: the one that runs mkdir and gos itself.
+  run_partial '
+    mkdir() { "$GOS_TEST_REAL_MKDIR" "$@" && sh -c "kill -TERM \$PPID $$"; }
+    _gos_acquire_partial_lock "$lock"
+    sleep 5'
+  assert_status 143 "$status" "interrupt while taking a partial lock" "$output"
+  [ ! -e "${partial}.lock" ] || fail "an interrupt left a partial lock behind"
+  run_partial '
+    _gos_acquire_partial_lock "$lock"
+    rm() { command rm "$@"; [ "${2:-}" != "$lock/pid" ] || sh -c "kill -TERM \$PPID $$"; }
+    _gos_release_partial_lock
+    sleep 5'
+  assert_status 143 "$status" "interrupt while releasing a partial lock" "$output"
+  [ ! -e "${partial}.lock" ] || fail "an interrupt while releasing left a partial lock behind"
+
+  run_partial '
+    put "$lock" 99999999; put "$partial.elsewhere" 99999999; ln -s "$partial.elsewhere" "$guard"
+    ! _gos_acquire_partial_lock "$lock" && cmd_prune && [ -L "$guard" ] && has "$partial.elsewhere" 99999999'
+  assert_status 0 "$status" "a symlinked reclaim guard is not followed" "$output"
+  rm -rf "${partial}.elsewhere"
+
+  # gos 1.14 may be downloading without a pid, or one may appear after our check.
+  run_partial '
+    mkdir "$lock"; : >"$partial"
+    touch -t 202001010000 "$lock"
+    ! _gos_acquire_partial_lock "$lock" && [ -d "$lock" ] || exit 1
+    rm "$partial"
+    after_check "$lock" "put \"\$lock\" \$live"
+    ! _gos_acquire_partial_lock "$lock" && has "$lock" "$live"'
+  assert_status 0 "$status" "a partial lock without a pid can still be in use" "$output"
+
+  # Failed mkdirs can be releases, unless nothing else can be created either.
+  run_partial '
+    printf xxx >"$partial.tries"
+    mkdir() {
+      [ "$1" = "$lock" ] && [ -s "$partial.tries" ] || { "$GOS_TEST_REAL_MKDIR" "$@"; return; }
+      tries=$(cat "$partial.tries")
+      printf %s "${tries%x}" >"$partial.tries"
+      return 1
+    }
+    _gos_acquire_partial_lock "$lock" && has "$lock" "$$"'
+  assert_status 0 "$status" "a lock released after each mkdir is tried again" "$output"
+  rm -f "${partial}.tries"
+  [ -z "$(find "${case_dir}/cache" -name '*.partial.lock.*')" ] || fail "a probe directory was left behind"
+  run_partial '_gos_claim_pid_file() { return 1; }; : >"$partial"; cmd_prune && [ ! -e "$partial" ] && [ ! -e "$lock" ]'
+  assert_status 0 "$status" "prune without room for a pid file" "$output"
+  for lock_pid in "" 99999999; do
+    run_partial '
+      : >"$partial"
+      [ -z "'"$lock_pid"'" ] || put "$lock" 99999999
+      mkdir() { return 1; }
+      cmd_prune && [ ! -e "$partial" ]'
+    assert_status 0 "$status" "prune without room for a lock (crashed lock: '${lock_pid}')" "$output"
+  done
+
+  # If the .partial cannot be moved into the guard, it is deleted under the guard.
+  run_partial '
+    put "$lock" 99999999; : >"$partial"
+    mv() { [ "$2" != "$partial" ] || return 1; command mv "$@"; }
+    rm() {
+      [ "$2" != "$partial" ] || has "$guard" "$$" || echo "deleted without the guard"
+      command rm "$@"
+    }
+    _gos_clean_partial "$partial" false && [ ! -e "$partial" ] && [ ! -e "$lock" ] && [ ! -e "$guard" ]'
+  assert_status 0 "$status" "a .partial that cannot be moved" "$output"
+  assert_not_contains "$output" "deleted without the guard" "a .partial that cannot be moved"
+  run_partial '
+    put "$lock" 99999999; : >"$partial"
+    mv() { [ "$2" != "$partial" ] || return 1; command mv "$@"; }
+    rm() { [ "$2" != "$partial" ] || { echo "rm: Permission denied" >&2; return 1; }; command rm "$@"; }
+    ! _gos_clean_partial "$partial" false && [ -e "$partial" ] && has "$lock" 99999999 && [ ! -e "$guard" ]'
+  assert_status 0 "$status" "a .partial that cannot be deleted" "$output"
+  assert_contains "$output" "Permission denied" "a .partial that cannot be deleted"
+
+  # Another gos clears the crashed guard or lock first.
+  for cleared in guard lock; do
+    run_partial '
+      put "$'"$cleared"'" 99999999
+      _gos_self_path() { return 1; }
+      after_check "$'"$cleared"'" "rm -rf \"\$'"$cleared"'\""
+      cmd_self_uninstall'
+    assert_status 0 "$status" "self-uninstall when another gos clears the ${cleared} first" "$output"
+  done
+
+  # A stray file in a crashed guard does not block the lock for good.
+  for clean_command in cmd_prune cmd_self_uninstall '_gos_acquire_partial_lock "$lock" && _gos_release_partial_lock && rm "$partial"'; do
+    for guard_pid in "" 99999999; do
+      run_partial '
+        put "$lock" 99999999; put "$guard" 99999999; : >"$partial"
+        : >"$guard/.DS_Store"; : >"$guard/stray file"
+        [ -n "'"$guard_pid"'" ] || { rm "$guard/pid"; touch -t 202001010000 "$guard"; }
+        _gos_self_path() { return 1; }
+        { '"$clean_command"'; } && [ ! -e "$guard" ] && [ ! -e "$lock" ] && [ ! -e "$partial" ]'
+      assert_status 0 "$status" "stray files in a crashed guard (pid '${guard_pid}'): ${clean_command}" "$output"
+    done
+  done
+  # A late cleaner does not take the pid of a new owner.
+  run_partial '
+    mkdir "$guard"; : >"$guard/.DS_Store"; touch -t 202001010000 "$guard"
+    after_check "$guard" "put \"\$guard\" \$live"
+    ! _gos_clear_crashed_reclaim_guard "$guard" && has "$guard" "$live"'
+  assert_status 0 "$status" "a late cleaner keeps the pid of a new guard" "$output"
+
+  # A crashed lock that cannot be cleared does not keep its .partial.
+  run_partial 'put "$lock" 99999999; : >"$lock/.DS_Store"; : >"$partial"; cmd_prune; [ ! -e "$partial" ] && has "$lock" 99999999'
+  assert_status 0 "$status" "prune with a stray file in a crashed lock" "$output"
+  assert_not_contains "$output" "Skipping active" "prune with a stray file in a crashed lock"
+  if ! readonly_bit_enforced "${case_dir}/cache"; then
+    skip_assertion "read-only partial lock cases skipped: this filesystem does not enforce the read-only bit"
+  else
+    run_partial 'put "$lock" 99999999; : >"$partial"; chmod 555 "$lock"; cmd_prune; [ ! -e "$partial" ] && has "$lock" 99999999'
+    chmod 755 "${partial}.lock"
+    assert_status 0 "$status" "prune with a crashed lock of another user" "$output"
+    # As sudo gos 1.14 leaves it with umask 077. Only an empty one can go.
+    run_partial '
+      mkdir "$guard"; chmod 000 "$guard"
+      cmd_prune; [ -d "$guard" ] || exit 1
+      touch -t 202001010000 "$guard"
+      cmd_prune; [ ! -e "$guard" ] || exit 1
+      put "$guard" 99999999; touch -t 202001010000 "$guard"; chmod 000 "$guard"
+      cmd_prune; chmod 755 "$guard"; has "$guard" 99999999'
+    assert_status 0 "$status" "prune with an unreadable reclaim guard" "$output"
+    for clean_command in prune self-uninstall; do
+      cp "$script" "${case_dir}/gos-copy"
+      run_partial ': >"$partial"; chmod 555 "${partial%/*}"'
+      run_gos "$case_dir" bash "${case_dir}/gos-copy" "$clean_command"
+      chmod 755 "${case_dir}/cache"
+      assert_status 1 "$status" "${clean_command} with a read-only cache" "$output"
+      assert_contains "$output" "ermission denied" "${clean_command} names the read-only cache error"
+      [ -e "${case_dir}/gos-copy" ] || fail "self-uninstall removed the script although the cache stayed"
+    done
+  fi
+
+  # Without room for a pid, cleaning must still free the space, as the dry run says.
+  for clean_command in cmd_prune cmd_self_uninstall; do
+    run_partial '
+      _gos_claim_pid_file() { return 3; }
+      _gos_self_path() { return 1; }
+      put "$lock" 99999999; put "$guard" 99999999; : >"$partial"
+      '"$clean_command"' --dry-run | sed "s/Would remove/Removed/" >"$1.dry"
+      '"$clean_command"' >"$1.real" || exit 1
+      [ ! -e "$partial" ] && [ ! -e "$lock" ] && [ ! -e "$guard" ] || exit 1
+      ! diff "$1.dry" "$1.real" | grep "go1.21.6"'
+    assert_status 0 "$status" "${clean_command} on a full disk" "$output"
+  done
+}
+pass "partial locks survive late cleaners, lost guards, interrupts and full disks"
 
 # The winner records its pid after our own write failed, right before sudo runs.
 mkdir -p "${case_dir}/sudo-bin" "${case_dir}/sudo-probe"
