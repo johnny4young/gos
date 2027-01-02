@@ -31,13 +31,16 @@ side-by-side mode. If `layout` is not `side-by-side`, set `GOS_HOME="$HOME/.gos"
 
 ## Change the active Go
 
-Only when the user asks. `gos use` follows the project; `gos install <version>` takes an explicit one.
+Only when the user asks. `gos use` follows the project; `gos install <version>` takes an explicit one. Add `--json`
+(`gos use --json`) to get one JSON document saying what changed.
 
 - If `install_dir` is not writable, gos calls `sudo`, which cannot ask for a password without a terminal. Ask the
-  user to run the command, or to switch to a user-owned `GOS_HOME` (export `GOS_HOME`, unset any overriding
-  `GOS_INSTALL_DIR`, and put `gos env` ahead of the existing `go` on `PATH`).
+  user to run the command, or to switch to a user-owned `GOS_HOME`: unset any overriding `GOS_INSTALL_DIR`, then run
+  `export GOS_HOME="$HOME/.gos"` and `eval "$(gos env)"`, in each call if every call starts a fresh shell.
+- Exit 6 means gos needed `sudo` to take its lock and could not use it: apply the same fix.
 - Exit 5 means another gos holds the lock: wait and retry, never delete the lock.
 - Exit 4 means a download could not be verified: stop and report it. Never set `GOS_ALLOW_UNVERIFIED`.
 - `GOS_REQUIRE_CHECKSUM=feed` makes verification stricter.
+- After any failure or interruption, run `gos status --json` before retrying: the new Go may already be active.
 
 JSON fields: <https://github.com/johnny4young/gos/blob/main/docs/schema/README.md>
