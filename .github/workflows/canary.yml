@@ -1,9 +1,9 @@
 name: Canary
 
 # The test suite is hermetic by design (fake curl, fake feed), which means
-# drift in the real go.dev feed format or download endpoints would otherwise
-# be discovered by users first. This nightly job exercises gos against the
-# live feed on every supported OS.
+# drift in live go.dev, sum.golang.org, or proxy.golang.org endpoints would
+# otherwise be discovered by users first. This nightly job exercises gos
+# against those live endpoints on every supported OS.
 
 on:
   schedule:
@@ -48,14 +48,14 @@ jobs:
         run: chmod +x gos.sh
 
       - name: Query the live feed
-        timeout-minutes: 5
+        timeout-minutes: 3
         run: |
           ./gos.sh check
           ./gos.sh list | tail -n 5
           ./gos.sh platforms
 
       - name: Install a pinned older Go with mandatory verification
-        timeout-minutes: 10
+        timeout-minutes: 8
         env:
           GOS_REQUIRE_CHECKSUM: feed
         run: |
@@ -64,7 +64,7 @@ jobs:
           "$GOS_INSTALL_DIR/bin/go" version | grep -F 'go1.24.0'
 
       - name: Upgrade to latest and roll back
-        timeout-minutes: 10
+        timeout-minutes: 8
         env:
           GOS_REQUIRE_CHECKSUM: feed
         run: |
@@ -76,7 +76,7 @@ jobs:
 
       - name: Side-by-side mode against the live feed
         if: runner.os != 'Windows'
-        timeout-minutes: 10
+        timeout-minutes: 8
         env:
           GOS_REQUIRE_CHECKSUM: feed
         run: |
@@ -120,6 +120,25 @@ jobs:
           printf '%s\n' "$verify_json" | grep -F "\"version\":\"${latest_pre}\"" >/dev/null
           printf '%s\n' "$verify_json" | grep -F '"ok":true' >/dev/null
 
+      - name: Verify toolchain against sumdb
+        # Own install dir, so an earlier failure must not hide sumdb drift.
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        env:
+          GOS_REQUIRE_CHECKSUM: feed
+          GOS_VERIFY: sumdb
+          GOS_REQUIRE_SUMDB_SIGNATURE: "1"
+        run: |
+          export GOS_INSTALL_DIR="$HOME/canary-sumdb-go"
+          ./gos.sh latest
+          verify_rc=0
+          verify_json="$(./gos.sh verify --json)" || verify_rc=$?
+          printf '%s\n' "$verify_json"
+          [ "$verify_rc" -eq 0 ]
+          printf '%s\n' "$verify_json" | grep -F '"sumdb":"verified"' >/dev/null
+          printf '%s\n' "$verify_json" | grep -F '"sumdb_signature":"verified"' >/dev/null
+          printf '%s\n' "$verify_json" | grep -F '"ok":true' >/dev/null
+
       - name: Open or update the tracking issue
         if: failure()
         timeout-minutes: 5
@@ -135,7 +154,7 @@ jobs:
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --body "Still failing: ${RUN_URL}"
           else
-            gh issue create --title "$title" --label canary --body "The nightly canary against the live go.dev feed failed on ${OS_NAME}: ${RUN_URL}"
+            gh issue create --title "$title" --label canary --body "The nightly canary against live upstream endpoints failed on ${OS_NAME}: ${RUN_URL}"
           fi
 
       - name: Close resolved tracking issue
