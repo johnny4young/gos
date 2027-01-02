@@ -221,10 +221,30 @@ _gos_acquire_partial_lock() {
   { printf '%s\n' "$$" >"${lock_dir}/pid"; } 2>/dev/null || true
 }
 
+_GOS_FIRST_LINE=""
+# Read line 1 without forking sed, dropping NULs and a trailing CR; returns 1
+# when there is nothing. Byte by byte and capped, because Bash 3.2 cuts a line
+# at a NUL and strips a huge one very slowly.
+_gos_read_first_line() {
+  local char left=256
+  _GOS_FIRST_LINE=""
+  {
+    while [ "$left" -gt 0 ] && IFS= read -r -d '' -n 1 char; do
+      [ "$char" != $'\n' ] || break
+      _GOS_FIRST_LINE="${_GOS_FIRST_LINE}${char}"
+      left=$((left - 1))
+    done <"$1"
+  } 2>/dev/null
+  _GOS_FIRST_LINE="${_GOS_FIRST_LINE%$'\r'}"
+  [ -n "$_GOS_FIRST_LINE" ]
+}
+
 _gos_release_partial_lock() {
   local owner=""
   if [ -n "$_GOS_PARTIAL_LOCK_DIR" ] && [ -d "$_GOS_PARTIAL_LOCK_DIR" ] && [ ! -L "$_GOS_PARTIAL_LOCK_DIR" ]; then
-    [ -f "${_GOS_PARTIAL_LOCK_DIR}/pid" ] && owner=$(sed -n '1p' "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true)
+    if [ -f "${_GOS_PARTIAL_LOCK_DIR}/pid" ] && _gos_read_first_line "${_GOS_PARTIAL_LOCK_DIR}/pid"; then
+      owner="$_GOS_FIRST_LINE"
+    fi
     if [ -z "$owner" ] || [ "$owner" = "$$" ]; then
       rm -f "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true
       rmdir "$_GOS_PARTIAL_LOCK_DIR" 2>/dev/null || true
@@ -2360,9 +2380,16 @@ _gos_versions_lock_dir() {
   printf '%s/.gos-lock' "$GOS_VERSIONS_DIR"
 }
 
+_GOS_LOCK_HOST_CACHE=""
+_GOS_LOCK_HOST_PROBED=0
+
 # Ask the kernel: bash imports HOSTNAME from the environment, so two processes
 # on one machine could otherwise record different hosts.
 _gos_lock_host() {
+  if [ "$_GOS_LOCK_HOST_PROBED" -eq 1 ]; then
+    printf '%s\n' "$_GOS_LOCK_HOST_CACHE"
+    return 0
+  fi
   local host=""
   if command -v uname >/dev/null 2>&1; then
     host=$(uname -n 2>/dev/null) || host=""
@@ -2374,6 +2401,13 @@ _gos_lock_host() {
   host="${host%%$'\n'*}"
   host="${host//|/}"
   printf '%s\n' "$host"
+}
+
+_gos_init_lock_host() {
+  if [ "$_GOS_LOCK_HOST_PROBED" -eq 0 ]; then
+    _GOS_LOCK_HOST_CACHE=$(_gos_lock_host)
+    _GOS_LOCK_HOST_PROBED=1
+  fi
 }
 
 _gos_lock_is_unreadable() {
@@ -2401,8 +2435,9 @@ _gos_lock_owned_by_self() {
     return 0
   fi
   if [ -f "${lock_dir}/pid" ]; then
-    recorded_pid=$(sed -n '1p' "${lock_dir}/pid" 2>/dev/null || true)
-    recorded_pid="${recorded_pid%$'\r'}"
+    if _gos_read_first_line "${lock_dir}/pid"; then
+      recorded_pid="$_GOS_FIRST_LINE"
+    fi
     [ "$recorded_pid" = "$$" ] || return 1
   elif [ "$pid_written" = "true" ]; then
     # Our pid was recorded on acquire, so a missing pid file means the lock
@@ -2410,8 +2445,9 @@ _gos_lock_owned_by_self() {
     return 1
   fi
   if [ -f "${lock_dir}/host" ]; then
-    recorded_host=$(sed -n '1p' "${lock_dir}/host" 2>/dev/null || true)
-    recorded_host="${recorded_host%$'\r'}"
+    if _gos_read_first_line "${lock_dir}/host"; then
+      recorded_host="$_GOS_FIRST_LINE"
+    fi
     local_host=$(_gos_lock_host)
     if [ -n "$recorded_host" ] && [ -n "$local_host" ] && [ "$recorded_host" != "$local_host" ]; then
       return 1
@@ -2490,14 +2526,14 @@ _gos_lock_state_once() {
     fi
     return 0
   fi
-  [ -f "${lock_dir}/pid" ] && pid=$(sed -n '1p' "${lock_dir}/pid" 2>/dev/null || true)
-  pid="${pid%$'\r'}"
+  if [ -f "${lock_dir}/pid" ] && _gos_read_first_line "${lock_dir}/pid"; then
+    pid="$_GOS_FIRST_LINE"
+  fi
   case "$pid" in
     '' | *[!0-9]*) pid="" ;;
   esac
-  if [ -f "${lock_dir}/host" ]; then
-    lock_host=$(sed -n '1p' "${lock_dir}/host" 2>/dev/null || true)
-    lock_host=$(_gos_cut_text "${lock_host%$'\r'}")
+  if [ -f "${lock_dir}/host" ] && _gos_read_first_line "${lock_dir}/host"; then
+    lock_host=$(_gos_cut_text "$_GOS_FIRST_LINE")
     lock_host="${lock_host//|/}"
   fi
   if [ -n "$lock_host" ]; then
@@ -2610,6 +2646,8 @@ _gos_acquire_lock_path() {
     [ -z "$mkdir_output" ] || printf '%s\n' "$mkdir_output" >&2
   fi
 
+  # Before the loop, so the probes of a contended lock reuse it too.
+  _gos_init_lock_host
   deadline=$((SECONDS + wait_seconds))
   while :; do
     mkdir "$lock_dir" 2>/dev/null && break
@@ -5271,7 +5309,10 @@ _gos_predict_path_go() {
     return 1
   fi
 
-  if [ -n "${GOS_AUTO_STATE:-}" ] && _gos_versions_mode; then
+  # GOS_AUTO_SWITCH=0 may be set for this command only: trust it once the hook
+  # has paused too.
+  if [ -n "${GOS_AUTO_STATE:-}" ] && _gos_versions_mode \
+    && ! { [ "${GOS_AUTO_SWITCH:-}" = "0" ] && [ "$GOS_AUTO_STATE" = "paused" ]; }; then
     _gos_path_pin=$(cmd___project_version "$PWD" 2>/dev/null) || _gos_path_pin=""
     pinned_go="${GOS_VERSIONS_DIR}/go${_gos_path_pin}/bin/go"
     if [ -n "$_gos_path_pin" ] && [ -x "$pinned_go" ]; then
@@ -5283,7 +5324,9 @@ _gos_predict_path_go() {
         _gos_path_hook="unsure"
       elif [ "$pinned_go" -ef "${GOS_INSTALL_DIR}/bin/go" ] \
         || [ "$_gos_path_pin" = "$(_gos_extract_go_version "$_gos_checked_version")" ]; then
-        return 1
+        [ "${GOS_AUTO_SWITCH:-}" = "0" ] || return 1
+        # Same Go while switching; check PATH as if the hook pauses.
+        _gos_path_hook=""
       fi
     fi
   fi
@@ -5336,7 +5379,11 @@ _gos_warn_path_go() {
     new=$(_gos_extract_go_version "$_gos_checked_version") || new=""
     new="${new:+go${new}}"
     version="the auto-switch hook selects go${_gos_path_pin} in this project, not ${new:-the activated Go}"
-    [ "$_gos_path_state" != "ok" ] || version="${version}, which applies outside it or after you change the pin"
+    if [ "${GOS_AUTO_SWITCH:-}" = "0" ]; then
+      version="${version}, unless GOS_AUTO_SWITCH=0 is exported in your shell"
+    elif [ "$_gos_path_state" = "ok" ]; then
+      version="${version}, which applies outside it or after you change the pin"
+    fi
     _gos_warning "${version}."
   fi
   if [ -n "$_gos_path_hook" ]; then
@@ -7403,8 +7450,10 @@ cmd_status() {
   local versions_lock_dir="" versions_lock_raw versions_lock_rest versions_lock_pid="" versions_lock_host="" versions_lock_state="none"
   local supported_minors="" active_support="unknown" active_supported_json="null" project_support="unknown"
   local support_newest="" support_older="" active_minor="" project_minor=""
+  local auto_paused="false"
 
   _gos_set_json_from_args "$@" || return 1
+  [ "${GOS_AUTO_SWITCH:-}" != "0" ] || auto_paused="true"
 
   active=$(_gos_current)
   go_path=$(_gos_active_go_path 2>/dev/null) || go_path=""
@@ -7548,7 +7597,7 @@ cmd_status() {
     _gos_json_lock "$lock_state" "$lock_pid"
     printf ',"versions_lock":'
     _gos_json_lock "$versions_lock_state" "$versions_lock_pid"
-    printf ',"orphaned_staging":%s,"gos_version":' "$orphaned_staging"
+    printf ',"orphaned_staging":%s,"auto_switch_paused":%s,"gos_version":' "$orphaned_staging" "$auto_paused"
     _gos_json_string "$GOS_VERSION"
     printf '}\n'
     return 0
@@ -7596,6 +7645,9 @@ cmd_status() {
     fi
   else
     _gos_print_unusable_project 'Project:      ' "$project_status" "$resolved"
+  fi
+  if [ "$auto_paused" = "true" ]; then
+    _gos_print_styled_value 33 'Auto-switch:  ' 'paused' ' (GOS_AUTO_SWITCH=0)'
   fi
   if [ "$rollback_available" = "true" ] && [ -n "$rollback_version" ]; then
     printf 'Rollback:     available (go%s)\n' "$rollback_version"
@@ -7984,7 +8036,34 @@ _gos_shquote_fish() {
 
 _gos_env_auto_posix() {
   cat <<'GOS_ENV_AUTO_POSIX'
+__gos_auto_unswitch() {
+  local gos_p
+  # Strip only the leftmost (hook-injected) GOS_AUTO_BIN entry so PATH edits
+  # made inside a project (venv, nvm, direnv, custom exports) are preserved.
+  if [ -n "${GOS_AUTO_BIN:-}" ]; then
+    gos_p=":${PATH:-}:"
+    case "$gos_p" in
+      *":${GOS_AUTO_BIN}:"*)
+        gos_p="${gos_p%%":${GOS_AUTO_BIN}:"*}:${gos_p#*":${GOS_AUTO_BIN}:"}"
+        ;;
+    esac
+    gos_p="${gos_p#:}"
+    PATH="${gos_p%:}"
+    export PATH
+    unset GOS_AUTO_BIN
+  fi
+}
+
 __gos_auto_switch_run() {
+  # Paused: drop the injected entry once, and forget PWD so resuming switches again.
+  if [ "${GOS_AUTO_SWITCH:-}" = "0" ]; then
+    __gos_auto_unswitch
+    unset GOS_AUTO_PWD
+    GOS_AUTO_STATE="paused"
+    export GOS_AUTO_STATE
+    return 0
+  fi
+
   local gos_versions_dir=""
   if [ "${GOS_VERSIONS_DIR+x}" = "x" ]; then
     gos_versions_dir="$GOS_VERSIONS_DIR"
@@ -8009,7 +8088,7 @@ __gos_auto_switch_run() {
   # Git branch switch, or changing GOWORK still invalidates the cached PATH.
   local gos_version gos_bin gos_key gos_manifest="" gos_manifest_line gos_trimmed
   local gos_dir="$PWD" gos_candidate gos_installed="$gos_versions_dir"
-  local gos_has_pin gos_pin_found gos_p
+  local gos_has_pin gos_pin_found
   local gos_gowork="" gos_gowork_file="" gos_gowork_is_auto=false gos_wdir gos_decl
   # Only an exported GOWORK reaches gos and go; the fork runs only when it is set.
   if [ -n "${GOWORK+x}" ]; then
@@ -8145,20 +8224,7 @@ __gos_auto_switch_run() {
   GOS_AUTO_STATE="none"
   export GOS_AUTO_PWD GOS_AUTO_STATE
 
-  # Strip only the leftmost (hook-injected) GOS_AUTO_BIN entry so PATH edits
-  # made inside a project (venv, nvm, direnv, custom exports) are preserved.
-  if [ -n "${GOS_AUTO_BIN:-}" ]; then
-    gos_p=":${PATH}:"
-    case "$gos_p" in
-      *":${GOS_AUTO_BIN}:"*)
-        gos_p="${gos_p%%":${GOS_AUTO_BIN}:"*}:${gos_p#*":${GOS_AUTO_BIN}:"}"
-        ;;
-    esac
-    gos_p="${gos_p#:}"
-    PATH="${gos_p%:}"
-    export PATH
-    unset GOS_AUTO_BIN
-  fi
+  __gos_auto_unswitch
 
   gos_version=$(gos __project-version 2>/dev/null || true)
   if [ -n "$gos_version" ]; then
@@ -8223,7 +8289,23 @@ GOS_ENV_AUTO_POSIX
 
 _gos_env_auto_fish() {
   cat <<'GOS_ENV_AUTO_FISH'
+function __gos_auto_unswitch
+  if set -q GOS_AUTO_BIN
+    if set -l idx (contains -i -- "$GOS_AUTO_BIN" $PATH)
+      set -e PATH[$idx]
+    end
+    set -e GOS_AUTO_BIN
+  end
+end
+
 function __gos_auto_switch --on-variable PWD --on-event fish_prompt
+  if test "$GOS_AUTO_SWITCH" = 0
+    __gos_auto_unswitch
+    set -e GOS_AUTO_PWD
+    set -gx GOS_AUTO_STATE paused
+    return 0
+  end
+
   set -l gos_versions_dir ""
   if set -q GOS_VERSIONS_DIR
     set gos_versions_dir "$GOS_VERSIONS_DIR"
@@ -8349,12 +8431,7 @@ function __gos_auto_switch --on-variable PWD --on-event fish_prompt
   set -g GOS_AUTO_INSTALLED "$gos_installed"
   set -gx GOS_AUTO_STATE none
 
-  if set -q GOS_AUTO_BIN
-    if set -l idx (contains -i -- "$GOS_AUTO_BIN" $PATH)
-      set -e PATH[$idx]
-    end
-    set -e GOS_AUTO_BIN
-  end
+  __gos_auto_unswitch
 
   set -l gos_version (gos __project-version 2>/dev/null)
   if test -n "$gos_version"
@@ -9329,6 +9406,23 @@ _gos_go_version_output_is_valid() {
   [[ "$1" =~ $pattern ]]
 }
 
+_gos_doctor_check_lock() {
+  local check_name="$1" lock_dir="$2" none_msg="$3" held_prefix="$4" noun="$5"
+  local raw rest state pid host
+  raw=$(_gos_lock_state "$lock_dir")
+  state="${raw%%|*}"
+  rest="${raw#*|}"
+  pid="${rest%%|*}"
+  host="${rest#*|}"
+  case "$state" in
+    none) _gos_doctor_check "ok" "$check_name" "$none_msg" ;;
+    held) _gos_doctor_check "ok" "$check_name" "${held_prefix} (pid ${pid:-unknown})" ;;
+    unknown) _gos_doctor_check "warn" "$check_name" "a ${noun} at ${lock_dir} is owned by host ${host:-unknown} (pid ${pid:-unknown}) and cannot be verified locally" "Verify no gos operation is running on ${host:-that host} before removing ${lock_dir}." ;;
+    unreadable) _gos_doctor_check "warn" "$check_name" "${lock_dir} cannot be read, which blocks mutating commands" "Check permissions or inspect ${lock_dir} with sudo before removing it." ;;
+    *) _gos_doctor_check "warn" "$check_name" "a stale ${noun} at ${lock_dir} blocks mutating commands" "Remove it if no gos install/update is active: rm -rf \"${lock_dir}\"" ;;
+  esac
+}
+
 cmd_doctor() {
   local go_status
   local os arch macos_version raw_os raw_arch arch_error arch_note rosetta install_error mirror_error versions_error feed_ttl_error cache_dir_error go_path go_version go_valid go_bin arg hooked="" doctor_fix="false" cache_dir_valid="true"
@@ -9657,36 +9751,16 @@ cmd_doctor() {
     _gos_doctor_check "ok" "residue" "no orphaned backups or staging directories from interrupted installs"
   fi
 
-  local doctor_lock_dir doctor_lock_raw doctor_lock_rest doctor_lock_state doctor_lock_pid doctor_lock_host
-  doctor_lock_dir=$(_gos_lock_dir)
-  doctor_lock_raw=$(_gos_lock_state "$doctor_lock_dir")
-  doctor_lock_state="${doctor_lock_raw%%|*}"
-  doctor_lock_rest="${doctor_lock_raw#*|}"
-  doctor_lock_pid="${doctor_lock_rest%%|*}"
-  doctor_lock_host="${doctor_lock_rest#*|}"
-  case "$doctor_lock_state" in
-    none) _gos_doctor_check "ok" "lock" "no gos operation lock is present" ;;
-    held) _gos_doctor_check "ok" "lock" "another gos operation is running (pid ${doctor_lock_pid:-unknown})" ;;
-    unknown) _gos_doctor_check "warn" "lock" "a lock at ${doctor_lock_dir} is owned by host ${doctor_lock_host:-unknown} (pid ${doctor_lock_pid:-unknown}) and cannot be verified locally" "Verify no gos operation is running on ${doctor_lock_host:-that host} before removing ${doctor_lock_dir}." ;;
-    unreadable) _gos_doctor_check "warn" "lock" "${doctor_lock_dir} cannot be read, which blocks mutating commands" "Check permissions or inspect ${doctor_lock_dir} with sudo before removing it." ;;
-    *) _gos_doctor_check "warn" "lock" "a stale lock at ${doctor_lock_dir} blocks mutating commands" "Remove it if no gos install/update is active: rm -rf \"${doctor_lock_dir}\"" ;;
-  esac
+  _gos_doctor_check_lock "lock" "$(_gos_lock_dir)" \
+    "no gos operation lock is present" \
+    "another gos operation is running" \
+    "lock"
 
   if _gos_versions_dir_is_valid; then
-    local doctor_versions_lock_dir doctor_versions_lock_raw doctor_versions_lock_rest doctor_versions_lock_state doctor_versions_lock_pid doctor_versions_lock_host
-    doctor_versions_lock_dir=$(_gos_versions_lock_dir)
-    doctor_versions_lock_raw=$(_gos_lock_state "$doctor_versions_lock_dir")
-    doctor_versions_lock_state="${doctor_versions_lock_raw%%|*}"
-    doctor_versions_lock_rest="${doctor_versions_lock_raw#*|}"
-    doctor_versions_lock_pid="${doctor_versions_lock_rest%%|*}"
-    doctor_versions_lock_host="${doctor_versions_lock_rest#*|}"
-    case "$doctor_versions_lock_state" in
-      none) _gos_doctor_check "ok" "versions-lock" "no gos versions lock is present" ;;
-      held) _gos_doctor_check "ok" "versions-lock" "another gos operation is using ${GOS_VERSIONS_DIR} (pid ${doctor_versions_lock_pid:-unknown})" ;;
-      unknown) _gos_doctor_check "warn" "versions-lock" "a versions lock at ${doctor_versions_lock_dir} is owned by host ${doctor_versions_lock_host:-unknown} (pid ${doctor_versions_lock_pid:-unknown}) and cannot be verified locally" "Verify no gos operation is running on ${doctor_versions_lock_host:-that host} before removing ${doctor_versions_lock_dir}." ;;
-      unreadable) _gos_doctor_check "warn" "versions-lock" "${doctor_versions_lock_dir} cannot be read, which blocks mutating commands" "Check permissions or inspect ${doctor_versions_lock_dir} with sudo before removing it." ;;
-      *) _gos_doctor_check "warn" "versions-lock" "a stale versions lock at ${doctor_versions_lock_dir} blocks mutating commands" "Remove it if no gos install/update is active: rm -rf \"${doctor_versions_lock_dir}\"" ;;
-    esac
+    _gos_doctor_check_lock "versions-lock" "$(_gos_versions_lock_dir)" \
+      "no gos versions lock is present" \
+      "another gos operation is using ${GOS_VERSIONS_DIR}" \
+      "versions lock"
   fi
 
   if _gos_has_checksum_parser; then
@@ -10540,6 +10614,7 @@ GOS_ALLOW_UNSUPPORTED_OS|gos|unset|Set to 1 to bypass macOS minimum-version chec
 GOS_REQUIRE_ATTESTATION|gos,install.sh,install.ps1|unset|Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update, gos self-verify, and installs with install.sh or install.ps1. When unset or 0, unavailable attestation verification warns during self-update and installs and reports unavailable in self-verify. An explicit verification failure always aborts: gos exits 4, install.sh exits 1, and install.ps1 stops with an error. Setting 1 also makes unpinned installers from main fail, and checks a local install.ps1 package, which is otherwise not checked.
 GOS_FEED_TTL|gos|600|Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata.
 GOS_LOCK_WAIT|gos|0|Non-negative integer seconds mutating commands wait for each held mutation lock (per lock, not per command) before failing with exit 5. Set to 0 (default) to fail fast; stale and foreign-host locks always fail fast. Invalid values fail with exit 2 and are reported by gos doctor.
+GOS_AUTO_SWITCH|gos|unset|Set to 0 to pause the gos env --auto hook in this shell and the shells it starts: at the next prompt the project's Go leaves PATH, and the version activated with gos use applies. Unset it, or set it to 1, to resume.
 GOS_NO_COLOR|gos|unset|Set to 1 to disable interactive color and symbol styling.
 NO_COLOR|gos|unset|The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS_NO_COLOR=1).
 TERM|gos|from the terminal|TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json.
