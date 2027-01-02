@@ -1560,7 +1560,6 @@ _gos_supported_minors_from_json() {
   local lines newest older
   lines=$(
     _gos_feed_versions "$1" 2>/dev/null \
-      | tr -d '\r' \
       | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?$' \
       | awk -F. '{ printf "%s.%s\n", $1, $2 }' \
       | _gos_sort_versions \
@@ -4790,8 +4789,8 @@ _gos_go_line_outranks_toolchain() {
 # Resolve the Go version requested by a go.mod or go.work file. Like the Go
 # toolchain itself, use the newer of the `toolchain goX.Y.Z` and `go X.Y`
 # directives; only the first `go` directive is considered. Handles inline `//` comments, optional quotes, and CRLF endings.
-# When $2 is "go-only", ignore `toolchain` and return only the `go` directive;
-# when "with-directive", print "<go|toolchain>|<version>".
+# Prints "<go|toolchain>|<version>"; when $2 is "go-only", ignores `toolchain`
+# and prints only the `go` version.
 _gos_read_go_mod_version() {
   local file="$1" mode="${2:-default}" directives go_version toolchain
   # In a UTF-8 locale the macOS awk stops at an invalid byte and quotes the raw line.
@@ -4822,18 +4821,12 @@ _gos_read_go_mod_version() {
   go_version="${directives%% *}"
   toolchain="${directives#* }"
 
-  if [ -z "$toolchain" ] || { [ -n "$go_version" ] && _gos_go_line_outranks_toolchain "$go_version" "$toolchain"; }; then
-    if [ "$mode" = "with-directive" ]; then
-      printf 'go|%s\n' "$go_version"
-    else
-      printf '%s\n' "$go_version"
-    fi
+  if [ "$mode" = "go-only" ]; then
+    printf '%s\n' "$go_version"
+  elif [ -z "$toolchain" ] || { [ -n "$go_version" ] && _gos_go_line_outranks_toolchain "$go_version" "$toolchain"; }; then
+    printf 'go|%s\n' "$go_version"
   else
-    if [ "$mode" = "with-directive" ]; then
-      printf 'toolchain|%s\n' "$toolchain"
-    else
-      printf '%s\n' "$toolchain"
-    fi
+    printf 'toolchain|%s\n' "$toolchain"
   fi
 }
 
@@ -4929,18 +4922,14 @@ _gos_version_below_go_mod() {
   _gos_go_version_is_newer "$min" "$version"
 }
 
-# Print "<version>|<manifest>" (or "<version>|<directive>|<manifest>" when
-# $3 is "true"), or version and manifest on separate lines with status 3 when
-# gos does not accept the version, which may hold a `|` and is cut to keep
-# messages and JSON escaping short. A function status: as an exit code, 3 means network.
+# Print "<version>|<directive>|<manifest>", or version and manifest on separate
+# lines with status 3 when gos does not accept the version, which may hold a `|`
+# and is cut to keep messages and JSON escaping short. The directive is empty
+# outside go.mod and go.work. A function status: as an exit code, 3 means network.
 _gos_print_project_version() {
-  local version="${1#go}" manifest="$2" include_directive="${3:-false}" directive="${4:-}"
+  local version="${1#go}" manifest="$2" directive="${3:-}"
   if _gos_version_syntax_is_valid "$version"; then
-    if [ "$include_directive" = "true" ]; then
-      printf '%s|%s|%s\n' "$version" "$directive" "$manifest"
-    else
-      printf '%s|%s\n' "$version" "$manifest"
-    fi
+    printf '%s|%s|%s\n' "$version" "$directive" "$manifest"
     return 0
   fi
   printf '%s\n%s\n' "$(_gos_cut_text "$version")" "$manifest"
@@ -4952,11 +4941,10 @@ _gos_unread_manifest_message() {
   [ ! -e "$1" ] || [ -r "$1" ] || printf ' (permission denied)'
 }
 
-# Prints "<version>|<manifest>", or "<version>|<directive>|<manifest>" when $2
-# is "true". Returns 1 when no manifest exists, 2 with only the manifest path
-# when the nearest one declares no version, or 3 as above.
+# Prints "<version>|<directive>|<manifest>". Returns 1 when no manifest exists, 2 with
+# only the manifest path when the nearest one declares no version, or 3 as above.
 _gos_resolve_project_version() {
-  local start_dir="$1" include_directive="${2:-false}" dir candidate version directive="" pair=""
+  local start_dir="$1" dir candidate version pair=""
   local gowork_found="" gowork_mode="" gowork_file="" gowork_dir="" gowork_norm=""
   local gowork_version="" gowork_directive="" gowork_unreadable="false" gowork_over_ancestors="false"
 
@@ -4971,7 +4959,7 @@ _gos_resolve_project_version() {
     if [ ! -r "$gowork_file" ]; then
       gowork_unreadable="true"
     else
-      if pair=$(_gos_read_go_mod_version "$gowork_file" with-directive 2>/dev/null); then
+      if pair=$(_gos_read_go_mod_version "$gowork_file" 2>/dev/null); then
         gowork_directive="${pair%%|*}"
         gowork_version="${pair#*|}"
       fi
@@ -4991,14 +4979,14 @@ _gos_resolve_project_version() {
         printf '%s\n' "$candidate"
         return 2
       }
-      _gos_print_project_version "$version" "$candidate" "$include_directive" ""
+      _gos_print_project_version "$version" "$candidate"
       return
     fi
 
     candidate="${dir%/}/.tool-versions"
     if [ -f "$candidate" ]; then
       if version=$(_gos_read_tool_versions_file "$candidate"); then
-        _gos_print_project_version "$version" "$candidate" "$include_directive" ""
+        _gos_print_project_version "$version" "$candidate"
         return
       else
         # Status 1 means no Go entry: keep looking in go.work, go.mod, and parents.
@@ -5011,7 +4999,7 @@ _gos_resolve_project_version() {
     fi
 
     if [ "$gowork_over_ancestors" = "true" ]; then
-      _gos_print_project_version "$gowork_version" "$gowork_file" "$include_directive" "$gowork_directive"
+      _gos_print_project_version "$gowork_version" "$gowork_file" "$gowork_directive"
       return
     fi
 
@@ -5021,7 +5009,7 @@ _gos_resolve_project_version() {
         return 2
       fi
       if [ -n "$gowork_version" ]; then
-        _gos_print_project_version "$gowork_version" "$gowork_file" "$include_directive" "$gowork_directive"
+        _gos_print_project_version "$gowork_version" "$gowork_file" "$gowork_directive"
         return
       fi
     fi
@@ -5035,20 +5023,18 @@ _gos_resolve_project_version() {
         :
       elif [ -n "$gowork_version" ]; then
         if [ "$gowork_mode" = "env" ]; then
-          _gos_print_project_version "$gowork_version" "$gowork_file" "$include_directive" "$gowork_directive"
+          _gos_print_project_version "$gowork_version" "$gowork_file" "$gowork_directive"
           return
         fi
         # Auto-discovered go.work lives in an ancestor directory; keep walking
         # so a .go-version or .tool-versions closer to (or alongside) go.work
         # still takes precedence before go.work is selected.
       else
-        pair=$(_gos_read_go_mod_version "$candidate" with-directive) || {
+        pair=$(_gos_read_go_mod_version "$candidate") || {
           printf '%s\n' "$candidate"
           return 2
         }
-        directive="${pair%%|*}"
-        version="${pair#*|}"
-        _gos_print_project_version "$version" "$candidate" "$include_directive" "$directive"
+        _gos_print_project_version "${pair#*|}" "$candidate" "${pair%%|*}"
         return
       fi
     fi
@@ -5063,7 +5049,7 @@ _gos_resolve_project_version() {
     return 2
   fi
   if [ -n "$gowork_version" ]; then
-    _gos_print_project_version "$gowork_version" "$gowork_file" "$include_directive" "$gowork_directive"
+    _gos_print_project_version "$gowork_version" "$gowork_file" "$gowork_directive"
     return
   fi
   if [ -n "$gowork_file" ]; then
@@ -5986,7 +5972,7 @@ cmd_run() {
         ;;
     esac
     version="${project_resolved%%|*}"
-    project_source="${project_resolved#*|}"
+    project_source="${project_resolved#*|*|}"
     version="${version#go}"
     _gos_progress "Using Go ${version} from ${project_source}"
   elif [ "${1:-}" = "--" ]; then
@@ -7369,7 +7355,7 @@ cmd_status() {
   project_resolved=""
   if [ "$project_status" -eq 0 ]; then
     project_version="${resolved%%|*}"
-    project_source="${resolved#*|}"
+    project_source="${resolved#*|*|}"
     project_version="${project_version#go}"
     # A bare X.Y in go.mod is satisfied by any installed X.Y.Z; resolve it the
     # way the shell hook does so "go 1.24" with go1.24.3 active reads as a
@@ -7571,7 +7557,7 @@ cmd_status() {
 }
 
 cmd_use() {
-  local target="" start_dir="" print_only="false" resolved project_status=0 version rest directive="" source arg
+  local target="" start_dir="" print_only="false" resolved project_status=0 version directive="" source arg
 
   for arg in "$@"; do
     case "$arg" in
@@ -7631,7 +7617,7 @@ cmd_use() {
     _gos_acquire_lock || return 1
   fi
 
-  resolved=$(_gos_resolve_project_version "$start_dir" true) || project_status=$?
+  resolved=$(_gos_resolve_project_version "$start_dir") || project_status=$?
   case "$project_status" in
     0) ;;
     2)
@@ -7649,9 +7635,9 @@ cmd_use() {
   esac
 
   version="${resolved%%|*}"
-  rest="${resolved#*|}"
-  directive="${rest%%|*}"
-  source="${rest#*|}"
+  source="${resolved#*|*|}"
+  directive="${resolved#*|}"
+  directive="${directive%%|*}"
   version="${version#go}"
 
   _gos_validate_version "$version" || return 1
@@ -9467,7 +9453,7 @@ cmd_doctor() {
   doctor_project_resolved=$(_gos_resolve_project_version "$PWD" 2>/dev/null) || doctor_project_status=$?
   if [ "$doctor_project_status" -eq 0 ] && [ -n "$doctor_project_resolved" ]; then
     doctor_project_version="${doctor_project_resolved%%|*}"
-    doctor_project_source="${doctor_project_resolved#*|}"
+    doctor_project_source="${doctor_project_resolved#*|*|}"
     doctor_project_version="${doctor_project_version#go}"
     doctor_project_installed="$doctor_project_version"
     if _gos_versions_mode; then
@@ -10829,7 +10815,7 @@ _gos_brief_status() {
   if [ "$project_status" -eq 0 ]; then
     version="${resolved%%|*}"
     version="${version#go}"
-    source="${resolved#*|}"
+    source="${resolved#*|*|}"
     project_resolved=$(_gos_resolve_installed_version "$version")
     local brief_matches="false"
     active="${installed:-$active}"

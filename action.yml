@@ -170,19 +170,6 @@ runs:
         stable_versions() {
           bash "$gos" list --minor | grep -E '^go[0-9]+\.[0-9]+(\.[0-9]+)?$'
         }
-        decimal_is_greater() {
-          local a="$1" b="$2" LC_ALL=C
-          a="${a#"${a%%[!0]*}"}"
-          [ -n "$a" ] || a="0"
-          b="${b#"${b%%[!0]*}"}"
-          [ -n "$b" ] || b="0"
-          if [ "${#a}" -ne "${#b}" ]; then
-            [ "${#a}" -gt "${#b}" ]
-            return
-          fi
-          # shellcheck disable=SC2071
-          [[ "$a" > "$b" ]]
-        }
         case "$requested" in
           latest) exact=$(stable_versions | tail -1 || true) ;;
           *.*.* | *rc* | *beta*)
@@ -191,9 +178,8 @@ runs:
               minor="${requested%.*}"
               newest=$(stable_versions | grep -E "^go${minor//./\\.}\.[0-9]+$" | tail -1 || true)
               if [ -n "$newest" ]; then
-                if decimal_is_greater "${newest##*.}" "${requested##*.}"; then
-                  exact="$newest"
-                fi
+                # The go line is a minimum: a stale feed must not go below it.
+                exact=$(printf '%s\n' "$exact" "$newest" | sort -t. -k3,3n | tail -1)
               else
                 echo "::warning::Could not find the newest ${minor} patch; installing the declared ${requested}."
               fi

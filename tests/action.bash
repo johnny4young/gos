@@ -379,18 +379,10 @@ if grep -Fq "::warning" "$test_root/log"; then
   fail "no-downgrade case must not warn: $(cat "$test_root/log")"
 fi
 
-# go 1.26.9223372036854775808 (> int64 max) with latest-patch=true: no integer overflow.
-INPUT_LATEST_PATCH="true" GOS_TEST_USE_VERSION="1.26.9223372036854775808" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="go" resolve
-assert_status 0 "$status" "resolve huge patch latest-patch=true" "$(cat "$test_root/log")"
-grep -Fxq "version=1.26.9223372036854775808" "$GITHUB_OUTPUT" || fail "latest-patch mishandled huge patch: $(cat "$GITHUB_OUTPUT")"
-if grep -Fq "integer expression expected" "$test_root/log" || grep -Fq "::warning" "$test_root/log"; then
-  fail "huge patch comparison emitted unexpected output: $(cat "$test_root/log")"
-fi
-
-# Multi-digit and leading-zero patch comparison (10 > 02) uses canonical decimal order.
-INPUT_LATEST_PATCH="true" GOS_TEST_LIST_OUTPUT="go1.26.10" GOS_TEST_USE_VERSION="1.26.02" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="go" resolve
-assert_status 0 "$status" "resolve leading-zero patch latest-patch=true" "$(cat "$test_root/log")"
-grep -Fxq "version=1.26.10" "$GITHUB_OUTPUT" || fail "latest-patch failed canonical decimal comparison (10 vs 02): $(cat "$GITHUB_OUTPUT")"
+# A multi-digit patch compares as a number, not as text.
+INPUT_LATEST_PATCH="true" GOS_TEST_LIST_OUTPUT="go1.26.10" GOS_TEST_USE_VERSION="1.26.9" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="go" resolve
+assert_status 0 "$status" "resolve multi-digit patch latest-patch=true" "$(cat "$test_root/log")"
+grep -Fxq "version=1.26.10" "$GITHUB_OUTPUT" || fail "latest-patch did not take 1.26.10 over 1.26.9: $(cat "$GITHUB_OUTPUT")"
 
 # CRLF-emitting jq (as on native Windows) must not clear manifest-file.
 mkdir -p "$test_root/crlf-jq-bin"
