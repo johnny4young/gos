@@ -277,3 +277,133 @@ run_tap --kind formula --name gos --version 9.9.10 --sha256 "$good_sha" \
 [ "$status" -ne 0 ] || fail "formula publish without --url should fail"
 assert_contains "$output" "--url is required" "url requirement"
 pass "formula publishes require the versioned source tarball url"
+
+# Publish over a fake ssh, from a TMPDIR with spaces and with a core.sshCommand
+# that must lose to the script's own wrapper. Records the ssh arguments and the
+# known_hosts file ssh would have trusted.
+transport_dir="${test_root}/host-keys"
+mkdir -p "${transport_dir}/bin" "${transport_dir}/tmp with space"
+cat >"${transport_dir}/bin/curl" <<'SH'
+#!/bin/sh
+printf '%s\n' "$GOS_TEST_META_PAYLOAD"
+exit "$GOS_TEST_CURL_STATUS"
+SH
+cat >"${transport_dir}/bin/ssh" <<'SH'
+#!/bin/sh
+printf '%s\n' "$@" >"${GOS_TEST_TRANSPORT_DIR}/args"
+cp "$GOS_TAP_SSH_KNOWN_HOSTS_FILE" "${GOS_TEST_TRANSPORT_DIR}/known_hosts"
+exit 1
+SH
+chmod +x "${transport_dir}/bin/curl" "${transport_dir}/bin/ssh"
+printf '[core]\n  sshCommand = false\n' >"${transport_dir}/gitconfig"
+
+run_tap_over_ssh() {
+  rm -f "${transport_dir}/args" "${transport_dir}/known_hosts"
+  GOS_TEST_CURL_STATUS="$1" GOS_TEST_META_PAYLOAD="$2" \
+    GOS_TEST_TRANSPORT_DIR="$transport_dir" GIT_CONFIG_GLOBAL="${transport_dir}/gitconfig" \
+    TMPDIR="${transport_dir}/tmp with space" PATH="${transport_dir}/bin:${PATH}" tap_remote="" \
+    run_tap --kind formula --name gos --version 9.9.9 --sha256 "$good_sha" \
+    --url "$url" --template packaging/Formula/gos.rb
+  [ "$status" -ne 0 ] || fail "the fake SSH transport should make clone fail"
+  assert_file "${transport_dir}/args"
+  assert_file_contains "${transport_dir}/args" "StrictHostKeyChecking=yes"
+}
+
+run_tap_over_ssh 22 '{"ssh_keys":["ssh-ed25519 AAAAOTHER"]}'
+assert_contains "$output" "using the pinned keys" "meta fallback warning"
+assert_file_contains "${transport_dir}/args" "GlobalKnownHostsFile=/dev/null"
+assert_contains "$(cat "${transport_dir}/args")" $'-F\n/dev/null\n' "ssh_config isolation"
+grep -Eq '^UserKnownHostsFile=".*/tmp with space/.*"$' "${transport_dir}/args" \
+  || fail "UserKnownHostsFile must be quoted, or OpenSSH splits it on spaces"
+if command -v ssh-keygen >/dev/null 2>&1; then
+  # Published at docs.github.com, "GitHub's SSH key fingerprints".
+  pinned_fingerprints="$(ssh-keygen -lf "${transport_dir}/known_hosts" | awk '{ print $2 }' | LC_ALL=C sort)"
+  [ "$pinned_fingerprints" = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+SHA256:p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM
+SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s" ] || fail "unexpected pinned host keys: ${pinned_fingerprints}"
+else
+  skip_assertion "pinned host-key fingerprints (ssh-keygen unavailable)"
+fi
+pass "an unreachable meta API falls back to GitHub's pinned host keys, never to trust on first use"
+
+if command -v jq >/dev/null 2>&1; then
+  run_tap_over_ssh 0 '{"ssh_keys":["ssh-ed25519 AAAAOTHER",null,"ssh-rsa AAAA\nevil.example ssh-rsa BBBB"]}'
+  assert_not_contains "$output" "using the pinned keys" "meta success"
+  [ "$(cat "${transport_dir}/known_hosts")" = "github.com ssh-ed25519 AAAAOTHER" ] \
+    || fail "known_hosts should hold only the valid fetched key"
+  run_tap_over_ssh 0 '{"ssh_keys":[null]}'
+  assert_contains "$output" "using the pinned keys" "malformed meta fallback warning"
+  pass "host keys from the meta API replace the pinned ones only when they are valid"
+else
+  skip_assertion "host keys from the meta API (jq unavailable)"
+fi
+
+# Commit a tap entry directly, as another release would have left it.
+tap_clone="${test_root}/tap-clone"
+git clone -q "$tap_remote" "$tap_clone"
+git -C "$tap_clone" config user.name "test"
+git -C "$tap_clone" config user.email "test@example.invalid"
+seed_tap_entry() {
+  printf 'class GosGuard < Formula\n%send\n' "$1" >"${tap_clone}/Formula/gos-guard.rb"
+  git -C "$tap_clone" add Formula/gos-guard.rb
+  git -C "$tap_clone" commit -q -m "seed"
+  git -C "$tap_clone" push -q origin HEAD:main
+  seeded_rev="$(git -C "$tap_clone" rev-parse HEAD)"
+}
+publish_guarded() {
+  run_tap --kind formula --name gos-guard --version "$1" --sha256 "$good_sha" \
+    --url "$url" --template packaging/Formula/gos.rb
+}
+assert_tap_unchanged() {
+  [ "$(git --git-dir="$tap_remote" rev-parse main)" = "$seeded_rev" ] || fail "$1 must not change the tap"
+}
+
+for versions in "9.9.10 9.9.9" "1.0.0 1.0.0-rc1" "1.0.0-rc.10 1.0.0-rc.9" "1.0.0-beta 1.0.0-1" "1.0.0-rc.1 1.0.0-rc"; do
+  newer="${versions% *}"
+  older="${versions#* }"
+  seed_tap_entry "  version \"${newer}\"
+"
+  publish_guarded "$older"
+  [ "$status" -eq 0 ] || fail "publishing ${older} over ${newer} should warn and exit 0: ${output}"
+  assert_contains "$output" "already serves gos-guard ${newer}, newer than ${older}" "downgrade warning"
+  assert_tap_unchanged "publishing ${older} over ${newer}"
+done
+pass "an older release warns and skips instead of downgrading the tap"
+
+for stanzas in "" '  version "1.0 "
+' '  version "1.0.0"
+  version "1.0.1"
+'; do
+  seed_tap_entry "$stanzas"
+  publish_guarded 9.9.9
+  [ "$status" -eq 1 ] || fail "an unreadable tap version should fail: ${output}"
+  assert_contains "$output" "cannot read the version published" "unreadable tap version"
+  assert_tap_unchanged "an unreadable tap version"
+done
+pass "a tap entry without one readable version fails closed"
+
+# The sibling bump lands between this publish's clone and its push.
+seed_tap_entry '  version "1.0.0-rc1"
+'
+printf '# sibling\n' >"${tap_clone}/Formula/other.rb"
+git -C "$tap_clone" add Formula/other.rb
+git -C "$tap_clone" commit -q -m "sibling bump"
+race_bin="${test_root}/race-bin"
+mkdir -p "$race_bin"
+cat >"${race_bin}/git" <<'SH'
+#!/bin/sh
+if [ "$1" = push ] && [ ! -e "$GOS_TEST_RACE_FLAG" ]; then
+  : >"$GOS_TEST_RACE_FLAG"
+  "$GOS_TEST_REAL_GIT" -C "$GOS_TEST_RACE_CLONE" push -q origin HEAD:main
+fi
+exec "$GOS_TEST_REAL_GIT" "$@"
+SH
+chmod +x "${race_bin}/git"
+GOS_TEST_REAL_GIT="$(command -v git)" GOS_TEST_RACE_FLAG="${test_root}/raced" \
+  GOS_TEST_RACE_CLONE="$tap_clone" PATH="${race_bin}:${PATH}" tap_remote="file://${tap_remote}" \
+  publish_guarded 1.0.0
+[ "$status" -eq 0 ] || fail "a lost push race should be retried: ${output}"
+assert_contains "$output" "[rejected]" "tap push race"
+git --git-dir="$tap_remote" cat-file -e main:Formula/other.rb || fail "the retry dropped the sibling bump"
+assert_contains "$(git --git-dir="$tap_remote" show main:Formula/gos-guard.rb)" '  version "1.0.0"' "upgrade after a race"
+pass "an upgrade that loses a push race rebases and retries"

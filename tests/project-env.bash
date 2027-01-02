@@ -539,6 +539,7 @@ GOWORK="${case_dir}/external/other.work" run_gos "$case_dir" bash "$script" use 
 assert_status 0 "$status" "use --print --json with explicit GOWORK" "$output"
 assert_contains "$output" '"version":"go1.26.2"' "explicit GOWORK version"
 assert_contains "$output" "\"source\":\"${case_dir}/external/other.work\"" "explicit GOWORK source"
+assert_contains "$output" '"directive":"go"' "explicit GOWORK directive"
 
 GOWORK="${case_dir}/external/other.work" run_gos "$case_dir" bash "$script" doctor --json
 assert_status 0 "$status" "doctor --json with explicit GOWORK" "$output"
@@ -583,7 +584,7 @@ assert_status 0 "$status" "go.work toolchain default falls back to go" "$output"
 # does; within one minor, a bare go line accepts any toolchain, rc included.
 newer_dir="${case_dir}/newer-directive"
 mkdir -p "${newer_dir}/mod" "${newer_dir}/work"
-while read -r go_line toolchain_line expected; do
+while read -r go_line toolchain_line expected expected_directive; do
   printf 'module example.com/newer\n\ngo %s\ntoolchain %s\n' "$go_line" "$toolchain_line" >"${newer_dir}/mod/go.mod"
   printf 'go %s\ntoolchain %s\n' "$go_line" "$toolchain_line" >"${newer_dir}/work/go.work"
   for newer_kind in mod work; do
@@ -591,20 +592,25 @@ while read -r go_line toolchain_line expected; do
     assert_status 0 "$status" "go.${newer_kind} go ${go_line} + toolchain ${toolchain_line}" "$output"
     [ "$output" = "go${expected}" ] \
       || fail "go.${newer_kind} with go ${go_line} + toolchain ${toolchain_line}: expected go${expected}, got: ${output}"
+    run_gos "$case_dir" bash "$script" use --print --json "${newer_dir}/${newer_kind}"
+    assert_status 0 "$status" "go.${newer_kind} --json go ${go_line} + toolchain ${toolchain_line}" "$output"
+    assert_contains "$output" "\"directive\":\"${expected_directive}\"" \
+      "go.${newer_kind} directive for go ${go_line} + toolchain ${toolchain_line}"
   done
 done <<'NEWER_DIRECTIVE_CASES'
-1.99.3 go1.98.0 1.99.3
-1.98.0 go1.99.3 1.99.3
-1.99.10 go1.99.9 1.99.10
-1.99 go1.98.5 1.99
-1.99 go1.99.0 1.99.0
-1.99 go1.99rc2 1.99rc2
-1.99.0 go1.99rc2 1.99.0
-1.99rc2 go1.99rc1 1.99rc2
-1.99rc1 go1.99.0 1.99.0
-1.99.3 go1.99 1.99.3
-1.99.3 go1.98.0-custom 1.99.3
-1.99.3 default 1.99.3
+1.99.3 go1.98.0 1.99.3 go
+1.98.0 go1.99.3 1.99.3 toolchain
+1.99.0 go1.99.0 1.99.0 toolchain
+1.99.10 go1.99.9 1.99.10 go
+1.99 go1.98.5 1.99 go
+1.99 go1.99.0 1.99.0 toolchain
+1.99 go1.99rc2 1.99rc2 toolchain
+1.99.0 go1.99rc2 1.99.0 go
+1.99rc2 go1.99rc1 1.99rc2 go
+1.99rc1 go1.99.0 1.99.0 toolchain
+1.99.3 go1.99 1.99.3 go
+1.99.3 go1.98.0-custom 1.99.3 go
+1.99.3 default 1.99.3 go
 NEWER_DIRECTIVE_CASES
 pass "go.mod and go.work resolve to the newer of toolchain and go"
 
@@ -634,6 +640,7 @@ run_gos "$case_dir" bash "$script" use --print --json "${case_dir}/above/ws/chil
 assert_status 0 "$status" "child .go-version wins over parent go.work" "$output"
 assert_contains "$output" '"version":"go1.25.4"' "child .go-version version"
 assert_contains "$output" "\"source\":\"${case_dir}/above/ws/child/.go-version\"" "child .go-version source"
+assert_contains "$output" '"directive":null' "child .go-version directive is null"
 rm -f "${case_dir}/above/ws/child/.go-version"
 
 printf 'golang 1.25.2\n' >"${case_dir}/above/ws/child/.tool-versions"
@@ -641,6 +648,7 @@ run_gos "$case_dir" bash "$script" use --print --json "${case_dir}/above/ws/chil
 assert_status 0 "$status" "child .tool-versions wins over parent go.work" "$output"
 assert_contains "$output" '"version":"go1.25.2"' "child .tool-versions version"
 assert_contains "$output" "\"source\":\"${case_dir}/above/ws/child/.tool-versions\"" "child .tool-versions source"
+assert_contains "$output" '"directive":null' "child .tool-versions directive is null"
 
 # Non-Go .tool-versions in child still defers to parent go.work.
 printf 'nodejs 24.0.0\n' >"${case_dir}/above/ws/child/.tool-versions"
@@ -1276,3 +1284,96 @@ for locale in C en_US.UTF-8; do
   done
 done
 pass "ordinary manifests and UTF-8 paths are unaffected by masking"
+
+# SemVer pre-releases in .go-version, .tool-versions, pin, and use.
+case_dir="${test_root}/semver-prerelease-project"
+semver_versions="${case_dir}/versions"
+mkdir -p "${semver_versions}/go1.22rc1/bin"
+printf '#!/usr/bin/env bash\necho "go version go1.22rc1 darwin/arm64"\n' >"${semver_versions}/go1.22rc1/bin/go"
+chmod +x "${semver_versions}/go1.22rc1/bin/go"
+
+semver_idx=0
+for spec in \
+  ".go-version|1.22.0-rc.1" \
+  ".tool-versions|golang go1.22.0-rc.1"; do
+  semver_idx=$((semver_idx + 1))
+  manifest="${spec%%|*}"
+  content="${spec#*|}"
+  proj="${case_dir}/proj-${semver_idx}"
+  mkdir -p "$proj"
+  printf '%s\n' "$content" >"${proj}/${manifest}"
+
+  run_in "$proj" use --print
+  assert_status 0 "$status" "use --print for ${manifest} (${content})" "$output"
+  [ "$output" = "go1.22rc1" ] || fail "use --print for ${manifest} (${content}): got '${output}'"
+
+  run_in "$proj" use --print --json
+  assert_status 0 "$status" "use --print --json for ${manifest} (${content})" "$output"
+  assert_contains "$output" '"version":"go1.22rc1"' "use --print --json canonical version (${manifest})"
+
+  run_in "$proj" __project-version
+  assert_status 0 "$status" "__project-version for ${manifest} (${content})" "$output"
+  [ "$output" = "1.22rc1" ] || fail "__project-version for ${manifest} (${content}): got '${output}'"
+
+  run_in "$proj" status --json
+  assert_status 0 "$status" "status --json for ${manifest} (${content})" "$output"
+  assert_contains "$output" '"version":"go1.22rc1"' "status --json canonical project version (${manifest})"
+
+  GOS_TEST_VERSIONS_DIR="$semver_versions" run_in "$proj" run -- go version
+  assert_status 0 "$status" "run -- for ${manifest} (${content})" "$output"
+  assert_contains "$output" "go version go1.22rc1 darwin/arm64" "run -- runs canonical go1.22rc1 (${manifest})"
+done
+
+run_in "${case_dir}/proj-1" doctor
+assert_contains "$output" "project requests go1.22rc1" "doctor accepts .go-version 1.22.0-rc.1"
+
+pin_dir="${case_dir}/pin-semver"
+mkdir -p "$pin_dir"
+run_in "$pin_dir" pin 1.22.0-rc.1
+assert_status 0 "$status" "pin 1.22.0-rc.1" "$output"
+[ "$(cat "${pin_dir}/.go-version")" = "1.22rc1" ] || fail "pin 1.22.0-rc.1 wrote '$(cat "${pin_dir}/.go-version")'"
+
+run_in "$pin_dir" use --print 1.22.0-rc.1
+assert_status 2 "$status" "use --print rejects explicit SemVer pre-release" "$output"
+assert_contains "$output" "resolves a project directory, not an explicit version" "use --print explicit SemVer message"
+
+for bad_pre in 1.22.1-rc.1 1.22.0-alpha.1 1.22.0-RC.1; do
+  run_in "$pin_dir" use "$bad_pre"
+  assert_status 2 "$status" "use rejects ${bad_pre} with exit 2" "$output"
+  assert_contains "$output" "'${bad_pre}'" "use error names ${bad_pre}"
+  run_in "$pin_dir" use --print "$bad_pre"
+  assert_status 2 "$status" "use --print rejects ${bad_pre} with exit 2" "$output"
+  assert_contains "$output" "'${bad_pre}'" "use --print error names ${bad_pre}"
+done
+
+# Guards: existing directory named like a SemVer pre-release, go.mod/go.work
+# syntax, missing paths, and double-go prefix in run.
+dir_named_pre="${case_dir}/dir-named-pre"
+mkdir -p "${dir_named_pre}/1.22.0-rc.1"
+printf '1.21.6\n' >"${dir_named_pre}/1.22.0-rc.1/.go-version"
+run_in "$dir_named_pre" use --print 1.22.0-rc.1
+assert_status 0 "$status" "existing directory 1.22.0-rc.1 still resolves as directory" "$output"
+[ "$output" = "go1.21.6" ] || fail "existing directory 1.22.0-rc.1 resolved to '${output}'"
+
+for modfile in go.mod go.work; do
+  mod_dir="${case_dir}/mod-${modfile}"
+  mkdir -p "$mod_dir"
+  if [ "$modfile" = "go.mod" ]; then
+    printf 'module example.com/app\n\ngo 1.22.0-rc.1\n' >"${mod_dir}/${modfile}"
+  else
+    printf 'go 1.22.0-rc.1\n' >"${mod_dir}/${modfile}"
+  fi
+  run_in "$mod_dir" use --print
+  assert_status 2 "$status" "${modfile} still rejects SemVer pre-release" "$output"
+done
+
+for missing_path in nosuchdir 1.26-app/sub 1.26-app; do
+  run_in "$pin_dir" use "$missing_path"
+  assert_status 1 "$status" "use missing path ${missing_path} exits 1" "$output"
+  assert_contains "$output" "no .go-version, .tool-versions, go.work, or go.mod found" "use missing path ${missing_path} message"
+done
+
+GOS_TEST_VERSIONS_DIR="$semver_versions" run_in "$pin_dir" run gogo1.21.6 go version
+assert_status 2 "$status" "run gogo1.21.6 exits 2" "$output"
+assert_contains "$output" "invalid version format 'go1.21.6'" "run strips only one leading go"
+pass "SemVer pre-releases work in project files, pin, and use while keeping existing guards"
