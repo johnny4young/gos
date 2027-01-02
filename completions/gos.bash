@@ -29,7 +29,7 @@ _gos_completions() {
     cmd="${COMP_WORDS[$cmd_index]:-}"
     case "$cmd" in
       latest)
-        words="--pre"
+        words="--pre --json"
         ;;
       prune)
         words="--rollback --dry-run --json"
@@ -58,7 +58,7 @@ _gos_completions() {
         if command -v gos >/dev/null 2>&1; then
           versions=$(gos __versions --remote-cached 2>/dev/null || true)
         fi
-        words="--from-file --sha256 --pre latest $versions"
+        words="--from-file --sha256 --pre --json latest $versions"
         [ "$cmd" = "platforms" ] && words="--json $versions"
         ;;
       run | each)
@@ -140,7 +140,7 @@ _gos_completions() {
         words="--installed --minor --json"
         ;;
       rollback)
-        words="--dry-run"
+        words="--dry-run --json"
         ;;
       help)
         words="$commands"

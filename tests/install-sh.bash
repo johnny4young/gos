@@ -11,6 +11,7 @@ gh_bin="${test_root}/gh-bin"
 original_path="$PATH"
 real_mkdir="$(command -v mkdir)"
 real_chmod="$(command -v chmod)"
+real_id="$(command -v id)"
 
 cleanup() {
   rm -rf "$test_root"
@@ -203,6 +204,7 @@ run_installer() {
   curl_args_log="${case_dir}/curl-args.log"
   sudo_log="${case_dir}/sudo.log"
   gh_log="${case_dir}/gh.log"
+  gh_env_log="${case_dir}/gh-env.log"
   mkdir_fail_path=""
   mkdir_mode="fail"
   output=""
@@ -213,6 +215,7 @@ run_installer() {
   : >"$curl_args_log"
   : >"$sudo_log"
   : >"$gh_log"
+  : >"$gh_env_log"
 
   case "$install_kind" in
     existing)
@@ -253,6 +256,7 @@ run_installer() {
     PATH="${GOS_TEST_EXTRA_PATH:+${GOS_TEST_EXTRA_PATH}:}${GOS_TEST_BASE_PATH:-${gh_bin}:${fake_bin}:${original_path}}" \
       SHELL="${GOS_TEST_SHELL:-/bin/bash}" \
       GOS_TEST_GH_LOG="$gh_log" \
+      GOS_TEST_GH_ENV_LOG="$gh_env_log" \
       GOS_TEST_GH_MODE="${GOS_TEST_GH_MODE:-verified}" \
       GOS_REQUIRE_ATTESTATION="${GOS_TEST_REQUIRE_ATTESTATION:-}" \
       GOS_BIN_DIR="$bin_dir" \
@@ -261,6 +265,7 @@ run_installer() {
       GOS_TEST_SUDO_LOG="$sudo_log" \
       GOS_TEST_REAL_MKDIR="$real_mkdir" \
       GOS_TEST_REAL_CHMOD="$real_chmod" \
+      GOS_TEST_REAL_ID="$real_id" \
       GOS_TEST_MKDIR_FAIL_PATH="$mkdir_fail_path" \
       GOS_TEST_MKDIR_MODE="$mkdir_mode" \
       GOS_TEST_CHMOD_FAIL="${GOS_TEST_CHMOD_FAIL:-0}" \
@@ -494,14 +499,107 @@ assert_contains "$output" "GOS_REQUIRE_ATTESTATION='yes' must be unset, '0', or 
 [ ! -s "$url_log" ] || fail "an invalid attestation policy should fail before downloading"
 pass "installer rejects unknown attestation policies before download"
 
-# Under sudo with the user's HOME, gh would leave a root-owned cache there.
+# Fake id so cache-isolation tests do not depend on the runner's real uid.
+id_bin="${test_root}/id-bin"
+mkdir -p "$id_bin"
+cat >"${id_bin}/id" <<'FAKE_ID'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-u" ] && [ -n "${GOS_TEST_UID:-}" ]; then
+  printf '%s\n' "$GOS_TEST_UID"
+  exit 0
+fi
+exec "$GOS_TEST_REAL_ID" "$@"
+FAKE_ID
+"$real_chmod" +x "${id_bin}/id"
+
+# An isolated run points both variables at one temporary .../gh, never at the caller's.
+assert_isolated_gh_env() {
+  local line="$1" cache="${1#XDG_CACHE_HOME=}"
+  cache="${cache%% XDG_STATE_HOME=*}"
+  case "$cache" in
+    "${test_root}"/*caller-*) fail "isolated gh must not use the caller's cache: ${line}" ;;
+    */gh) ;;
+    *) fail "isolated gh cache must live in a temporary .../gh: ${line}" ;;
+  esac
+  [ "$line" = "XDG_CACHE_HOME=${cache} XDG_STATE_HOME=${cache}" ] \
+    || fail "isolated gh cache and state must share that directory: ${line}"
+}
+
 caller_cache="${test_root}/caller-cache"
-XDG_CACHE_HOME="$caller_cache" XDG_STATE_HOME="$caller_cache" GOS_TEST_GH_MODE=writes-cache \
-  run_installer "attestation_cache" "existing"
-assert_status 0 "$status" "gh cache" "$output"
-assert_contains "$output" "Attestation verified" "gh cache"
-[ ! -e "$caller_cache" ] || fail "gh must not write to the caller's cache or state directory"
-pass "installer keeps the gh cache in its temporary directory"
+caller_state="${test_root}/caller-state"
+expected_caller_env="XDG_CACHE_HOME=${caller_cache} XDG_STATE_HOME=${caller_state}"
+
+GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 \
+  XDG_CACHE_HOME="$caller_cache" XDG_STATE_HOME="$caller_state" \
+  run_installer "attestation_cache_nonroot" "existing"
+assert_status 0 "$status" "non-root caller gh cache" "$output"
+assert_contains "$output" "Attestation verified" "non-root caller gh cache"
+assert_installed "$bin_dir" "non-root caller gh cache"
+[ "$(wc -l <"$gh_log" | tr -d ' ')" = "1" ] || fail "a working caller cache must run gh once: $(cat "$gh_log")"
+[ "$(cat "$gh_env_log")" = "$expected_caller_env" ] \
+  || fail "non-root installer must keep caller XDG cache/state: $(cat "$gh_env_log")"
+pass "non-root installer uses the caller's gh Sigstore cache"
+
+GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 \
+  GOS_TEST_CALLER_CACHE="$caller_cache" \
+  XDG_CACHE_HOME="$caller_cache" XDG_STATE_HOME="$caller_state" \
+  GOS_TEST_GH_MODE=unusable-caller-cache \
+  run_installer "attestation_cache_nonroot_fallback" "existing"
+assert_status 0 "$status" "non-root unusable gh cache fallback" "$output"
+assert_contains "$output" "Attestation verified" "non-root unusable gh cache fallback"
+assert_installed "$bin_dir" "non-root unusable gh cache fallback"
+[ "$(wc -l <"$gh_log" | tr -d ' ')" = "2" ] || fail "unusable caller cache must retry gh once: $(cat "$gh_log")"
+[ "$(sed -n '1p' "$gh_env_log")" = "$expected_caller_env" ] \
+  || fail "first non-root attempt must use caller XDG cache/state: $(cat "$gh_env_log")"
+assert_isolated_gh_env "$(sed -n '2p' "$gh_env_log")"
+pass "non-root installer falls back to an isolated gh cache when the caller cache fails"
+
+# Under sudo with the user's HOME, gh would leave a root-owned cache there.
+root_caller_cache="${test_root}/root-caller-cache"
+root_caller_state="${test_root}/root-caller-state"
+GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=0 \
+  XDG_CACHE_HOME="$root_caller_cache" XDG_STATE_HOME="$root_caller_state" \
+  GOS_TEST_GH_MODE=writes-cache \
+  run_installer "attestation_cache_root" "existing"
+assert_status 0 "$status" "root gh cache" "$output"
+assert_contains "$output" "Attestation verified" "root gh cache"
+[ ! -e "$root_caller_cache" ] && [ ! -e "$root_caller_state" ] \
+  || fail "root installer must not write to the caller's cache or state directory"
+[ "$(wc -l <"$gh_log" | tr -d ' ')" = "1" ] || fail "root installer must run gh once: $(cat "$gh_log")"
+assert_isolated_gh_env "$(cat "$gh_env_log")"
+pass "root installer keeps the gh cache in its temporary directory"
+
+# Without HOME, gh falls back to a shared temp cache and a state dir under the current one.
+HOME='' GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 \
+  XDG_CACHE_HOME="$caller_cache" XDG_STATE_HOME="" \
+  run_installer "attestation_cache_no_home" "existing"
+assert_status 0 "$status" "gh cache without HOME" "$output"
+[ "$(wc -l <"$gh_log" | tr -d ' ')" = "1" ] || fail "installer without HOME must run gh once: $(cat "$gh_log")"
+assert_isolated_gh_env "$(cat "$gh_env_log")"
+pass "installer without HOME keeps the gh cache in its temporary directory"
+
+for mode in failed wrong-signer; do
+  GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 \
+    XDG_CACHE_HOME="$caller_cache" XDG_STATE_HOME="$caller_state" \
+    GOS_TEST_GH_MODE="$mode" \
+    run_installer "attestation_cache_nonroot_${mode}" "existing"
+  assert_status 1 "$status" "non-root ${mode}" "$output"
+  assert_not_installed "$bin_dir" "non-root ${mode}"
+  [ "$(wc -l <"$gh_log" | tr -d ' ')" = "1" ] \
+    || fail "non-root ${mode} must not retry gh: $(cat "$gh_log")"
+  [ "$(cat "$gh_env_log")" = "$expected_caller_env" ] \
+    || fail "non-root ${mode} must use caller XDG cache/state: $(cat "$gh_env_log")"
+done
+GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 \
+  XDG_CACHE_HOME="$caller_cache" XDG_STATE_HOME="$caller_state" \
+  GOS_TEST_GH_MODE=no-trusted-root \
+  run_installer "attestation_cache_nonroot_no_trusted_root" "existing"
+assert_status 1 "$status" "non-root no-trusted-root" "$output"
+assert_not_installed "$bin_dir" "non-root no-trusted-root"
+assert_contains "$output" "Update gh, or allow access to" "non-root no-trusted-root hint"
+[ "$(wc -l <"$gh_log" | tr -d ' ')" = "2" ] \
+  || fail "non-root no-trusted-root must retry gh exactly once: $(cat "$gh_log")"
+pass "non-root installer retries only trust-root failures, not verification failures"
 
 # curl | bash: gh must not swallow the rest of the script from stdin.
 stdin_dir="${test_root}/attestation_stdin"

@@ -433,6 +433,114 @@ if ln -s "$script" "$shared_symlink_probe" 2>/dev/null && [ -L "$shared_symlink_
     [ -L "${root_b}.gos-rollback" ] || fail "prune --rollback removed the rollback before failing on the versions lock"
     pass "a read-only shared tree allows switching without the versions lock; tree writers still take it"
 
+    # Taking the lock needs sudo, and sudo fails or is absent: class permission, exit 6.
+    perm_case="${test_root}/lock-permission-class"
+    ro_parent="${perm_case}/ro-parent"
+    perm_bin="${perm_case}/bin"
+    mkdir -p "$ro_parent" "$perm_bin" "${perm_case}/ro-app"
+    cp "$script" "${perm_case}/ro-app/gos"
+    chmod 555 "$ro_parent"
+    fake_sudo() {
+      printf '#!/usr/bin/env bash\n%s\n' "$1" >"${perm_bin}/sudo"
+      chmod +x "${perm_bin}/sudo"
+    }
+    # Usage: run_perm <install-dir> <script> [args...]
+    run_perm() {
+      local install_dir="$1"
+      shift
+      GOS_TEST_INSTALL_DIR="$install_dir" GOS_TEST_STDERR_FILE="${perm_case}/stderr" \
+        run_gos "$perm_case" env PATH="${perm_path:-${perm_bin}:${fake_bin}:${original_path}}" \
+        GOS_TEST_REAL_CHMOD="$real_chmod" GOS_TEST_RO_PARENT="$ro_parent" GOS_TEST_LOCK_PID="$$" \
+        GOS_TEST_SUDO_LOG="${perm_case}/sudo.log" SUDO_ASKPASS=/fake/askpass bash "$@"
+      perm_err=$(<"${perm_case}/stderr")
+    }
+    assert_refused() {
+      assert_status 6 "$status" "$1" "$perm_err"
+      [ "$(grep -c '^Error:' <<<"$perm_err")" -eq 1 ] || fail "$1: expected exactly one Error: line, got: ${perm_err}"
+      assert_contains "$perm_err" "$2" "$1 detail"
+      assert_contains "$perm_err" "export GOS_HOME=\"\$HOME/.gos\"" "$1 names GOS_HOME way out"
+      assert_contains "$perm_err" "terminal where sudo can ask for your password" "$1 names terminal way out"
+    }
+
+    # The last sudo line is the refusal. sudo never gets -n, which would stop askpass.
+    # shellcheck disable=SC2016 # Expanded by the fake sudo.
+    fake_sudo 'printf "%s askpass=%s\n" "$*" "${SUDO_ASKPASS:-}" >>"$GOS_TEST_SUDO_LOG"
+echo "sudo: unable to resolve host box" >&2
+echo "sudo: a password is required" >&2
+exit 1'
+    run_perm "${ro_parent}/go" "$script" install 1.21.6
+    assert_refused "refused sudo" "(sudo: a password is required)"
+    [ "$(<"${perm_case}/sudo.log")" = "mkdir -m 0755 ${ro_parent}/go.gos-lock askpass=/fake/askpass" ] \
+      || fail "unexpected sudo call: $(<"${perm_case}/sudo.log")"
+    run_perm "${ro_parent}/sub/go" "$script" install 1.21.6
+    assert_refused "refused sudo for a missing parent" "(sudo: a password is required)"
+    chmod 555 "${perm_case}/ro-app"
+    run_perm "${perm_case}/go" "${perm_case}/ro-app/gos" self-update
+    chmod 755 "${perm_case}/ro-app"
+    assert_refused "refused sudo for self-update" "(sudo: a password is required)"
+    run_perm "${ro_parent}/go" "$script" install 1.21.6 --json
+    assert_status 6 "$status" "refused sudo --json" "$output"
+    assert_json "$output" "refused sudo --json"
+    assert_contains "$output" '"code":"permission"' "refused sudo --json code"
+
+    perm_path="${fake_bin}:${tools_bin}" run_perm "${ro_parent}/go" "$script" install 1.21.6
+    assert_refused "missing sudo" "(sudo is not installed)"
+
+    # A parent that only looks writable: plain mkdir fails first, then sudo refuses.
+    mkdir "${perm_case}/eperm-bin"
+    cat >"${perm_case}/eperm-bin/mkdir" <<FAKE_MKDIR
+#!/usr/bin/env bash
+case "\$*" in
+  *gos-lock*) echo "mkdir: gos-lock: Operation not permitted" >&2; exit 1 ;;
+esac
+exec "$(command -v mkdir)" "\$@"
+FAKE_MKDIR
+    chmod +x "${perm_case}/eperm-bin/mkdir"
+    perm_path="${perm_case}/eperm-bin:${perm_bin}:${fake_bin}:${original_path}" \
+      run_perm "${perm_case}/go" "$script" install 1.21.6
+    assert_refused "refused sudo after a failed plain mkdir" "(sudo: a password is required)"
+
+    # JSON must be UTF-8 whatever the encoding of sudo's message.
+    fake_sudo "printf 'sudo: contrase\\361a requerida\\n' >&2; exit 1"
+    run_perm "${ro_parent}/go" "$script" install 1.21.6 --json
+    assert_contains "$output" "(sudo: contrase?a requerida)" "Latin-1 sudo message"
+    fake_sudo "printf 'sudo: contrase\\303\\261a requerida\\n' >&2; exit 1"
+    run_perm "${ro_parent}/go" "$script" install 1.21.6 --json
+    assert_contains "$output" "$(printf '(sudo: contrase\303\261a requerida)')" "UTF-8 sudo message"
+
+    # When mkdir itself ran, its own diagnostic is the cause, not sudo.
+    fake_sudo 'echo "sudo: unable to resolve host box" >&2
+echo "mkdir: cannot create directory: Read-only file system" >&2
+exit 1'
+    run_perm "${ro_parent}/go" "$script" install 1.21.6
+    assert_status 1 "$status" "sudo ran mkdir on a read-only fs" "$perm_err"
+    assert_contains "$perm_err" "go.gos-lock: mkdir: cannot create directory: Read-only file system." "quotes mkdir diagnostic"
+
+    # Another gos takes the lock while sudo runs.
+    # shellcheck disable=SC2016 # Expanded by the fake sudo.
+    fake_sudo '"$GOS_TEST_REAL_CHMOD" u+w "$GOS_TEST_RO_PARENT"
+mkdir "${GOS_TEST_RO_PARENT}/go.gos-lock"
+printf "%s\n" "$GOS_TEST_LOCK_PID" >"${GOS_TEST_RO_PARENT}/go.gos-lock/pid"
+exit 1'
+    run_perm "${ro_parent}/go" "$script" install 1.21.6
+    assert_status 5 "$status" "lock taken during escalated mkdir" "$perm_err"
+    rm -rf "${ro_parent}/go.gos-lock"
+    chmod 555 "$ro_parent"
+
+    # shellcheck disable=SC2016 # Expanded by the fake sudo.
+    fake_sudo '"$GOS_TEST_REAL_CHMOD" u+w "$GOS_TEST_RO_PARENT"
+"$@"
+rc=$?
+"$GOS_TEST_REAL_CHMOD" u-w "$GOS_TEST_RO_PARENT"
+exit "$rc"'
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${perm_bin}/chown"
+    chmod +x "${perm_bin}/chown"
+    run_perm "${ro_parent}/go" "$script" install 1.21.6
+    chmod 755 "$ro_parent"
+    assert_status 0 "$status" "passwordless sudo install" "$perm_err"
+    [ "$(<"${ro_parent}/go/VERSION_MARKER")" = "new-1.21.6" ] || fail "passwordless sudo did not install Go"
+    pass "a lock that needs sudo fails with exit 6 when sudo refuses or is absent, and keeps the real cause otherwise"
+
     # A missing tree under a read-only parent: commands that write nothing into
     # the tree neither create it nor ask for sudo.
     missing_versions="${case_dir}/ro-parent/versions"
@@ -1227,3 +1335,75 @@ run_gos "$case_dir" bash -c '
 ' bash "$sourceable_script" "$case_dir"
 assert_status 0 "$status" "a lock released before its pid is read is not reported without one" "$output"
 pass "stale and pid-less locks are confirmed before being reported or reclaimed"
+
+# Lock metadata is read with builtins, and the host is asked for once.
+case_dir="${test_root}/helper-perf"
+mkdir -p "${case_dir}/bin"
+printf 'first-line\r\nsecond-line\n' >"${case_dir}/crlf.txt"
+printf 'no-newline' >"${case_dir}/nonl.txt"
+printf '12\00034\n' >"${case_dir}/nul.txt"
+printf '%0300d\n' 0 >"${case_dir}/long.txt"
+: >"${case_dir}/empty.txt"
+
+run_gos "$case_dir" bash -c '
+  . "$1"
+  _gos_read_first_line "$2/crlf.txt"
+  [ "$_GOS_FIRST_LINE" = "first-line" ] || { echo "crlf=$_GOS_FIRST_LINE"; exit 1; }
+  _gos_read_first_line "$2/nonl.txt"
+  [ "$_GOS_FIRST_LINE" = "no-newline" ] || { echo "nonl=$_GOS_FIRST_LINE"; exit 1; }
+  _gos_read_first_line "$2/nul.txt"
+  [ "$_GOS_FIRST_LINE" = "1234" ] || { echo "nul=$_GOS_FIRST_LINE"; exit 1; }
+  _gos_read_first_line "$2/long.txt"
+  [ "${#_GOS_FIRST_LINE}" -eq 256 ] || { echo "long=${#_GOS_FIRST_LINE}"; exit 1; }
+  ! _gos_read_first_line "$2/empty.txt" || { echo "empty succeeded"; exit 1; }
+  ! _gos_read_first_line "$2/missing.txt" || { echo "missing succeeded"; exit 1; }
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "builtin _gos_read_first_line handles CRLF, no-newline, NUL, oversized, empty, and missing files" "$output"
+
+cat >"${case_dir}/bin/uname" <<'COUNT_UNAME'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GOS_TEST_UNAME_LOG"
+case "${1:-}" in
+  -n) printf 'memo-host\n' ;;
+  -m) printf 'arm64\n' ;;
+  *) printf 'Darwin\n' ;;
+esac
+COUNT_UNAME
+cat >"${case_dir}/bin/sed" <<'COUNT_SED'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GOS_TEST_SED_LOG"
+exit 1
+COUNT_SED
+chmod +x "${case_dir}/bin/uname" "${case_dir}/bin/sed"
+: >"${case_dir}/uname.log"
+: >"${case_dir}/sed.log"
+run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_TEST_UNAME_LOG="${case_dir}/uname.log" GOS_TEST_SED_LOG="${case_dir}/sed.log" bash -c '
+  . "$1"
+  _gos_acquire_lock_path "$2/one.gos-lock" install true
+  _gos_acquire_lock_path "$2/two.gos-lock" versions true
+  case "$(_gos_lock_state "$2/one.gos-lock")" in "held|$$|"*) ;; *) exit 1 ;; esac
+  _gos_release_lock
+  _gos_acquire_partial_lock "$2/feed.partial.lock"
+  _gos_release_partial_lock
+  [ ! -e "$2/one.gos-lock" ] && [ ! -e "$2/two.gos-lock" ] && [ ! -e "$2/feed.partial.lock" ]
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "locks are taken, read, and released without sed" "$output"
+[ ! -s "${case_dir}/sed.log" ] || fail "lock metadata was read with sed: $(cat "${case_dir}/sed.log")"
+uname_n_count="$(grep -cx -- '-n' "${case_dir}/uname.log" || true)"
+[ "$uname_n_count" -eq 1 ] || fail "expected uname -n once across dual-lock acquire, read, and release, got ${uname_n_count}"
+pass "lock metadata is read without sed and the lock host is resolved once"
+
+: >"${case_dir}/uname.log"
+run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+  GOS_TEST_UNAME_LOG="${case_dir}/uname.log" GOS_LOCK_WAIT=1 bash -c '
+  . "$1"
+  mkdir "$2/held.gos-lock"
+  printf "%s\n" "$$" >"$2/held.gos-lock/pid"
+  printf "memo-host\n" >"$2/held.gos-lock/host"
+  _gos_acquire_lock_path "$2/held.gos-lock" install true
+' bash "$sourceable_script" "$case_dir"
+assert_status 5 "$status" "a held lock still fails after GOS_LOCK_WAIT" "$output"
+uname_n_count="$(grep -cx -- '-n' "${case_dir}/uname.log" || true)"
+[ "$uname_n_count" -eq 1 ] || fail "expected uname -n once while waiting for a held lock, got ${uname_n_count}"
+pass "waiting for a held lock resolves the host once"
