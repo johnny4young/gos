@@ -140,17 +140,15 @@ For Go toolchain installs:
   from `/`, so a version pinned only in the current directory is not used. `gos`
   does not check the database's second signature (ML-DSA-44), which recent Go
   releases also require, or that the tree is consistent between runs.
+- For `~/.netrc`, a `GOS_SUMDB_URL` or `GOS_GOPROXY_URL` on `sum.golang.org` or
+  `proxy.golang.org` counts as public whatever its letter case, port, path, or
+  trailing dot. Neither variable accepts a percent-encoded host name.
 - `GOS_SUMDB_URL` and `GOS_GOPROXY_URL` reject an embedded user, password, or
-  token (as well as percent-encoded or backslash hostnames and control bytes)
-  with exit `2` before any network access, without printing the URL: it would
+  token with exit `2` before any network access, without printing it: it would
   be visible to other local users in the `curl` or `wget` command line. Private
   endpoints authenticate through `~/.netrc`. `gos` lets `curl` read it only for
-  non-public hosts—normalizing case, port, path, and a trailing DNS root dot so
-  variants of `sum.golang.org` and `proxy.golang.org` never receive a `default`
-  entry. Because custom proxies may redirect module downloads across hosts and
-  `curl --netrc-optional` / `wget` apply `~/.netrc` across redirects, use
-  explicit `machine <host>` entries and avoid `default` in `~/.netrc` when
-  configuring custom `GOS_SUMDB_URL` or `GOS_GOPROXY_URL` endpoints.
+  endpoints changed from the public defaults, so a `default` entry never reaches
+  `sum.golang.org` or `proxy.golang.org`.
 - Go replacement is transactional: the new archive is staged, verified,
   activated, and rolled back if activation fails.
 

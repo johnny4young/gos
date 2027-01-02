@@ -1847,95 +1847,25 @@ _gos_goproxy_base_url() {
   _gos_strip_trailing_slashes "$GOS_GOPROXY_URL"
 }
 
-_gos_url_normalized_host() {
-  local url="$1" scheme rest authority host port_part
-  scheme="${url%%://*}"
-  [ "$scheme" != "$url" ] || return 1
-  scheme=$(printf '%s' "$scheme" | LC_ALL=C tr '[:upper:]' '[:lower:]') || return 1
-  [ "$scheme" = "https" ] || return 1
-  rest="${url#*://}"
-  authority="${rest%%[/?#]*}"
-  [ -n "$authority" ] || return 1
-  case "$authority" in
-    *@*) return 1 ;;
-    \[*\]*)
-      host="${authority%%]*}]"
-      port_part="${authority#*]}"
-      [ "$host" != "[]" ] || return 1
-      case "$port_part" in
-        '' | :*) ;;
-        *) return 1 ;;
-      esac
-      ;;
-    *\[* | *\]*)
-      return 1
-      ;;
-    *:*)
-      host="${authority%%:*}"
-      port_part=":${authority#*:}"
-      ;;
-    *)
-      host="$authority"
-      port_part=""
-      ;;
-  esac
-  [ -n "$host" ] || return 1
-  if [ -n "$port_part" ]; then
-    local LC_ALL=C port_re='^:[0-9]+$'
-    [[ "$port_part" =~ $port_re ]] || return 1
-  fi
-  host=$(printf '%s' "$host" | LC_ALL=C tr '[:upper:]' '[:lower:]') || return 1
-  host="${host%.}"
-  [ -n "$host" ] || return 1
-  printf '%s' "$host"
+# Host of a validated base URL, lowercased, without its port or trailing dot.
+_gos_url_host() {
+  local host="${1#https://}"
+  host="${host%%/*}"
+  host="${host%%:*}"
+  printf '%s' "${host%.}" | LC_ALL=C tr '[:upper:]' '[:lower:]'
 }
 
-_gos_is_public_host() {
-  local url="$1" host candidate
-  shift
-  host=$(_gos_url_normalized_host "$url") || return 1
-  for candidate in "$@"; do
-    [ "$host" = "$candidate" ] && return 0
-  done
+_gos_is_public_go_host() {
+  case "$(_gos_url_host "$1")" in
+    sum.golang.org | proxy.golang.org) return 0 ;;
+  esac
   return 1
-}
-
-_gos_is_public_endpoint() {
-  local url="$1" expected="$2" stripped host rest authority port
-  stripped=$(_gos_strip_trailing_slashes "$url") || return 1
-  host=$(_gos_url_normalized_host "$stripped") || return 1
-  [ "$host" = "$expected" ] || return 1
-  rest="${stripped#*://}"
-  authority="${rest%%[/?#]*}"
-  [ "$rest" = "$authority" ] || return 1
-  case "$authority" in
-    \[*\]:*)
-      port="${authority#*]:}"
-      ;;
-    \[*\])
-      port=""
-      ;;
-    *:*)
-      port="${authority#*:}"
-      ;;
-    *)
-      port=""
-      ;;
-  esac
-  if [ -n "$port" ]; then
-    # Strip leading zeros so :0443 matches :443 without octal arithmetic.
-    while [ "${#port}" -gt 1 ] && [ "${port#0}" != "$port" ]; do
-      port="${port#0}"
-    done
-    [ "$port" = "443" ] || return 1
-  fi
-  return 0
 }
 
 _gos_is_valid_https_base_url() {
   # No commas: GOPROXY-style lists ("https://a,direct") are not supported.
-  # Reject % and \ in hostnames (curl percent-decodes reg-name) and control bytes.
-  local LC_ALL=C re='^https://([^][:space:][:cntrl:]/?#,:@[\%]+|\[[0-9A-Za-z:.%]+\])(:[0-9]+)?(/[^[:space:][:cntrl:]?#,]*)?$'
+  # No % in a host name: curl decodes it, past the public host check.
+  local LC_ALL=C re='^https://([^][:space:]/?#,:@[%]+|\[[0-9A-Za-z:.%]+\])(:[0-9]+)?(/[^[:space:]?#,]*)?$'
   [[ "$1" =~ $re ]]
 }
 
@@ -3798,19 +3728,15 @@ _gos_verify_sumdb() {
   sumdb_base=$(_gos_sumdb_base_url)
   goproxy_base=$(_gos_goproxy_base_url)
   # A netrc "default" entry matches any host, so keep it from the public ones.
-  if _gos_is_public_host "$sumdb_base" sum.golang.org proxy.golang.org; then
-    sumdb_netrc="no-netrc"
-  fi
-  if _gos_is_public_host "$goproxy_base" sum.golang.org proxy.golang.org; then
-    goproxy_netrc="no-netrc"
-  fi
+  ! _gos_is_public_go_host "$sumdb_base" || sumdb_netrc="no-netrc"
+  ! _gos_is_public_go_host "$goproxy_base" || goproxy_netrc="no-netrc"
   if ! python=$(_gos_sumdb_python); then
     if [ "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" = "1" ]; then
       _gos_sumdb_fail "$quiet" "$_GOS_SUMDB_PYTHON_REQUIRED"
       return 1
     fi
     _GOS_SUMDB_SIGNATURE="unchecked"
-    if _gos_is_public_endpoint "$sumdb_base" sum.golang.org; then
+    if [ "$(_gos_url_host "$sumdb_base")" = "sum.golang.org" ]; then
       _gos_progress "The sumdb signature will not be checked (no usable python3)."
     else
       _gos_warning "the hash from ${sumdb_base} is not authenticated: checking its sumdb signature needs a working python3. ${_GOS_SUMDB_PYTHON_HINT}"
@@ -10099,7 +10025,7 @@ cmd_doctor() {
       _gos_doctor_check "ok" "verify-policy" "GOS_VERIFY is valid"
     elif [ "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" = "1" ]; then
       _gos_doctor_check "problem" "verify-policy" "GOS_REQUIRE_SUMDB_SIGNATURE=1 but python3 is missing or does not work" "$_GOS_SUMDB_PYTHON_HINT"
-    elif ! _gos_is_public_endpoint "$(_gos_sumdb_base_url)" sum.golang.org; then
+    elif [ "$(_gos_url_host "$(_gos_sumdb_base_url)")" != "sum.golang.org" ]; then
       _gos_doctor_check "warn" "verify-policy" "GOS_SUMDB_URL is not authenticated: its signature cannot be checked without a working python3" "$_GOS_SUMDB_PYTHON_HINT"
     else
       _gos_doctor_check "ok" "verify-policy" "GOS_VERIFY is valid; the sumdb signature will not be checked without a working python3"
