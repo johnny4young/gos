@@ -1,0 +1,55 @@
+{
+  "alpine_go_install": {
+    "image": "alpine:3.21",
+    "features": {
+      "gos": {
+        "goVersion": "latest"
+      }
+    }
+  },
+  "alpine_non_root_go": {
+    "image": "mcr.microsoft.com/devcontainers/base:alpine",
+    "remoteUser": "vscode",
+    "features": {
+      "gos": {
+        "goVersion": "1.25"
+      }
+    }
+  },
+  "debian_non_root_go": {
+    "image": "mcr.microsoft.com/devcontainers/base:debian",
+    "remoteUser": "vscode",
+    "features": {
+      "gos": {
+        "goVersion": "1.25"
+      }
+    }
+  },
+  "custom_gos_home": {
+    "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+    "remoteUser": "vscode",
+    "features": {
+      "gos": {
+        "gosHome": "/opt/gos",
+        "goVersion": "1.25"
+      }
+    }
+  },
+  "pinned_gos_version": {
+    "image": "debian:bookworm-slim",
+    "features": {
+      "gos": {
+        "version": "1.14.0"
+      }
+    }
+  },
+  "require_attestation": {
+    "image": "mcr.microsoft.com/devcontainers/base:debian",
+    "features": {
+      "ghcr.io/devcontainers/features/github-cli:1": {},
+      "gos": {
+        "requireAttestation": true
+      }
+    }
+  }
+}

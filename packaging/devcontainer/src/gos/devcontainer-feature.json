@@ -1,0 +1,52 @@
+{
+  "id": "gos",
+  "version": "1.14.0",
+  "name": "gos (Go Version Manager)",
+  "description": "Installs gos (a single-script Go version manager) from checksum-verified GitHub release assets, with optional Go pre-installation.",
+  "documentationURL": "https://github.com/johnny4young/gos/tree/main/packaging/devcontainer/src/gos",
+  "licenseURL": "https://github.com/johnny4young/gos/blob/main/LICENSE",
+  "keywords": [
+    "go",
+    "golang",
+    "gos",
+    "version-manager",
+    "toolchain"
+  ],
+  "options": {
+    "version": {
+      "type": "string",
+      "proposals": [
+        "latest"
+      ],
+      "default": "latest",
+      "description": "gos release version to install ('latest' or SemVer >= 1.12.0; >= 1.14.0 when requireAttestation is true)."
+    },
+    "goVersion": {
+      "type": "string",
+      "proposals": [
+        "none",
+        "latest"
+      ],
+      "default": "none",
+      "description": "Optional Go version to pre-install during image build ('none', 'latest', or X.Y[.Z])."
+    },
+    "gosHome": {
+      "type": "string",
+      "default": "/usr/local/gos",
+      "description": "Directory for gos side-by-side Go installations and cache (GOS_HOME)."
+    },
+    "requireAttestation": {
+      "type": "boolean",
+      "default": false,
+      "description": "Require cryptographic GitHub build attestation verification via gh (requires gh on PATH and gos >= 1.14.0)."
+    }
+  },
+  "containerEnv": {
+    "GOS_HOME": "/usr/local/gos",
+    "PATH": "/usr/local/gos/go/bin:${PATH}"
+  },
+  "installsAfter": [
+    "ghcr.io/devcontainers/features/common-utils",
+    "ghcr.io/devcontainers/features/github-cli"
+  ]
+}

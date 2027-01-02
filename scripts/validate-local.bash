@@ -72,6 +72,8 @@ shellcheck_files=(
   scripts/*.bash
   scripts/*.sh
   tests/*.bash
+  packaging/devcontainer/src/gos/install.sh
+  packaging/devcontainer/test/gos/*.sh
 )
 
 powershell_files=(

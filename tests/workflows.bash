@@ -366,7 +366,7 @@ assert(release.dig("permissions", "contents") == "read", "release workflow must 
 assert(release.dig("defaults", "run", "shell") == "bash", "release workflow must default to bash shell")
 
 release_jobs = release.fetch("jobs") { fail!("release workflow must define jobs") }
-%w[validate-release-ref release-preflight version-bump smoke-test release update-formula update-aur].each do |job|
+%w[validate-release-ref release-preflight version-bump smoke-test release update-formula update-aur publish-devcontainer-feature].each do |job|
   assert(release_jobs.key?(job), "release workflow must define #{job} job")
 end
 
@@ -493,6 +493,7 @@ assert(release_runs.include?("sha256sum gos-windows.zip"), "release workflow mus
 assert(step_named(release_steps, "Validate package metadata"), "release workflow must validate package metadata before publishing")
 assert(release_runs.include?("PackageVersion: ${VERSION}"), "release workflow must validate Winget version metadata")
 assert(release_runs.include?("InstallerSha256: ${WINDOWS_SHA}"), "release workflow must validate Winget checksum metadata")
+assert(release_runs.include?("packaging/devcontainer/src/gos/devcontainer-feature.json"), "release workflow must validate Dev Container Feature metadata")
 
 version_bump_runs = version_bump_steps.map { |step| step["run"].to_s }.join("\n")
 assert(version_bump_runs.include?("scripts/update-packaging.bash"), "version-bump must update package metadata")
@@ -501,6 +502,7 @@ assert(!version_bump_runs.include?("git log"), "version-bump must not generate r
 assert(!version_bump_runs.include?("head -5 CHANGELOG.md"), "version-bump must not insert release notes before Unreleased")
 assert(version_bump_runs.include?("packaging/chocolatey/gos.nuspec"), "version-bump commit must include Chocolatey metadata")
 assert(version_bump_runs.include?("packaging/winget/johnny4young.gos.yaml"), "version-bump commit must include Winget metadata")
+assert(version_bump_runs.include?("packaging/devcontainer/src/gos/devcontainer-feature.json"), "version-bump commit must include Dev Container Feature metadata")
 
 update_formula = release_jobs.fetch("update-formula")
 assert(job_needs(update_formula).include?("validate-release-ref"), "update-formula must depend on validate-release-ref")
@@ -524,13 +526,31 @@ assert(update_aur.dig("permissions", "contents") == "write", "update-aur pushes 
 assert(update_aur.dig("permissions", "pull-requests") == "write", "update-aur opens a PR and needs pull-requests: write")
 # A status function plus explicit results keeps cancelled or failed releases
 # from reaching package updates.
-%w[update-formula update-aur].each do |job_name|
+%w[update-formula update-aur publish-devcontainer-feature].each do |job_name|
   condition = release_jobs.fetch(job_name).fetch("if").to_s
   assert(condition.include?("!cancelled()"), "#{job_name} must override implicit success and honor cancellation")
   ["needs.validate-release-ref.result == 'success'", "needs.release.result == 'success'", "is_prerelease != 'true'"].each do |fragment|
     assert(condition.include?(fragment), "#{job_name} must require a validated successful stable release: #{fragment}")
   end
 end
+
+publish_dc = release_jobs.fetch("publish-devcontainer-feature")
+assert(job_needs(publish_dc).include?("validate-release-ref"), "publish-devcontainer-feature must depend on validate-release-ref")
+assert(job_needs(publish_dc).include?("release"), "publish-devcontainer-feature must depend on release")
+assert(publish_dc.dig("permissions", "contents") == "read", "publish-devcontainer-feature must scope contents: read")
+assert(publish_dc.dig("permissions", "packages") == "write", "publish-devcontainer-feature must scope packages: write")
+publish_dc_steps = steps_for(release_jobs, "publish-devcontainer-feature")
+publish_dc_checkout = publish_dc_steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
+assert(publish_dc_checkout && publish_dc_checkout.dig("with", "ref").nil?, "publish-devcontainer-feature must checkout the pushed tag through the event")
+publish_dc_action = publish_dc_steps.find { |step| step["uses"].to_s.start_with?("devcontainers/action@") }
+assert(publish_dc_action, "publish-devcontainer-feature must publish via devcontainers/action")
+assert(publish_dc_action.dig("env", "GITHUB_TOKEN").to_s.include?("secrets.GITHUB_TOKEN"), "publish-devcontainer-feature must pass GITHUB_TOKEN via env")
+assert(publish_dc_action.dig("with", "publish-features").to_s == "true", "publish-devcontainer-feature must enable publish-features")
+assert(publish_dc_action.dig("with", "base-path-to-features") == "./packaging/devcontainer/src", "publish-devcontainer-feature must point at packaging/devcontainer/src")
+assert(publish_dc_action.dig("with", "oci-registry") == "ghcr.io", "publish-devcontainer-feature must publish to ghcr.io")
+assert(publish_dc_action.dig("with", "disable-repo-tagging").to_s == "true", "publish-devcontainer-feature must disable repo tagging")
+assert(publish_dc_action.dig("with", "generate-docs").to_s == "false", "publish-devcontainer-feature must disable generate-docs")
+assert(publish_dc_action.dig("with", "devcontainer-cli-version").to_s.match?(/\A\d+\.\d+\.\d+\z/), "publish-devcontainer-feature must pin devcontainer-cli-version")
 update_aur_runs = steps_for(release_jobs, "update-aur").map { |step| step["run"].to_s }.join("\n")
 update_aur_checkout = steps_for(release_jobs, "update-aur").find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
 assert(!update_aur_checkout.fetch("with").key?("fetch-depth") && !update_aur_checkout.fetch("with").key?("fetch-tags"), "update-aur must not fetch tags, or tests/packaging.bash accepts an older release")
@@ -811,11 +831,26 @@ assert(shellcheck_run && shellcheck_run["run"].to_s.lines.map(&:strip) == [
   "shellcheck gos.sh &",
   "gos_pid=$!",
   "rc=0",
-  %q{printf '%s\0' install.sh completions/gos.bash scripts/*.bash scripts/*.sh tests/*.bash \\},
+  %q{printf '%s\0' install.sh completions/gos.bash scripts/*.bash scripts/*.sh tests/*.bash packaging/devcontainer/src/gos/install.sh packaging/devcontainer/test/gos/*.sh \\},
   '| xargs -0 -P "$(nproc)" -n 4 shellcheck -x || rc=$?',
   'wait "$gos_pid" || rc=$?',
   'exit "$rc"',
 ], "ShellCheck job must cover gos.sh, scripts, completions, and tests, and fail when either run fails")
+
+dc_job = ci_jobs.fetch("devcontainer") { fail!("CI must define devcontainer job") }
+assert(job_needs(dc_job).include?("smoke"), "devcontainer job must depend on smoke")
+assert(dc_job["runs-on"] == "ubuntu-latest", "devcontainer job must run on ubuntu-latest")
+assert(dc_job.dig("env", "DEVCONTAINER_CLI_VERSION").to_s.match?(/\A\d+\.\d+\.\d+\z/), "devcontainer job must pin DEVCONTAINER_CLI_VERSION")
+dc_steps = dc_job.fetch("steps")
+dc_validate = dc_steps.find { |step| step["uses"].to_s.start_with?("devcontainers/action@") }
+assert(dc_validate && dc_validate.dig("with", "validate-only").to_s == "true", "devcontainer job must validate feature schema via devcontainers/action")
+assert(dc_validate.dig("with", "base-path-to-features") == "./packaging/devcontainer/src", "devcontainer validation must target packaging/devcontainer/src")
+assert(dc_validate.dig("with", "devcontainer-cli-version").to_s.include?("DEVCONTAINER_CLI_VERSION"), "devcontainer validation must use pinned DEVCONTAINER_CLI_VERSION")
+dc_runs = dc_steps.map { |step| step["run"].to_s }.join("\n")
+assert(dc_runs.include?("@devcontainers/cli@${DEVCONTAINER_CLI_VERSION}"), "devcontainer job must install pinned @devcontainers/cli")
+assert(dc_runs.include?("devcontainer features test"), "devcontainer job must run devcontainer features test")
+assert(dc_runs.include?("--project-folder packaging/devcontainer"), "devcontainer job must test packaging/devcontainer")
+
 assert(ci_jobs.dig("shellcheck", "env", "SHELLCHECK_VERSION").to_s.match?(/\Av\d+\.\d+\.\d+\z/), "ShellCheck job must pin an exact koalaman/shellcheck release")
 assert(ci_jobs.dig("shellcheck", "env", "SHELLCHECK_SHA256").to_s.match?(/\A[0-9a-f]{64}\z/), "ShellCheck job must pin a SHA-256 checksum")
 assert(shellcheck_runs.include?("koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"), "ShellCheck job must install the pinned release binary")
@@ -959,10 +994,17 @@ packaging_text = packaging_files.map { |path| File.read(path) }.join("\n")
   "packaging/chocolatey/gos.nuspec",
   "packaging/chocolatey/tools/chocolateyInstall.ps1",
   "packaging/chocolatey/tools/chocolateyUninstall.ps1",
-  "packaging/winget/johnny4young.gos.yaml"
+  "packaging/winget/johnny4young.gos.yaml",
+  "packaging/devcontainer/src/gos/devcontainer-feature.json",
+  "packaging/devcontainer/src/gos/install.sh",
+  "packaging/devcontainer/src/gos/README.md",
+  "packaging/devcontainer/test/gos/test.sh",
+  "packaging/devcontainer/test/gos/scenarios.json"
 ].each do |path|
   assert(File.file?(path), "packaging must keep #{path}")
 end
+dc_manifest = file_text("packaging/devcontainer/src/gos/devcontainer-feature.json")
+assert(dc_manifest.include?("  \"version\": \"#{gos_version}\","), "Dev Container Feature manifest must match GOS_VERSION")
 assert(!packaging_text.include?("FILL_AFTER_RELEASE"), "packaging manifests must not contain placeholder checksums")
 assert(!packaging_text.include?("v1.0.0"), "packaging manifests must not point at stale v1.0.0 assets")
 assert(!packaging_text.include?("<version>1.0.0</version>"), "Chocolatey manifest must not keep stale 1.0.0 version")
@@ -985,6 +1027,7 @@ assert(readme.include?("Windows Package Managers"), "README must explain Windows
 assert(readme.include?("SECURITY.md"), "README must link to SECURITY.md")
 assert(!readme.include?("winget install johnny4young.gos"), "README must not advertise unpublished Winget install command")
 assert(!readme.include?("choco install gos"), "README must not advertise unpublished Chocolatey install command")
+assert(!readme.include?("ghcr.io/johnny4young/gos/gos"), "README must not advertise unpublished Dev Container Feature before first release")
 
 public_commands.each do |command|
   assert(readme.include?("gos #{command}"), "README must document gos #{command}")

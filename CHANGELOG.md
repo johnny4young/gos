@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- Official Dev Container Feature under `packaging/devcontainer/src/gos/` (`ghcr.io/johnny4young/gos/gos:1`, published to GHCR on stable releases) with checksum-verified release downloads, optional `gh` Sigstore bundle attestation (`requireAttestation`), optional Go pre-installation (`goVersion`), customizable `gosHome` with non-root group permissions, and automated `@devcontainers/cli` CI tests on Debian, Ubuntu, and Alpine containers.
 - Optional Claude Code plugin and reusable agent skill in `skills/gos/SKILL.md` (`.claude-plugin/marketplace.json`) teaching coding agents to inspect, run, and switch Go versions with an installed `gos` (no hook, no pre-approved permissions).
 - `docs/MIGRATION.md`, a guide for switching from a manual `/usr/local/go`, Homebrew, `gvm`, `asdf`, `mise` or `actions/setup-go`; the issue templates and support checklist now cover BSD, the GitHub Action and `gos status`.
 - GitHub Action (`action.yml`) now warns when a `go X.Y.Z` directive in `go.mod` or `go.work` keeps the job on an older patch of a supported minor, adds the opt-in `latest-patch` input (default `false`) to install the newest patch of that minor without affecting `go-version`, `toolchain`, `.go-version`, or `.tool-versions` pins, and exposes the `patch-behind` output (`true`, `false`, or `unknown`).
