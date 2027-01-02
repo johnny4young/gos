@@ -68,6 +68,8 @@ assert_validate_invalid_usage "required-only-extra-argument" --required-only ext
 
 # -EUTF-8 keeps file parsing locale-independent (repo files contain UTF-8).
 ruby -EUTF-8 <<'RUBY'
+require "json"
+require "open3"
 require "yaml"
 
 def fail!(message)
@@ -166,8 +168,8 @@ end
 # A persisted checkout token stays readable by every later step, so only the
 # jobs that push with it may keep it.
 jobs_pushing_with_checkout_token = { ".github/workflows/release.yml" => %w[version-bump update-aur] }
-[".github/workflows/release.yml"].each do |path|
-  workflows.fetch(path).fetch("jobs").each do |job_name, job|
+workflows.each do |path, config|
+  config.fetch("jobs").each do |job_name, job|
     next if jobs_pushing_with_checkout_token.fetch(path, []).include?(job_name)
 
     (job["steps"] || []).select { |step| step["uses"].to_s.start_with?("actions/checkout@") }.each do |checkout|
@@ -337,8 +339,6 @@ assert(scorecard_analysis["permissions"] == {
   "id-token" => "write"
 }, "Scorecard analysis must keep its exact least-privilege permissions")
 scorecard_steps = steps_for(scorecard_jobs, "analysis")
-scorecard_checkout = step_named(scorecard_steps, "Checkout code")
-assert(scorecard_checkout&.dig("with", "persist-credentials") == false, "Scorecard checkout must not persist credentials")
 scorecard_run = step_named(scorecard_steps, "Run analysis")
 assert(scorecard_run&.dig("with", "results_file") == "results.sarif", "Scorecard must write results.sarif")
 assert(scorecard_run&.dig("with", "results_format") == "sarif", "Scorecard must emit SARIF")
@@ -367,8 +367,6 @@ assert(codeql_analyze["permissions"] == {
   "security-events" => "write"
 }, "CodeQL analyze must keep its exact least-privilege permissions")
 codeql_steps = steps_for(codeql_jobs, "analyze")
-codeql_checkout = step_named(codeql_steps, "Checkout repository")
-assert(codeql_checkout&.dig("with", "persist-credentials") == false, "CodeQL checkout must not persist credentials")
 codeql_init = step_named(codeql_steps, "Initialize CodeQL")
 assert(codeql_init&.fetch("uses", "").start_with?("github/codeql-action/init@"), "CodeQL must initialize with github/codeql-action/init")
 assert(codeql_init&.dig("with", "build-mode") == "none", "CodeQL must use build-mode: none")
@@ -686,6 +684,37 @@ canary_success_step = canary.dig("jobs", "live-feed", "steps").find { |step| ste
 assert(canary_success_step, "canary must close its resolved tracking issue when it succeeds")
 assert(canary_success_step["run"].to_s.include?("gh issue close"), "canary success step must close matching open issues")
 assert(canary_success_step["timeout-minutes"].is_a?(Integer), "canary issue closer must have its own timeout")
+[canary_failure_step, canary_success_step].each do |step|
+  assert(step["run"].to_s.include?('--author "app/github-actions" --label canary --state open --limit 100 --json number,title'), "canary issue steps must list the titles of open canary issues the workflow opened")
+end
+
+# Run both issue steps against a fake gh that ends lines with CRLF like gh.exe.
+canary_fake_gh = <<~'SH'
+  gh() {
+    if [ "$1 $2" = "issue list" ]; then
+      jq -r "${@: -1}" <<<"$FAKE_ISSUES" | while IFS= read -r line; do printf '%s\r\n' "${line%$'\r'}"; done
+    else
+      printf '%s\n' "$*"
+    fi
+  }
+SH
+canary_issue_calls = lambda do |step, issues|
+  env = { "FAKE_ISSUES" => JSON.generate(issues), "OS_NAME" => "ubuntu-latest", "RUN_URL" => "run-url" }
+  out, err, status = Open3.capture3(env, "bash", "-eo", "pipefail", stdin_data: canary_fake_gh + step.fetch("run"), binmode: true)
+  assert(status.success?, "canary issue step failed: #{err}")
+  out.scan(/^issue (create --title .*? --label canary|comment [^ ]*|close [^ ]*)/).flatten
+end
+
+if system("bash", "-c", "command -v jq >/dev/null")
+  lookalike = { "number" => 10, "title" => "Canary failed on ubuntu-latest (sumdb)" }
+  tracked = [11, 12].map { |number| { "number" => number, "title" => "Canary failed on ubuntu-latest" } }
+  assert(canary_issue_calls.call(canary_failure_step, [lookalike]) == ["create --title Canary failed on ubuntu-latest --label canary"], "canary must open its own issue, not comment on a lookalike title")
+  assert(canary_issue_calls.call(canary_failure_step, [lookalike, *tracked]) == ["comment 11"], "canary must comment on its open issue instead of duplicating it")
+  assert(canary_issue_calls.call(canary_success_step, [lookalike, *tracked]) == ["close 11", "close 12"], "canary must close only its own issues")
+else
+  puts "skip - canary issue behavior (jq unavailable)"
+  File.write(ENV["GOS_TEST_ASSERTION_SKIP_FILE"], "skipped\n", mode: "a") if ENV["GOS_TEST_ASSERTION_SKIP_FILE"]
+end
 canary_live_steps = canary.dig("jobs", "live-feed", "steps").select { |step| step["run"].to_s.include?("./gos.sh") }
 assert(!canary_live_steps.empty?, "canary must define live gos command steps")
 canary_live_steps.each do |step|
@@ -726,7 +755,10 @@ assert(!check_ci_tools_runs.include?("--search"), "check-ci-tools workflow must 
 ci_on = workflow_on(ci)
 assert(ci_on.key?("pull_request"), "CI must run on pull_request")
 assert(ci_on.dig("push", "branches")&.include?("main"), "CI must run on pushes to main")
-assert(steps_for(ci.fetch("jobs"), "smoke").any? { |step| step["run"].to_s.include?("refs/tags/v*:refs/tags/v*") }, "CI smoke must fetch release tags so the AUR drift check sees published versions")
+ci_smoke_steps = steps_for(ci.fetch("jobs"), "smoke")
+ci_smoke_checkout = ci_smoke_steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
+assert(ci_smoke_checkout&.dig("with", "fetch-tags") == true, "CI smoke checkout must set fetch-tags: true so the AUR drift check sees published versions without post-checkout git fetch")
+assert(ci_smoke_steps.none? { |step| step["run"].to_s.include?("git fetch") }, "CI smoke must not run a post-checkout git fetch step")
 assert(ci.dig("permissions", "contents") == "read", "CI must use read-only contents permission")
 assert(ci.dig("defaults", "run", "shell") == "bash", "CI must default to bash shell")
 
