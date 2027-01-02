@@ -6,6 +6,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "${repo_root}/tests/lib.bash"
 test_root=$(mktemp -d)
 trap 'rm -rf "$test_root"' EXIT
+unset GOS_VERIFY GOS_REQUIRE_SUMDB_SIGNATURE
 ruby -ryaml -e 'YAML.load_file(ARGV[0]).fetch("runs").fetch("steps").each { |s| File.write(File.join(ARGV[1], s["id"] + ".bash"), s["run"]) if s["run"] && s["id"] }' "$repo_root/action.yml" "$test_root"
 mkdir -p "$test_root/action/packaging/windows" "$test_root/bin" "$test_root/home" "$test_root/project"
 cp "$repo_root/packaging/windows/gos.cmd" "$test_root/action/packaging/windows/gos.cmd"
@@ -15,8 +16,32 @@ set -euo pipefail
 if [ -n "${GOS_TEST_CALL_LOG:-}" ]; then
   printf '%s\n' "$*" >>"$GOS_TEST_CALL_LOG"
 fi
+if [ -n "${GOS_TEST_ENV_LOG:-}" ]; then
+  printf '%s|GOS_VERIFY=%s|GOS_REQUIRE_SUMDB_SIGNATURE=%s\n' "$*" "${GOS_VERIFY-<unset>}" "${GOS_REQUIRE_SUMDB_SIGNATURE-<unset>}" >>"$GOS_TEST_ENV_LOG"
+fi
+validate_verify_policy() {
+  case "${GOS_VERIFY:-}" in
+    '' | sumdb) ;;
+    *)
+      printf 'Error: GOS_VERIFY=%s must be unset or sumdb.\n' "$GOS_VERIFY" >&2
+      exit 2
+      ;;
+  esac
+  case "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" in
+    '' | 0 | 1) ;;
+    *)
+      printf 'Error: GOS_REQUIRE_SUMDB_SIGNATURE=%s invalid.\n' "$GOS_REQUIRE_SUMDB_SIGNATURE" >&2
+      exit 2
+      ;;
+  esac
+  if [ "${GOS_VERIFY:-}" != "sumdb" ] && [ "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" = "1" ]; then
+    printf 'Error: GOS_REQUIRE_SUMDB_SIGNATURE=1 has no effect without GOS_VERIFY=sumdb.\n' >&2
+    exit 2
+  fi
+}
 case "$1" in
   use)
+    validate_verify_policy
     case "${2:-}" in
       --print)
         use_ver="${GOS_TEST_USE_VERSION:-1.25}"
@@ -66,10 +91,33 @@ case "$1" in
       printf 'Fetching available Go versions...\ngo1.24.9\ngo1.25.7\ngo1.26.2\n'
     fi
     ;;
+  verify)
+    validate_verify_policy
+    if [ "${2:-}" = "--json" ]; then
+      if [ -n "${GOS_TEST_VERIFY_JSON+set}" ]; then
+        printf '%s\n' "$GOS_TEST_VERIFY_JSON"
+      else
+        sig="${GOS_TEST_VERIFY_SIG:-verified}"
+        printf '{"version":"go1.25.7","sumdb":"verified","sumdb_signature":"%s","ok":true}\n' "$sig"
+      fi
+      exit "${GOS_TEST_VERIFY_EXIT:-0}"
+    fi
+    printf '10 files checked, 0 modified, 0 missing.\n'
+    exit "${GOS_TEST_VERIFY_EXIT:-0}"
+    ;;
   install)
+    validate_verify_policy
     case "$GOS_INSTALL_DIR" in /*) ;; *) exit 23 ;; esac
     [ "$GOS_CACHE_DIR" = "$HOME/.cache/gos" ] || exit 24
     [ -z "$GOS_VERSIONS_DIR" ] || exit 25
+    if [ -n "${GOS_TEST_INSTALL_EXIT:-}" ]; then
+      printf 'Error: simulated install failure\n' >&2
+      exit "$GOS_TEST_INSTALL_EXIT"
+    fi
+    if [ "${GOS_TEST_INSTALL_NOOP:-}" = "1" ]; then
+      printf 'Already on Go %s, nothing to do.\n' "$2"
+      exit 0
+    fi
     mkdir -p "$GOS_INSTALL_DIR/bin"
     cat >"$GOS_INSTALL_DIR/bin/go" <<GO_BIN
 #!/usr/bin/env bash
@@ -127,6 +175,14 @@ case "\${1:-}" in
 esac
 GO_BIN
     chmod +x "$GOS_INSTALL_DIR/bin/go"
+    if [ "${GOS_VERIFY:-}" = "sumdb" ]; then
+      sig="${GOS_TEST_INSTALL_SIG:-verified}"
+      if [ "${GOS_TEST_INSTALL_NO_NL:-}" = "1" ]; then
+        printf 'Sumdb verified (h1:abc123=, signature %s).%s' "$sig" "${GOS_TEST_INSTALL_CRLF:-}"
+      else
+        printf 'Sumdb verified (h1:abc123=, signature %s).%s\n' "$sig" "${GOS_TEST_INSTALL_CRLF:-}"
+      fi
+    fi
     ;;
 esac
 GOS
@@ -142,6 +198,7 @@ chmod +x "$test_root/bin/cygpath"
 export GITHUB_ACTION_PATH="$test_root/action" GITHUB_OUTPUT="$test_root/output"
 export GITHUB_ENV="$test_root/env" GITHUB_PATH="$test_root/path" HOME="$test_root/home"
 export INPUT_PROJECT_DIR="$test_root/project" INPUT_INSTALL_DIR="" INPUT_LATEST_PATCH="false" GO_LINE="false" RUNNER_OS=Linux RUNNER_ARCH=X64
+export INPUT_VERIFY_SUMDB="false" INPUT_REQUIRE_SUMDB_SIGNATURE="false"
 resolve() {
   : >"$GITHUB_OUTPUT"
   status=0
@@ -362,6 +419,158 @@ grep -Fq "::error::fail-on-unsupported must be 'true' or 'false'" "$test_root/lo
 [ ! -s "$GITHUB_OUTPUT" ] || fail "invalid fail-on-unsupported wrote to GITHUB_OUTPUT"
 pass "action support step reports supported output, emits annotations, and honors fail-on-unsupported"
 
+# Sumdb inputs: resolve validation & preflight policy export.
+export RUNNER_OS=Linux INPUT_GO_VERSION="1.25.7" INPUT_INSTALL_DIR=""
+for bad_sumdb in yes '' $'true\nversion=1.0.0'; do
+  INPUT_VERIFY_SUMDB="$bad_sumdb" INPUT_REQUIRE_SUMDB_SIGNATURE="false" resolve
+  assert_status 1 "$status" "resolve rejects verify-sumdb='${bad_sumdb}'" "$(cat "$test_root/log")"
+  [ ! -s "$GITHUB_OUTPUT" ] || fail "invalid verify-sumdb wrote to GITHUB_OUTPUT"
+done
+for bad_sig in 1 '' $'true\nversion=1.0.0'; do
+  INPUT_VERIFY_SUMDB="true" INPUT_REQUIRE_SUMDB_SIGNATURE="$bad_sig" resolve
+  assert_status 1 "$status" "resolve rejects require-sumdb-signature='${bad_sig}'" "$(cat "$test_root/log")"
+  [ ! -s "$GITHUB_OUTPUT" ] || fail "invalid require-sumdb-signature wrote to GITHUB_OUTPUT"
+done
+INPUT_VERIFY_SUMDB="false" INPUT_REQUIRE_SUMDB_SIGNATURE="true" resolve
+assert_status 1 "$status" "resolve rejects require-sumdb-signature=true without verify-sumdb or GOS_VERIFY=sumdb" "$(cat "$test_root/log")"
+grep -Fq "::error::require-sumdb-signature requires verify-sumdb: 'true' (or GOS_VERIFY=sumdb)" "$test_root/log" \
+  || fail "missing require-sumdb-signature error: $(cat "$test_root/log")"
+[ ! -s "$GITHUB_OUTPUT" ] || fail "misconfigured require-sumdb-signature wrote to GITHUB_OUTPUT"
+
+INPUT_VERIFY_SUMDB="true" INPUT_REQUIRE_SUMDB_SIGNATURE="true" resolve
+assert_status 0 "$status" "resolve accepts verify-sumdb=true with require-sumdb-signature=true" "$(cat "$test_root/log")"
+GOS_VERIFY=sumdb INPUT_VERIFY_SUMDB="false" INPUT_REQUIRE_SUMDB_SIGNATURE="true" resolve
+assert_status 0 "$status" "resolve accepts ambient GOS_VERIFY=sumdb with require-sumdb-signature=true" "$(cat "$test_root/log")"
+
+# Empty go-version calls gos use --print, which runs _gos_validate_verify_policy.
+export INPUT_GO_VERSION=""
+: >"$test_root/env.log"
+GOS_TEST_ENV_LOG="$test_root/env.log" GOS_REQUIRE_SUMDB_SIGNATURE=1 INPUT_VERIFY_SUMDB="true" INPUT_REQUIRE_SUMDB_SIGNATURE="false" resolve
+assert_status 0 "$status" "resolve exports GOS_VERIFY=sumdb before gos use --print with ambient GOS_REQUIRE_SUMDB_SIGNATURE=1" "$(cat "$test_root/log")"
+grep -Fq "use --print|GOS_VERIFY=sumdb|GOS_REQUIRE_SUMDB_SIGNATURE=1" "$test_root/env.log" \
+  || fail "resolve did not export GOS_VERIFY=sumdb before gos use --print: $(cat "$test_root/env.log")"
+GOS_VERIFY=bogus INPUT_VERIFY_SUMDB="true" INPUT_REQUIRE_SUMDB_SIGNATURE="false" resolve
+assert_status 0 "$status" "resolve overrides invalid ambient GOS_VERIFY when verify-sumdb=true" "$(cat "$test_root/log")"
+pass "action resolve validates sumdb inputs and exports active verify policy before gos use --print"
+
+# Install step: default (skipped), fresh sumdb (verified/unchecked/CRLF/no-NL/strict/ambient),
+# and already-installed no-op fallback (success + failure paths).
+export GOS_INSTALL_DIR="$test_root/sumdb-go" GOS_VERSION_TO_INSTALL="1.25.7" GOS_REQUIRE_CHECKSUM="feed"
+run_install_step() {
+  : >"$GITHUB_OUTPUT"
+  : >"$GITHUB_ENV"
+  : >"$GITHUB_PATH"
+  : >"$test_root/env.log"
+  status=0
+  env GOS_TEST_ENV_LOG="$test_root/env.log" "$@" bash "$test_root/install.bash" >"$test_root/log" 2>&1 || status=$?
+}
+
+run_install_step INPUT_VERIFY_SUMDB=false INPUT_REQUIRE_SUMDB_SIGNATURE=false
+assert_status 0 "$status" "install with verify-sumdb=false" "$(cat "$test_root/log")"
+grep -Fxq "sumdb-ran=false" "$GITHUB_OUTPUT" || fail "expected sumdb-ran=false"
+grep -Fxq "installation-verified=false" "$GITHUB_OUTPUT" || fail "expected installation-verified=false"
+grep -Fxq "sumdb-signature=skipped" "$GITHUB_OUTPUT" || fail "expected sumdb-signature=skipped"
+! grep -Eq '^GOS_(VERIFY|REQUIRE_SUMDB_SIGNATURE)=' "$GITHUB_ENV" || fail "sumdb env leaked into GITHUB_ENV"
+
+run_install_step INPUT_VERIFY_SUMDB=true INPUT_REQUIRE_SUMDB_SIGNATURE=false GOS_TEST_INSTALL_SIG=verified
+assert_status 0 "$status" "install with verify-sumdb=true (verified)" "$(cat "$test_root/log")"
+grep -Fq "install 1.25.7|GOS_VERIFY=sumdb|GOS_REQUIRE_SUMDB_SIGNATURE=<unset>" "$test_root/env.log" \
+  || fail "install did not pass GOS_VERIFY=sumdb: $(cat "$test_root/env.log")"
+grep -Fxq "sumdb-ran=true" "$GITHUB_OUTPUT" || fail "expected sumdb-ran=true"
+grep -Fxq "installation-verified=false" "$GITHUB_OUTPUT" || fail "expected installation-verified=false"
+grep -Fxq "sumdb-signature=verified" "$GITHUB_OUTPUT" || fail "expected sumdb-signature=verified"
+! grep -Eq '^GOS_(VERIFY|REQUIRE_SUMDB_SIGNATURE)=' "$GITHUB_ENV" || fail "sumdb env leaked into GITHUB_ENV"
+
+run_install_step INPUT_VERIFY_SUMDB=true INPUT_REQUIRE_SUMDB_SIGNATURE=false GOS_TEST_INSTALL_SIG=unchecked GOS_TEST_INSTALL_CRLF=$'\r' GOS_TEST_INSTALL_NO_NL=1
+assert_status 0 "$status" "install with verify-sumdb=true (unchecked, CRLF, no trailing NL)" "$(cat "$test_root/log")"
+grep -Fxq "sumdb-ran=true" "$GITHUB_OUTPUT" || fail "expected sumdb-ran=true for CRLF no-NL"
+grep -Fxq "installation-verified=false" "$GITHUB_OUTPUT" || fail "expected installation-verified=false for CRLF no-NL"
+grep -Fxq "sumdb-signature=unchecked" "$GITHUB_OUTPUT" || fail "expected sumdb-signature=unchecked for CRLF no-NL"
+
+run_install_step INPUT_VERIFY_SUMDB=true INPUT_REQUIRE_SUMDB_SIGNATURE=true GOS_TEST_INSTALL_EXIT=4
+assert_status 4 "$status" "install propagates exit 4 when strict sumdb fails" "$(cat "$test_root/log")"
+grep -Fq "install 1.25.7|GOS_VERIFY=sumdb|GOS_REQUIRE_SUMDB_SIGNATURE=1" "$test_root/env.log" \
+  || fail "install did not pass GOS_REQUIRE_SUMDB_SIGNATURE=1: $(cat "$test_root/env.log")"
+[ ! -s "$GITHUB_OUTPUT" ] && [ ! -s "$GITHUB_ENV" ] && [ ! -s "$GITHUB_PATH" ] \
+  || fail "failed strict sumdb install mutated runner files"
+
+run_install_step GOS_VERIFY=sumdb INPUT_VERIFY_SUMDB=false INPUT_REQUIRE_SUMDB_SIGNATURE=false GOS_TEST_INSTALL_SIG=unchecked
+assert_status 0 "$status" "install detects ambient GOS_VERIFY=sumdb" "$(cat "$test_root/log")"
+grep -Fxq "sumdb-ran=true" "$GITHUB_OUTPUT" || fail "expected sumdb-ran=true with ambient GOS_VERIFY=sumdb"
+grep -Fxq "installation-verified=false" "$GITHUB_OUTPUT" || fail "expected installation-verified=false with ambient GOS_VERIFY=sumdb"
+grep -Fxq "sumdb-signature=unchecked" "$GITHUB_OUTPUT" || fail "expected sumdb-signature=unchecked with ambient GOS_VERIFY=sumdb"
+
+# Already-installed no-op: falls back to gos verify --json "$GOS_VERSION_TO_INSTALL" inside install.
+run_install_step INPUT_VERIFY_SUMDB=true INPUT_REQUIRE_SUMDB_SIGNATURE=false GOS_TEST_INSTALL_NOOP=1 GOS_TEST_VERIFY_SIG=verified
+assert_status 0 "$status" "install no-op fallback runs gos verify --json" "$(cat "$test_root/log")"
+grep -Fq "verify --json 1.25.7|GOS_VERIFY=sumdb|GOS_REQUIRE_SUMDB_SIGNATURE=<unset>" "$test_root/env.log" \
+  || fail "no-op install did not pin version in verify --json with GOS_VERIFY=sumdb: $(cat "$test_root/env.log")"
+grep -Fxq "sumdb-ran=true" "$GITHUB_OUTPUT" || fail "no-op fallback did not emit sumdb-ran=true"
+grep -Fxq "installation-verified=true" "$GITHUB_OUTPUT" || fail "no-op fallback did not emit installation-verified=true"
+grep -Fxq "sumdb-signature=verified" "$GITHUB_OUTPUT" || fail "no-op fallback did not emit sumdb-signature=verified"
+
+run_install_step GOS_VERIFY=sumdb GOS_REQUIRE_SUMDB_SIGNATURE=1 INPUT_VERIFY_SUMDB=false INPUT_REQUIRE_SUMDB_SIGNATURE=false GOS_TEST_INSTALL_NOOP=1 GOS_TEST_VERIFY_SIG=verified
+assert_status 0 "$status" "install no-op fallback with ambient GOS_VERIFY=sumdb and GOS_REQUIRE_SUMDB_SIGNATURE=1" "$(cat "$test_root/log")"
+grep -Fq "verify --json 1.25.7|GOS_VERIFY=sumdb|GOS_REQUIRE_SUMDB_SIGNATURE=1" "$test_root/env.log" \
+  || fail "no-op install lost ambient GOS_REQUIRE_SUMDB_SIGNATURE=1: $(cat "$test_root/env.log")"
+grep -Fxq "installation-verified=true" "$GITHUB_OUTPUT" || fail "ambient no-op fallback did not emit installation-verified=true"
+grep -Fxq "sumdb-signature=verified" "$GITHUB_OUTPUT" || fail "ambient no-op fallback did not emit sumdb-signature=verified"
+
+# Defense-in-depth: fail closed with exit 4 if GOS_REQUIRE_SUMDB_SIGNATURE=1 sees unchecked.
+run_install_step INPUT_VERIFY_SUMDB=true INPUT_REQUIRE_SUMDB_SIGNATURE=true GOS_TEST_INSTALL_SIG=unchecked
+assert_status 4 "$status" "install fails closed when required signature is unchecked" "$(cat "$test_root/log")"
+grep -Fq "::error::sumdb signature verification was required, but signature status was 'unchecked'" "$test_root/log" \
+  || fail "unchecked strict install did not emit ::error:: annotation: $(cat "$test_root/log")"
+[ ! -s "$GITHUB_OUTPUT" ] && [ ! -s "$GITHUB_ENV" ] && [ ! -s "$GITHUB_PATH" ] \
+  || fail "unchecked strict install mutated runner files"
+
+run_install_step GOS_VERIFY=sumdb GOS_REQUIRE_SUMDB_SIGNATURE=1 INPUT_VERIFY_SUMDB=false INPUT_REQUIRE_SUMDB_SIGNATURE=false GOS_TEST_INSTALL_NOOP=1 GOS_TEST_VERIFY_SIG=unchecked
+assert_status 4 "$status" "no-op verify fails closed when required signature is unchecked" "$(cat "$test_root/log")"
+grep -Fq "::error::sumdb signature verification was required, but signature status was 'unchecked'" "$test_root/log" \
+  || fail "unchecked strict no-op verify did not emit ::error:: annotation: $(cat "$test_root/log")"
+[ ! -s "$GITHUB_OUTPUT" ] && [ ! -s "$GITHUB_ENV" ] && [ ! -s "$GITHUB_PATH" ] \
+  || fail "unchecked strict no-op verify mutated runner files"
+
+# No-op fallback failure: prints JSON + error, propagates exit code, does not touch runner files.
+run_install_step INPUT_VERIFY_SUMDB=true INPUT_REQUIRE_SUMDB_SIGNATURE=false GOS_TEST_INSTALL_NOOP=1 \
+  GOS_TEST_VERIFY_EXIT=4 'GOS_TEST_VERIFY_JSON={"version":"go1.25.7","sumdb":"failed","ok":false}'
+assert_status 4 "$status" "install no-op fallback propagates verify failure exit 4" "$(cat "$test_root/log")"
+grep -Fq '{"version":"go1.25.7","sumdb":"failed","ok":false}' "$test_root/log" \
+  || fail "no-op verify failure did not print JSON report: $(cat "$test_root/log")"
+grep -Fq "::error::gos verify failed for the existing installation (exit 4); see the JSON report above" "$test_root/log" \
+  || fail "no-op verify failure did not emit ::error:: annotation: $(cat "$test_root/log")"
+[ ! -s "$GITHUB_OUTPUT" ] && [ ! -s "$GITHUB_ENV" ] && [ ! -s "$GITHUB_PATH" ] \
+  || fail "failed no-op verify mutated runner files"
+
+# No-op fallback missing sumdb_signature fails closed.
+run_install_step INPUT_VERIFY_SUMDB=true INPUT_REQUIRE_SUMDB_SIGNATURE=false GOS_TEST_INSTALL_NOOP=1 \
+  GOS_TEST_VERIFY_EXIT=0 'GOS_TEST_VERIFY_JSON={"version":"go1.25.7","ok":true}'
+assert_status 1 "$status" "install no-op fallback fails closed without sumdb_signature" "$(cat "$test_root/log")"
+grep -Fq "::error::gos verify did not report sumdb_signature" "$test_root/log" \
+  || fail "missing sumdb_signature did not emit clear error: $(cat "$test_root/log")"
+[ ! -s "$GITHUB_OUTPUT" ] && [ ! -s "$GITHUB_ENV" ] && [ ! -s "$GITHUB_PATH" ] \
+  || fail "missing sumdb_signature mutated runner files"
+pass "action install handles sumdb policy, signature output, and already-installed no-op verify fallback"
+
+# Verify step: skips redundant sumdb (unsetting both env vars) when install already ran it.
+[ -f "$test_root/verify.bash" ] || fail "action.yml verify step was not extracted (missing id: verify)"
+: >"$test_root/env.log"
+status=0
+GOS_TEST_ENV_LOG="$test_root/env.log" GOS_VERIFY=sumdb GOS_REQUIRE_SUMDB_SIGNATURE=1 INSTALL_SUMDB_RAN=true \
+  bash "$test_root/verify.bash" >"$test_root/log" 2>&1 || status=$?
+assert_status 0 "$status" "verify step unsets GOS_VERIFY and GOS_REQUIRE_SUMDB_SIGNATURE when INSTALL_SUMDB_RAN=true" "$(cat "$test_root/log")"
+grep -Fq "verify|GOS_VERIFY=<unset>|GOS_REQUIRE_SUMDB_SIGNATURE=<unset>" "$test_root/env.log" \
+  || fail "verify step did not unset both sumdb vars: $(cat "$test_root/env.log")"
+
+: >"$test_root/env.log"
+status=0
+GOS_TEST_ENV_LOG="$test_root/env.log" GOS_VERIFY=sumdb INSTALL_SUMDB_RAN=false \
+  bash "$test_root/verify.bash" >"$test_root/log" 2>&1 || status=$?
+assert_status 0 "$status" "verify step preserves GOS_VERIFY when INSTALL_SUMDB_RAN=false" "$(cat "$test_root/log")"
+grep -Fq "verify|GOS_VERIFY=sumdb|GOS_REQUIRE_SUMDB_SIGNATURE=<unset>" "$test_root/env.log" \
+  || fail "verify step unexpectedly unset GOS_VERIFY when INSTALL_SUMDB_RAN=false: $(cat "$test_root/env.log")"
+pass "action verify step deduplicates sumdb without tripping GOS_REQUIRE_SUMDB_SIGNATURE"
+
 # latest-patch input and old-patch warning for go X.Y.Z directives.
 export RUNNER_OS=Linux RUNNER_ARCH=X64 GITHUB_WORKSPACE="$test_root"
 export INPUT_GO_VERSION="" INPUT_PROJECT_DIR="$test_root/project" INPUT_INSTALL_DIR="" INPUT_LATEST_PATCH="false"
@@ -429,6 +638,16 @@ for lp_mode in false true; do
   grep -Fxq "version=1.26.0" "$GITHUB_OUTPUT" || fail "explicit go-version upgraded under latest-patch=${lp_mode}"
   grep -Fxq "go-line=false" "$GITHUB_OUTPUT" || fail "explicit go-version set go-line=true"
 done
+
+# verify-sumdb covers the patch that latest-patch chose, not the declared one.
+GOS_REQUIRE_SUMDB_SIGNATURE=1 INPUT_VERIFY_SUMDB="true" INPUT_LATEST_PATCH="true" GOS_TEST_USE_VERSION="1.26.0" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="go" resolve
+assert_status 0 "$status" "resolve latest-patch=true with verify-sumdb=true" "$(cat "$test_root/log")"
+chosen=$(sed -n 's/^version=//p' "$GITHUB_OUTPUT")
+[ "$chosen" = "1.26.2" ] || fail "latest-patch with verify-sumdb chose '${chosen}'"
+run_install_step GOS_VERSION_TO_INSTALL="$chosen" INPUT_VERIFY_SUMDB=true GOS_TEST_INSTALL_NOOP=1
+assert_status 0 "$status" "no-op install of the chosen patch" "$(cat "$test_root/log")"
+grep -Fq "verify --json 1.26.2|GOS_VERIFY=sumdb|" "$test_root/env.log" \
+  || fail "sumdb did not verify the chosen patch: $(cat "$test_root/env.log")"
 
 # latest-patch=true with failing list: installs declared version, warns, exits 0.
 INPUT_LATEST_PATCH="true" GOS_TEST_LIST_FAIL="1" GOS_TEST_USE_VERSION="1.26.0" GOS_TEST_USE_FILE="go.mod" GOS_TEST_USE_DIRECTIVE="go" resolve

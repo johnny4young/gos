@@ -3892,7 +3892,11 @@ _gos_verify_sumdb() {
     fi
   fi
 
-  _gos_progress "Sumdb verified (${expected_h1})."
+  if [ "$_GOS_SUMDB_SIGNATURE" = "verified" ]; then
+    _gos_progress "Sumdb verified (${expected_h1}, signature verified)."
+  else
+    _gos_progress "Sumdb verified (${expected_h1}, signature unchecked)."
+  fi
 }
 
 _gos_restore_backup() {
