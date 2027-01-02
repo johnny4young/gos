@@ -1691,13 +1691,21 @@ run_partial() {
     ! _gos_acquire_partial_lock "$lock" && has "$lock" "$live"'
   assert_status 0 "$status" "a partial lock without a pid can still be in use" "$output"
 
-  # One failed mkdir can be a release; two without a lock mean no room for one.
+  # Failed mkdirs can be releases, unless nothing else can be created either.
   run_partial '
-    : >"$partial"
-    mkdir() { [ -e "$partial.tried" ] || { : >"$partial.tried"; return 1; }; "$GOS_TEST_REAL_MKDIR" "$@"; }
+    printf xxx >"$partial.tries"
+    mkdir() {
+      [ "$1" = "$lock" ] && [ -s "$partial.tries" ] || { "$GOS_TEST_REAL_MKDIR" "$@"; return; }
+      tries=$(cat "$partial.tries")
+      printf %s "${tries%x}" >"$partial.tries"
+      return 1
+    }
     _gos_acquire_partial_lock "$lock" && has "$lock" "$$"'
-  assert_status 0 "$status" "a lock released after mkdir is tried again" "$output"
-  rm -f "${partial}.tried"
+  assert_status 0 "$status" "a lock released after each mkdir is tried again" "$output"
+  rm -f "${partial}.tries"
+  [ -z "$(find "${case_dir}/cache" -name '*.partial.lock.*')" ] || fail "a probe directory was left behind"
+  run_partial '_gos_claim_pid_file() { return 1; }; : >"$partial"; cmd_prune && [ ! -e "$partial" ] && [ ! -e "$lock" ]'
+  assert_status 0 "$status" "prune without room for a pid file" "$output"
   for lock_pid in "" 99999999; do
     run_partial '
       : >"$partial"
@@ -1705,6 +1713,35 @@ run_partial() {
       mkdir() { return 1; }
       cmd_prune && [ ! -e "$partial" ]'
     assert_status 0 "$status" "prune without room for a lock (crashed lock: '${lock_pid}')" "$output"
+  done
+
+  # If the .partial cannot be moved into the guard, it is deleted under the guard.
+  run_partial '
+    put "$lock" 99999999; : >"$partial"
+    mv() { [ "$2" != "$partial" ] || return 1; command mv "$@"; }
+    rm() {
+      [ "$2" != "$partial" ] || has "$guard" "$$" || echo "deleted without the guard"
+      command rm "$@"
+    }
+    _gos_clean_partial "$partial" false && [ ! -e "$partial" ] && [ ! -e "$lock" ] && [ ! -e "$guard" ]'
+  assert_status 0 "$status" "a .partial that cannot be moved" "$output"
+  assert_not_contains "$output" "deleted without the guard" "a .partial that cannot be moved"
+  run_partial '
+    put "$lock" 99999999; : >"$partial"
+    mv() { [ "$2" != "$partial" ] || return 1; command mv "$@"; }
+    rm() { [ "$2" != "$partial" ] || { echo "rm: Permission denied" >&2; return 1; }; command rm "$@"; }
+    ! _gos_clean_partial "$partial" false && [ -e "$partial" ] && has "$lock" 99999999 && [ ! -e "$guard" ]'
+  assert_status 0 "$status" "a .partial that cannot be deleted" "$output"
+  assert_contains "$output" "Permission denied" "a .partial that cannot be deleted"
+
+  # Another gos clears the crashed guard or lock first.
+  for cleared in guard lock; do
+    run_partial '
+      put "$'"$cleared"'" 99999999
+      _gos_self_path() { return 1; }
+      after_check "$'"$cleared"'" "rm -rf \"\$'"$cleared"'\""
+      cmd_self_uninstall'
+    assert_status 0 "$status" "self-uninstall when another gos clears the ${cleared} first" "$output"
   done
 
   # A crashed lock that cannot be cleared does not keep its .partial.
@@ -1717,6 +1754,15 @@ run_partial() {
     run_partial 'put "$lock" 99999999; : >"$partial"; chmod 555 "$lock"; cmd_prune; [ ! -e "$partial" ] && has "$lock" 99999999'
     chmod 755 "${partial}.lock"
     assert_status 0 "$status" "prune with a crashed lock of another user" "$output"
+    # As sudo gos 1.14 leaves it with umask 077. Only an empty one can go.
+    run_partial '
+      mkdir "$guard"; chmod 000 "$guard"
+      cmd_prune; [ -d "$guard" ] || exit 1
+      touch -t 202001010000 "$guard"
+      cmd_prune; [ ! -e "$guard" ] || exit 1
+      put "$guard" 99999999; touch -t 202001010000 "$guard"; chmod 000 "$guard"
+      cmd_prune; chmod 755 "$guard"; has "$guard" 99999999'
+    assert_status 0 "$status" "prune with an unreadable reclaim guard" "$output"
     for clean_command in prune self-uninstall; do
       cp "$script" "${case_dir}/gos-copy"
       run_partial ': >"$partial"; chmod 555 "${partial%/*}"'

@@ -169,8 +169,9 @@ relies on `mkdir` alone. A `.partial.lock` or `.reclaim` guard is
 left from a crash if its process is dead or if it has had no `pid` for 60 seconds
 (and, for a lock, its `.partial` has not changed in that time). The next install
 that needs it clears it. Only `prune` and `self-uninstall` also clear a guard that
-old whose `pid` is alive, because it may be a reused one. A process reclaims a
-crashed lock from inside its guard (`cd`), so if the guard was cleared meanwhile,
+old whose `pid` is alive, because it may be a reused one, or that they cannot read,
+if it is empty. A process reclaims a crashed lock from inside its guard
+(`cd`), so if the guard was cleared meanwhile,
 moving the lock's `pid` into it fails and the lock stays. `prune` and
 `self-uninstall` delete a `.partial` only while they hold its lock, or the guard of
 a crashed one, unless the disk is so full that nobody can create either.

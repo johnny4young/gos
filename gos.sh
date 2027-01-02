@@ -210,30 +210,44 @@ _gos_claim_pid_file() {
   ) 2>/dev/null
 }
 
+# Create a lock directory and its pid file. Returns 1 if either could not be
+# created, and 3 (keeping the directory) if the disk has no room for the pid.
+_gos_create_partial_lock() {
+  local status=0
+  mkdir "$1" || return 1
+  _gos_claim_pid_file "${1}/pid" || status=$?
+  [ "$status" -ne 1 ] || rmdir "$1"
+  return "$status"
+}
+
 # Create a partial lock or guard, calling $2 to clear a crashed one. Ignoring
 # signals keeps an interrupt from leaving it without a pid. Returns 1 if another
-# process has it, 3 (keeping the directory) if the disk has no room for the pid,
-# and 4 if nobody can create it: the disk is full or the cache is read-only.
+# process has it, 3 as above, and 4 if nobody can create it: the disk is full or
+# the cache is read-only.
 _gos_take_partial_lock() {
-  local status missing=0
+  local status
   while :; do
     status=0
     (
       trap '' HUP INT TERM
-      mkdir "$1" || exit 1
-      _gos_claim_pid_file "${1}/pid" || status=$?
-      [ "$status" -ne 1 ] || rmdir "$1"
+      _gos_create_partial_lock "$1" || status=$?
+      if [ "$status" -eq 1 ] && [ ! -e "$1" ] && [ ! -L "$1" ]; then
+        # It was released just after our mkdir, unless another name fails too.
+        status=5
+        _gos_create_partial_lock "${1}.$$" || [ "$?" -eq 3 ] || status=4
+        rm -f "${1}.$$/pid"
+        rmdir "${1}.$$"
+      fi
       exit "$status"
     ) 2>/dev/null || status=$?
-    [ "$status" -eq 1 ] || return "$status"
-    if [ -e "$1" ] || [ -L "$1" ]; then
-      [ -n "${2:-}" ] && "$2" "$1" || return 1
-      set -- "$1"
-    else
-      # Once can be a release just after our mkdir.
-      missing=$((missing + 1))
-      [ "$missing" -lt 2 ] || return 4
-    fi
+    case "$status" in
+      1)
+        [ -n "${2:-}" ] && "$2" "$1" || return 1
+        set -- "$1"
+        ;;
+      5) ;;
+      *) return "$status" ;;
+    esac
   done
 }
 
@@ -249,7 +263,7 @@ _gos_is_minute_old() {
 
 # A partial lock or guard is left from a crash if its process is dead, or if it
 # has had no pid for 60 seconds. Pass "aged" to apply the limit to a live pid too,
-# which may be a reused one.
+# which may be a reused one, and to a guard this user cannot read.
 _gos_partial_lock_is_crashed() {
   local file="$1"
   [ ! -L "$1" ] || return 1
@@ -258,7 +272,7 @@ _gos_partial_lock_is_crashed() {
     # gos 1.14 and older never write a pid in a guard, and download even if they
     # could not write the lock's.
     'held||'*) [ ! -e "${1%.lock}" ] || _gos_is_minute_old "${1%.lock}" || return 1 ;;
-    held\|*) [ "${2:-}" = aged ] || return 1 ;;
+    held\|* | unreadable\|*) [ "${2:-}" = aged ] || return 1 ;;
     *) return 1 ;;
   esac
   [ ! -e "${1}/pid" ] || file="${1}/pid"
@@ -276,7 +290,8 @@ _gos_clear_crashed_reclaim_guard() {
 }
 
 # Clear a crashed lock, or with $2 delete that .partial even if the lock cannot be
-# cleared. Returns 1 if in use, 2 if the lock stays and 4 if nobody can lock it.
+# cleared. Returns 1 if in use, 2 if it could not be removed and 4 if nobody can
+# create the guard.
 _gos_reclaim_stale_partial_lock() {
   local lock_dir="$1" partial="${2:-}" guard="${1}.reclaim" owner="$$" status=0 pid_file=""
   [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || return 1
@@ -296,21 +311,23 @@ _gos_reclaim_stale_partial_lock() {
     [ ! -e "${lock_dir}/pid" ] || pid_file="${lock_dir}/pid"
     if _gos_partial_lock_is_crashed "$lock_dir"; then
       status=2
-      if [ -n "$partial" ] && ! mv -f "$partial" old; then
-        status=4
-      elif [ -z "$pid_file" ] || mv -f "$pid_file" old; then
-        if rmdir "$lock_dir"; then
-          status=0
-        elif [ -n "$pid_file" ]; then
-          mv -f old "$pid_file"
+      # A full disk can refuse the mv but not the rm.
+      if [ -z "$partial" ] || mv -f "$partial" old \
+        || { [ . -ef "$guard" ] && rm -f "$partial" 2>&3; }; then
+        [ -z "$partial" ] || status=0
+        if [ -z "$pid_file" ] || mv -f "$pid_file" old; then
+          if rmdir "$lock_dir"; then
+            status=0
+          elif [ -n "$pid_file" ]; then
+            mv -f old "$pid_file"
+          fi
         fi
       fi
-      [ -z "$partial" ] || [ "$status" -ne 2 ] || status=0
     fi
     rm -f old pid
     if [ . -ef "$guard" ]; then cd / && rmdir "$guard"; else status=1; fi
     exit "$status"
-  ) 2>/dev/null
+  ) 3>&2 2>/dev/null
 }
 
 _gos_acquire_partial_lock() {
@@ -9457,8 +9474,9 @@ cmd_self_uninstall() {
         0) echo "${verb} ${kind}: ${file}" ;;
         1) echo "Skipping active ${active}: ${file}" ;;
         *)
-          [ -d "$file" ] || return 1
-          echo "Could not remove ${kind}: ${file}" >&2
+          [ ! -f "$file" ] || return 1
+          # Unless another gos removed it first.
+          [ ! -e "$file" ] || echo "Could not remove ${kind}: ${file}" >&2
           ;;
       esac
     done
