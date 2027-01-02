@@ -192,23 +192,57 @@ _GOS_PREPARED_STAGE=""
 _GOS_ATTESTATION_STATE=""
 _GOS_ATTESTATION_DETAIL=""
 
+# Create a lock's pid file with O_EXCL. This, not mkdir, decides who owns the
+# lock: uutils mkdir can report success to two callers racing for one directory.
+# Returns 1 if the file could not be created and 3 if it could not be written.
+_gos_claim_pid_file() {
+  (
+    # An interrupt must not leave an empty pid file, which no process owns.
+    trap '' HUP INT TERM
+    set -o noclobber
+    # shellcheck disable=SC2094 # rm deletes the file; nothing reads it.
+    {
+      printf '%s\n' "$$" || {
+        rm -f "$1"
+        exit 3
+      }
+    } >"$1"
+  ) 2>/dev/null
+}
+
 _gos_reclaim_stale_partial_lock() {
-  local lock_dir="$1" reclaim_dir="${1}.reclaim"
+  local lock_dir="$1" reclaim_dir="${1}.reclaim" reclaimed=1
   [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || return 1
   mkdir "$reclaim_dir" 2>/dev/null || return 1
-  case "$(_gos_lock_state "$lock_dir")" in
-    stale\|*)
-      rm -f "${lock_dir}/pid" 2>/dev/null || true
-      rmdir "$lock_dir" 2>/dev/null || {
-        rmdir "$reclaim_dir" 2>/dev/null || true
-        return 1
-      }
-      rmdir "$reclaim_dir" 2>/dev/null || true
-      return 0
-      ;;
-  esac
+  if _gos_claim_pid_file "${reclaim_dir}/pid"; then
+    case "$(_gos_lock_state "$lock_dir")" in
+      stale\|*)
+        rm -f "${lock_dir}/pid" 2>/dev/null || true
+        ! rmdir "$lock_dir" 2>/dev/null || reclaimed=0
+        ;;
+    esac
+    rm -f "${reclaim_dir}/pid" 2>/dev/null || true
+  fi
   rmdir "$reclaim_dir" 2>/dev/null || true
-  return 1
+  return "$reclaimed"
+}
+
+# Remove a reclaim guard left by a crash; rmdir keeps one that still has a pid.
+# A guard lasts milliseconds, so an old one is a crash even if its pid is empty
+# or now belongs to another process.
+_gos_remove_stale_reclaim_guard() {
+  local guard="$1" state mtime now
+  state=$(_gos_lock_state "$guard")
+  mtime=$(_gos_file_mtime "$guard") || mtime=""
+  now=$(date +%s 2>/dev/null) || now=""
+  case "$mtime$now" in
+    *[!0-9]*) ;;
+    *) [ -z "$mtime" ] || [ -z "$now" ] || [ "$((now - mtime))" -lt 60 ] || state="stale|" ;;
+  esac
+  case "$state" in
+    stale\|*) rm -f "${guard}/pid" 2>/dev/null || true ;;
+  esac
+  rmdir "$guard" 2>/dev/null
 }
 
 _gos_acquire_partial_lock() {
@@ -218,7 +252,10 @@ _gos_acquire_partial_lock() {
     mkdir "$lock_dir" 2>/dev/null || return 1
   fi
   _GOS_PARTIAL_LOCK_DIR="$lock_dir"
-  { printf '%s\n' "$$" >"${lock_dir}/pid"; } 2>/dev/null || true
+  _gos_claim_pid_file "${lock_dir}/pid" && return 0
+  _GOS_PARTIAL_LOCK_DIR=""
+  rmdir "$lock_dir" 2>/dev/null || true
+  return 1
 }
 
 _GOS_FIRST_LINE=""
@@ -245,10 +282,9 @@ _gos_release_partial_lock() {
     if [ -f "${_GOS_PARTIAL_LOCK_DIR}/pid" ] && _gos_read_first_line "${_GOS_PARTIAL_LOCK_DIR}/pid"; then
       owner="$_GOS_FIRST_LINE"
     fi
-    if [ -z "$owner" ] || [ "$owner" = "$$" ]; then
-      rm -f "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true
-      rmdir "$_GOS_PARTIAL_LOCK_DIR" 2>/dev/null || true
-    fi
+    [ "$owner" != "$$" ] || rm -f "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true
+    # Without our pid, only an empty directory may go: another claim may be in it.
+    rmdir "$_GOS_PARTIAL_LOCK_DIR" 2>/dev/null || true
   fi
   _GOS_PARTIAL_LOCK_DIR=""
 }
@@ -2499,7 +2535,16 @@ _gos_release_lock_dir() {
   local lock_dir="$1" pid_written="${2:-true}"
   [ -n "$lock_dir" ] && [ -d "$lock_dir" ] || return 0
   _gos_lock_owned_by_self "$lock_dir" "$pid_written" || return 0
-  _gos_sudo_for "$lock_dir" rm -rf "$lock_dir" 2>/dev/null || rm -rf "$lock_dir" 2>/dev/null || true
+  if [ "$pid_written" != "true" ] \
+    && ! { _gos_read_first_line "${lock_dir}/pid" && [ "$_GOS_FIRST_LINE" = "$$" ]; }; then
+    _gos_sudo_for "$lock_dir" rmdir "$lock_dir" 2>/dev/null || true
+    return 0
+  fi
+  # The pid goes last: whoever claims the directory after that keeps it, because
+  # rmdir then fails. rm -rf could delete that claim.
+  # shellcheck disable=SC2016
+  _gos_sudo_for "$lock_dir" sh -c 'trap "" HUP INT TERM; rm -f "$1/host" "$1/pid" && rmdir "$1"' \
+    sh "$lock_dir" 2>/dev/null || true
 }
 
 _gos_release_lock() {
@@ -2657,16 +2702,60 @@ _gos_report_existing_lock() {
   return 1
 }
 
+# Claim the directory mkdir just reported as created, and record it as held so
+# the EXIT trap can release it. Returns 1 if another process owns it or did
+# until just now, so a missing pid file alone never means the lock is free.
+_gos_claim_lock() {
+  local lock_dir="$1" slot="$2" pid_file="${1}/pid" host_file="${1}/host"
+  local local_host="" claim_status=0 lock_var="GOS_LOCK_DIR" pid_written_var="_GOS_LOCK_PID_WRITTEN"
+  if [ "$slot" = "versions" ]; then
+    lock_var="GOS_VERSIONS_LOCK_DIR"
+    pid_written_var="_GOS_VERSIONS_LOCK_PID_WRITTEN"
+  fi
+  printf -v "$pid_written_var" false
+  printf -v "$lock_var" '%s' "$lock_dir"
+  local_host=$(_gos_lock_host)
+  _gos_claim_pid_file "$pid_file" || claim_status=$?
+  if [ "$claim_status" -eq 0 ]; then
+    printf -v "$pid_written_var" true
+    if [ -n "$local_host" ]; then
+      # The group silences bash's own error about a failed redirection.
+      { printf '%s\n' "$local_host" >"$host_file"; } 2>/dev/null || true
+    fi
+    return 0
+  fi
+  if [ "$claim_status" -ne 3 ] && [ -d "$lock_dir" ] && [ ! -w "$lock_dir" ]; then
+    claim_status=2
+    _gos_init_os
+    if [ ! -e "$pid_file" ] && [ "$(_gos_os)" != "windows" ] && command -v sudo &>/dev/null; then
+      # Root created the directory. One call with a fixed umask, so an interrupt
+      # never leaves files this user cannot read and release. Status 17 means
+      # sudo worked but the pid file could not be created.
+      # shellcheck disable=SC2016
+      sudo sh -c 'trap "" HUP INT TERM; umask 022; set -C; { printf "%s\n" "$4" || { rm -f "$1"; exit 3; }; } >"$1" || exit 17; [ -z "$3" ] || printf "%s\n" "$3" >|"$2" || :' \
+        sh "$pid_file" "$host_file" "$local_host" "$$" >/dev/null 2>&1 && claim_status=0 || claim_status=$?
+      if [ "$claim_status" -eq 0 ]; then
+        printf -v "$pid_written_var" true
+        return 0
+      fi
+    fi
+    # With no answer from sudo, only a pid file shows that the race was lost.
+    [ "$claim_status" -eq 17 ] || [ ! -x "$lock_dir" ] || [ -e "$pid_file" ] || claim_status=3
+  fi
+  # Nobody could write a pid: keep the lock on mkdir's word.
+  [ "$claim_status" -ne 3 ] || return 0
+  printf -v "$lock_var" '%s' ''
+  return 1
+}
+
 _gos_acquire_lock_path() {
   local lock_dir="$1" slot="$2" create_parent="${3:-true}"
-  local lock_parent existing_parent pid_file host_file wait_seconds deadline waited="false"
-  local lock_raw lock_state local_host="" pid_written_var mkdir_output
+  local lock_parent existing_parent wait_seconds deadline waited="false"
+  local lock_raw lock_state mkdir_output
   _gos_validate_lock_wait || return 1
   # Force base 10 so leading zeros are not read as octal.
   wait_seconds=$((10#$GOS_LOCK_WAIT))
   lock_parent=$(_gos_dirname "$lock_dir")
-  pid_file="${lock_dir}/pid"
-  host_file="${lock_dir}/host"
 
   if [ ! -d "$lock_parent" ] && [ "$create_parent" != "true" ]; then
     return 0
@@ -2689,17 +2778,23 @@ _gos_acquire_lock_path() {
   _gos_init_lock_host
   deadline=$((SECONDS + wait_seconds))
   while :; do
-    mkdir "$lock_dir" 2>/dev/null && break
-    if [ ! -d "$lock_dir" ]; then
-      mkdir_output=$(_gos_sudo_for "$lock_dir" mkdir -m 0755 "$lock_dir" 2>&1) && break
-      if [ ! -d "$lock_dir" ]; then
+    if mkdir "$lock_dir" 2>/dev/null; then
+      _gos_claim_lock "$lock_dir" "$slot" && return 0
+    elif [ ! -d "$lock_dir" ]; then
+      if mkdir_output=$(_gos_sudo_for "$lock_dir" mkdir -m 0755 "$lock_dir" 2>&1); then
+        _gos_claim_lock "$lock_dir" "$slot" && return 0
+      elif [ ! -d "$lock_dir" ]; then
+        # Another process took the lock and released it since our attempts.
+        if [ ! -e "$lock_dir" ] && [ ! -L "$lock_dir" ]; then
+          case "$mkdir_output" in *"File exists") continue ;; esac
+        fi
         _gos_fail_unwritable "$lock_dir" "could not create gos lock at ${lock_dir}" "$mkdir_output"
         return 1
       fi
     fi
     lock_raw=$(_gos_lock_state "$lock_dir")
     lock_state="${lock_raw%%|*}"
-    # The holder released it after mkdir failed: try again.
+    # The holder released it since our attempt: try again.
     [ "$lock_state" != "none" ] || continue
     if { [ "$lock_state" = "held" ] || [ "$lock_state" = "unreadable" ]; } && [ "$SECONDS" -lt "$deadline" ]; then
       if [ "$waited" = "false" ]; then
@@ -2712,38 +2807,6 @@ _gos_acquire_lock_path() {
     _gos_report_existing_lock "$lock_dir" "$lock_raw"
     return 1
   done
-
-  if [ "$slot" = "versions" ]; then
-    GOS_VERSIONS_LOCK_DIR="$lock_dir"
-    pid_written_var="_GOS_VERSIONS_LOCK_PID_WRITTEN"
-  else
-    GOS_LOCK_DIR="$lock_dir"
-    pid_written_var="_GOS_LOCK_PID_WRITTEN"
-  fi
-  printf -v "$pid_written_var" false
-  local_host=$(_gos_lock_host)
-  # The brace group applies 2>/dev/null before the inner redirection is tried:
-  # bash reports a failed redirection on the stderr in effect at that moment, so
-  # `>"$pid_file" 2>/dev/null` still leaks "Permission denied" for a lock
-  # directory created by root (the sudo escalation under a protected parent
-  # like /usr/local).
-  if { printf '%s\n' "$$" >"$pid_file"; } 2>/dev/null; then
-    printf -v "$pid_written_var" true
-    if [ -n "$local_host" ]; then
-      { printf '%s\n' "$local_host" >"$host_file"; } 2>/dev/null || true
-    fi
-  else
-    _gos_init_os
-    if [ "$(_gos_os)" != "windows" ] && command -v sudo &>/dev/null; then
-      # One call with a fixed umask, so an interrupt never leaves files this
-      # user cannot read and release.
-      # shellcheck disable=SC2016
-      if sudo sh -c 'umask 022; [ -z "$3" ] || printf "%s\n" "$3" >"$2"; printf "%s\n" "$4" >"$1"' \
-        sh "$pid_file" "$host_file" "$local_host" "$$" >/dev/null 2>&1; then
-        printf -v "$pid_written_var" true
-      fi
-    fi
-  fi
 }
 
 _gos_acquire_lock() {
@@ -9171,7 +9234,7 @@ cmd_self_uninstall() {
       [ -d "$reclaim_dir" ] && [ ! -L "$reclaim_dir" ] || continue
       if [ "$dry_run" = "true" ]; then
         echo "${verb} stale reclaim lock: ${reclaim_dir}"
-      elif rmdir "$reclaim_dir" 2>/dev/null; then
+      elif _gos_remove_stale_reclaim_guard "$reclaim_dir"; then
         echo "${verb} stale reclaim lock: ${reclaim_dir}"
       fi
     done
@@ -9360,7 +9423,7 @@ cmd_prune() {
             [ "$dry_run" = "true" ] || _gos_reclaim_stale_partial_lock "$file" || true
             ;;
           *.partial.lock.reclaim)
-            [ "$dry_run" = "true" ] || rmdir "$file" 2>/dev/null || true
+            [ "$dry_run" = "true" ] || _gos_remove_stale_reclaim_guard "$file" || true
             ;;
         esac
         continue
