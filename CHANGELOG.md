@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Changed
 
 - Failed or unavailable `sudo` when taking a mutation lock or creating its parent directory now reports a single actionable error naming both `GOS_HOME="$HOME/.gos"` and running from an interactive terminal, with error class `"permission"` (added to `docs/schema/error.schema.json`) and exit code `6` (previously exit `1`; still non-zero, so only scripts comparing strictly against `1` are affected).
+- Updated the draft WinGet manifest schema (`packaging/winget/johnny4young.gos.yaml`) from `1.6.0` to `1.28.0` and added `python`, `unzip`, and `github-cli` to the draft AUR `optdepends` (`packaging/aur/PKGBUILD`, `packaging/aur/.SRCINFO`).
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.
 
 ### Fixed

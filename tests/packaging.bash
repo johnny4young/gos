@@ -128,6 +128,8 @@ assert_file_contains "$tmp_repo/packaging/chocolatey/tools/chocolateyInstall.ps1
 assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "PackageVersion: 9.8.7"
 assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "InstallerUrl: ${windows_url}"
 assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "InstallerSha256: ${test_sha}"
+assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "winget-manifest.singleton.1.28.0.schema.json"
+assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "ManifestVersion: 1.28.0"
 
 invalid_repo="${tmp_dir}/invalid-repo"
 mkdir -p "$invalid_repo"
@@ -303,6 +305,14 @@ srcinfo_sha="$(awk '/^[[:space:]]*sha256sums =/ {print $NF}' "$aur_srcinfo")"
 [ "${#pkgbuild_sha}" -eq 64 ] || fail "AUR PKGBUILD sha256sums must be a 64-char hex digest"
 [ "$pkgbuild_sha" = "$srcinfo_sha" ] \
   || fail "AUR PKGBUILD and .SRCINFO sha256sums disagree"
+
+pkgbuild_optdepends="$(sed -n "/^optdepends=(/,/^)/s/^  '\(.*\)'$/\1/p" "$aur_pkgbuild")"
+srcinfo_optdepends="$(sed -n 's/^[[:space:]]*optdepends = //p' "$aur_srcinfo")"
+[ "$pkgbuild_optdepends" = "$srcinfo_optdepends" ] \
+  || fail "AUR PKGBUILD and .SRCINFO optdepends disagree"
+for optdep in python unzip github-cli; do
+  grep -q "^${optdep}: " <<<"$srcinfo_optdepends" || fail "AUR optdepends must list ${optdep}"
+done
 
 # PKGBUILD templates the tag through $pkgver; .SRCINFO carries the expanded URL.
 # shellcheck disable=SC2016 # the literal $pkgver is the string we grep for
