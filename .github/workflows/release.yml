@@ -46,6 +46,7 @@ jobs:
         if: github.event_name == 'push'
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Validate release ref
         id: release-ref
@@ -91,7 +92,6 @@ jobs:
           # Tag-push releases must point at the release PR's merge commit; manual
           # releases are already restricted to the main ref above.
           if [ "$EVENT_NAME" = "push" ]; then
-            git fetch origin main
             bash scripts/validate-release-tag.bash "$TAG"
           fi
 
@@ -119,6 +119,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Validate manual release readiness
         env:
@@ -258,6 +259,8 @@ jobs:
       # Without a ref, checkout takes the pushed tag and fails if it no longer
       # points at github.sha, the validated commit.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Make script executable
         run: chmod +x gos.sh
@@ -287,6 +290,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Make scripts executable
         run: chmod +x gos.sh install.sh
@@ -431,9 +436,12 @@ jobs:
       - name: Move the major version tag
         if: needs.validate-release-ref.outputs.is_prerelease != 'true'
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.validate-release-ref.outputs.tag }}
         run: |
           : "${TAG:?missing release tag}"
+          : "${GH_TOKEN:?missing GitHub token}"
+          : "${GITHUB_SERVER_URL:?missing GitHub server URL}"
           major="${TAG%%.*}"
           case "$major" in
             v[0-9] | v[0-9][0-9]) ;;
@@ -443,7 +451,14 @@ jobs:
               ;;
           esac
           git tag -f "$major" "$GITHUB_SHA"
-          git push -f origin "refs/tags/${major}"
+          basic_auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')
+          printf '::add-mask::%s\n' "$basic_auth"
+          GIT_TERMINAL_PROMPT=0 \
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL%/}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${basic_auth}" \
+            git push -f origin "refs/tags/${major}"
+          unset basic_auth
 
   update-formula:
     name: Update Homebrew Formula
@@ -458,6 +473,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         # The vendored bump script and the formula template ship with the
         # released source, so check out the pushed tag (not the tap).
+        with:
+          persist-credentials: false
 
       # On a fork the missing secret is expected and the vendored script warns
       # and exits 0. On the canonical repository it means the key was rotated
@@ -475,6 +492,7 @@ jobs:
 
       - name: Publish the formula to the central Homebrew tap
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Write-enabled deploy key for johnny4young/homebrew-tap (a repo secret).
           # The default GITHUB_TOKEN is scoped to this repository only, so the
           # cross-repo push uses the deploy key instead. Absent on forks: the
@@ -486,8 +504,13 @@ jobs:
           VERSION="${TAG#v}"
           ARCHIVE_URL="https://github.com/johnny4young/gos/archive/refs/tags/${TAG}.tar.gz"
 
+          if [ "$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG}" --jq .sha)" != "$GITHUB_SHA" ]; then
+            printf '::error::Release tag %s no longer points at %s\n' "$TAG" "$GITHUB_SHA"
+            exit 1
+          fi
+
           # Pin the formula to the published source tarball and its checksum.
-          curl -fsSL "$ARCHIVE_URL" -o /tmp/gos-release.tar.gz
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --retry 2 -fsSL "$ARCHIVE_URL" -o /tmp/gos-release.tar.gz
           SHA=$(sha256sum /tmp/gos-release.tar.gz | cut -d' ' -f1)
           rm /tmp/gos-release.tar.gz
 
