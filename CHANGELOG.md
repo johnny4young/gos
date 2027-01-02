@@ -14,6 +14,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.
 
+### Fixed
+
+- Non-root `install.sh` runs now verify the release attestation with the caller's `gh` Sigstore cache first instead of starting with a cold temporary cache on every install, falling back to an isolated temporary cache when the caller's cache cannot load Sigstore's trust root; root runs still isolate the cache so `sudo` never writes root-owned files into the user's `HOME`, and so do runs without `HOME`, where `gh` would write to a shared temporary directory and the current one.
+- **Security:** `scripts/update-homebrew-tap.sh` now keeps `StrictHostKeyChecking=yes` by falling back to GitHub's pinned SSH host keys when `api.github.com/meta` is unreachable (removing the `accept-new` fallback), and skips with a warning instead of downgrading the Homebrew tap when an older release is republished.
+
 ## [1.14.0] - 2026-12-25
 
 ### Added
