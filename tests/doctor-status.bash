@@ -16,11 +16,18 @@ run_gos "$case_dir" bash "$script" doctor --json
 [ "$status" -eq 0 ] || fail "doctor --json failed: ${output}"
 assert_json "$output" "doctor --json"
 assert_contains "$output" '"status":"ok"' "doctor json"
-assert_contains "$output" '"name":"checksum-hash"' "doctor json checks"
+assert_contains "$output" '"name":"checksum-hash","status":"ok"' "doctor json checks"
 assert_contains "$output" '"name":"residue","status":"ok"' "doctor json residue check"
 assert_contains "$output" '"name":"lock","status":"ok"' "doctor json lock check"
 assert_contains "$output" '"name":"gotoolchain","status":"ok"' "doctor gotoolchain ok without override"
 assert_not_contains "$output" '"name":"proxy"' "doctor omits the proxy check without proxy variables"
+mkdir -p "${case_dir}/no-mktemp"
+printf '#!/bin/sh\nexit 1\n' >"${case_dir}/no-mktemp/mktemp"
+chmod +x "${case_dir}/no-mktemp/mktemp"
+run_gos "$case_dir" env PATH="${case_dir}/no-mktemp:${fake_bin}:${original_path}" bash "$script" doctor --json
+assert_contains "$output" '"name":"checksum-hash","status":"ok"' "doctor checks the SHA256 tool without a temporary file"
+GOS_TEST_SHA256_FAIL=1 run_gos "$case_dir" bash "$script" doctor --json
+assert_contains "$output" '"name":"checksum-hash","status":"problem"' "doctor reports a SHA256 tool that fails"
 HTTPS_PROXY="http://proxy.corp.test:3128" run_gos "$case_dir" bash "$script" doctor --json
 [ "$status" -eq 0 ] || fail "doctor with HTTPS_PROXY set must not fail: ${output}"
 assert_contains "$output" '"name":"proxy","status":"ok"' "doctor proxy check"

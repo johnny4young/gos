@@ -42,6 +42,7 @@ cat >"${fake_bin}/curl" <<'FAKE_CURL'
 set -euo pipefail
 
 printf '%s\n' "$*" >>"$GOS_TEST_CURL_ARGS_LOG"
+[ -z "${GOS_TEST_TMPDIR_LOG:-}" ] || printf '%s\n' "${TMPDIR:-}" >"$GOS_TEST_TMPDIR_LOG"
 
 output=""
 url=""
@@ -570,42 +571,40 @@ assert_isolated_gh_env "$(cat "$gh_env_log")"
 pass "root installer keeps the gh cache in its temporary directory"
 
 write_fake_owner_stat "$id_bin"
-# A file directly in a /tmp work directory; the suite's own root can be in /tmp.
-in_tmp='-o /tmp/tmp\.[^/ ]+/[^/ ]+ '
-for scenario in user root-only nonroot; do
+for scenario in user root-only nonroot not-a-dir shared-tmp; do
   name="tmpdir_${scenario}"
-  mkdir -p "${test_root}/${name}/home/tmp"
-  "$real_chmod" 0755 "${test_root}/${name}" "${test_root}/${name}/home" "${test_root}/${name}/home/tmp"
-  user_home="$(cd "${test_root}/${name}/home" && pwd -P)"
-  uid=0 user_dir="$user_home"
-  case "$scenario" in
-    root-only) user_dir="" ;;
-    nonroot) uid=1000 ;;
-  esac
-  TMPDIR="${user_home}/tmp" GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID="$uid" GOS_TEST_USER_DIR="$user_dir" \
-    run_installer "$name" "existing"
+  mkdir -p "${test_root}/${name}"
+  set_tmpdir_scenario "$scenario" "${test_root}/${name}" || continue
+  TMPDIR="$tmpdir" GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID="$uid" GOS_TEST_USER_DIR="$user_dir" \
+    GOS_TEST_TMPDIR_LOG="${test_root}/${name}/tmpdir.log" run_installer "$name" "existing"
   assert_status 0 "$status" "$name" "$output"
   assert_installed "$bin_dir" "$name"
-  downloads="$(cat "$curl_args_log")"
-  case "$scenario" in
-    user)
-      assert_contains "$output" "another account can replace ${user_home}/tmp, so root uses /tmp" "$name"
-      grep -qE -e "$in_tmp" <<<"$downloads" || fail "${name}: did not work in /tmp: ${downloads}"
-      ;;
-    root-only)
-      # MSYS modes do not describe who can write to the directories above.
-      case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) continue ;; esac
-      assert_not_contains "$output" "so root uses /tmp" "$name"
-      assert_contains "$downloads" "-o ${user_home}/tmp/tmp." "$name"
-      ;;
-    nonroot)
-      assert_not_contains "$output" "so root uses /tmp" "$name"
-      ! grep -qE -e "$in_tmp" <<<"$downloads" || fail "${name}: worked in /tmp: ${downloads}"
-      ;;
-  esac
-  [ -z "$(ls -A "${user_home}/tmp")" ] || fail "${name}: left files behind"
+  assert_tmpdir_scenario "$output" "$(cat "$curl_args_log")" "$(cat "${test_root}/${name}/tmpdir.log")" "$name"
 done
-pass "root installer works only where another account cannot swap its download"
+pass "root installer downloads only where root alone can change files"
+
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) ;;
+  *)
+    mkdir -p "${test_root}/only-id"
+    cp "${id_bin}/id" "${test_root}/only-id/id"
+    TMPDIR="$test_root" GOS_TEST_EXTRA_PATH="${test_root}/only-id" GOS_TEST_BASE_PATH="$no_gh_path" GOS_TEST_UID=0 \
+      run_installer "tmpdir_unchecked" "existing"
+    assert_status 0 "$status" "TMPDIR without stat and find" "$output"
+    assert_contains "$output" "root needs stat and find to check TMPDIR (${test_root}), so it uses /tmp" "TMPDIR without stat and find"
+    pass "root installer says when it cannot check TMPDIR"
+    ;;
+esac
+
+for uid in 0 1000; do
+  root_note=""
+  [ "$uid" != "0" ] || root_note=" and only root can change"
+  GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID="$uid" GOS_TEST_GH_MODE=unreadable \
+    run_installer "attestation_unreadable_${uid}" "existing"
+  assert_status 1 "$status" "gh as uid ${uid} that cannot open the download" "$output"
+  assert_contains "$output" "Set TMPDIR to a directory gh can open${root_note}, then retry." "TMPDIR hint as uid ${uid}"
+done
+pass "installer suggests a TMPDIR that both gh and the account can use"
 
 # Without HOME, gh falls back to a shared temp cache and a state dir under the current one.
 HOME='' GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 \
@@ -682,7 +681,7 @@ pass "the main installer skips the attestation, and refuses to run when it is re
 
 # install.sh runs before gos.sh is trusted, so it carries its own copy.
 function_copy() { sed -n "/^$1() {/,/^}/p" "$2"; }
-for name in _gos_verify_release_attestation _gh_lacks_trust_root _gh_trust_root_hint \
+for name in _gos_verify_release_attestation _gh_lacks_trust_root _gh_trust_root_hint _gh_download_hint \
   _gos_verify_release_attestation_isolating _gos_path_uid _gos_dirname _gos_is_root \
   _gos_only_root_can_replace_in _gos_root_only_dir _gos_make_work_dir; do
   [ -n "$(function_copy "$name" "$script")" ] || fail "install.sh must define ${name}"

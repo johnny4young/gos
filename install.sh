@@ -235,6 +235,17 @@ _gh_trust_root_hint() {
   echo "gh could not load Sigstore's trust root, so it checked nothing. Update gh, or allow access to tuf-repo-cdn.sigstore.dev and tuf-repo.github.com, then retry." >&2
 }
 
+# gh may not see the download, as when a sandbox gives it a /tmp of its own.
+_gh_download_hint() {
+  local who=""
+  if _gh_lacks_trust_root; then
+    _gh_trust_root_hint
+  elif [[ "$_GOS_ATTESTATION_DETAIL" == *"open local artifact"* ]]; then
+    ! _gos_is_root || who=" and only root can change"
+    echo "gh cannot open the downloaded file. Set TMPDIR to a directory gh can open${who}, then retry." >&2
+  fi
+}
+
 # Root must not write to the user's HOME, and without HOME gh writes to the shared
 # temp and current directories. Others fall back if their own cache fails.
 _gos_verify_release_attestation_isolating() {
@@ -271,11 +282,7 @@ _verify_attestation() {
   detail="${_GOS_ATTESTATION_DETAIL:-gh could not verify}"
   if [ "$_GOS_ATTESTATION_STATE" = "failed" ]; then
     echo "Error: release attestation verification failed (${detail}). Aborting." >&2
-    if _gh_lacks_trust_root; then
-      _gh_trust_root_hint
-    elif [[ "$detail" == *"open local artifact"* ]]; then
-      echo "gh cannot see the installer's temporary directory. Set TMPDIR to a directory gh can open, then retry." >&2
-    fi
+    _gh_download_hint
     return 1
   fi
 
@@ -338,19 +345,31 @@ _gos_root_only_dir() {
   return 1
 }
 
-# Print a new private directory. Root hashes and installs files in it by path, so
-# no other account may be able to swap it.
+# Set GOS_TMP_DIR to a new private directory. Root uses files in it by path, so it
+# works only where no other account can replace them. TMPDIR follows, because Bash
+# here-documents and child tools keep files there too.
 _gos_make_work_dir() {
   local parent="/tmp"
+  GOS_TMP_DIR=""
   if ! _gos_is_root; then
-    mktemp -d
+    GOS_TMP_DIR=$(mktemp -d)
     return
   fi
-  if [ "${TMPDIR:-/tmp}" != "/tmp" ] && ! parent=$(_gos_root_only_dir "$TMPDIR"); then
-    _gos_warning "TMPDIR is missing, or another account can replace ${TMPDIR}, so root uses /tmp. To use another place, set TMPDIR to a directory only root can change."
+  if ! command -v stat &>/dev/null || ! command -v find &>/dev/null; then
+    [ "${TMPDIR:-/tmp}" = "/tmp" ] \
+      || _gos_warning "root needs stat and find to check TMPDIR (${TMPDIR}), so it uses /tmp."
+  elif ! parent=$(_gos_root_only_dir "${TMPDIR:-/tmp}"); then
     parent="/tmp"
+    if ! _gos_root_only_dir /tmp >/dev/null; then
+      _gos_warning "root works in /tmp, which another account can change. Give /tmp to root with mode 1777, or set TMPDIR to a directory only root can change."
+    elif [ -d "$TMPDIR" ]; then
+      _gos_warning "another account can change TMPDIR (${TMPDIR}), so root uses /tmp. To use another place, set TMPDIR to a directory only root can change."
+    else
+      _gos_warning "TMPDIR (${TMPDIR}) is not a directory, so root uses /tmp."
+    fi
   fi
-  mktemp -d "${parent}/tmp.XXXXXXXXXX"
+  [ -z "${TMPDIR:-}" ] || export TMPDIR="$parent"
+  GOS_TMP_DIR=$(mktemp -d "${parent}/tmp.XXXXXXXXXX")
 }
 
 # Only use sudo if the target directory is not writable
@@ -423,11 +442,11 @@ main() {
 
   # Use a unique temp directory to prevent symlink/TOCTOU attacks; the trap
   # cleans it on every exit path, including interrupts.
-  tmp_dir=$(_gos_make_work_dir) || {
+  _gos_make_work_dir || {
     echo "Error: failed to create temp directory." >&2
     return 1
   }
-  GOS_TMP_DIR="$tmp_dir"
+  tmp_dir="$GOS_TMP_DIR"
   tmp_file="${tmp_dir}/gos"
   trap _cleanup_tmp EXIT
   trap 'exit 130' INT
