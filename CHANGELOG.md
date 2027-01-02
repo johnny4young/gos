@@ -8,9 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `docs/MIGRATION.md`, a guide for switching from a manual `/usr/local/go`, Homebrew, `gvm`, `asdf`, `mise` or `actions/setup-go`; the issue templates and support checklist now cover BSD, the GitHub Action and `gos status`.
 - GitHub Action (`action.yml`) now warns when a `go X.Y.Z` directive in `go.mod` or `go.work` keeps the job on an older patch of a supported minor, adds the opt-in `latest-patch` input (default `false`) to install the newest patch of that minor without affecting `go-version`, `toolchain`, `.go-version`, or `.tool-versions` pins, and exposes the `patch-behind` output (`true`, `false`, or `unknown`).
 - `gos check --json` now includes `latest_patch` and `patch_behind` from the go.dev default feed (`null` when no Go is active or the feed lists no stable release of the active minor), and `gos use --print --json` now includes `directive` (`"go"`, `"toolchain"`, or `null`).
 - `--json` output for `gos latest`, `gos install`, `gos use`, and `gos rollback` (leading or trailing flag), emitting a single `docs/schema/activation.schema.json` document on stdout (`action`, `changed`, `previous_version`, `version`, `install_dir`) while routing human progress to stderr and closing the JSON stdout fd across `go version` probes. `gos rollback --dry-run --json` exits `2` and points to `gos status --json`.
+- CLI commands (`install`, `use`, `pin`, `run`, `each`, `bisect`, `platforms`, `which`, `verify`, `uninstall`), `.go-version`, `.tool-versions`, and the GitHub Action `go-version` input now accept SemVer pre-release spellings (`1.28.0-rc.1`, `1.28-rc.1`, `1.28.0-rc1`, `1.28.0-beta.2`, with or without a leading `go`) and normalize them to Go's canonical spelling (`1.28rc1`, `1.28beta2`); `go.mod` and `go.work` keep Go's own version syntax, and rejected pre-release spellings passed to `gos use` (such as `1.22.1-rc.1`) now exit `2` as invalid versions instead of being treated as missing directories.
 
 ### Changed
 
