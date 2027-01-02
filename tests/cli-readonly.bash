@@ -303,6 +303,103 @@ assert_contains "$output" '"version":"go1.21.6"' "which version json version"
 GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" bash "$script" which 1.20.0
 [ "$status" -ne 0 ] || fail "which missing side-by-side version should fail"
 assert_contains "$output" "is not installed" "which missing version"
+
+# Active binary under GOS_VERSIONS_DIR (e.g. from gos env --auto) is managed.
+GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" \
+  env PATH="${versions_dir}/go1.21.6/bin:${fake_bin}:${original_path}" bash "$script" which --json
+[ "$status" -eq 0 ] || fail "which --json with versions dir on PATH failed: ${output}"
+assert_json "$output" "which --json versions dir"
+assert_contains "$output" "\"path\":\"${versions_dir}/go1.21.6/bin/go\"" "which versions dir json path"
+assert_contains "$output" '"managed":true' "which versions dir json managed"
+GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" \
+  env PATH="${versions_dir}/go1.21.6/bin:${fake_bin}:${original_path}" bash "$script" status --json
+[ "$status" -eq 0 ] || fail "status --json with versions dir on PATH failed: ${output}"
+assert_json "$output" "status --json versions dir"
+assert_contains "$output" '"source":"managed"' "status versions dir json source"
+assert_contains "$output" "\"go_path\":\"${versions_dir}/go1.21.6/bin/go\"" "status versions dir json go_path"
+GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" \
+  env PATH="${versions_dir}/go1.21.6/bin:${fake_bin}:${original_path}" bash "$script" status
+[ "$status" -eq 0 ] || fail "status with versions dir on PATH failed: ${output}"
+assert_contains "$output" "Go path:      ${versions_dir}/go1.21.6/bin/go (managed)" "status versions dir human go path"
+
+# A symlink on either side does not change whose go it is.
+mkdir -p "${case_dir}/go/bin" "${case_dir}/user-bin"
+cp "${versions_dir}/go1.21.6/bin/go" "${case_dir}/go/bin/go"
+# Git Bash copies instead of linking.
+if ln -s "$versions_dir" "${case_dir}/versions-link" 2>/dev/null && [ -L "${case_dir}/versions-link" ] \
+  && ln -s "${case_dir}/go/bin/go" "${case_dir}/user-bin/go" 2>/dev/null && [ -L "${case_dir}/user-bin/go" ]; then
+  for linked in "${case_dir}/versions-link|${versions_dir}/go1.21.6/bin" "|${case_dir}/user-bin"; do
+    GOS_TEST_VERSIONS_DIR="${linked%|*}" run_gos "$case_dir" \
+      env PATH="${linked#*|}:${fake_bin}:${original_path}" bash "$script" which --json
+    [ "$status" -eq 0 ] || fail "which --json through a symlink failed: ${output}"
+    assert_contains "$output" "\"path\":\"${linked#*|}/go\",\"managed\":true" "which managed through a symlink"
+  done
+else
+  skip_assertion "which managed through a symlink: symlinks unavailable on this filesystem"
+fi
+
+# GOS_HOME-derived side-by-side mode treats binaries under $GOS_HOME/versions as managed.
+gos_home_dir="${case_dir}/gos-home"
+mkdir -p "${gos_home_dir}/versions/go1.21.6/bin"
+cp "${versions_dir}/go1.21.6/bin/go" "${gos_home_dir}/versions/go1.21.6/bin/go"
+run_gos "$case_dir" env -u GOS_INSTALL_DIR -u GOS_VERSIONS_DIR -u GOS_CACHE_DIR \
+  GOS_HOME="$gos_home_dir" PATH="${gos_home_dir}/versions/go1.21.6/bin:${fake_bin}:${original_path}" \
+  bash "$script" which --json
+[ "$status" -eq 0 ] || fail "which --json with GOS_HOME versions dir failed: ${output}"
+assert_json "$output" "which --json GOS_HOME versions dir"
+assert_contains "$output" '"managed":true' "which GOS_HOME versions dir json managed"
+run_gos "$case_dir" env -u GOS_INSTALL_DIR -u GOS_VERSIONS_DIR -u GOS_CACHE_DIR \
+  GOS_HOME="$gos_home_dir" PATH="${gos_home_dir}/versions/go1.21.6/bin:${fake_bin}:${original_path}" \
+  bash "$script" status --json
+[ "$status" -eq 0 ] || fail "status --json with GOS_HOME versions dir failed: ${output}"
+assert_json "$output" "status --json GOS_HOME versions dir"
+assert_contains "$output" '"source":"managed"' "status GOS_HOME versions dir json source"
+
+# Sibling directory prefix sharing GOS_VERSIONS_DIR prefix stays unmanaged.
+sibling_dir="${versions_dir}-other"
+mkdir -p "${sibling_dir}/bin"
+cp "${versions_dir}/go1.21.6/bin/go" "${sibling_dir}/bin/go"
+GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" \
+  env PATH="${sibling_dir}/bin:${fake_bin}:${original_path}" bash "$script" which --json
+[ "$status" -eq 0 ] || fail "which --json with sibling prefix failed: ${output}"
+assert_json "$output" "which --json sibling prefix"
+assert_contains "$output" '"managed":false' "which sibling prefix json unmanaged"
+GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" \
+  env PATH="${sibling_dir}/bin:${fake_bin}:${original_path}" bash "$script" status --json
+[ "$status" -eq 0 ] || fail "status --json with sibling prefix failed: ${output}"
+assert_json "$output" "status --json sibling prefix"
+assert_contains "$output" '"source":"path"' "status sibling prefix json source"
+
+# Invalid GOS_VERSIONS_DIR=/ or GOS_INSTALL_DIR=/ must not classify external go as managed.
+GOS_TEST_VERSIONS_DIR="/" run_gos "$case_dir" bash "$script" which --json
+[ "$status" -eq 0 ] || fail "which --json with GOS_VERSIONS_DIR=/ failed: ${output}"
+assert_json "$output" "which --json invalid versions dir"
+assert_contains "$output" '"managed":false' "which invalid versions dir unmanaged"
+GOS_TEST_VERSIONS_DIR="/" run_gos "$case_dir" bash "$script" status --json
+[ "$status" -eq 0 ] || fail "status --json with GOS_VERSIONS_DIR=/ failed: ${output}"
+assert_json "$output" "status --json invalid versions dir"
+assert_contains "$output" '"source":"path"' "status invalid versions dir source"
+
+GOS_TEST_INSTALL_DIR="/" run_gos "$case_dir" bash "$script" which --json
+[ "$status" -eq 0 ] || fail "which --json with GOS_INSTALL_DIR=/ failed: ${output}"
+assert_json "$output" "which --json invalid install dir"
+assert_contains "$output" '"managed":false' "which invalid install dir unmanaged"
+GOS_TEST_INSTALL_DIR="/" run_gos "$case_dir" bash "$script" status --json
+[ "$status" -eq 0 ] || fail "status --json with GOS_INSTALL_DIR=/ failed: ${output}"
+assert_json "$output" "status --json invalid install dir"
+assert_contains "$output" '"source":"path"' "status invalid install dir source"
+
+# On Windows Git Bash, GOS_VERSIONS_DIR is invalid and must not classify binaries as managed.
+GOS_TEST_UNAME_S="MINGW64_NT-10.0" GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" \
+  env PATH="${versions_dir}/go1.21.6/bin:${fake_bin}:${original_path}" bash "$script" which --json
+[ "$status" -eq 0 ] || fail "which --json on Windows with GOS_VERSIONS_DIR failed: ${output}"
+assert_json "$output" "which --json windows versions dir"
+assert_contains "$output" '"managed":false' "which windows versions dir unmanaged"
+GOS_TEST_UNAME_S="MINGW64_NT-10.0" GOS_TEST_VERSIONS_DIR="$versions_dir" run_gos "$case_dir" \
+  env PATH="${versions_dir}/go1.21.6/bin:${fake_bin}:${original_path}" bash "$script" status --json
+[ "$status" -eq 0 ] || fail "status --json on Windows with GOS_VERSIONS_DIR failed: ${output}"
+assert_json "$output" "status --json windows versions dir"
+assert_contains "$output" '"source":"path"' "status windows versions dir source"
 pass "machine-readable current, list, version, platforms, status, and which work"
 
 case_dir="${test_root}/pin"

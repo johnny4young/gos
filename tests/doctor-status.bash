@@ -16,11 +16,18 @@ run_gos "$case_dir" bash "$script" doctor --json
 [ "$status" -eq 0 ] || fail "doctor --json failed: ${output}"
 assert_json "$output" "doctor --json"
 assert_contains "$output" '"status":"ok"' "doctor json"
-assert_contains "$output" '"name":"checksum-hash"' "doctor json checks"
+assert_contains "$output" '"name":"checksum-hash","status":"ok"' "doctor json checks"
 assert_contains "$output" '"name":"residue","status":"ok"' "doctor json residue check"
 assert_contains "$output" '"name":"lock","status":"ok"' "doctor json lock check"
 assert_contains "$output" '"name":"gotoolchain","status":"ok"' "doctor gotoolchain ok without override"
 assert_not_contains "$output" '"name":"proxy"' "doctor omits the proxy check without proxy variables"
+mkdir -p "${case_dir}/no-mktemp"
+printf '#!/bin/sh\nexit 1\n' >"${case_dir}/no-mktemp/mktemp"
+chmod +x "${case_dir}/no-mktemp/mktemp"
+run_gos "$case_dir" env PATH="${case_dir}/no-mktemp:${fake_bin}:${original_path}" bash "$script" doctor --json
+assert_contains "$output" '"name":"checksum-hash","status":"ok"' "doctor checks the SHA256 tool without a temporary file"
+GOS_TEST_SHA256_FAIL=1 run_gos "$case_dir" bash "$script" doctor --json
+assert_contains "$output" '"name":"checksum-hash","status":"problem"' "doctor reports a SHA256 tool that fails"
 HTTPS_PROXY="http://proxy.corp.test:3128" run_gos "$case_dir" bash "$script" doctor --json
 [ "$status" -eq 0 ] || fail "doctor with HTTPS_PROXY set must not fail: ${output}"
 assert_contains "$output" '"name":"proxy","status":"ok"' "doctor proxy check"
@@ -696,6 +703,46 @@ GOS_TEST_ARCH=arm64 GOS_TEST_VERSIONS_DIR="$sbs_versions_dir" GOS_TEST_UNAME_M=x
   run_gos "$sbs_case_dir" env PATH="${fake_bin}:${original_path}" bash "$script" use 1.21.6
 [ "$status" -eq 0 ] || fail "GOS_ARCH=arm64 use over a broken version dir failed: ${output}"
 assert_contains "$("${sbs_versions_dir}/go1.21.6/bin/go" version)" "darwin/arm64" "GOS_ARCH=arm64 use repaired the broken version dir"
+
+# doctor go-arch warns for an active darwin/amd64 go under a valid GOS_VERSIONS_DIR,
+# and ignores external darwin/amd64 go when GOS_VERSIONS_DIR is invalid (e.g. /).
+mkdir -p "${sbs_versions_dir}/go1.20.14/bin"
+cat >"${sbs_versions_dir}/go1.20.14/bin/go" <<'SBS_DOCTOR_AMD64'
+#!/usr/bin/env bash
+echo "go version go1.20.14 darwin/amd64"
+SBS_DOCTOR_AMD64
+chmod +x "${sbs_versions_dir}/go1.20.14/bin/go"
+GOS_TEST_VERSIONS_DIR="$sbs_versions_dir" GOS_TEST_AUTO_BIN="${sbs_versions_dir}/go1.20.14/bin" \
+  GOS_TEST_UNAME_M=arm64 GOS_TEST_HW_ARM64=1 \
+  run_gos "$sbs_case_dir" env PATH="${sbs_versions_dir}/go1.20.14/bin:${sbs_case_dir}/go/bin:${fake_bin}:${original_path}" \
+  bash "$script" doctor --json
+[ "$status" -eq 0 ] || fail "doctor --json with amd64 versions dir go failed: ${output}"
+assert_json "$output" "doctor --json amd64 versions dir"
+assert_contains "$output" '"name":"go-arch","status":"warn"' "doctor warns on active amd64 go under GOS_VERSIONS_DIR"
+
+ext_amd64_bin="${sbs_case_dir}/ext-amd64-bin"
+mkdir -p "$ext_amd64_bin"
+cat >"${ext_amd64_bin}/go" <<'EXT_DOCTOR_AMD64'
+#!/usr/bin/env bash
+echo "go version go1.21.6 darwin/amd64"
+EXT_DOCTOR_AMD64
+chmod +x "${ext_amd64_bin}/go"
+GOS_TEST_VERSIONS_DIR="/" GOS_TEST_UNAME_M=arm64 GOS_TEST_HW_ARM64=1 \
+  run_gos "$sbs_case_dir" env PATH="${ext_amd64_bin}:${sbs_case_dir}/go/bin:${fake_bin}:${original_path}" \
+  bash "$script" doctor --json
+assert_status 1 "$status" "doctor --json with invalid GOS_VERSIONS_DIR=/ reports problem" "$output"
+assert_json "$output" "doctor --json invalid versions dir"
+assert_not_contains "$output" '"name":"go-arch"' "invalid GOS_VERSIONS_DIR=/ does not treat external amd64 go as managed"
+
+invalid_install_dir="${sbs_case_dir}/ext"
+mkdir -p "${invalid_install_dir}/bin"
+cp "${ext_amd64_bin}/go" "${invalid_install_dir}/bin/go"
+GOS_TEST_INSTALL_DIR="$invalid_install_dir" GOS_TEST_UNAME_M=arm64 GOS_TEST_HW_ARM64=1 \
+  run_gos "$sbs_case_dir" env PATH="${invalid_install_dir}/bin:${fake_bin}:${original_path}" \
+  bash "$script" doctor --json
+assert_status 1 "$status" "doctor --json with invalid GOS_INSTALL_DIR reports problem" "$output"
+assert_json "$output" "doctor --json invalid install dir"
+assert_not_contains "$output" '"name":"go-arch"' "invalid GOS_INSTALL_DIR does not probe ${invalid_install_dir}/bin/go for go-arch"
 pass "doctor reports Rosetta translation and warns on amd64 Go on Apple Silicon"
 # Support-window evaluation: Go supports the two newest stable major.minor
 # release lines (1.27 and 1.26 here; 1.28rc1 is a pre-release and does not
