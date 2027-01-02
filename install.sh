@@ -287,6 +287,72 @@ _verify_attestation() {
   echo "Warning: release attestation not verified (${detail})." >&2
 }
 
+_gos_warning() { printf 'Warning: %s\n' "$1" >&2; }
+
+# GNU stat first: its -f reports on the file system instead of failing.
+_gos_path_uid() {
+  local path="$1"
+  stat -c %u "$path" 2>/dev/null || stat -f %u "$path" 2>/dev/null
+}
+
+_gos_dirname() {
+  local path="$1"
+  while [ "$path" != "/" ] && [ "$path" != "${path%/}" ]; do
+    path="${path%/}"
+  done
+  case "$path" in
+    */*)
+      path="${path%/*}"
+      printf '%s\n' "${path:-/}"
+      ;;
+    *) printf '.\n' ;;
+  esac
+}
+
+_gos_is_root() {
+  local uid
+  uid=$(id -u 2>/dev/null) || uid="$EUID"
+  [ "$uid" = "0" ]
+}
+
+# Whether other accounts cannot replace what root puts in a directory: it is
+# root's, and closed to other writers unless sticky.
+_gos_only_root_can_replace_in() {
+  [ "$(_gos_path_uid "$1")" = "0" ] \
+    && [ -n "$(find "$1" -prune \( -perm -1000 -o ! -perm -0020 ! -perm -0002 \))" ]
+}
+
+# Print the physical path of a directory if only root can replace what is in it
+# or any directory above it. Use that path: a link in the given one can change.
+_gos_root_only_dir() {
+  local dir parent
+  dir=$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
+  parent="$dir"
+  while _gos_only_root_can_replace_in "$parent"; do
+    if [ "$parent" = "/" ]; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+    parent=$(_gos_dirname "$parent")
+  done
+  return 1
+}
+
+# Print a new private directory. Root hashes and installs files in it by path, so
+# no other account may be able to swap it.
+_gos_make_work_dir() {
+  local parent="/tmp"
+  if ! _gos_is_root; then
+    mktemp -d
+    return
+  fi
+  if [ "${TMPDIR:-/tmp}" != "/tmp" ] && ! parent=$(_gos_root_only_dir "$TMPDIR"); then
+    _gos_warning "TMPDIR is missing, or another account can replace ${TMPDIR}, so root uses /tmp. To use another place, set TMPDIR to a directory only root can change."
+    parent="/tmp"
+  fi
+  mktemp -d "${parent}/tmp.XXXXXXXXXX"
+}
+
 # Only use sudo if the target directory is not writable
 _maybe_sudo() {
   if [ -w "$GOS_BIN_DIR" ]; then
@@ -357,7 +423,7 @@ main() {
 
   # Use a unique temp directory to prevent symlink/TOCTOU attacks; the trap
   # cleans it on every exit path, including interrupts.
-  tmp_dir=$(mktemp -d) || {
+  tmp_dir=$(_gos_make_work_dir) || {
     echo "Error: failed to create temp directory." >&2
     return 1
   }

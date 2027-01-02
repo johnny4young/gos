@@ -243,11 +243,13 @@ order depends on the uid, never on a path test another user could influence:
 - With `sudo`, the tree first moves into a root-only (`0700`) sibling of the
   target, and gets its owner and modes there.
 - As root, gos sets the tree's owner and modes only in its private extraction
-  directory. It resolves `TMPDIR` once and uses only that physical path. If
-  another account can replace it (a `TMPDIR` in someone's home), gos warns and
-  extracts in `/tmp`. The tree then goes through the sibling only if the parent
-  is root's and closed to other writers, or sticky; the sibling keeps the last
-  rename atomic across filesystems.
+  directory, which `_gos_make_work_dir` creates. It resolves `TMPDIR` once and
+  uses only that physical path. If another account can replace it (a `TMPDIR` in
+  someone's home), gos warns and uses `/tmp`. Create every directory whose files
+  are trusted by path with it, as `verify`, `self-verify` and `self-update` do,
+  never with a plain `mktemp -d`. The tree then goes through the sibling only if
+  the parent is root's and closed to other writers, or sticky; the sibling keeps
+  the last rename atomic across filesystems.
 
 On macOS both orders also remove the ACLs that `tar` restores from an archive.
 Only files that have one are touched, because `chmod -N` fails on volumes that
@@ -304,7 +306,8 @@ does not run it.
   parse with `bash -n`, carry exactly one `GOS_VERSION`, and be newer than the
   running script. `install.sh` and `install.ps1` run before any `gos.sh` is
   trusted, so they carry their own copy of that verifier; tests keep the shell
-  copy identical and the PowerShell error markers equal. Both `install.sh` and
+  copy identical and the PowerShell error markers equal. `install.sh` also
+  carries an identical `_gos_make_work_dir`. Both `install.sh` and
   `gos self-update` stage the replacement via `O_EXCL` `mktemp` in the
   destination directory with explicit `0755` permissions before atomic `mv`.
 - `_gos_script_manager` decides who owns the running script (Homebrew, a system

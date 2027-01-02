@@ -1250,9 +1250,9 @@ _gos_file_mtime() {
   stat -c %Y "$file" 2>/dev/null || stat -f %m "$file" 2>/dev/null
 }
 
+# GNU stat first for the same reason as _gos_file_mtime.
 _gos_path_uid() {
   local path="$1"
-  # GNU stat first for the same reason as _gos_file_mtime.
   stat -c %u "$path" 2>/dev/null || stat -f %u "$path" 2>/dev/null
 }
 
@@ -4167,6 +4167,21 @@ _gos_root_only_dir() {
   return 1
 }
 
+# Print a new private directory. Root hashes, installs and changes files in it by
+# path, so no other account may be able to swap it.
+_gos_make_work_dir() {
+  local parent="/tmp"
+  if ! _gos_is_root; then
+    mktemp -d
+    return
+  fi
+  if [ "${TMPDIR:-/tmp}" != "/tmp" ] && ! parent=$(_gos_root_only_dir "$TMPDIR"); then
+    _gos_warning "TMPDIR is missing, or another account can replace ${TMPDIR}, so root uses /tmp. To use another place, set TMPDIR to a directory only root can change."
+    parent="/tmp"
+  fi
+  mktemp -d "${parent}/tmp.XXXXXXXXXX"
+}
+
 # Usage: _gos_make_container <target> <container>.
 _gos_make_container() {
   if _gos_is_root; then
@@ -4718,7 +4733,7 @@ _gos_install_version() {
   local version=$1
   local include_all_checksums="${2:-false}"
   local activate="${3:-true}"
-  local ext tmp_dir work_parent="/tmp" stage_dir staged_go_dir version_dir replacement_backup=""
+  local ext tmp_dir stage_dir staged_go_dir version_dir replacement_backup=""
 
   _gos_validate_version "$version" || return 1
   _gos_record_previous_version
@@ -4765,20 +4780,10 @@ _gos_install_version() {
 
   # Use a unique temp directory to prevent symlink/TOCTOU attacks.
   # The EXIT/INT/TERM trap removes it on every exit path.
-  if _gos_is_root; then
-    # Root changes owners and modes by path in there, so nobody may swap it.
-    if [ "${TMPDIR:-/tmp}" != "/tmp" ] && ! work_parent=$(_gos_root_only_dir "$TMPDIR"); then
-      _gos_warning "TMPDIR is missing, or another account can replace ${TMPDIR}, so root uses /tmp. To use another place, set TMPDIR to a directory only root can change."
-      work_parent="/tmp"
-    fi
-    tmp_dir=$(mktemp -d "${work_parent}/tmp.XXXXXXXXXX") || tmp_dir=""
-  else
-    tmp_dir=$(mktemp -d) || tmp_dir=""
-  fi
-  if [ -z "$tmp_dir" ]; then
+  tmp_dir=$(_gos_make_work_dir) || {
     _gos_error "failed to create temp directory."
     return 1
-  fi
+  }
   GOS_TMP_DIR="$tmp_dir"
   stage_dir="${tmp_dir}/stage"
   staged_go_dir="${stage_dir}/go"
@@ -7126,7 +7131,7 @@ cmd_verify() {
   fi
 
   _gos_progress "Verifying go${version} at ${target_dir}..."
-  tmp_dir=$(mktemp -d) || {
+  tmp_dir=$(_gos_make_work_dir) || {
     _gos_error "failed to create temp directory."
     return 1
   }
@@ -7439,7 +7444,7 @@ cmd_self_verify() {
     return 1
   fi
 
-  tmp_dir=$(mktemp -d) || {
+  tmp_dir=$(_gos_make_work_dir) || {
     _gos_error "failed to create temp directory."
     return 1
   }
@@ -8872,7 +8877,7 @@ cmd_self_update() {
   _gos_acquire_lock "${script_path}.gos-lock" || return 1
 
   echo "Checking for the latest gos release..."
-  tmp_dir=$(mktemp -d) || {
+  tmp_dir=$(_gos_make_work_dir) || {
     _gos_error "failed to create temp directory."
     return 1
   }

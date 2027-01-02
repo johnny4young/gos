@@ -180,6 +180,22 @@ FAKE_GH
   chmod +x "${dir}/gh"
 }
 
+# Usage: write_fake_owner_stat <dir>. Paths below GOS_TEST_USER_DIR belong to
+# uid 1000, and everything else to root.
+write_fake_owner_stat() {
+  local real_stat
+  real_stat="$(command -v stat)"
+  cat >"${1}/stat" <<FAKE_STAT
+#!/usr/bin/env bash
+[ "\${2:-}" = "%u" ] || exec "${real_stat}" "\$@"
+case "\$3/" in
+  "\${GOS_TEST_USER_DIR:-none}"/*) echo 1000 ;;
+  *) echo 0 ;;
+esac
+FAKE_STAT
+  chmod +x "${1}/stat"
+}
+
 # True when this filesystem actually denies a write into a mode 555 directory,
 # leaving the directory writable again either way. Cases that turn a denied
 # write into an assertion have to probe first: root ignores the bit, and the

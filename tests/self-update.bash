@@ -233,6 +233,57 @@ for command in self-update self-verify; do
 done
 pass "root self-update and self-verify keep gh's cache in a temporary directory"
 
+# Root trusts its downloads by path, so it must not keep them where another
+# account can replace them. The download path shows where a run works.
+owner_bin="${test_root}/owner-bin"
+mkdir -p "$owner_bin"
+write_fake_owner_stat "$owner_bin"
+# A file directly in a /tmp work directory; the suite's own root can be in /tmp.
+in_tmp='-o /tmp/tmp\.[^/ ]+/[^/ ]+ '
+for command in self-update self-verify verify; do
+  for scenario in user root-only nonroot; do
+    name="${command} with a ${scenario} TMPDIR"
+    new_gh_cache_case "tmpdir-${command}-${scenario}"
+    if [ "$command" = "verify" ]; then
+      run_gos "$case_dir" bash "$script" install 1.21.6
+      assert_status 0 "$status" "${name} setup" "$output"
+    fi
+    mkdir -p "${case_dir}/home/tmp"
+    chmod 0755 "$case_dir" "${case_dir}/home" "${case_dir}/home/tmp"
+    user_home="$(cd "${case_dir}/home" && pwd -P)"
+    uid=0 user_dir="$user_home" sha=""
+    [ "$command" != "self-verify" ] || sha="$(printf 'a%.0s' {1..64})"
+    case "$scenario" in
+      root-only) user_dir="" ;;
+      nonroot) uid=1000 ;;
+    esac
+    TMPDIR="${user_home}/tmp" GOS_TEST_UID="$uid" GOS_TEST_USER_DIR="$user_dir" GOS_TEST_SHA256_VALUE="$sha" \
+      GOS_TEST_CACHE_DIR="${case_dir}/empty-cache" GOS_TEST_SELFUPDATE_SCRIPT="${case_dir}/release-gos.sh" \
+      run_gos "$case_dir" env PATH="${owner_bin}:${id_bin}:${gh_bin}:${fake_bin}:${original_path}" \
+      GOS_TEST_GH_LOG="${case_dir}/gh.log" bash "${case_dir}/app/gos" "$command"
+    assert_status 0 "$status" "$name" "$output"
+    downloads="$(cat "${case_dir}/curl-args.log")"
+    case "$scenario" in
+      user)
+        assert_contains "$output" "another account can replace ${user_home}/tmp, so root uses /tmp" "$name"
+        grep -qE -e "$in_tmp" <<<"$downloads" || fail "${name}: did not work in /tmp: ${downloads}"
+        ;;
+      root-only)
+        # MSYS modes do not describe who can write to the directories above.
+        case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) continue ;; esac
+        assert_not_contains "$output" "so root uses /tmp" "$name"
+        assert_contains "$downloads" "-o ${user_home}/tmp/tmp." "$name"
+        ;;
+      nonroot)
+        assert_not_contains "$output" "so root uses /tmp" "$name"
+        ! grep -qE -e "$in_tmp" <<<"$downloads" || fail "${name}: worked in /tmp: ${downloads}"
+        ;;
+    esac
+    [ -z "$(ls -A "${user_home}/tmp")" ] || fail "${name}: left files behind"
+  done
+done
+pass "root self-update, self-verify and verify work only where another account cannot swap their files"
+
 new_gh_cache_case "fallback"
 GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 GOS_TEST_CALLER_CACHE="${case_dir}/caller-cache" \
   GOS_TEST_GH_ENV_LOG="${case_dir}/gh-env.log" \
