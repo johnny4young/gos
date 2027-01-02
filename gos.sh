@@ -1914,6 +1914,24 @@ _gos_goproxy_base_url() {
   _gos_strip_trailing_slashes "$GOS_GOPROXY_URL"
 }
 
+# Host of a validated base URL, lowercased, without its port or trailing dot.
+_gos_url_host() {
+  local host="${1#https://}"
+  host="${host%%/*}"
+  host="${host%%:*}"
+  printf '%s' "${host%.}" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+}
+
+# curl expands globs and maps Unicode, which can spell a public host, so netrc is
+# only for a plainly written host that is not public.
+_gos_url_may_use_netrc() {
+  local LC_ALL=C re='^https://([0-9A-Za-z._-]+|\[[0-9A-Fa-f]*:[0-9A-Za-z:.%]*\])(:[0-9]+)?(/|$)'
+  [[ "$1" =~ $re ]] || return 1
+  case "$(_gos_url_host "$1")" in
+    sum.golang.org | sum.golang.google.cn | proxy.golang.org) return 1 ;;
+  esac
+}
+
 _gos_is_valid_https_base_url() {
   # No commas: GOPROXY-style lists ("https://a,direct") are not supported.
   local LC_ALL=C re='^https://([^][:space:]/?#,:@[]+|\[[0-9A-Za-z:.%]+\])(:[0-9]+)?(/[^[:space:]?#,]*)?$'
@@ -3760,7 +3778,7 @@ _gos_verify_sumdb() {
   local extra_dirs="${6:-}" quiet="${7:-false}"
   local hash_tool sumdb_arch mod_path="golang.org/toolchain" mod_ver mod_prefix
   local sumdb_base goproxy_base lookup_url zip_url rc
-  local sumdb_netrc="netrc" goproxy_netrc="netrc"
+  local sumdb_netrc="no-netrc" goproxy_netrc="no-netrc"
   local expected_h1 actual_h1 zip_stage zip_root
   local ver_major ver_minor ver_rest LC_ALL=C digits_re='^[0-9]+$' python=""
   _GOS_SUMDB_ERROR=""
@@ -3806,15 +3824,15 @@ _gos_verify_sumdb() {
   sumdb_base=$(_gos_sumdb_base_url)
   goproxy_base=$(_gos_goproxy_base_url)
   # A netrc "default" entry matches any host, so keep it from the public ones.
-  [ "$sumdb_base" != "https://sum.golang.org" ] || sumdb_netrc="no-netrc"
-  [ "$goproxy_base" != "https://proxy.golang.org" ] || goproxy_netrc="no-netrc"
+  ! _gos_url_may_use_netrc "$sumdb_base" || sumdb_netrc="netrc"
+  ! _gos_url_may_use_netrc "$goproxy_base" || goproxy_netrc="netrc"
   if ! python=$(_gos_sumdb_python); then
     if [ "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" = "1" ]; then
       _gos_sumdb_fail "$quiet" "$_GOS_SUMDB_PYTHON_REQUIRED"
       return 1
     fi
     _GOS_SUMDB_SIGNATURE="unchecked"
-    if [ "$sumdb_base" = "https://sum.golang.org" ]; then
+    if [ "$(_gos_url_host "$sumdb_base")" = "sum.golang.org" ]; then
       _gos_progress "The sumdb signature will not be checked (no usable python3)."
     else
       _gos_warning "the hash from ${sumdb_base} is not authenticated: checking its sumdb signature needs a working python3. ${_GOS_SUMDB_PYTHON_HINT}"
@@ -10103,7 +10121,7 @@ cmd_doctor() {
       _gos_doctor_check "ok" "verify-policy" "GOS_VERIFY is valid"
     elif [ "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" = "1" ]; then
       _gos_doctor_check "problem" "verify-policy" "GOS_REQUIRE_SUMDB_SIGNATURE=1 but python3 is missing or does not work" "$_GOS_SUMDB_PYTHON_HINT"
-    elif [ "$(_gos_sumdb_base_url)" != "https://sum.golang.org" ]; then
+    elif [ "$(_gos_url_host "$(_gos_sumdb_base_url)")" != "sum.golang.org" ]; then
       _gos_doctor_check "warn" "verify-policy" "GOS_SUMDB_URL is not authenticated: its signature cannot be checked without a working python3" "$_GOS_SUMDB_PYTHON_HINT"
     else
       _gos_doctor_check "ok" "verify-policy" "GOS_VERIFY is valid; the sumdb signature will not be checked without a working python3"
