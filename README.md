@@ -371,7 +371,7 @@ steps:
 | `sumdb-signature` | Sumdb Ed25519 signature and Merkle inclusion-proof verification status: `verified`, `unchecked`, or `skipped`. |
 | `patch-behind` | Whether a newer stable patch exists for the installed Go minor: `true`, `false`, or `unknown` (`unknown` when the feed is unavailable or lists no stable release of the installed minor, as it covers only the supported lines). |
 
-When `verify-sumdb: 'true'` (or ambient `GOS_VERIFY=sumdb`) is combined with `verify: 'true'`, sumdb verification runs once during install and is skipped during the post-install `gos verify` archive check. When the requested version is already installed, `verify-sumdb: 'true'` runs `gos verify` once to verify the existing tree before exposing paths or outputs.
+When `verify-sumdb: 'true'` (or ambient `GOS_VERIFY=sumdb`) is combined with `verify: 'true'`, sumdb verification runs once during install and is skipped during the post-install `gos verify` archive check. When the requested version is already the `go` on `PATH` from `install-dir`, `verify-sumdb: 'true'` runs `gos verify` once to verify the existing tree before exposing paths or outputs.
 
 A `go env` query that fails (for example a relative `GOPATH`) leaves its output empty and adds a `::warning::` annotation; only `cache-go: 'true'` turns a failed `GOMODCACHE` or `GOCACHE` query into a job failure. Values containing a line break always fail the step.
 
