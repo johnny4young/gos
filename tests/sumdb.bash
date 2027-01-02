@@ -143,6 +143,35 @@ for good_url in "https://corp.example/@team/go@v1" "https://corp.example:8443/a:
 done
 pass "sumdb endpoint validation accepts '@' in paths, ports, and IPv6 hosts"
 
+# curl globs and maps Unicode, so only a plainly written custom host may use netrc.
+while read -r netrc url; do
+  got=no-netrc
+  bash -c '. "$1"; _gos_url_may_use_netrc "$2"' bash "$sourceable_script" "$url" && got=netrc
+  [ "$got" = "$netrc" ] || fail "expected ${netrc} for ${url}, got ${got}"
+done <<'CASES'
+no-netrc https://SUM.GOLANG.ORG
+no-netrc https://Proxy.Golang.Org/
+no-netrc https://proxy.golang.org:443
+no-netrc https://sum.golang.org:0443
+no-netrc https://sum.golang.org.
+no-netrc https://PROXY.GOLANG.ORG.:8443/prefix
+no-netrc https://SUM.GOLANG.GOOGLE.CN.:443
+no-netrc https://{sum.golang.org}
+no-netrc https://sum.golang.{org}
+no-netrc https://sum%2egolang.org
+no-netrc https://ｓum.golang.org
+no-netrc https://sum。golang.org
+no-netrc https://sum.go­lang.org
+netrc https://sum.golang.org.corp.example
+netrc https://sub.proxy.golang.org
+netrc https://corp.example/sum.golang.org
+netrc https://my_host-1.corp.example:8443/{a}
+netrc https://xn--bcher-kva.example
+netrc https://[::1]:443
+netrc https://[fe80::1%25en0]:8443
+CASES
+pass "only a plainly written custom host may use netrc"
+
 # ---- Fixture builder for real tar.gz + module zip + sumdb lookup ------------
 
 fixtures_dir="${test_root}/fixtures"
@@ -486,7 +515,15 @@ done
 printf '%s\n' "$url" >>"$GOS_TEST_URL_LOG"
 printf '%s%s\n' "$url" "$netrc" >>"${GOS_TEST_URL_LOG%.log}-netrc.log"
 
+# Other spellings of the public hosts serve the same fixtures.
+dispatch_url="$url"
 case "$url" in
+  https://SUM.GOLANG.ORG.:443/*) dispatch_url="https://sum.golang.org/${url#https://*/}" ;;
+  https://Proxy.Golang.Org:443/* | 'https://{proxy.golang.org}/'*) dispatch_url="https://proxy.golang.org/${url#https://*/}" ;;
+  https://sum.golang.google.cn/*) dispatch_url="https://sum.golang.org/${url#https://*/}" ;;
+esac
+
+case "$dispatch_url" in
   'https://go.dev/dl/?mode=json' | 'https://go.dev/dl/?mode=json&include=all')
     cat "${GOS_TEST_FIXTURES}/feed.json"
     ;;
@@ -744,6 +781,19 @@ grep -qx "https://sumdb.corp.example/lookup/golang.org/toolchain@v0.0.1-go1.27rc
 grep -qx "https://proxy.corp.example/golang.org/toolchain/@v/v0.0.1-go1.27rc1.darwin-arm64.zip" "${case_dir}/urls.log" \
   || fail "custom goproxy URL or prerelease zip mismatch: $(cat "${case_dir}/urls.log")"
 pass "GOS_VERIFY=sumdb supports prerelease module names and custom HTTPS endpoints"
+
+while read -r name sumdb_url proxy_url; do
+  case_dir="${test_root}/sumdb-public-${name}"
+  GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="$sumdb_url" GOS_TEST_GOPROXY_URL="$proxy_url" \
+    run_sumdb_gos "$case_dir" install 1.24.0
+  assert_status 0 "$status" "public endpoints (${name})" "$output"
+  ! grep -q ' netrc$' "${case_dir}/urls-netrc.log" \
+    || fail "public endpoints (${name}) must not read netrc: $(cat "${case_dir}/urls-netrc.log")"
+done <<'CASES'
+spellings https://SUM.GOLANG.ORG.:443/ https://Proxy.Golang.Org:443
+alias-and-glob https://sum.golang.google.cn https://{proxy.golang.org}
+CASES
+pass "other spellings of the public endpoints never read netrc"
 
 # An '@' in the path is not userinfo. Only overridden endpoints may read netrc,
 # so a mirror or go.dev never receives its credentials.
@@ -1128,6 +1178,10 @@ if command -v jq >/dev/null 2>&1; then
     assert_contains "$output" '"name":"verify-policy","status":"ok","message":"GOS_VERIFY is valid; the sumdb signature will not be checked' "doctor with ${python_state} python3"
     GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="https://sumdb.corp.example" run_sumdb_gos "$case_dir" doctor --json
     assert_contains "$output" '"name":"verify-policy","status":"warn"' "doctor with ${python_state} python3 and a custom URL"
+    GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="https://SUM.GOLANG.ORG.:443/" run_sumdb_gos "$case_dir" doctor --json
+    assert_contains "$output" '"name":"verify-policy","status":"ok"' "doctor with ${python_state} python3 and another spelling"
+    GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="https://SUM.GOLANG.ORG.:443/" run_sumdb_gos "$case_dir" verify
+    assert_not_contains "$output" "is not authenticated" "notice with ${python_state} python3 and another spelling"
     GOS_TEST_VERIFY="sumdb" GOS_TEST_REQUIRE_SIGNATURE=1 run_sumdb_gos "$case_dir" doctor --json
     assert_contains "$output" '"name":"verify-policy","status":"problem"' "strict doctor with ${python_state} python3"
     assert_contains "$output" "xcode-select --install" "strict doctor hint with ${python_state} python3"

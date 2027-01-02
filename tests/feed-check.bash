@@ -736,6 +736,122 @@ assert_status 2 "$status" "install --pre rejects explicit version" "$output"
 assert_contains "$output" "--pre only applies" "install --pre explicit version error"
 pass "gos latest --pre and gos install --pre latest install the newest pre-release"
 
+case_dir="${test_root}/platforms-default-feed"
+mkdir -p "${case_dir}/cache"
+default_url='https://go.dev/dl/?mode=json'
+both_urls="${default_url}"$'\n'"${default_url}&include=all"
+
+# assert_platforms_urls <expected> <context>
+assert_platforms_urls() {
+  local urls
+  urls="$(cat "${case_dir}/urls.log")"
+  [ "$urls" = "$1" ] || fail "${2}: unexpected requests: ${urls}"
+}
+
+# go1.22rc1 has no files in the default feed, so it escalates like an old release.
+for parsers in jq python3 none; do
+  if [ "$parsers" != "none" ] && ! command -v "$parsers" >/dev/null 2>&1; then
+    skip_assertion "platforms default-feed skipped for ${parsers}: not installed"
+    continue
+  fi
+  GOS_TEST_PARSERS="$parsers" GOS_TEST_FEED_TTL=0 run_gos "$case_dir" bash "$script" platforms
+  assert_status 0 "$status" "platforms no-arg (${parsers})" "$output"
+  assert_contains "$output" "Supported platforms for go1.21.6:" "platforms header (${parsers})"
+  assert_contains "$output" "linux/amd64" "platforms linux/amd64 (${parsers})"
+  assert_platforms_urls "$default_url" "platforms no-arg (${parsers})"
+
+  GOS_TEST_PARSERS="$parsers" GOS_TEST_FEED_TTL=0 run_gos "$case_dir" bash "$script" platforms 1.22rc1
+  assert_status 0 "$status" "platforms file-less default entry (${parsers})" "$output"
+  assert_contains "$output" "darwin/arm64" "platforms 1.22rc1 darwin/arm64 (${parsers})"
+  assert_platforms_urls "$both_urls" "platforms 1.22rc1 (${parsers})"
+done
+
+GOS_TEST_FEED_TTL=0 run_gos "$case_dir" bash "$script" platforms 1.99.9
+assert_status 1 "$status" "platforms missing from both feeds" "$output"
+assert_contains "$output" "no supported platforms found for go1.99.9." "platforms missing message"
+assert_platforms_urls "$both_urls" "platforms missing from both feeds"
+
+GOS_TEST_FEED_TTL=0 run_gos "$case_dir" bash "$script" platforms bogus
+assert_status 2 "$status" "platforms invalid version" "$output"
+assert_platforms_urls "" "platforms invalid version"
+
+GOS_TEST_DOWNLOAD_MODE=fail-all GOS_TEST_FEED_TTL=0 run_gos "$case_dir" bash "$script" platforms --json
+assert_status 3 "$status" "offline platforms --json" "$output"
+assert_contains "$output" "could not fetch latest version" "offline platforms --json diagnostic"
+assert_platforms_urls "$default_url" "offline platforms --json"
+
+GOS_TEST_FEED_TTL=0 GOS_TEST_FEED_ALL_FILE="${case_dir}/missing-feed-all.json" \
+  run_gos "$case_dir" bash "$script" platforms 1.22rc1 --json
+assert_status 3 "$status" "platforms escalation failure" "$output"
+assert_contains "$output" '"code":"network"' "platforms escalation failure class"
+assert_not_contains "$output" "no supported platforms found" "platforms escalation failure"
+
+# A fresh full cache answers offline when the default one is missing or stale.
+cat >"${case_dir}/cache/feed-all.json" <<'JSON'
+[{"version": "go1.19.13", "files": [{"os": "linux", "arch": "amd64", "kind": "archive"}]}]
+JSON
+GOS_TEST_DOWNLOAD_MODE=fail-all run_gos "$case_dir" bash "$script" platforms 1.19.13
+assert_status 0 "$status" "platforms full cache only" "$output"
+assert_contains "$output" "linux/amd64" "platforms full cache only"
+assert_platforms_urls "" "platforms full cache only"
+printf '[]\n' >"${case_dir}/cache/feed-default.json"
+touch -t 202001010000 "${case_dir}/cache/feed-default.json"
+GOS_TEST_DOWNLOAD_MODE=fail-all run_gos "$case_dir" bash "$script" platforms 1.19.13 --json
+assert_status 0 "$status" "platforms stale default cache" "$output"
+[ "$output" = '{"version":"go1.19.13","platforms":["linux/amd64"]}' ] \
+  || fail "platforms stale default cache mismatch: ${output}"
+assert_platforms_urls "" "platforms stale default cache"
+
+# A body that is not the release array never means "version not found".
+printf '<html>sign in</html>\n' >"${case_dir}/portal.html"
+rm -f "${case_dir}"/cache/feed-*.json
+for parsers in jq python3 none; do
+  if [ "$parsers" != "none" ] && ! command -v "$parsers" >/dev/null 2>&1; then
+    skip_assertion "platforms unusable feed skipped for ${parsers}: not installed"
+    continue
+  fi
+  GOS_TEST_PARSERS="$parsers" GOS_TEST_FEED_TTL=0 GOS_TEST_FEED_ALL_FILE="${case_dir}/portal.html" \
+    run_gos "$case_dir" bash "$script" platforms 1.99.9 --json
+  assert_status 3 "$status" "platforms unusable full feed (${parsers})" "$output"
+  assert_contains "$output" "could not read the Go downloads feed" "platforms unusable full feed (${parsers})"
+done
+
+# An unreadable default cache is no default cache (root and Windows still read it).
+printf '[]\n' >"${case_dir}/cache/feed-default.json"
+cat >"${case_dir}/cache/feed-all.json" <<'JSON'
+[{"version": "go1.19.13", "files": [{"os": "linux", "arch": "amd64", "kind": "archive"}]}]
+JSON
+chmod 000 "${case_dir}/cache/feed-default.json"
+if [ -r "${case_dir}/cache/feed-default.json" ]; then
+  skip_assertion "platforms unreadable default cache skipped: chmod 000 not enforced"
+else
+  GOS_TEST_DOWNLOAD_MODE=fail-all run_gos "$case_dir" bash "$script" platforms 1.19.13 --json
+  assert_status 0 "$status" "platforms unreadable default cache" "$output"
+  [ "$output" = '{"version":"go1.19.13","platforms":["linux/amd64"]}' ] \
+    || fail "platforms unreadable default cache mismatch: ${output}"
+  assert_platforms_urls "" "platforms unreadable default cache"
+fi
+chmod 644 "${case_dir}/cache/feed-default.json"
+
+# With the default TTL, a captive portal answer is not cached, so the next run
+# recovers as soon as the network does.
+rm -f "${case_dir}"/cache/feed-*.json
+for parsers in jq python3 none; do
+  if [ "$parsers" != "none" ] && ! command -v "$parsers" >/dev/null 2>&1; then
+    skip_assertion "platforms portal recovery skipped for ${parsers}: not installed"
+    continue
+  fi
+  GOS_TEST_PARSERS="$parsers" GOS_TEST_FEED_DEFAULT_FILE="${case_dir}/portal.html" \
+    GOS_TEST_FEED_ALL_FILE="${case_dir}/portal.html" run_gos "$case_dir" bash "$script" platforms 1.21.6
+  assert_status 3 "$status" "platforms behind a portal (${parsers})" "$output"
+  GOS_TEST_PARSERS="$parsers" run_gos "$case_dir" bash "$script" platforms 1.21.6
+  assert_status 0 "$status" "platforms after the portal (${parsers})" "$output"
+  assert_contains "$output" "linux/amd64" "platforms after the portal (${parsers})"
+  assert_platforms_urls "$default_url" "platforms after the portal (${parsers})"
+  rm -f "${case_dir}"/cache/feed-*.json
+done
+pass "platforms queries the default feed first and escalates to include=all only on miss"
+
 # One feed with null and missing fields: the three parsers answer alike, never
 # with "null" or "None", and jq and python3 still do under Windows CRLF endings.
 null_feed="${test_root}/null-feed.json"
