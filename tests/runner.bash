@@ -111,6 +111,13 @@ pass 'runner preserves child status, all logs, stdin isolation, skips and litera
 # wave barrier, and every suite runs once with deterministic output ordering.
 pool_dir="${test_root}/pool"
 mkdir -p "$pool_dir"
+# uutils mkdir can succeed for two racing callers; claims must not rely on it.
+real_mkdir="$(command -v mkdir)"
+cat >"${pool_dir}/mkdir" <<'TOOL'
+#!/usr/bin/env bash
+exec "$GOS_TEST_RUNNER_REAL_MKDIR" -p "$@"
+TOOL
+chmod +x "${pool_dir}/mkdir"
 cat >"${fixture}/tests/pool-slow.bash" <<'SUITE'
 #!/usr/bin/env bash
 printf 'slow\n' >>"${GOS_TEST_POOL_LOG}"
@@ -135,6 +142,7 @@ printf 'fast-3\n' >>"${GOS_TEST_POOL_LOG}"
 SUITE
 git -C "$fixture" add tests/pool-slow.bash tests/pool-fast-1.bash tests/pool-fast-2.bash tests/pool-fast-3.bash
 GOS_TEST_POOL_LOG="${pool_dir}/order.log" GOS_TEST_POOL_DONE="${pool_dir}/done" \
+  GOS_TEST_RUNNER_REAL_MKDIR="$real_mkdir" PATH="${pool_dir}:${PATH}" \
   run_runner --jobs 2 pool-slow pool-fast-1 pool-fast-2 pool-fast-3
 assert_status 0 "$status" 'dynamic worker pool avoids wave stalls' "$output"
 [ "$(wc -l <"${pool_dir}/order.log" | tr -d ' ')" -eq 4 ] || fail 'every suite must execute exactly once in worker pool'

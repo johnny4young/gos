@@ -439,12 +439,12 @@ if [ "$jobs" -eq 1 ]; then
     tally_suite "$path"
   done
 else
-  # Fixed worker pool claiming suites atomically via mkdir: bash 3.2 has no
-  # `wait -n`, and atomic claims keep every slot busy without wave stalls.
+  # Fixed worker pool, since bash 3.2 has no `wait -n`. Claims use noclobber
+  # (O_EXCL): uutils mkdir can let two workers create the same directory.
   run_worker() {
     local idx=0
     while [ "$idx" -lt "${#to_run[@]}" ]; do
-      if mkdir "${log_dir}/claim.${idx}" 2>/dev/null; then
+      if (set -o noclobber && : >"${log_dir}/claim.${idx}") 2>/dev/null; then
         run_suite "${to_run[idx]}"
       fi
       idx=$((idx + 1))
