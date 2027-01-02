@@ -132,8 +132,12 @@ run_json list --json
 assert_schema list "$output" "list"
 run_json list --minor --json
 assert_schema list "$output" "list --minor"
+run_json list --supported --json
+assert_schema list "$output" "list --supported"
 run_json list --installed --json
 assert_schema list-installed "$output" "list --installed"
+run_json list --installed --supported --json
+assert_schema list-installed "$output" "list --installed --supported"
 run_json platforms --json
 assert_schema platforms "$output" "platforms"
 run_json status --json

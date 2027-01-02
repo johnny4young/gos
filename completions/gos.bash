@@ -137,7 +137,7 @@ _gos_completions() {
         words="--json"
         ;;
       list)
-        words="--installed --minor --json"
+        words="--installed --minor --supported --json"
         ;;
       rollback)
         words="--dry-run --json"

@@ -1626,8 +1626,13 @@ _gos_supported_minors() {
 
   (_gos_validate_cache_dir >/dev/null 2>&1) || return 1
   (_gos_feed_cache_enabled >/dev/null 2>&1) || return 1
-  # Prefer the small default feed (~20 KB) over the full history feed (~2 MB).
-  for file in "$(_gos_feed_cache_path false)" "$(_gos_feed_cache_path true)"; do
+  # Prefer the small default feed (~20 KB) over the full history feed (~2 MB),
+  # unless the full one is fresh and was fetched later.
+  set -- "$(_gos_feed_cache_path false)" "$(_gos_feed_cache_path true)"
+  if [ "$2" -nt "$1" ] && (_gos_feed_cache_fresh "$2"); then
+    set -- "$2" "$1"
+  fi
+  for file in "$@"; do
     [ -f "$file" ] && [ -r "$file" ] || continue
     json=$(cat "$file" 2>/dev/null) && [ -n "$json" ] || continue
     window=$(_gos_supported_minors_from_json "$json") || continue
@@ -1635,6 +1640,40 @@ _gos_supported_minors() {
     printf '%s\n' "$window"
     return 0
   done
+  return 1
+}
+
+# Set _GOS_SUPPORTED_MINORS to a fresh support window, fetching the default feed
+# when no fresh cache has one or $1, the newest installed stable version, is from
+# a later minor. Call it in the parent shell: a command substitution would lose
+# the network exit code.
+_GOS_SUPPORTED_MINORS=""
+_gos_resolve_supported_minors() {
+  local newest_installed="$1" window error
+  _gos_validate_feed_ttl || return 1
+  _GOS_SUPPORTED_MINORS=$(_gos_supported_minors) || _GOS_SUPPORTED_MINORS=""
+  case "$_GOS_SUPPORTED_MINORS" in *'|stale') _GOS_SUPPORTED_MINORS="" ;; esac
+  if [ -n "$_GOS_SUPPORTED_MINORS" ] && { [ -z "$newest_installed" ] \
+    || ! _gos_go_version_is_newer "$(_gos_version_minor_line "$newest_installed")" "${_GOS_SUPPORTED_MINORS%%|*}"; }; then
+    return 0
+  fi
+
+  # Skip the disk cache, and replace it only with a usable feed: a fresh but
+  # broken file would otherwise fail every run until GOS_FEED_TTL expires.
+  error="could not fetch the Go version list. Check your internet connection."
+  if _gos_feed_json false >/dev/null; then
+    if window=$(_gos_supported_minors_from_json "$GOS_FEED_JSON_DEFAULT"); then
+      _gos_write_feed_cache false "$GOS_FEED_JSON_DEFAULT"
+      _GOS_SUPPORTED_MINORS="$window"
+      return 0
+    fi
+    error="could not determine supported Go versions from the go.dev feed."
+  fi
+  if [ -n "$_GOS_SUPPORTED_MINORS" ]; then
+    _gos_warning "could not refresh the Go version list; using the cached one."
+    return 0
+  fi
+  _gos_fail network "$error"
   return 1
 }
 
@@ -6780,13 +6819,27 @@ _gos_newest_per_minor() {
   '
 }
 
+# Keep the stable versions of the older supported minor and later. Like
+# _gos_version_support, this counts a minor newer than the feed as supported.
+_gos_filter_supported_versions() {
+  awk -F. -v older="${1#*|}" '
+    BEGIN { split(older, min, ".") }
+    /^go[0-9]+[.][0-9]+([.][0-9]+)?$/ {
+      major = substr($1, 3) - min[1]
+      if (major > 0 || (major == 0 && $2 >= min[2] + 0)) print
+    }
+  '
+}
+
 cmd_list() {
-  local versions installed="false" minor_only="false" current arg
+  local versions installed="false" minor_only="false" supported="false"
+  local supported_minors current arg
   for arg in "$@"; do
     case "$arg" in
       --json) GOS_OUTPUT_JSON=1 ;;
       --installed) installed="true" ;;
       --minor) minor_only="true" ;;
+      --supported) supported="true" ;;
       *)
         _gos_fail usage "unknown option for gos list: ${arg}"
         _gos_usage list
@@ -6796,10 +6849,14 @@ cmd_list() {
   done
 
   if [ "$installed" = "true" ]; then
+    versions=$(_gos_installed_versions | _gos_sort_versions | sed 's/^/go/')
+    if [ "$supported" = "true" ]; then
+      # From 0.0 up, the filter keeps every stable version.
+      _gos_resolve_supported_minors "$(printf '%s\n' "$versions" | _gos_filter_supported_versions 0.0 | tail -n 1)" || return 1
+      versions=$(printf '%s\n' "$versions" | _gos_filter_supported_versions "$_GOS_SUPPORTED_MINORS")
+    fi
     if [ "$minor_only" = "true" ]; then
-      versions=$(_gos_installed_versions | _gos_sort_versions | _gos_newest_per_minor | sed 's/^/go/')
-    else
-      versions=$(_gos_installed_versions | _gos_sort_versions | sed 's/^/go/')
+      versions=$(printf '%s\n' "$versions" | _gos_newest_per_minor)
     fi
     if _gos_json_enabled; then
       current=$(_gos_current)
@@ -6813,7 +6870,11 @@ cmd_list() {
       fi
       printf '}\n'
     elif [ -z "$versions" ]; then
-      echo "No Go versions installed."
+      if [ "$supported" = "true" ]; then
+        echo "No supported Go versions installed."
+      else
+        echo "No Go versions installed."
+      fi
     elif _gos_color_enabled; then
       # Interactive-only marker: piped output keeps the bare one-per-line
       # contract that scripts already parse.
@@ -6836,29 +6897,34 @@ EOF
   _gos_validate_feed_ttl || return 1
 
   # Classify fetch failures in the parent, before JSON command substitutions
-  # or the --minor pipeline. Their children reuse this memoized feed.
+  # or filtering pipelines. Their children reuse this memoized feed.
   if ! _gos_json_enabled; then echo "Fetching available Go versions..."; fi
   if ! _gos_feed_json true true >/dev/null; then
     _gos_fail network "could not fetch the Go version list. Check your internet connection."
     return 1
   fi
 
+  if [ "$supported" = "true" ]; then
+    supported_minors=$(_gos_supported_minors_from_json "$GOS_FEED_JSON_ALL") || {
+      _gos_fail network "could not determine supported Go versions from the go.dev feed."
+      return 1
+    }
+  fi
+
+  versions=$(_gos_list_versions) || return 1
+  if [ "$supported" = "true" ]; then
+    versions=$(printf '%s\n' "$versions" | _gos_filter_supported_versions "$supported_minors")
+  fi
+  if [ "$minor_only" = "true" ]; then
+    versions=$(printf '%s\n' "$versions" | _gos_newest_per_minor)
+  fi
+
   if _gos_json_enabled; then
-    # Resolve the list before emitting JSON so failures never print a
-    # truncated document.
-    versions=$(_gos_list_versions) || return 1
-    if [ "$minor_only" = "true" ]; then
-      versions=$(printf '%s\n' "$versions" | _gos_newest_per_minor)
-    fi
     printf '{"versions":'
     printf '%s\n' "$versions" | _gos_json_array_from_lines
     printf '}\n'
-  else
-    if [ "$minor_only" = "true" ]; then
-      _gos_list_versions | _gos_newest_per_minor
-    else
-      _gos_list_versions
-    fi
+  elif [ -n "$versions" ]; then
+    printf '%s\n' "$versions"
   fi
 }
 
@@ -10164,7 +10230,7 @@ _gos_completions() {
         words="--json"
         ;;
       list)
-        words="--installed --minor --json"
+        words="--installed --minor --supported --json"
         ;;
       rollback)
         words="--dry-run --json"
@@ -10236,7 +10302,7 @@ _gos() {
     'bisect:Binary search Go versions in side-by-side mode to find the first release where a command fails (defaults to GOTOOLCHAIN=local)'
     'check:Check whether newer stable Go or gos releases are available (no install)'
     'current:Show the currently active Go version'
-    'list:List available Go versions (or locally installed ones); --minor keeps the newest per minor'
+    'list:List available Go versions (or locally installed ones); --minor keeps the newest per minor, --supported limits to security-supported lines'
     'platforms:List supported OS/arch archives for a Go version'
     'status:Show an offline dashboard for gos and the active Go'
     'which:Show the active or side-by-side Go binary path'
@@ -10368,7 +10434,7 @@ _gos() {
           _arguments '--json[Output machine-readable JSON]'
           ;;
         list)
-          _arguments '--installed[List locally installed versions]' '--minor[Keep only the newest version per minor]' '--json[Output machine-readable JSON]'
+          _arguments '--installed[List locally installed versions]' '--minor[Keep only the newest version per minor]' '--supported[Limit to security-supported Go release lines]' '--json[Output machine-readable JSON]'
           ;;
         rollback)
           _arguments '--dry-run[Preview the rollback without switching]' '--json[Output machine-readable JSON]'
@@ -10520,7 +10586,7 @@ complete -c gos -n '__gos_needs_command' -a 'each' -d 'Run a command against sev
 complete -c gos -n '__gos_needs_command' -a 'bisect' -d 'Binary search Go versions in side-by-side mode to find the first release where a command fails (defaults to GOTOOLCHAIN=local)'
 complete -c gos -n '__gos_needs_command' -a 'check' -d 'Check whether newer stable Go or gos releases are available (no install)'
 complete -c gos -n '__gos_needs_command' -a 'current' -d 'Show the currently active Go version'
-complete -c gos -n '__gos_needs_command' -a 'list' -d 'List available Go versions (or locally installed ones); --minor keeps the newest per minor'
+complete -c gos -n '__gos_needs_command' -a 'list' -d 'List available Go versions (or locally installed ones); --minor keeps the newest per minor, --supported limits to security-supported lines'
 complete -c gos -n '__gos_needs_command' -a 'platforms' -d 'List supported OS/arch archives for a Go version'
 complete -c gos -n '__gos_needs_command' -a 'status' -d 'Show an offline dashboard for gos and the active Go'
 complete -c gos -n '__gos_needs_command' -a 'which' -d 'Show the active or side-by-side Go binary path'
@@ -10554,6 +10620,7 @@ complete -c gos -n '__gos_using_command use' -l print -d 'Only resolve the proje
 complete -c gos -n '__gos_using_command help' -a '(gos __commands 2>/dev/null)' -d 'gos command'
 complete -c gos -n '__gos_using_command list' -l installed -d 'List locally installed versions'
 complete -c gos -n '__gos_using_command list' -l minor -d 'Keep only the newest version per minor'
+complete -c gos -n '__gos_using_command list' -l supported -d 'Limit to security-supported Go release lines'
 complete -c gos -n '__gos_using_command install platforms' -a '(gos __versions --remote-cached 2>/dev/null)' -d 'Go version'
 complete -c gos -n '__gos_using_command install use' -a 'latest' -d 'Latest stable Go version'
 complete -c gos -n '__gos_using_command use' -a '(gos __versions --remote-cached 2>/dev/null)' -d 'Go version'
@@ -10676,7 +10743,7 @@ each|each [--toolchain <local/inherit>] <v1,v2,...> [--] <command> [args...]|Run
 bisect|bisect --good <v1> --bad <v2> [--pre] [--toolchain <local/inherit>] [--] <command> [args...]|Binary search Go versions in side-by-side mode to find the first release where a command fails (defaults to GOTOOLCHAIN=local)|Project
 check|check|Check whether newer stable Go or gos releases are available (no install)|Inspect
 current|current|Show the currently active Go version|Inspect
-list|list [--installed] [--minor]|List available Go versions (or locally installed ones); --minor keeps the newest per minor|Inspect
+list|list [--installed] [--minor] [--supported]|List available Go versions (or locally installed ones); --minor keeps the newest per minor, --supported limits to security-supported lines|Inspect
 platforms|platforms [version]|List supported OS/arch archives for a Go version|Inspect
 status|status|Show an offline dashboard for gos and the active Go|Inspect
 which|which [version]|Show the active or side-by-side Go binary path|Inspect
