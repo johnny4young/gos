@@ -206,3 +206,59 @@ assert_status 0 "$status" "prune partial lock cleanup" "$output"
 [ -f "${case_dir}/cache/go1.22.0.darwin-arm64.tar.gz.partial" ] || fail "prune removed an active .partial held by a live download"
 rm -rf "${case_dir}/cache/go1.22.0.darwin-arm64.tar.gz.partial.lock"
 pass "prune reclaims stale .partial.lock directories and preserves active partials"
+
+# An install can start between the check of a .partial and its removal. curl then
+# writes to a deleted file, so the install must not have been given that file.
+for clean_command in prune self-uninstall; do
+  case_dir="${test_root}/${clean_command}-during-install"
+  partial="${case_dir}/cache/go1.21.6.darwin-arm64.tar.gz.partial"
+  mkdir -p "${case_dir}/cache" "${case_dir}/bin" "${case_dir}/copy"
+  # A copy, because self-uninstall removes the script it runs from.
+  cp "$script" "${case_dir}/copy/gos"
+  printf 'part1-' | tee "$partial" >"${case_dir}/cache/go1.22.0.darwin-arm64.tar.gz.partial"
+  cat >"${case_dir}/bin/curl" <<'SLOW_CURL'
+#!/usr/bin/env bash
+out="" previous=""
+for arg in "$@"; do
+  [ "$previous" != -o ] || out="$arg"
+  previous="$arg"
+done
+case "${!#}" in *.tar.gz) ;; *) exec "$GOS_TEST_FAKE_CURL" "$@" ;; esac
+exec 3>>"$out"
+: >"$GOS_TEST_CASE_DIR/download.started"
+for ((i = 0; i < 200; i++)); do
+  [ ! -e "$GOS_TEST_CASE_DIR/partial.removed" ] || break
+  sleep 0.05
+done
+printf 'part2\n' >&3
+SLOW_CURL
+  cat >"${case_dir}/bin/rm" <<'RACY_RM'
+#!/usr/bin/env bash
+if [ "${!#}" = "$GOS_TEST_PARTIAL" ] && mkdir "$GOS_TEST_CASE_DIR/racing" 2>/dev/null; then
+  {
+    bash "$GOS_TEST_SCRIPT" install 1.21.6 >"$GOS_TEST_CASE_DIR/install.log" 2>&1
+    echo "$?" >"$GOS_TEST_CASE_DIR/install.status"
+  } &
+  for ((i = 0; i < 200; i++)); do
+    [ ! -e "$GOS_TEST_CASE_DIR/download.started" ] || break
+    sleep 0.05
+  done
+  "$GOS_TEST_REAL_RM" "$@"
+  : >"$GOS_TEST_CASE_DIR/partial.removed"
+  wait
+  exit 0
+fi
+exec "$GOS_TEST_REAL_RM" "$@"
+RACY_RM
+  chmod +x "${case_dir}/bin/curl" "${case_dir}/bin/rm"
+  run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_TEST_CASE_DIR="$case_dir" GOS_TEST_PARTIAL="$partial" GOS_TEST_SCRIPT="$script" \
+    GOS_TEST_FAKE_CURL="${fake_bin}/curl" GOS_TEST_REAL_RM="$(command -v rm)" \
+    bash "${case_dir}/copy/gos" "$clean_command"
+  assert_status 0 "$status" "${clean_command} while an install starts" "$output"
+  [ -e "${case_dir}/download.started" ] || fail "no download started during ${clean_command}: $(cat "${case_dir}/install.log")"
+  [ "$(<"${case_dir}/install.status")" = 0 ] \
+    || fail "${clean_command} broke an install that had just started: $(cat "${case_dir}/install.log")"
+  [ -z "$(find "${case_dir}/cache" -name '*.partial*')" ] || fail "${clean_command} left a .partial or its lock behind"
+done
+pass "prune and self-uninstall do not delete a .partial that an install just started to write"

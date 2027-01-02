@@ -794,7 +794,7 @@ mutating commands serialize via `$GOS_VERSIONS_DIR/.gos-lock` (fail-fast exit
 `5` by default, or set `GOS_LOCK_WAIT=<seconds>` to wait for each locally held
 lock in parallel CI matrices). Lock staleness is judged by pid and host on the
 local machine (locks from another host are reported as `unknown`), so do not
-share a tree across containers or hosts.
+share a tree or `GOS_CACHE_DIR` across containers or hosts.
 Note that `gos uninstall` and `gos uninstall --inactive` only know about the
 invoking root's active and rollback symlinks, so running `gos uninstall --inactive`
 from one root will remove versions that another root still uses.
