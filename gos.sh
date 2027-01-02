@@ -182,13 +182,9 @@ _GOS_FILLING_FROM=""
 _GOS_FILLING_BACKUP=""
 GOS_SUDO_TARGET=""
 _GOS_SUDO_ERR_FILE=""
-_GOS_LOCK_ERR_FILE=""
-_GOS_CAPTURED_STDERR=""
-_GOS_CAPTURED="false"
 _GOS_JSON_FD=1
 _GOS_RESULT_ACTION="unchanged"
 _GOS_RESULT_PREVIOUS=""
-_GOS_RESULT_PREVIOUS_READ="false"
 _GOS_SELF_UPDATE_STAGED=""
 _GOS_SELF_UPDATE_SUDO="false"
 _GOS_STAGING_DIR=""
@@ -254,13 +250,6 @@ _gos_cleanup_sudo_err_file() {
   _GOS_SUDO_ERR_FILE=""
 }
 
-_gos_cleanup_lock_err_file() {
-  if [ -n "$_GOS_LOCK_ERR_FILE" ] && [ -f "$_GOS_LOCK_ERR_FILE" ] && [ ! -L "$_GOS_LOCK_ERR_FILE" ]; then
-    rm -f -- "$_GOS_LOCK_ERR_FILE"
-  fi
-  _GOS_LOCK_ERR_FILE=""
-}
-
 _gos_cleanup_staging_dir() {
   local dir="$_GOS_STAGING_DIR"
   if [ -n "$dir" ] && [ -d "$dir" ]; then
@@ -313,7 +302,6 @@ _gos_cleanup_tmp() {
   fi
   _gos_release_lock
   _gos_cleanup_sudo_err_file
-  _gos_cleanup_lock_err_file
   _gos_finish_status "$status"
 }
 trap _gos_cleanup_tmp EXIT
@@ -681,42 +669,6 @@ _gos_printable() {
     | LC_ALL=C sed $'s/\302[\200-\237]/?/g; s/\342\200[\250-\256]/?/g; s/\342\201[\246-\251]/?/g'
 }
 
-# Replace invalid UTF-8 byte sequences with `?` while preserving valid UTF-8.
-_gos_utf8_clean() {
-  local LC_ALL=C text="$1"
-  case "$text" in
-    *[$'\200'-$'\377']*) ;;
-    *)
-      printf '%s' "$text"
-      return
-      ;;
-  esac
-  local out="" i len="${#text}"
-  for ((i = 0; i < len; i++)); do
-    case "${text:i:4}" in
-      [$'\001'-$'\177']*)
-        out="${out}${text:i:1}"
-        ;;
-      [$'\302'-$'\337'][$'\200'-$'\277']*)
-        out="${out}${text:i:2}"
-        i=$((i + 1))
-        ;;
-      $'\340'[$'\240'-$'\277'][$'\200'-$'\277']* | [$'\341'-$'\354'$'\356'$'\357'][$'\200'-$'\277'][$'\200'-$'\277']* | $'\355'[$'\200'-$'\237'][$'\200'-$'\277']*)
-        out="${out}${text:i:3}"
-        i=$((i + 2))
-        ;;
-      $'\360'[$'\220'-$'\277'][$'\200'-$'\277'][$'\200'-$'\277'] | [$'\361'-$'\363'][$'\200'-$'\277'][$'\200'-$'\277'][$'\200'-$'\277'] | $'\364'[$'\200'-$'\217'][$'\200'-$'\277'][$'\200'-$'\277'])
-        out="${out}${text:i:4}"
-        i=$((i + 3))
-        ;;
-      *)
-        out="${out}?"
-        ;;
-    esac
-  done
-  printf '%s' "$out"
-}
-
 # Cut long external text, which Bash 3.2 is slow to substitute in. The mark keeps a cut
 # version from looking valid, and no partial UTF-8 character is left before it.
 _gos_cut_text() {
@@ -812,21 +764,9 @@ _gos_warning() {
 
 # Recognize output mode without validating or consuming the arguments.
 _gos_detect_json_args() {
-  local cmd="$1"
-  shift
-  local arg skip="false"
+  local arg
   for arg in "$@"; do
-    if [ "$skip" = "true" ]; then
-      skip="false"
-      continue
-    fi
-    case "$arg" in
-      --) break ;;
-      --from-file | --sha256)
-        [ "$cmd" = "install" ] && skip="true"
-        ;;
-      --json) GOS_OUTPUT_JSON=1 ;;
-    esac
+    if [ "$arg" = "--json" ]; then GOS_OUTPUT_JSON=1; fi
   done
 }
 
@@ -2172,76 +2112,35 @@ _gos_is_root() {
   [ "$uid" = "0" ]
 }
 
-# Run a command while capturing its stderr into a short-lived file so lock
-# failures can classify sudo refusals without wrapping sudo in $( ).
-_gos_run_capturing_stderr() {
-  local rc=0 err_parent="${TMPDIR:-/tmp}"
-  _GOS_CAPTURED_STDERR="" _GOS_CAPTURED="false"
-  _GOS_LOCK_ERR_FILE=""
-  if _gos_is_root; then
-    if ! err_parent=$(_gos_root_only_dir "$err_parent"); then
-      err_parent=$(_gos_root_only_dir /tmp) || err_parent=""
-    fi
-    if [ -n "$err_parent" ]; then
-      _GOS_LOCK_ERR_FILE=$(mktemp "${err_parent%/}/gos.XXXXXX" 2>/dev/null) || _GOS_LOCK_ERR_FILE=""
-    fi
-  else
-    case "$err_parent" in
-      /*) ;;
-      *) err_parent="./${err_parent}" ;;
-    esac
-    _GOS_LOCK_ERR_FILE=$(mktemp "${err_parent%/}/gos.XXXXXX" 2>/dev/null) || _GOS_LOCK_ERR_FILE=""
-    if [ -z "$_GOS_LOCK_ERR_FILE" ] && [ "${err_parent%/}" != "/tmp" ]; then
-      _GOS_LOCK_ERR_FILE=$(mktemp "/tmp/gos.XXXXXX" 2>/dev/null) || _GOS_LOCK_ERR_FILE=""
-    fi
-  fi
-  "$@" 2>"${_GOS_LOCK_ERR_FILE:-/dev/null}" || rc=$?
-  if [ -n "$_GOS_LOCK_ERR_FILE" ] && [ -r "$_GOS_LOCK_ERR_FILE" ]; then
-    _GOS_CAPTURED_STDERR=$(<"$_GOS_LOCK_ERR_FILE")
-    _GOS_CAPTURED="true"
-  fi
-  _gos_cleanup_lock_err_file
-  return "$rc"
-}
-
-# Classify a failed lock or lock-parent creation using captured stderr.
+# Report a failed lock or lock-parent creation from its captured output. It is a
+# permission error only when sudo never got to run mkdir.
 _gos_fail_unwritable() {
-  local path="$1" prefix="$2" line ran="" said="" first="" detail="" permission="false" has_sudo="true"
-  while IFS= read -r line || [ -n "$line" ]; do
-    [ -n "$line" ] || continue
-    [ -n "$first" ] || first="$line"
+  local path="$1" prefix="$2" output="$3" line ran="" said="" first="" detail permission="false"
+  while IFS= read -r line; do
     case "$line" in
       mkdir:* | /*/mkdir:*) [ -n "$ran" ] || ran="$line" ;;
       sudo:*) said="$line" ;;
+      *) [ -n "$first" ] || first="$line" ;;
     esac
-  done <<<"$_GOS_CAPTURED_STDERR"
-  if [ -n "$ran" ]; then
-    detail="$ran"
-  elif _gos_is_root; then
-    detail=""
-  else
+  done <<<"$output"
+  detail="${ran:-$first}"
+  if [ -z "$ran" ] && ! _gos_is_root; then
     detail="${said:-$first}"
     if _gos_needs_sudo "$path"; then
-      if ! command -v sudo &>/dev/null; then
-        has_sudo="false"
-        detail="sudo is not installed"
-      fi
-      if { [ "$_GOS_CAPTURED" = "true" ] || [ "$has_sudo" = "false" ]; } && [ ! -e "$path" ] && [ ! -L "$path" ]; then
-        permission="true"
-      fi
+      command -v sudo &>/dev/null || detail="sudo is not installed"
+      if [ ! -e "$path" ] && [ ! -L "$path" ]; then permission="true"; fi
     fi
   fi
   detail="${detail%$'\r'}"
-  detail="${detail%.}"
-  [ -z "$detail" ] || detail=$(_gos_printable "$(_gos_utf8_clean "$(_gos_cut_text "$detail")")")
+  detail=$(_gos_printable "$(_gos_cut_text "${detail%.}")")
+  # JSON must be UTF-8, and sudo writes in the user's locale.
+  if ! printf '%s' "$detail" | iconv -f UTF-8 -t UTF-8 &>/dev/null; then
+    detail=$(printf '%s' "$detail" | LC_ALL=C tr '\200-\377' '?')
+  fi
   if [ "$permission" = "true" ]; then
-    local suffix=""
-    [ -z "$detail" ] || suffix=" (${detail})"
-    _gos_fail permission "${prefix}: writing there needs sudo, which failed or is not available${suffix}. Use a location you own (for Go: export GOS_HOME=\"\$HOME/.gos\") or run gos from a terminal where sudo can ask for your password."
-  elif [ -n "$detail" ]; then
-    _gos_error "${prefix}: ${detail}"
+    _gos_fail permission "${prefix}: writing there needs sudo, which failed or is not available${detail:+ (${detail})}. Use a location you own (for Go: export GOS_HOME=\"\$HOME/.gos\") or run gos from a terminal where sudo can ask for your password."
   else
-    _gos_error "${prefix}."
+    _gos_error "${prefix}${detail:+: ${detail}}."
   fi
 }
 
@@ -2654,7 +2553,7 @@ _gos_report_existing_lock() {
 _gos_acquire_lock_path() {
   local lock_dir="$1" slot="$2" create_parent="${3:-true}"
   local lock_parent existing_parent pid_file host_file wait_seconds deadline waited="false"
-  local lock_raw lock_state local_host="" pid_written_var
+  local lock_raw lock_state local_host="" pid_written_var mkdir_output
   _gos_validate_lock_wait || return 1
   # Force base 10 so leading zeros are not read as octal.
   wait_seconds=$((10#$GOS_LOCK_WAIT))
@@ -2672,20 +2571,20 @@ _gos_acquire_lock_path() {
     return 1
   fi
   if [ ! -d "$lock_parent" ]; then
-    if ! _gos_run_capturing_stderr _gos_ensure_dir "$lock_parent"; then
-      _gos_fail_unwritable "$lock_parent" "failed to create parent directory for gos lock: ${lock_parent}"
+    if ! mkdir_output=$(_gos_ensure_dir "$lock_parent" 2>&1); then
+      _gos_fail_unwritable "$lock_parent" "failed to create parent directory for gos lock: ${lock_parent}" "$mkdir_output"
       return 1
     fi
-    [ -z "$_GOS_CAPTURED_STDERR" ] || printf '%s\n' "$_GOS_CAPTURED_STDERR" >&2
+    [ -z "$mkdir_output" ] || printf '%s\n' "$mkdir_output" >&2
   fi
 
   deadline=$((SECONDS + wait_seconds))
   while :; do
     mkdir "$lock_dir" 2>/dev/null && break
     if [ ! -d "$lock_dir" ]; then
-      _gos_run_capturing_stderr _gos_sudo_for "$lock_dir" mkdir -m 0755 "$lock_dir" && break
+      mkdir_output=$(_gos_sudo_for "$lock_dir" mkdir -m 0755 "$lock_dir" 2>&1) && break
       if [ ! -d "$lock_dir" ]; then
-        _gos_fail_unwritable "$lock_dir" "could not create gos lock at ${lock_dir}"
+        _gos_fail_unwritable "$lock_dir" "could not create gos lock at ${lock_dir}" "$mkdir_output"
         return 1
       fi
     fi
@@ -4220,12 +4119,6 @@ _gos_discard_partial_slot() {
   _GOS_FILLING_SLOT=""
 }
 
-# Activate a new Go installation transactionally: back up whatever occupies
-# GOS_INSTALL_DIR, put the new tree in place, validate it runs, and either save
-# the displaced install for rollback or restore it on any failure. The single
-# activation step differs by mode:
-#   move  — rename a staged directory into place (flat layout)
-#   link  — symlink GOS_INSTALL_DIR at a version directory (side-by-side layout)
 _gos_slot_version() {
   local v=""
   if [ -x "${GOS_INSTALL_DIR}/bin/go" ]; then
@@ -4236,11 +4129,15 @@ _gos_slot_version() {
 
 _gos_record_previous_version() {
   _gos_json_enabled || return 0
-  [ "$_GOS_RESULT_PREVIOUS_READ" = "false" ] || return 0
   _GOS_RESULT_PREVIOUS=$(_gos_slot_version)
-  _GOS_RESULT_PREVIOUS_READ="true"
 }
 
+# Activate a new Go installation transactionally: back up whatever occupies
+# GOS_INSTALL_DIR, put the new tree in place, validate it runs, and either save
+# the displaced install for rollback or restore it on any failure. The single
+# activation step differs by mode:
+#   move  — rename a staged directory into place (flat layout)
+#   link  — symlink GOS_INSTALL_DIR at a version directory (side-by-side layout)
 # Both share the exact same crash-safety flow so it can never drift between them.
 _gos_activate_install() {
   local activate_kind="$1" source="$2"
@@ -11058,10 +10955,10 @@ main() {
   # argument can fail. Never scan run/each: their remaining arguments belong
   # to the child command, whose --json must pass through unchanged.
   case "$cmd" in
-    --version | -V | -v) _gos_detect_json_args "$cmd" "$@" ;;
+    --version | -V | -v) _gos_detect_json_args "$@" ;;
     *)
       case "$GOS_JSON_COMMANDS" in
-        *" ${cmd} "*) _gos_detect_json_args "$cmd" "$@" ;;
+        *" ${cmd} "*) _gos_detect_json_args "$@" ;;
       esac
       ;;
   esac
