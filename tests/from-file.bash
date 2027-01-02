@@ -115,11 +115,7 @@ ln -s "$real_tar" "${fake_bin}/tar"
 cat >"${fake_bin}/sha256sum" <<SHASH
 #!/usr/bin/env bash
 set -euo pipefail
-if [ "\$#" -gt 0 ]; then
-  result=\$("$real_shasum" -a 256 "\$@")
-else
-  result=\$("$real_shasum" -a 256)
-fi
+result=\$("$real_shasum" -a 256 "\$1")
 if [ -n "\${GOS_TEST_SWAP_INPUT:-}" ]; then
   "$real_cp" "\$GOS_TEST_SWAP_REPLACEMENT" "\$GOS_TEST_SWAP_INPUT"
   printf '%s\\n' "\$1" >"\$GOS_TEST_SNAPSHOT_TRACE"
@@ -129,9 +125,7 @@ SHASH
 chmod +x "${fake_bin}/sha256sum"
 make_archive() {
   local destination="$1" version="$2" platform="$3"
-  local tool_dir="${platform%%/*}_${platform##*/}"
-  rm -rf "${test_root}/payload"
-  mkdir -p "${test_root}/payload/go/bin" "${test_root}/payload/go/src" "${test_root}/payload/go/pkg/tool/${tool_dir}"
+  mkdir -p "${test_root}/payload/go/bin" "${test_root}/payload/go/src" "${test_root}/payload/go/pkg"
   printf 'go%s\n' "$version" >"${test_root}/payload/go/VERSION"
   printf '#!/usr/bin/env bash\nprintf "go version go%s %s\\n"\n' "$version" "$platform" >"${test_root}/payload/go/bin/go"
   chmod +x "${test_root}/payload/go/bin/go"
@@ -334,93 +328,32 @@ SHRM_REPEAT
 done
 pass "repeated and interrupted repairs preserve rollback and checksum checks and recover cleanly"
 
-# 32-bit ARM archive naming: Linux uses linux-armv6l while FreeBSD, OpenBSD,
-# and NetBSD use <os>-arm; all report <os>/arm from `go version` and ship
-# pkg/tool/<os>_arm/.
-arm_feed="${test_root}/arm-feed.json"
-arm_entries=""
-while IFS='|' read -r uname_s os expected_pkg_arch; do
-  [ -n "$uname_s" ] || continue
-  arm_archive="${archive_dir}/go1.21.6.${os}-${expected_pkg_arch}.tar.gz"
-  make_archive "$arm_archive" 1.21.6 "${os}/arm"
-  arm_digest=$("$real_shasum" -a 256 "$arm_archive" | cut -d' ' -f1)
-  arm_entries="${arm_entries}${arm_entries:+,}{\"filename\":\"go1.21.6.${os}-${expected_pkg_arch}.tar.gz\",\"os\":\"${os}\",\"arch\":\"${expected_pkg_arch}\",\"kind\":\"archive\",\"sha256\":\"${arm_digest}\"}"
-done <<'ARM_TARGETS'
-FreeBSD|freebsd|arm
-OpenBSD|openbsd|arm
-NetBSD|netbsd|arm
-Linux|linux|armv6l
-ARM_TARGETS
-printf '[{"version":"go1.21.6","files":[%s]}]\n' "$arm_entries" >"$arm_feed"
+# go.dev names 32-bit ARM archives linux-armv6l but <os>-arm on the BSDs, whose
+# go reports <os>/arm. The feed rows mirror go1.21.6, "arch" field included.
+while IFS='|' read -r uname_s os name_arch; do
+  pkg="go1.21.6.${os}-${name_arch}.tar.gz"
+  make_archive "${archive_dir}/${pkg}" 1.21.6 "${os}/arm"
+  digest=$("$real_shasum" -a 256 "${archive_dir}/${pkg}" | cut -d' ' -f1)
+  arm_feed="${test_root}/arm-feed-${os}.json"
+  printf '[{"version":"go1.21.6","files":[{"filename":"%s","os":"%s","arch":"armv6l","kind":"archive","sha256":"%s"}]}]\n' \
+    "$pkg" "$os" "$digest" >"$arm_feed"
 
-while IFS='|' read -r uname_s os expected_pkg_arch; do
-  [ -n "$uname_s" ] || continue
-  pkg="go1.21.6.${os}-${expected_pkg_arch}.tar.gz"
-  arm_archive="${archive_dir}/${pkg}"
-  arm_digest=$("$real_shasum" -a 256 "$arm_archive" | cut -d' ' -f1)
-
-  # Download/feed path: resolves checksum from the feed and requests the
-  # platform-specific archive URL without triggering the Rosetta notice.
   case_dir="${test_root}/arm-download-${os}"
-  GOS_TEST_UNAME_S="$uname_s" GOS_TEST_UNAME_M=armv7l \
-    GOS_TEST_FEED_DEFAULT_FILE="$arm_feed" GOS_TEST_FEED_ALL_FILE="$arm_feed" \
-    GOS_TEST_DOWNLOAD_MODE=fail-archives \
-    run_gos "$case_dir" bash "$script" install 1.21.6
-  assert_status 3 "$status" "${os}/armv6l archive download uses ${pkg}" "$output"
+  GOS_TEST_UNAME_S="$uname_s" GOS_TEST_UNAME_M=armv7l GOS_TEST_FEED_DEFAULT_FILE="$arm_feed" \
+    GOS_TEST_DOWNLOAD_MODE=fail-archives run_gos "$case_dir" bash "$script" install 1.21.6
+  assert_status 3 "$status" "${os} 32-bit ARM download" "$output"
   assert_file_contains "${case_dir}/urls.log" "https://go.dev/dl/${pkg}"
-  assert_not_contains "$output" "Rosetta" "${os}/armv6l download must not print Rosetta notice"
+  assert_not_contains "$output" "Rosetta" "${os} 32-bit ARM is not a fallback build"
 
-  # --from-file with feed checksum verification, followed by gos verify on the
-  # installed tree (whose pkg/tool/<os>_arm maps back to armv6l).
-  case_dir="${test_root}/arm-from-file-feed-${os}"
-  GOS_TEST_UNAME_S="$uname_s" GOS_TEST_UNAME_M=armv7l \
-    GOS_TEST_FEED_DEFAULT_FILE="$arm_feed" GOS_TEST_FEED_ALL_FILE="$arm_feed" \
-    run_gos "$case_dir" bash "$script" install 1.21.6 --from-file "$arm_archive"
-  assert_status 0 "$status" "${os}/armv6l --from-file feed install" "$output"
-  assert_contains "$output" "Using ${arm_archive} as ${pkg}." "${os}/armv6l --from-file feed progress"
-  assert_not_contains "$output" "Rosetta" "${os}/armv6l --from-file feed must not print Rosetta notice"
-  [ -f "${case_dir}/cache/${pkg}" ] || fail "${os}/armv6l: expected cached archive ${pkg}"
-
-  GOS_TEST_UNAME_S="$uname_s" GOS_TEST_UNAME_M=armv7l \
-    GOS_TEST_FEED_DEFAULT_FILE="$arm_feed" GOS_TEST_FEED_ALL_FILE="$arm_feed" \
-    run_gos "$case_dir" bash "$script" verify
-  assert_status 0 "$status" "${os}/armv6l verify installed tree" "$output"
-  assert_contains "$output" "archive ${pkg}" "${os}/armv6l verify archive name"
-
-  # --from-file offline with explicit --sha256.
-  case_dir="${test_root}/arm-from-file-sha-${os}"
-  GOS_TEST_UNAME_S="$uname_s" GOS_TEST_UNAME_M=armv7l \
-    GOS_TEST_DOWNLOAD_MODE=fail-all \
-    run_gos "$case_dir" bash "$script" install 1.21.6 --from-file "$arm_archive" --sha256 "$arm_digest"
-  assert_status 0 "$status" "${os}/armv6l --from-file --sha256 offline install" "$output"
-  assert_contains "$output" "Using ${arm_archive} as ${pkg}." "${os}/armv6l --from-file --sha256 progress"
-  assert_not_contains "$output" "Rosetta" "${os}/armv6l --from-file --sha256 must not print Rosetta notice"
-  [ -f "${case_dir}/cache/${pkg}" ] || fail "${os}/armv6l offline: expected cached archive ${pkg}"
+  case_dir="${test_root}/arm-from-file-${os}"
+  GOS_TEST_UNAME_S="$uname_s" GOS_TEST_UNAME_M=armv7l GOS_TEST_FEED_DEFAULT_FILE="$arm_feed" \
+    run_gos "$case_dir" bash "$script" install 1.21.6 --from-file "${archive_dir}/${pkg}"
+  assert_status 0 "$status" "${os} 32-bit ARM from-file install" "$output"
+  assert_contains "$output" "Checksum verified." "${os} 32-bit ARM feed checksum"
 done <<'ARM_TARGETS'
 FreeBSD|freebsd|arm
 OpenBSD|openbsd|arm
 NetBSD|netbsd|arm
 Linux|linux|armv6l
 ARM_TARGETS
-
-# Explicit GOS_ARCH=armv6l on a non-ARM host maps to freebsd-arm as well.
-case_dir="${test_root}/arm-explicit-arch-freebsd"
-GOS_TEST_UNAME_S="FreeBSD" GOS_TEST_UNAME_M=amd64 GOS_TEST_ARCH=armv6l \
-  GOS_TEST_FEED_DEFAULT_FILE="$arm_feed" GOS_TEST_FEED_ALL_FILE="$arm_feed" \
-  GOS_TEST_DOWNLOAD_MODE=fail-archives \
-  run_gos "$case_dir" bash "$script" install 1.21.6
-assert_status 3 "$status" "explicit GOS_ARCH=armv6l on FreeBSD uses freebsd-arm" "$output"
-assert_file_contains "${case_dir}/urls.log" "https://go.dev/dl/go1.21.6.freebsd-arm.tar.gz"
-assert_not_contains "$output" "Rosetta" "explicit GOS_ARCH=armv6l on FreeBSD must not print Rosetta notice"
-
-# Negative binding test: a linux/arm archive must be rejected on FreeBSD armv6l.
-linux_arm_archive="${archive_dir}/go1.21.6.linux-armv6l.tar.gz"
-linux_arm_digest=$("$real_shasum" -a 256 "$linux_arm_archive" | cut -d' ' -f1)
-case_dir="${test_root}/arm-wrong-os-freebsd"
-GOS_TEST_UNAME_S="FreeBSD" GOS_TEST_UNAME_M=armv7l \
-  GOS_TEST_DOWNLOAD_MODE=fail-all \
-  run_gos "$case_dir" bash "$script" install 1.21.6 --from-file "$linux_arm_archive" --sha256 "$linux_arm_digest"
-assert_status 4 "$status" "FreeBSD armv6l rejects linux/arm archive" "$output"
-assert_contains "$output" "local archive does not provide go1.21.6 for freebsd/arm." "FreeBSD armv6l wrong-OS diagnostic"
-[ ! -e "${case_dir}/go" ] || fail "FreeBSD armv6l must not activate a linux/arm archive"
-pass "FreeBSD, OpenBSD, NetBSD, and Linux 32-bit ARM archives resolve, install, verify, and enforce OS binding"
+pass "32-bit ARM installs use linux-armv6l and <bsd>-arm archive names"

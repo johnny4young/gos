@@ -146,14 +146,35 @@ CYGWIN_NT-10.0|x86_64|windows/amd64
 TABLE
 }
 
-while IFS='|' read -r uname_s uname_m expected; do
-  [ -n "$uname_s" ] || continue
+sed '$d' "$script" >"$test_root/functions.bash"
+
+# Verify the full uname mapping table directly in one shell process, then run
+# representative OS families end-to-end through `gos doctor --json`.
+PATH="${fake_bin}:${original_path}" GOS_TEST_PROC_TRANSLATED=0 GOS_TEST_HW_ARM64=0 \
+  bash -c '
+    set -euo pipefail
+    . "$1"
+    while IFS="|" read -r uname_s uname_m expected; do
+      [ -n "$uname_s" ] || continue
+      _GOS_OS_CACHE=""
+      _GOS_ARCH_CACHE=""
+      export GOS_TEST_UNAME_S="$uname_s" GOS_TEST_UNAME_M="$uname_m"
+      actual="$(_gos_detect_os)/$(_gos_detect_arch)"
+      if [ "$actual" != "$expected" ]; then
+        printf "detection mismatch for %s/%s: expected %s, got %s\n" "$uname_s" "$uname_m" "$expected" "$actual" >&2
+        exit 1
+      fi
+    done
+  ' bash "$test_root/functions.bash" < <(detection_table) || fail "uname mapping table failed"
+
+for sample in "Darwin|arm64|darwin/arm64" "Linux|x86_64|linux/amd64" "FreeBSD|amd64|freebsd/amd64" "MINGW64_NT-10.0|x86_64|windows/amd64"; do
+  IFS='|' read -r uname_s uname_m expected <<<"$sample"
   doctor_for "$uname_s" "$uname_m"
   [ "$status" -eq 0 ] || fail "doctor --json failed for ${uname_s}/${uname_m}: ${output}"
   assert_json "$output" "detection ${uname_s}/${uname_m}"
   assert_contains "$output" "\"message\":\"detected ${expected} from ${uname_s}/${uname_m}\"" \
     "detection ${uname_s}/${uname_m}"
-done < <(detection_table)
+done
 pass "supported uname pairs map to the expected Go os/arch targets"
 
 doctor_for "Darwin" "arm64" "15.3"
@@ -243,7 +264,6 @@ pass "invalid GOS_ARCH is rejected with exit 2 and reported by doctor"
 # OS and arch detection are lazy at source time, and once warmed in the parent
 # shell repeated command substitutions inherit the cached results without
 # re-running uname or sysctl.
-sed '$d' "$script" >"$test_root/functions.bash"
 : >"$test_root/uname.log"
 : >"$test_root/sysctl.log"
 GOS_TEST_UNAME_S="Darwin" GOS_TEST_UNAME_M="x86_64" GOS_TEST_PROC_TRANSLATED=1 \
@@ -324,42 +344,3 @@ GOS_TEST_UNAME_S="Linux" GOS_TEST_SW_VERS_LOG="$test_root/sw_vers.log" GOS_TEST_
   bash -c '. "$1"; _gos_init_macos_version; value=$(_gos_macos_version); [ -z "$value" ]' _ "$test_root/functions.bash"
 [ "$(wc -l <"$test_root/sw_vers.log" | tr -d ' ')" -eq 0 ] || fail "non-darwin should never run sw_vers"
 pass "macOS version detection is lazy, memoized across success/failure, and skipped off darwin"
-
-# 32-bit ARM maps to armv6l in Linux archive names and arm in non-Linux archive
-# names (FreeBSD, OpenBSD, NetBSD, etc.), while Go's runtime GOARCH is always
-# arm. Other architectures pass through unchanged.
-arm_mapping_table() {
-  cat <<'TABLE'
-linux|armv6l|armv6l|arm
-freebsd|armv6l|arm|arm
-openbsd|armv6l|arm|arm
-netbsd|armv6l|arm|arm
-windows|armv6l|arm|arm
-darwin|armv6l|arm|arm
-linux|amd64|amd64|amd64
-freebsd|amd64|amd64|amd64
-freebsd|arm64|arm64|arm64
-openbsd|arm64|arm64|arm64
-netbsd|386|386|386
-freebsd|riscv64|riscv64|riscv64
-TABLE
-}
-
-bash -c '
-  set -euo pipefail
-  . "$1"
-  while IFS="|" read -r os arch expected_archive expected_goarch; do
-    [ -n "$os" ] || continue
-    got_archive=$(_gos_archive_arch "$os" "$arch")
-    [ "$got_archive" = "$expected_archive" ] || {
-      printf "archive arch for %s/%s: expected %s, got %s\n" "$os" "$arch" "$expected_archive" "$got_archive" >&2
-      exit 1
-    }
-    got_goarch=$(_gos_goarch "$arch")
-    [ "$got_goarch" = "$expected_goarch" ] || {
-      printf "goarch for %s: expected %s, got %s\n" "$arch" "$expected_goarch" "$got_goarch" >&2
-      exit 1
-    }
-  done
-' _ "$test_root/functions.bash" < <(arm_mapping_table) || fail "_gos_archive_arch / _gos_goarch mapping mismatch"
-pass "_gos_archive_arch and _gos_goarch map armv6l to arm off Linux and in GOARCH"

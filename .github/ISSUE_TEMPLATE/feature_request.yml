@@ -29,9 +29,12 @@ body:
       label: Area
       options:
         - installer
+        - side-by-side / run / each / bisect
         - rollback
         - checksum/security
         - cache
+        - github-action
+        - json / agent-cli
         - platform support
         - completions
         - packaging
