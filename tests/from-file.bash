@@ -327,3 +327,33 @@ SHRM_REPEAT
   fi
 done
 pass "repeated and interrupted repairs preserve rollback and checksum checks and recover cleanly"
+
+# go.dev names 32-bit ARM archives linux-armv6l but <os>-arm on the BSDs, whose
+# go reports <os>/arm. The feed rows mirror go1.21.6, "arch" field included.
+while IFS='|' read -r uname_s os name_arch; do
+  pkg="go1.21.6.${os}-${name_arch}.tar.gz"
+  make_archive "${archive_dir}/${pkg}" 1.21.6 "${os}/arm"
+  digest=$("$real_shasum" -a 256 "${archive_dir}/${pkg}" | cut -d' ' -f1)
+  arm_feed="${test_root}/arm-feed-${os}.json"
+  printf '[{"version":"go1.21.6","files":[{"filename":"%s","os":"%s","arch":"armv6l","kind":"archive","sha256":"%s"}]}]\n' \
+    "$pkg" "$os" "$digest" >"$arm_feed"
+
+  case_dir="${test_root}/arm-download-${os}"
+  GOS_TEST_UNAME_S="$uname_s" GOS_TEST_UNAME_M=armv7l GOS_TEST_FEED_DEFAULT_FILE="$arm_feed" \
+    GOS_TEST_DOWNLOAD_MODE=fail-archives run_gos "$case_dir" bash "$script" install 1.21.6
+  assert_status 3 "$status" "${os} 32-bit ARM download" "$output"
+  assert_file_contains "${case_dir}/urls.log" "https://go.dev/dl/${pkg}"
+  assert_not_contains "$output" "Rosetta" "${os} 32-bit ARM is not a fallback build"
+
+  case_dir="${test_root}/arm-from-file-${os}"
+  GOS_TEST_UNAME_S="$uname_s" GOS_TEST_UNAME_M=armv7l GOS_TEST_FEED_DEFAULT_FILE="$arm_feed" \
+    run_gos "$case_dir" bash "$script" install 1.21.6 --from-file "${archive_dir}/${pkg}"
+  assert_status 0 "$status" "${os} 32-bit ARM from-file install" "$output"
+  assert_contains "$output" "Checksum verified." "${os} 32-bit ARM feed checksum"
+done <<'ARM_TARGETS'
+FreeBSD|freebsd|arm
+OpenBSD|openbsd|arm
+NetBSD|netbsd|arm
+Linux|linux|armv6l
+ARM_TARGETS
+pass "32-bit ARM installs use linux-armv6l and <bsd>-arm archive names"

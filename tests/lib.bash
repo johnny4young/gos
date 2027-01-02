@@ -180,6 +180,71 @@ FAKE_GH
   chmod +x "${dir}/gh"
 }
 
+# Usage: write_fake_owner_stat <dir>. Paths below GOS_TEST_USER_DIR belong to
+# uid 1000, and everything else to root.
+write_fake_owner_stat() {
+  local real_stat
+  real_stat="$(command -v stat)"
+  cat >"${1}/stat" <<FAKE_STAT
+#!/usr/bin/env bash
+[ "\${2:-}" = "%u" ] || exec "${real_stat}" "\$@"
+case "\$3/" in
+  "\${GOS_TEST_USER_DIR:-none}"/*) echo 1000 ;;
+  *) echo 0 ;;
+esac
+FAKE_STAT
+  chmod +x "${1}/stat"
+}
+
+# Usage: set_tmpdir_scenario <scenario> <case-dir>. Sets tmpdir, uid and user_dir
+# for a run with the fake id and stat, and what assert_tmpdir_scenario expects.
+# Fails where the scenario cannot happen.
+# shellcheck disable=SC2034 # tmpdir, uid and user_dir are for the caller.
+set_tmpdir_scenario() {
+  # Windows has no uid 0, and its modes do not say who can write.
+  case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) [ "$1" = "nonroot" ] || return 1 ;; esac
+  mkdir -p "${2}/home/tmp"
+  chmod 0755 "$2" "${2}/home" "${2}/home/tmp"
+  user_dir="$(cd "${2}/home" && pwd -P)"
+  tmpdir="${user_dir}/tmp" uid=0 expected_tmpdir="/tmp"
+  case "$1" in
+    user) expected_warning="another account can change TMPDIR (${tmpdir}), so root uses /tmp" ;;
+    root-only)
+      user_dir="" expected_warning="" expected_tmpdir="$tmpdir"
+      ;;
+    nonroot) uid=1000 expected_warning="" expected_tmpdir="$tmpdir" ;;
+    not-a-dir)
+      tmpdir="${tmpdir}/missing"
+      expected_warning="TMPDIR (${tmpdir}) is not a directory, so root uses /tmp"
+      ;;
+    shared-tmp)
+      tmpdir="/tmp/" user_dir="$(cd /tmp && pwd -P)"
+      expected_warning="root works in /tmp, which another account can change"
+      ;;
+  esac
+}
+
+# Usage: assert_tmpdir_scenario <output> <curl arguments> <TMPDIR curl got> <name>.
+assert_tmpdir_scenario() {
+  # A file directly in a /tmp work directory; the suite's own root can be in /tmp.
+  local in_tmp='-o /tmp/tmp\.[^/ ]+/[^/ ]+ '
+  [ "$3" = "$expected_tmpdir" ] || fail "${4}: child tools got TMPDIR='${3}', not '${expected_tmpdir}'"
+  if [ -n "$expected_warning" ]; then
+    assert_contains "$1" "$expected_warning" "$4"
+    [ "$(grep -c '^Warning: .*/tmp' <<<"$1")" -eq 1 ] || fail "${4}: expected one TMPDIR warning: ${1}"
+  else
+    assert_not_contains "$1" "root uses /tmp" "$4"
+    assert_not_contains "$1" "root works in /tmp" "$4"
+  fi
+  if [ "$expected_tmpdir" = "/tmp" ]; then
+    grep -qE -e "$in_tmp" <<<"$2" || fail "${4}: did not work in /tmp: ${2}"
+  else
+    ! grep -qE -e "$in_tmp" <<<"$2" || fail "${4}: worked in /tmp: ${2}"
+    [ "$uid" != "0" ] || assert_contains "$2" "-o ${expected_tmpdir}/tmp." "$4"
+    [ -z "$(ls -A "$expected_tmpdir")" ] || fail "${4}: left files in ${expected_tmpdir}"
+  fi
+}
+
 # True when this filesystem actually denies a write into a mode 555 directory,
 # leaving the directory writable again either way. Cases that turn a denied
 # write into an assertion have to probe first: root ignores the bit, and the
