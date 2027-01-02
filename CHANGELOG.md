@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.
 
+### Fixed
+
+- **Security:** `scripts/update-homebrew-tap.sh` now keeps `StrictHostKeyChecking=yes` by falling back to GitHub's pinned SSH host keys when `api.github.com/meta` is unreachable (removing the `accept-new` fallback), and skips with a warning instead of downgrading the Homebrew tap when an older release is republished.
+
 ## [1.14.0] - 2026-12-25
 
 ### Added
