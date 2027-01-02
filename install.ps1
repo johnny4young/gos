@@ -42,6 +42,42 @@ function New-TempDir {
   return $path
 }
 
+# HTTPS only, even across redirects, like curl --proto-redir in install.sh:
+# Windows PowerShell's Invoke-WebRequest follows a redirect to plain HTTP.
+function Open-HttpsResponse {
+  param([Uri]$Uri)
+
+  # People behind a proxy set it for this cmdlet in $PSDefaultParameterValues.
+  # A local function with its name makes PowerShell apply those defaults here.
+  function Invoke-WebRequest {
+    [CmdletBinding()]
+    param([Uri]$Proxy, [PSCredential]$ProxyCredential, [switch]$ProxyUseDefaultCredentials)
+    if (-not $Proxy) { return }
+    $webProxy = New-Object Net.WebProxy $Proxy
+    if ($ProxyCredential) { $webProxy.Credentials = $ProxyCredential.GetNetworkCredential() }
+    elseif ($ProxyUseDefaultCredentials) { $webProxy.UseDefaultCredentials = $true }
+    return $webProxy
+  }
+  $proxy = Invoke-WebRequest
+
+  for ($redirects = 0; $redirects -le 5; $redirects++) {
+    if ($Uri.Scheme -ne 'https') { throw "Refusing a non-HTTPS download from $($Uri.Scheme)://$($Uri.Host)" }
+    $request = [Net.WebRequest]::Create($Uri)
+    $request.AllowAutoRedirect = $false
+    $request.Timeout = 60000
+    $request.ReadWriteTimeout = 60000
+    if ($proxy) { $request.Proxy = $proxy }
+    $response = $request.GetResponse()
+    $status = [int]$response.StatusCode
+    if ($status -lt 300) { return $response }
+    $location = $response.Headers['Location']
+    $response.Close()
+    if (-not $location) { throw "HTTP $status without a Location header" }
+    $Uri = New-Object Uri $Uri, $location
+  }
+  throw 'Too many redirects'
+}
+
 function Invoke-Download {
   param(
     [string]$Uri,
@@ -63,7 +99,15 @@ function Invoke-Download {
   while ($true) {
     $attempt++
     try {
-      Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile -TimeoutSec 60 -MaximumRedirection 5
+      $response = Open-HttpsResponse -Uri $Uri
+      try {
+        $file = [IO.File]::Create($OutFile)
+        try {
+          $response.GetResponseStream().CopyTo($file)
+          # .NET Framework ends a cut transfer without an error.
+          if ($response.ContentLength -ge 0 -and $file.Length -ne $response.ContentLength) { throw 'Incomplete download' }
+        } finally { $file.Dispose() }
+      } finally { $response.Close() }
       return
     } catch {
       if ($attempt -ge 3) {
