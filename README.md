@@ -167,7 +167,7 @@ Add the last line to your shell profile too, after any other Go setup.
 - **Cache and rollback** — verified archives are cached, `gos rollback` restores the previous install, and `gos prune` reclaims the disk space; `--dry-run` previews every removal first
 - **Concurrent-operation guard** — mutating commands take a portable `.gos-lock` so overlapping installs fail fast instead of racing, and shared-cache downloads coordinate per archive
 - **Side-by-side versions (opt-in)** — set `GOS_HOME="$HOME/.gos"` (or `GOS_VERSIONS_DIR`) and every version stays installed without `sudo`; switching becomes an instant symlink flip, with `gos list --installed`, `gos uninstall`, and `gos uninstall --inactive` bulk cleanup
-- **One-screen version overview** — `gos list --minor` keeps only the newest release per minor instead of the full 300-line history
+- **One-screen version overview** — `gos list --minor` keeps only the newest release per minor instead of the full 300-line history, and `gos list --supported` narrows remote or `--installed` lists to Go's two security-supported stable release lines
 - **Shell setup in one line** — `eval "$(gos env)"` puts the managed Go on PATH
 - **Opt-in auto-switching** — `eval "$(gos env --auto)"` switches this shell to installed project versions as you `cd`, without changing global symlinks or clobbering `PATH` additions
 - **Self-updating and clean removal** — `gos self-update` upgrades gos from the latest verified release, and `gos self-uninstall [--dry-run] [--all]` removes gos artifacts safely
@@ -468,7 +468,7 @@ Bare `gos` prints a three-line status (active Go, project version or no manifest
 | `gos bisect --good <v1> --bad <v2> [--pre] [--toolchain <local/inherit>] [--] <command> [args...]` | Binary search Go versions in side-by-side mode to find the first release where a command fails (defaults to GOTOOLCHAIN=local) |
 | `gos check [--json]` | Check whether newer stable Go or gos releases are available (no install) |
 | `gos current [--json]` | Show the currently active Go version |
-| `gos list [--installed] [--minor] [--json]` | List available Go versions (or locally installed ones); `--minor` keeps the newest per minor |
+| `gos list [--installed] [--minor] [--supported] [--json]` | List available Go versions (or locally installed ones); `--minor` keeps the newest per minor, `--supported` limits to security-supported lines |
 | `gos platforms [version] [--json]` | List supported OS/arch archives for a Go version |
 | `gos status [--json]` | Show an offline dashboard for gos and the active Go |
 | `gos which [version] [--json]` | Show the active or side-by-side Go binary path |
