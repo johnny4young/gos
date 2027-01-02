@@ -1114,6 +1114,130 @@ run_gos "$case_dir" bash -c '
   [ ! -d "$lock" ] || { echo "leaked own pid-less lock when pid was unwritten"; exit 1; }
 ' bash "$sourceable_script" "$case_dir"
 assert_status 0 "$status" "_gos_release_partial_lock preserves replacement locks and cleans unwritten locks" "$output"
+
+# Handoff & check order: cmd_prune checks .reclaim before .lock so a reclaim->lock
+# handoff cannot drop an active .partial, and _gos_acquire_partial_lock keeps
+# .reclaim held across the replacement mkdir "$lock".
+handoff_dir="${case_dir}/handoff"
+mkdir -p "${handoff_dir}/cache"
+XDG_DATA_HOME="${handoff_dir}/xdg-data" XDG_CONFIG_HOME="${handoff_dir}/xdg-config" \
+  run_gos "$handoff_dir" bash -c '
+  . "$1"
+  partial="$GOS_CACHE_DIR/go1.22.0.darwin-arm64.tar.gz.partial"
+  mkdir -p "${partial}.lock" "${partial}.lock.reclaim"
+  printf "99999999\n" >"${partial}.lock/pid"
+  printf "%s\n" "$$" >"${partial}.lock.reclaim/pid.$$"
+  printf "resumable\n" >"$partial"
+  _gos_lock_state() {
+    if [ "$1" = "${partial}.lock" ]; then
+      rm -rf "${partial}.lock" "${partial}.lock.reclaim"
+      mkdir "${partial}.lock"
+      printf "%s\n" "$$" >"${partial}.lock/pid"
+      printf "stale|99999999|\n"
+      return 0
+    fi
+    printf "none||\n"
+  }
+  cmd_prune >/dev/null
+  [ -f "$partial" ] || { echo "cmd_prune deleted .partial across reclaim->lock handoff"; exit 1; }
+  _gos_self_path() { printf "%s/fake-gos\n" "$GOS_CACHE_DIR"; }
+  cmd_self_uninstall --dry-run >/dev/null
+  cmd_self_uninstall >/dev/null
+  [ -f "$partial" ] || { echo "cmd_self_uninstall deleted .partial across reclaim->lock handoff"; exit 1; }
+  rm -rf "${partial}.lock" "${partial}.lock.reclaim" "$partial"
+' bash "$sourceable_script"
+assert_status 0 "$status" "cmd_prune and cmd_self_uninstall check .reclaim before .lock across handoff" "$output"
+
+run_gos "$handoff_dir" bash -c '
+  . "$1"
+  lock="$2/acquire-handoff.partial.lock"
+  mkdir -p "$lock"
+  printf "99999999\n" >"${lock}/pid"
+  lock_mkdir_calls=0
+  reclaim_held_on_handoff="no"
+  mkdir() {
+    if [ "$1" = "$lock" ]; then
+      lock_mkdir_calls=$((lock_mkdir_calls + 1))
+      if [ "$lock_mkdir_calls" -eq 2 ] && [ -f "${lock}.reclaim/pid.$$" ]; then
+        reclaim_held_on_handoff="yes"
+      fi
+    fi
+    command mkdir "$@"
+  }
+  _gos_acquire_partial_lock "$lock"
+  [ "$reclaim_held_on_handoff" = "yes" ] || { echo "reclaim guard dropped before replacement mkdir"; exit 1; }
+  [ -d "$lock" ] && [ ! -d "${lock}.reclaim" ] || { echo "handoff left unexpected lock state"; exit 1; }
+  _gos_release_partial_lock
+' bash "$sourceable_script" "$handoff_dir"
+assert_status 0 "$status" "_gos_acquire_partial_lock holds .reclaim across replacement mkdir" "$output"
+
+# Multiple dead pid.<dead> files in .reclaim are cleaned in one pass while
+# aborting immediately if a live pid.<live> coexists.
+run_gos "$case_dir" bash -c '
+  . "$1"
+  lock="$2/multi-dead.partial.lock"
+  mkdir -p "$lock" "${lock}.reclaim"
+  printf "99999999\n" >"${lock}/pid"
+  printf "99999997\n" >"${lock}.reclaim/pid.99999997"
+  printf "99999998\n" >"${lock}.reclaim/pid.99999998"
+  _gos_reclaim_stale_partial_lock "$lock"
+  [ ! -d "$lock" ] && [ ! -d "${lock}.reclaim" ] || { echo "multi-dead reclaim left lock or .reclaim behind"; exit 1; }
+
+  mixed="$2/mixed-reclaim.partial.lock.reclaim"
+  mkdir -p "$mixed"
+  printf "99999997\n" >"${mixed}/pid.99999997"
+  printf "%s\n" "$$" >"${mixed}/pid.$$"
+  if _gos_clean_stale_reclaim_lock "$mixed"; then
+    echo "cleaned .reclaim with live pid present"
+    exit 1
+  fi
+  [ -f "${mixed}/pid.$$" ] || { echo "live pid removed from mixed .reclaim"; exit 1; }
+  rm -rf "$mixed"
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "_gos_clean_stale_reclaim_lock drains multiple dead pid files and preserves live ones" "$output"
+
+# Pre-write failure cleans empty .reclaim immediately when pid.$$ was never
+# written, while preserving a replacement empty .reclaim after pid.$$ was written.
+run_gos "$case_dir" bash -c '
+  . "$1"
+  reclaim="$2/unwritten.partial.lock.reclaim"
+  mkdir "$reclaim"
+  _GOS_PARTIAL_RECLAIM_DIR="$reclaim"
+  _GOS_PARTIAL_RECLAIM_PID_WRITTEN="false"
+  _gos_release_partial_reclaim_lock
+  [ ! -d "$reclaim" ] || { echo "leaked empty .reclaim when pid.$$ was unwritten"; exit 1; }
+
+  mkdir "$reclaim"
+  _GOS_PARTIAL_RECLAIM_DIR="$reclaim"
+  _GOS_PARTIAL_RECLAIM_PID_WRITTEN="true"
+  _gos_release_partial_reclaim_lock
+  [ -d "$reclaim" ] || { echo "removed replacement empty .reclaim after pid.$$ was written"; exit 1; }
+  rmdir "$reclaim"
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "_gos_release_partial_reclaim_lock respects _GOS_PARTIAL_RECLAIM_PID_WRITTEN" "$output"
+
+if readonly_bit_enforced "$case_dir"; then
+  run_gos "$case_dir" bash -c '
+    . "$1"
+    lock="$2/prewrite-fail.partial.lock"
+    mkdir -p "$lock"
+    printf "99999999\n" >"${lock}/pid"
+    mkdir() {
+      if [ "$1" = "${lock}.reclaim" ]; then
+        command mkdir -m 0500 "$1"
+        return $?
+      fi
+      command mkdir "$@"
+    }
+    if _gos_reclaim_stale_partial_lock "$lock"; then
+      echo "reclaim unexpectedly succeeded on 0500 .reclaim dir"
+      exit 1
+    fi
+    [ ! -d "${lock}.reclaim" ] || { echo "leaked empty 0500 .reclaim dir after pre-write failure"; exit 1; }
+    rm -rf "$lock"
+  ' bash "$sourceable_script" "$case_dir"
+  assert_status 0 "$status" "pre-write failure on 0500 .reclaim cleans directory immediately" "$output"
+fi
 pass "partial reclaim guards serialize prune/reclaimers, recover stale/aged guards, clean up on TERM, and protect replacement partial locks"
 
 # Locks created through sudo under a strict root umask. The fake sudo leaves the

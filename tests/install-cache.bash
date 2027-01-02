@@ -250,14 +250,28 @@ printf '99999999\n' >"${foreign_base}.lock/pid"
 printf 'other-host.example\n' >"${foreign_base}.lock/host"
 printf 'foreign-partial\n' >"$foreign_base"
 
+# 7. Multi-dead pid.<dead> .reclaim beside stale .partial.lock + .partial: remove all three.
+multi_dead_base="${case_dir}/cache/go1.21.7.darwin-arm64.tar.gz.partial"
+mkdir -p "${multi_dead_base}.lock" "${multi_dead_base}.lock.reclaim"
+printf '99999999\n' >"${multi_dead_base}.lock/pid"
+printf '99999997\n' >"${multi_dead_base}.lock.reclaim/pid.99999997"
+printf '99999998\n' >"${multi_dead_base}.lock.reclaim/pid.99999998"
+printf 'multi-dead-reclaim\n' >"$multi_dead_base"
+
+# 8. Orphaned multi-dead pid.<dead> .reclaim (no sibling .partial.lock): remove in one pass.
+orphan_multi_reclaim="${case_dir}/cache/go1.21.8.darwin-arm64.tar.gz.partial.lock.reclaim"
+mkdir -p "$orphan_multi_reclaim"
+printf '99999995\n' >"${orphan_multi_reclaim}/pid.99999995"
+printf '99999996\n' >"${orphan_multi_reclaim}/pid.99999996"
+
 run_gos "$case_dir" bash "$script" prune --dry-run
 assert_status 0 "$status" "prune --dry-run with .reclaim guards" "$output"
-assert_contains "$output" "Would remove 2 cached Go archive(s)" "prune --dry-run counts only removable partials"
-[ -f "$aged_base" ] && [ -f "$stale_base" ] && [ -d "$orphan_reclaim" ] || fail "prune --dry-run modified cache entries"
+assert_contains "$output" "Would remove 3 cached Go archive(s)" "prune --dry-run counts only removable partials"
+[ -f "$aged_base" ] && [ -f "$stale_base" ] && [ -f "$multi_dead_base" ] && [ -d "$orphan_reclaim" ] && [ -d "$orphan_multi_reclaim" ] || fail "prune --dry-run modified cache entries"
 
 run_gos "$case_dir" bash "$script" prune
 assert_status 0 "$status" "prune with .reclaim guards" "$output"
-assert_contains "$output" "Removed 2 cached Go archive(s)" "prune removes only removable partials"
+assert_contains "$output" "Removed 3 cached Go archive(s)" "prune removes only removable partials"
 
 [ -f "$active_base" ] && [ -d "${active_base}.lock" ] && [ -f "${active_base}.lock.reclaim/pid.$$" ] \
   || fail "prune disturbed active .reclaim guard or its sibling files"
@@ -267,7 +281,10 @@ assert_contains "$output" "Removed 2 cached Go archive(s)" "prune removes only r
   || fail "prune left aged empty .reclaim or its stale siblings behind"
 [ ! -e "$stale_base" ] && [ ! -d "${stale_base}.lock" ] && [ ! -d "${stale_base}.lock.reclaim" ] \
   || fail "prune left stale pid.<dead> .reclaim or its stale siblings behind"
+[ ! -e "$multi_dead_base" ] && [ ! -d "${multi_dead_base}.lock" ] && [ ! -d "${multi_dead_base}.lock.reclaim" ] \
+  || fail "prune left multi-dead .reclaim or its stale siblings behind"
 [ ! -d "$orphan_reclaim" ] || fail "prune left orphaned empty .reclaim behind"
+[ ! -d "$orphan_multi_reclaim" ] || fail "prune left orphaned multi-dead .reclaim behind"
 [ -f "$foreign_base" ] && [ -d "${foreign_base}.lock" ] \
   || fail "prune removed foreign-host .partial or .partial.lock"
 

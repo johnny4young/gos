@@ -325,6 +325,18 @@ printf '99999999\n' >"${foreign_base}.lock/pid"
 printf 'other-host.example\n' >"${foreign_base}.lock/host"
 printf 'foreign-partial\n' >"$foreign_base"
 
+multi_dead_base="${case_dir}/cache/go1.21.7.darwin-arm64.tar.gz.partial"
+mkdir -p "${multi_dead_base}.lock" "${multi_dead_base}.lock.reclaim"
+printf '99999999\n' >"${multi_dead_base}.lock/pid"
+printf '99999997\n' >"${multi_dead_base}.lock.reclaim/pid.99999997"
+printf '99999998\n' >"${multi_dead_base}.lock.reclaim/pid.99999998"
+printf 'multi-dead-reclaim\n' >"$multi_dead_base"
+
+orphan_multi_reclaim="${case_dir}/cache/go1.21.8.darwin-arm64.tar.gz.partial.lock.reclaim"
+mkdir -p "$orphan_multi_reclaim"
+printf '99999995\n' >"${orphan_multi_reclaim}/pid.99999995"
+printf '99999996\n' >"${orphan_multi_reclaim}/pid.99999996"
+
 XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" \
   run_gos "$case_dir" bash "${case_dir}/bin/gos" self-uninstall --dry-run
 assert_status 0 "$status" "self-uninstall --dry-run with .reclaim guards" "$output"
@@ -343,9 +355,13 @@ assert_contains "$dry_output" "Would remove cache file: ${stale_base}" "dry-run 
 assert_contains "$dry_output" "Would remove stale reclaim lock: ${stale_base}.lock.reclaim" "dry-run previews stale .reclaim removal"
 assert_contains "$dry_output" "Would remove cache lock: ${stale_base}.lock" "dry-run previews stale .partial.lock removal"
 assert_contains "$dry_output" "Would remove stale reclaim lock: ${orphan_reclaim}" "dry-run previews orphan .reclaim removal"
+assert_contains "$dry_output" "Would remove cache file: ${multi_dead_base}" "dry-run previews multi-dead .partial removal"
+assert_contains "$dry_output" "Would remove stale reclaim lock: ${multi_dead_base}.lock.reclaim" "dry-run previews multi-dead .reclaim removal"
+assert_contains "$dry_output" "Would remove cache lock: ${multi_dead_base}.lock" "dry-run previews multi-dead .partial.lock removal"
+assert_contains "$dry_output" "Would remove stale reclaim lock: ${orphan_multi_reclaim}" "dry-run previews orphan multi-dead .reclaim removal"
 assert_contains "$dry_output" "Skipping active download: ${foreign_base}" "dry-run skips foreign-host .partial"
 assert_contains "$dry_output" "Skipping active download lock: ${foreign_base}.lock" "dry-run skips foreign-host .partial.lock"
-[ -f "$aged_base" ] && [ -f "$stale_base" ] && [ -d "$orphan_reclaim" ] || fail "self-uninstall --dry-run modified cache entries"
+[ -f "$aged_base" ] && [ -f "$stale_base" ] && [ -f "$multi_dead_base" ] && [ -d "$orphan_reclaim" ] && [ -d "$orphan_multi_reclaim" ] || fail "self-uninstall --dry-run modified cache entries"
 
 XDG_DATA_HOME="${case_dir}/xdg-data" XDG_CONFIG_HOME="${case_dir}/xdg-config" \
   run_gos "$case_dir" bash "${case_dir}/bin/gos" self-uninstall
@@ -365,6 +381,10 @@ assert_contains "$real_output" "Removed cache file: ${stale_base}" "real removes
 assert_contains "$real_output" "Removed stale reclaim lock: ${stale_base}.lock.reclaim" "real removes stale .reclaim"
 assert_contains "$real_output" "Removed cache lock: ${stale_base}.lock" "real removes stale .partial.lock"
 assert_contains "$real_output" "Removed stale reclaim lock: ${orphan_reclaim}" "real removes orphan .reclaim"
+assert_contains "$real_output" "Removed cache file: ${multi_dead_base}" "real removes multi-dead .partial"
+assert_contains "$real_output" "Removed stale reclaim lock: ${multi_dead_base}.lock.reclaim" "real removes multi-dead .reclaim"
+assert_contains "$real_output" "Removed cache lock: ${multi_dead_base}.lock" "real removes multi-dead .partial.lock"
+assert_contains "$real_output" "Removed stale reclaim lock: ${orphan_multi_reclaim}" "real removes orphan multi-dead .reclaim"
 assert_contains "$real_output" "Skipping active download: ${foreign_base}" "real skips foreign-host .partial"
 assert_contains "$real_output" "Skipping active download lock: ${foreign_base}.lock" "real skips foreign-host .partial.lock"
 
@@ -382,7 +402,10 @@ dry_cache_lines=$(printf '%s\n' "$dry_cache_lines" | grep -v '^Removed gos scrip
   || fail "self-uninstall left aged empty .reclaim or its stale siblings behind"
 [ ! -e "$stale_base" ] && [ ! -d "${stale_base}.lock" ] && [ ! -d "${stale_base}.lock.reclaim" ] \
   || fail "self-uninstall left stale pid.<dead> .reclaim or its stale siblings behind"
+[ ! -e "$multi_dead_base" ] && [ ! -d "${multi_dead_base}.lock" ] && [ ! -d "${multi_dead_base}.lock.reclaim" ] \
+  || fail "self-uninstall left multi-dead .reclaim or its stale siblings behind"
 [ ! -d "$orphan_reclaim" ] || fail "self-uninstall left orphaned empty .reclaim behind"
+[ ! -d "$orphan_multi_reclaim" ] || fail "self-uninstall left orphaned multi-dead .reclaim behind"
 [ -f "$foreign_base" ] && [ -d "${foreign_base}.lock" ] \
   || fail "self-uninstall removed foreign-host .partial or .partial.lock"
 
