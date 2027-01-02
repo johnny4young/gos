@@ -520,6 +520,36 @@ GOS_TEST_DOWNLOADER=wget https_proxy=http://lower.invalid run_gos "$case_dir" ba
 assert_contains "$output" 'configured via https_proxy' "wget lowercase HTTPS proxy"
 pass "doctor hides proxy secrets and reports downloader-specific HTTPS configuration"
 
+for mode in text json; do
+  args=()
+  [ "$mode" != json ] || args=(--json)
+  GOS_TEST_MIRROR='https://mirror.corp.invalid/secret-path/dl' \
+    run_gos "$case_dir" bash "$script" doctor ${args[@]+"${args[@]}"}
+  assert_not_contains "$output" mirror.corp.invalid "${mode} valid mirror host hidden"
+  assert_not_contains "$output" secret-path "${mode} valid mirror path hidden"
+  assert_contains "$output" 'custom HTTPS mirror configured via GOS_DOWNLOAD_MIRROR (value hidden)' "${mode} valid mirror message"
+  if [ "$mode" = json ]; then
+    assert_contains "$output" '"name":"mirror","status":"ok"' "json valid mirror status"
+  fi
+  for bad_mirror in \
+    'https://ci-user:s3cr3t@mirror.corp.invalid/dl' \
+    'https://mirror.corp.invalid/dl?token=s3cr3t' \
+    $'https://mirror.corp.invalid/dl\033[31m'; do
+    GOS_TEST_MIRROR="$bad_mirror" \
+      run_gos "$case_dir" bash "$script" doctor ${args[@]+"${args[@]}"}
+    assert_status 1 "$status" "${mode} invalid mirror reports doctor problem" "$output"
+    assert_not_contains "$output" s3cr3t "${mode} invalid mirror secret hidden"
+    assert_not_contains "$output" ci-user "${mode} invalid mirror user hidden"
+    assert_not_contains "$output" mirror.corp.invalid "${mode} invalid mirror host hidden"
+    assert_not_contains "$output" '.netrc' "${mode} invalid mirror must not mention netrc"
+    assert_contains "$output" 'Set GOS_DOWNLOAD_MIRROR to an https:// base URL without credentials, query, or fragment, or unset it.' "${mode} invalid mirror fix hint"
+    if [ "$mode" = json ]; then
+      assert_contains "$output" '"name":"mirror","status":"problem"' "json invalid mirror status"
+    fi
+  done
+done
+pass "doctor hides valid and invalid GOS_DOWNLOAD_MIRROR values in text and JSON"
+
 case_dir="${test_root}/doctor-rosetta"
 mkdir -p "${case_dir}/go/bin" "${case_dir}/go/pkg/tool/darwin_amd64"
 cat >"${case_dir}/go/bin/go" <<'ROSETTA_AMD64_GO'

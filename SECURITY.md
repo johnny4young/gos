@@ -81,7 +81,10 @@ For Go toolchain installs:
   Version and checksum metadata always come from `go.dev`, and mirror
   downloads fail closed when no official checksum is available or no local
   SHA256 tool exists — a mirror can therefore deny service but cannot serve
-  tampered archives undetected.
+  tampered archives undetected. Values containing embedded credentials, queries,
+  fragments, commas, whitespace, or control or non-ASCII bytes are rejected
+  before network access with exit `2` without echoing the URL, and `gos doctor`
+  hides the configured value.
 - `gos self-update` downloads the latest released `gos.sh` over HTTPS,
   verifies it against the release `checksums.txt` manifest, verifies its GitHub
   release build attestation with `gh attestation verify` pinned to

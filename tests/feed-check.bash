@@ -565,7 +565,25 @@ GOS_TEST_MIRROR="https://mirror.test.invalid/dl/" run_gos "$case_dir" bash "$scr
 [ "$status" -eq 0 ] || fail "mirror install with trailing slash failed: ${output}"
 grep -q '^https://mirror.test.invalid/dl/go1.21.6.darwin-arm64.tar.gz$' "${case_dir}/urls.log" \
   || fail "mirror trailing slash was not normalized: $(cat "${case_dir}/urls.log")"
-pass "mirror URLs with trailing slashes are normalized"
+case_dir="${test_root}/mirror-trailing-slashes"
+GOS_TEST_MIRROR="https://mirror.test.invalid/dl///" run_gos "$case_dir" bash "$script" install 1.21.6
+[ "$status" -eq 0 ] || fail "mirror install with multiple trailing slashes failed: ${output}"
+grep -q '^https://mirror.test.invalid/dl/go1.21.6.darwin-arm64.tar.gz$' "${case_dir}/urls.log" \
+  || fail "mirror multiple trailing slashes were not normalized: $(cat "${case_dir}/urls.log")"
+mirror_lib="${test_root}/gos-mirror-lib.sh"
+sed '$d' "$script" >"$mirror_lib"
+host_base="$(bash -c '. "$1"; GOS_DOWNLOAD_MIRROR="https://mirror.test.invalid///"; _gos_validate_mirror && _gos_archive_base_url' bash "$mirror_lib")"
+[ "$host_base" = "https://mirror.test.invalid" ] \
+  || fail "host-only mirror multiple trailing slashes were not stripped: ${host_base}"
+for good_mirror in \
+  "https://corp.example/@team/go@v1" \
+  "https://corp.example:8443/dl" \
+  "https://[::1]:8443/dl" \
+  "https://mirror.test.invalid/%C3%A9/dl"; do
+  bash -c '. "$1"; GOS_DOWNLOAD_MIRROR="$2"; _gos_validate_mirror' bash "$mirror_lib" "$good_mirror" \
+    || fail "valid mirror URL was rejected: ${good_mirror}"
+done
+pass "mirror URLs with trailing slashes, ports, IPv6, and path '@' are accepted and normalized"
 
 case_dir="${test_root}/mirror-unverified"
 GOS_TEST_MIRROR="https://mirror.test.invalid/dl" GOS_TEST_DOWNLOAD_MODE="fail-all" \
@@ -585,9 +603,75 @@ pass "mirror installs refuse to download unverifiable archives"
 
 case_dir="${test_root}/mirror-invalid"
 GOS_TEST_MIRROR="http://mirror.test.invalid/dl" run_gos "$case_dir" bash "$script" install 1.21.6
-[ "$status" -ne 0 ] || fail "plaintext mirror should fail"
-assert_contains "$output" "must be an https:// URL" "mirror https enforcement"
-pass "plaintext mirrors are rejected"
+assert_status 2 "$status" "plaintext mirror should fail with exit 2" "$output"
+assert_contains "$output" "GOS_DOWNLOAD_MIRROR must be a single https:// base URL" "mirror https enforcement"
+assert_not_contains "$output" "mirror.test.invalid" "plaintext mirror URL must not be echoed"
+[ ! -s "${case_dir}/urls.log" ] || fail "plaintext mirror must fail before network access"
+
+for bad_mirror in \
+  "https://ci-user:s3cr3t@mirror.test.invalid/dl" \
+  "https://s3cr3t@mirror.test.invalid/dl" \
+  "http://ci-user:s3cr3t@mirror.test.invalid/dl" \
+  "ci-user:s3cr3t@mirror.test.invalid/dl" \
+  "https://ci-user:s3cr3t/x@mirror.test.invalid"; do
+  GOS_TEST_MIRROR="$bad_mirror" run_gos "$case_dir" bash "$script" install 1.21.6
+  assert_status 2 "$status" "credential mirror (${bad_mirror})" "$output"
+  assert_contains "$output" "GOS_DOWNLOAD_MIRROR must " "credential mirror names variable"
+  assert_contains "$output" "credentials" "credential mirror explains rejection"
+  assert_not_contains "$output" "netrc" "credential mirror must not suggest ~/.netrc"
+  assert_not_contains "$output" "s3cr3t" "credential mirror must not echo secret"
+  assert_not_contains "$output" "ci-user" "credential mirror must not echo user"
+  assert_not_contains "$output" "mirror.test.invalid" "credential mirror must not echo host"
+  [ ! -s "${case_dir}/urls.log" ] || fail "credential mirror must fail before network access"
+done
+
+for bad_mirror in \
+  "https://" \
+  "https:///" \
+  "https://mirror.test.invalid:port/dl" \
+  "https://mirror.test.invalid:/dl" \
+  "https://mirror.test.invalid/dl?token=s3cr3t" \
+  "https://mirror.test.invalid/dl#s3cr3t" \
+  "https://mirror.test.invalid/dl,https://other.test.invalid/dl" \
+  "https://mirror.test.invalid/dl evil" \
+  $'https://mirror.test.invalid/dl\t' \
+  $'https://mirror.test.invalid/dl\r' \
+  $'https://mirror.test.invalid/dl\nX' \
+  $'https://mirror.test.invalid/dl\n' \
+  $'https://mirror.test.invalid/dl\033[31m' \
+  $'https://mirror.test.invalid/dl\007' \
+  $'https://mirror.test.invalid/dl\177' \
+  $'https://mirror.test.invalid/dl\001' \
+  $'https://mirror.test.invalid/dl\xc2\x9b' \
+  $'https://mirror.test.invalid/caf\xc3\xa9/dl'; do
+  GOS_TEST_MIRROR="$bad_mirror" run_gos "$case_dir" bash "$script" install 1.21.6
+  assert_status 2 "$status" "malformed mirror URL" "$output"
+  assert_contains "$output" "GOS_DOWNLOAD_MIRROR must be a single https:// base URL" "malformed mirror message"
+  assert_not_contains "$output" "mirror.test.invalid" "malformed mirror must not echo host"
+  assert_not_contains "$output" "s3cr3t" "malformed mirror must not echo token"
+  [ ! -s "${case_dir}/urls.log" ] || fail "malformed mirror must fail before network access"
+done
+
+# Feed-resolving and verifying commands must reject invalid mirrors in preflight
+# before any network access or lock acquisition, including --json error output.
+for mirror_cmd in \
+  "install 1.21" \
+  "latest" \
+  "run 1.21.6 go version" \
+  "each 1.21.6 -- go version" \
+  "bisect --good 1.20.0 --bad 1.21.6 -- go version" \
+  "use 1.21.6" \
+  "verify --json"; do
+  # shellcheck disable=SC2086 # mirror_cmd carries its own arguments
+  GOS_TEST_MIRROR="https://ci-user:s3cr3t@mirror.test.invalid/dl" run_gos "$case_dir" bash "$script" $mirror_cmd
+  assert_status 2 "$status" "${mirror_cmd} rejects invalid mirror in preflight" "$output"
+  assert_not_contains "$output" "s3cr3t" "${mirror_cmd} must not echo secret"
+  assert_not_contains "$output" "ci-user" "${mirror_cmd} must not echo user"
+  assert_not_contains "$output" "mirror.test.invalid" "${mirror_cmd} must not echo host"
+  [ ! -s "${case_dir}/urls.log" ] || fail "${mirror_cmd} must reject invalid mirror before network access"
+done
+assert_contains "$output" '"code":"usage"' "verify --json reports usage error for invalid mirror"
+pass "invalid, credential-bearing, and control-char mirrors fail fast with exit 2 without echoing"
 
 case_dir="${test_root}/resolve-minor"
 run_gos "$case_dir" bash "$script" install 1.21

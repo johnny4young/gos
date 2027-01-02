@@ -633,6 +633,30 @@ for bad_url in \
   assert_status 2 "$status" "malformed GOS_SUMDB_URL (${bad_url})" "$output"
 done
 
+for url_var in GOS_SUMDB_URL GOS_GOPROXY_URL; do
+  for bad_url in \
+    $'https://corp.example/db\033[31m' \
+    $'https://corp.example/db\007' \
+    $'https://corp.example/db\177' \
+    $'https://corp.example/db\001' \
+    $'https://corp.example/db\r' \
+    $'https://corp.example/db\n' \
+    $'https://corp.example/db\xc2\x9b' \
+    $'https://corp.example/caf\xc3\xa9'; do
+    GOS_TEST_SUMDB_URL="" GOS_TEST_GOPROXY_URL=""
+    case "$url_var" in
+      GOS_SUMDB_URL) GOS_TEST_SUMDB_URL="$bad_url" ;;
+      *) GOS_TEST_GOPROXY_URL="$bad_url" ;;
+    esac
+    GOS_TEST_VERIFY="sumdb" run_sumdb_gos "$case_dir" install 1.24.0
+    assert_status 2 "$status" "control or non-ASCII byte in ${url_var}" "$output"
+    assert_contains "$output" "${url_var} must be a single https:// base URL" "control byte message for ${url_var}"
+    assert_not_contains "$output" "corp.example" "control byte rejection must not echo ${url_var}"
+    [ ! -s "${case_dir}/urls.log" ] || fail "control byte in ${url_var} must fail before network access"
+  done
+done
+unset GOS_TEST_SUMDB_URL GOS_TEST_GOPROXY_URL
+
 GOS_TEST_VERIFY="bogus" run_sumdb_gos "$case_dir" doctor --json
 assert_status 1 "$status" "doctor reports invalid GOS_VERIFY" "$output"
 assert_contains "$output" "GOS_VERIFY='bogus' must be unset or 'sumdb'" "doctor invalid GOS_VERIFY message"

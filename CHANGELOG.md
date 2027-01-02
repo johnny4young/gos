@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.
 
+### Fixed
+
+- **Security:** `GOS_DOWNLOAD_MIRROR` now validates as a single `https://` base URL before network access (exit `2`), rejecting embedded credentials, queries, fragments, commas, whitespace, and control or non-ASCII bytes without echoing the URL; multiple trailing slashes are stripped, and `gos doctor` (text and `--json`) hides the configured mirror URL. The shared `https://` base-URL validator used by `GOS_SUMDB_URL` and `GOS_GOPROXY_URL` also rejects control and non-ASCII bytes.
+
 ## [1.14.0] - 2026-12-25
 
 ### Added
