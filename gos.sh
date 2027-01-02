@@ -1087,20 +1087,23 @@ _gos_version_dir_for() {
 }
 
 # Validate the optional archive download mirror without echoing it: the value may
-# hold a secret. user:password@ stays accepted, unlike GOS_SUMDB_URL, because
-# curl has no ~/.netrc fallback for the mirror.
+# hold a secret. user:password@ stays accepted, unlike GOS_SUMDB_URL, because gos
+# does not turn ~/.netrc on for the mirror.
 _gos_validate_mirror() {
   [ -z "$GOS_DOWNLOAD_MIRROR" ] && return 0
-  local LC_ALL=C rest authority
+  local LC_ALL=C authority
   case "$GOS_DOWNLOAD_MIRROR" in
-    *[[:space:][:cntrl:]]*) ;;
+    *[[:space:][:cntrl:]?#]*) ;;
     https://*)
-      rest="${GOS_DOWNLOAD_MIRROR#https://}"
-      authority="${rest%%[/?#]*}"
-      _gos_is_valid_https_base_url "https://${authority##*@}${rest#"$authority"}" && return 0
+      authority="${GOS_DOWNLOAD_MIRROR#https://}"
+      authority="${authority%%/*}"
+      case "$authority" in
+        *@*@*) ;; # an unescaped '@' in the password; curl cuts at the first
+        *) _gos_is_valid_https_base_url "https://${authority##*@}" && return 0 ;;
+      esac
       ;;
   esac
-  _gos_fail usage "GOS_DOWNLOAD_MIRROR must be a single https:// base URL without a query, a fragment, commas, spaces, or control characters."
+  _gos_fail usage "GOS_DOWNLOAD_MIRROR must be an https:// base URL without a query, a fragment, spaces, or control characters; percent-encode special characters in the password."
   return 1
 }
 
@@ -1131,7 +1134,8 @@ _gos_download_progress_enabled() {
 # gzip-encoded (~4x smaller); for archives it is a no-op, and if a mirror
 # ever sends Content-Encoding: gzip on one, curl restores the exact bytes the
 # checksum is computed against. wget cannot resume with -O and cannot ask for
-# compression portably, so it just fetches.
+# compression portably, so it just fetches. --globoff: curl otherwise expands
+# []{} and, when they do not balance, prints the URL with its password.
 #
 # Usage: _gos_http_get <url> [<output-file> [resume|netrc|no-netrc]]
 # Without an output file the body goes to stdout under the metadata limits; "-"
@@ -1162,7 +1166,7 @@ _gos_http_get() {
   local url="$1" output="${2:-}" mode="${3:-}"
   if command -v curl &>/dev/null; then
     local -a args
-    args=(--proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15)
+    args=(--globoff --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15)
     [ "$mode" = "netrc" ] && args=("${args[@]}" --netrc-optional)
     if [ -n "$output" ]; then
       args=("${args[@]}" --speed-limit 1024 --speed-time 30 --compressed)
@@ -10893,7 +10897,7 @@ GOS_INSTALL_DIR|gos|/usr/local/go|Where Go gets installed. Override to install w
 GOS_VERSIONS_DIR|gos|unset|Opt-in side-by-side layout (e.g. $HOME/.gos/versions). Each version installs to $GOS_VERSIONS_DIR/go<version> and GOS_INSTALL_DIR becomes a symlink to the active one, so switching is instant. The versions root must not be /, equal to, or inside GOS_INSTALL_DIR. Requires symlink support (macOS, Linux, WSL).
 GOS_CACHE_DIR|gos|$XDG_CACHE_HOME/gos or $HOME/.cache/gos|Where verified Go archives, resumable partial downloads, and discovery-only feed metadata are cached. Must be an absolute path. Clear it with gos prune.
 GOS_ARCH|gos|auto-detected|Override the target Go architecture (amd64, arm64, 386, armv6l, ppc64le, ppc64, s390x, riscv64, loong64). By default gos detects the architecture from uname -m, and selects arm64 on macOS when running under Rosetta 2, or amd64 on Apple Silicon for Go releases before 1.16, which have no arm64 build. When set, gos install, gos use and gos latest replace an installed version of another architecture, while gos run, gos each and gos bisect refuse it with exit 2.
-GOS_DOWNLOAD_MIRROR|gos|unset|HTTPS base URL to download Go archives from (e.g. https://golang.google.cn/dl behind restrictive networks). Checksums are still resolved from go.dev, and mirror downloads fail closed when they cannot be verified.
+GOS_DOWNLOAD_MIRROR|gos|unset|HTTPS base URL to download Go archives from (e.g. https://golang.google.cn/dl behind restrictive networks). Checksums are still resolved from go.dev, and mirror downloads fail closed when they cannot be verified. Must not contain a query, fragment, or spaces; a user:password@ is visible to other local users in ps.
 GOS_REQUIRE_CHECKSUM|gos,install.sh,install.ps1|unset|Checksum verification is fail-closed by default in gos. Set to 1 to enforce strict verification explicitly (disallowing GOS_ALLOW_UNVERIFIED=1) and to make unpinned install.sh/install.ps1 runs fail closed. Set to feed to additionally require the digest to come from the go.dev downloads feed (cross-origin), rejecting the same-origin .sha256 fallback.
 GOS_ALLOW_UNVERIFIED|gos|unset|Set to 1 to allow installing an archive when checksum metadata or a local SHA256 tool is unavailable. Cannot be combined with GOS_REQUIRE_CHECKSUM; never applies to GOS_DOWNLOAD_MIRROR, gos verify, or gos self-update.
 GOS_VERIFY|gos|unset|Optional independent toolchain verification mode for Go 1.21+. Set to sumdb to fetch the h1: dirhash over HTTPS from sum.golang.org and verify the proxy.golang.org toolchain module zip and extracted files byte-for-byte before activation and during gos verify. With python3, also checks the Ed25519 signature of sum.golang.org and that the record is in the signed tree; without it, gos says that the signature was not checked. Fails closed with exit 4 on any mismatch or fetch error.
@@ -11242,7 +11246,6 @@ _gos_preflight() {
       checksum-policy) { _gos_validate_checksum_policy && _gos_validate_verify_policy; } || return 1 ;;
       platform-policy) _gos_validate_platform_policy || return 1 ;;
       attestation-policy) _gos_validate_attestation_policy || return 1 ;;
-      mirror) _gos_validate_mirror || return 1 ;;
       install-dir) _gos_validate_install_dir "$GOS_INSTALL_DIR" || return 1 ;;
       cache-dir) _gos_validate_cache_dir || return 1 ;;
       versions-dir) _gos_validate_versions_dir || return 1 ;;
@@ -11410,31 +11413,31 @@ main() {
 
   case "$cmd" in
     latest)
-      _gos_preflight arch checksum-policy platform-policy mirror install-dir cache-dir versions-dir || return 1
+      _gos_preflight arch checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       _gos_run_activation cmd_latest "$@"
       ;;
     install)
-      _gos_preflight arch checksum-policy platform-policy mirror install-dir cache-dir versions-dir || return 1
+      _gos_preflight arch checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       _gos_run_activation cmd_install "$@"
       ;;
     run)
       GOS_PROGRESS_FD=2
-      _gos_preflight arch checksum-policy platform-policy mirror install-dir cache-dir versions-dir || return 1
+      _gos_preflight arch checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       cmd_run "$@"
       ;;
     each)
       GOS_PROGRESS_FD=2
       # Each version installs under its own lock; no command-level lock here.
-      _gos_preflight arch checksum-policy platform-policy mirror install-dir cache-dir versions-dir || return 1
+      _gos_preflight arch checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       cmd_each "$@"
       ;;
     bisect)
       GOS_PROGRESS_FD=2
-      _gos_preflight arch checksum-policy platform-policy mirror install-dir cache-dir versions-dir || return 1
+      _gos_preflight arch checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       cmd_bisect "$@"
       ;;
     use)
-      _gos_preflight arch checksum-policy platform-policy mirror install-dir cache-dir versions-dir || return 1
+      _gos_preflight arch checksum-policy platform-policy install-dir cache-dir versions-dir || return 1
       local use_print="false" use_arg
       for use_arg in "$@"; do
         [ "$use_arg" = "--print" ] && use_print="true"
@@ -11492,7 +11495,7 @@ main() {
     which) cmd_which "$@" ;;
     verify)
       # Read-only: archives are downloaded or snapshotted into private staging.
-      _gos_preflight arch checksum-policy mirror install-dir cache-dir versions-dir || return 1
+      _gos_preflight arch checksum-policy install-dir cache-dir versions-dir || return 1
       cmd_verify "$@"
       ;;
     self-verify | selfverify)

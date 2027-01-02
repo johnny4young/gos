@@ -606,6 +606,7 @@ for good_mirror in \
   "https://[::1]:8443/dl" \
   "https://ci-user:p%40ss,w@corp.example/dl" \
   "https://espejo.compañía.example/dl" \
+  "https://corp.example/go,mirror/dl" \
   "https://mirror.test.invalid/%C3%A9/dl"; do
   bash -c '. "$1"; GOS_DOWNLOAD_MIRROR="$2"; _gos_validate_mirror' bash "$mirror_lib" "$good_mirror" \
     || fail "valid mirror URL was rejected: ${good_mirror}"
@@ -618,6 +619,12 @@ assert_status 0 "$status" "authenticated mirror install" "$output"
 grep -q '^https://ci-user:s3cr3t@mirror.test.invalid/dl/go1.21.6.darwin-arm64.tar.gz$' "${case_dir}/urls.log" \
   || fail "authenticated mirror URL did not reach the downloader"
 assert_not_contains "$output" "s3cr3t" "authenticated mirror install must not echo secret"
+case_dir="${test_root}/mirror-credentials-glob"
+# The fake curl cannot glob, so the flag that stops curl echoing this URL is asserted.
+GOS_TEST_MIRROR='https://ci-user:s3{cr[t@mirror.test.invalid/dl' run_gos "$case_dir" bash "$script" install 1.21.6
+assert_status 0 "$status" "mirror password with braces" "$output"
+glob_args="$(grep 'mirror.test.invalid/dl/go1.21.6' "${case_dir}/curl-args.log" | tail -n 1 || true)"
+assert_contains "$glob_args" "--globoff" "archive download disables curl globbing"
 case_dir="${test_root}/mirror-credentials-down"
 GOS_TEST_MIRROR="https://ci-user:s3cr3t@mirror.test.invalid/dl" GOS_TEST_DOWNLOAD_MODE="fail-archives" \
   run_gos "$case_dir" bash "$script" --json install 1.21.6
@@ -647,7 +654,7 @@ pass "mirror installs refuse to download unverifiable archives"
 case_dir="${test_root}/mirror-invalid"
 GOS_TEST_MIRROR="http://mirror.test.invalid/dl" run_gos "$case_dir" bash "$script" install 1.21.6
 assert_status 2 "$status" "plaintext mirror should fail with exit 2" "$output"
-assert_contains "$output" "GOS_DOWNLOAD_MIRROR must be a single https:// base URL" "mirror https enforcement"
+assert_contains "$output" "GOS_DOWNLOAD_MIRROR must be an https:// base URL" "mirror https enforcement"
 assert_not_contains "$output" "mirror.test.invalid" "plaintext mirror URL must not be echoed"
 [ ! -s "${case_dir}/urls.log" ] || fail "plaintext mirror must fail before network access"
 
@@ -661,7 +668,7 @@ for bad_mirror in \
   "https://mirror.test.invalid:port/dl" \
   "https://mirror.test.invalid/dl?token=s3cr3t" \
   "https://mirror.test.invalid/dl#s3cr3t" \
-  "https://mirror.test.invalid/dl,https://other.test.invalid/dl" \
+  "https://ci-user:s3@cr3t@mirror.test.invalid/dl" \
   "https://mirror.test.invalid/dl evil" \
   "https://ci-user:s3 cr3t@mirror.test.invalid/dl" \
   $'https://mirror.test.invalid/dl\n' \
@@ -669,32 +676,44 @@ for bad_mirror in \
   $'https://mirror.test.invalid/dl\177'; do
   GOS_TEST_MIRROR="$bad_mirror" run_gos "$case_dir" bash "$script" install 1.21.6
   assert_status 2 "$status" "malformed mirror URL" "$output"
-  assert_contains "$output" "GOS_DOWNLOAD_MIRROR must be a single https:// base URL" "malformed mirror message"
+  assert_contains "$output" "GOS_DOWNLOAD_MIRROR must be an https:// base URL" "malformed mirror message"
   for hidden in s3cr3t ci-user mirror.test.invalid; do
     assert_not_contains "$output" "$hidden" "malformed mirror hides ${hidden}"
   done
   [ ! -s "${case_dir}/urls.log" ] || fail "malformed mirror must fail before network access"
 done
 
-# Feed-resolving and verifying commands must reject invalid mirrors in preflight
-# before any network access or lock acquisition, including --json error output.
+pass "malformed mirrors fail fast with exit 2 without echoing"
+
+# The mirror only matters for a download, so what is on disk keeps working.
+case_dir="${test_root}/mirror-invalid-installed"
+versions="${case_dir}/versions"
+GOS_TEST_VERSIONS_DIR="$versions" GOS_TEST_GO_VERSION="1.21.6" run_gos "$case_dir" bash "$script" install 1.21.6
+assert_status 0 "$status" "seed install" "$output"
+mkdir -p "${case_dir}/project"
+printf '1.21.6\n' >"${case_dir}/project/.go-version"
 for mirror_cmd in \
-  "install 1.21" \
-  "latest" \
+  "install 1.21.6" \
+  "use 1.21.6" \
+  "use --print ${case_dir}/project" \
   "run 1.21.6 go version" \
   "each 1.21.6 -- go version" \
-  "bisect --good 1.20.0 --bad 1.21.6 -- go version" \
-  "use 1.21.6" \
-  "verify --json"; do
+  "latest"; do
   # shellcheck disable=SC2086 # mirror_cmd carries its own arguments
-  GOS_TEST_MIRROR="https://mirror.test.invalid/dl?token=s3cr3t" run_gos "$case_dir" bash "$script" $mirror_cmd
-  assert_status 2 "$status" "${mirror_cmd} rejects invalid mirror in preflight" "$output"
-  assert_not_contains "$output" "s3cr3t" "${mirror_cmd} must not echo secret"
-  assert_not_contains "$output" "mirror.test.invalid" "${mirror_cmd} must not echo host"
-  [ ! -s "${case_dir}/urls.log" ] || fail "${mirror_cmd} must reject invalid mirror before network access"
+  GOS_TEST_VERSIONS_DIR="$versions" GOS_TEST_GO_VERSION="1.21.6" GOS_TEST_MIRROR="https://mirror.test.invalid/dl?token=s3cr3t" \
+    run_gos "$case_dir" bash "$script" $mirror_cmd
+  assert_status 0 "$status" "${mirror_cmd} needs no download" "$output"
 done
-assert_contains "$output" '"code":"usage"' "verify --json reports usage error for invalid mirror"
-pass "malformed mirrors fail fast with exit 2 without echoing"
+pass "an invalid mirror does not block commands that download nothing"
+
+case_dir="${test_root}/mirror-invalid-download"
+GOS_TEST_MIRROR="https://mirror.test.invalid/dl?token=s3cr3t" run_gos "$case_dir" bash "$script" --json install 1.20.0
+assert_status 2 "$status" "--json install with an invalid mirror" "$output"
+assert_contains "$output" '"code":"usage"' "invalid mirror is a usage error in JSON"
+assert_not_contains "$output" "s3cr3t" "JSON error must not echo the token"
+leftovers="$(find "$case_dir" -name '*.lock*' -o -name '*.partial*')"
+[ -z "$leftovers" ] || fail "an invalid mirror left a lock or partial behind: ${leftovers}"
+pass "an invalid mirror stops a download without leaving a lock or partial"
 
 case_dir="${test_root}/resolve-minor"
 run_gos "$case_dir" bash "$script" install 1.21

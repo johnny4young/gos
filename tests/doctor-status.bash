@@ -511,6 +511,27 @@ pass "doctor path-order accepts a link to the managed Go, the auto-switch hook, 
 for mode in text json; do
   args=()
   [ "$mode" != json ] || args=(--json)
+  HTTPS_PROXY='http://user:dummy-secret@proxy.invalid:3128/token?key=secret' \
+    run_gos "$case_dir" bash "$script" doctor ${args[@]+"${args[@]}"}
+  assert_not_contains "$output" dummy-secret "${mode} proxy credentials hidden"
+  assert_not_contains "$output" proxy.invalid "${mode} proxy URL hidden"
+  assert_contains "$output" 'configured via HTTPS_PROXY' "${mode} HTTPS proxy selected"
+done
+HTTP_PROXY=http://http-only.invalid http_proxy=http://http-only.invalid run_gos "$case_dir" bash "$script" doctor --json
+assert_not_contains "$output" '"name":"proxy"' "HTTP-only variables do not affect HTTPS"
+HTTPS_PROXY=http://upper.invalid https_proxy=http://lower.invalid run_gos "$case_dir" bash "$script" doctor --json
+assert_contains "$output" 'configured via https_proxy' "lowercase HTTPS proxy precedence"
+ALL_PROXY=http://all.invalid run_gos "$case_dir" bash "$script" doctor --json
+assert_contains "$output" 'configured via ALL_PROXY' "curl ALL_PROXY fallback"
+GOS_TEST_DOWNLOADER=wget HTTPS_PROXY=http://upper.invalid ALL_PROXY=http://all.invalid run_gos "$case_dir" bash "$script" doctor --json
+assert_not_contains "$output" '"name":"proxy"' "wget ignores curl-only proxy variables"
+GOS_TEST_DOWNLOADER=wget https_proxy=http://lower.invalid run_gos "$case_dir" bash "$script" doctor --json
+assert_contains "$output" 'configured via https_proxy' "wget lowercase HTTPS proxy"
+pass "doctor hides proxy secrets and reports downloader-specific HTTPS configuration"
+
+for mode in text json; do
+  args=()
+  [ "$mode" != json ] || args=(--json)
   GOS_TEST_MIRROR='https://ci-user:s3cr3t@mirror.corp.invalid/secret-path/dl' \
     run_gos "$case_dir" bash "$script" doctor ${args[@]+"${args[@]}"}
   for hidden in s3cr3t ci-user mirror.corp.invalid secret-path; do

@@ -27,7 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
-- **Security:** `GOS_DOWNLOAD_MIRROR` with a query, fragment, comma, whitespace or control byte is now rejected before network access (exit `2`) without printing the URL, multiple trailing slashes are stripped, and `gos doctor` (text and `--json`) hides the configured mirror. A `user:password@` in the URL is still accepted.
+- **Security:** `GOS_DOWNLOAD_MIRROR` with a query, fragment, whitespace or control byte is now rejected before an archive is requested (exit `2`) without printing the URL, multiple trailing slashes are stripped, and `gos doctor` (text and `--json`) hides the configured mirror. A `user:password@` in the URL is still accepted, and `curl` no longer expands `[]{}` in URLs, which made it print a mirror URL and its password when they did not balance.
 - Two `gos` processes started at the same moment can no longer both hold the install, versions, self-update or partial-download lock on systems whose `mkdir` reports success to both, such as Ubuntu 26.04 with uutils coreutils.
 - A command no longer fails with "could not create gos lock" and exit 1 when another `gos` takes and releases the lock while it is being created; it tries again.
 - Offline support-window lookups (`gos status`, `gos current`, and `gos doctor`) now use a fresh `feed-all.json` cache when it is newer than `feed-default.json`, instead of an older or stale window.
