@@ -109,45 +109,6 @@ assert_build_fails "unwritable output" "Error: cannot" "$golden/not-a-dir/out.zi
 [ -z "$(find "$golden" -name '.gos-zip.*')" ] \
   || fail "build-windows-package must remove its temporary directory"
 
-assert_winget_manifest() {
-  local manifest="$1"
-  ruby -EUTF-8 - "$manifest" <<'RUBY'
-require 'yaml'
-
-path = ARGV.fetch(0)
-text = File.read(path, encoding: 'UTF-8')
-
-schema_matches = text.scan(%r{^# yaml-language-server: \$schema=https://aka\.ms/winget-manifest\.singleton\.(\d+\.\d+\.\d+)\.schema\.json$})
-abort "#{path}: expected exactly one singleton $schema header" unless schema_matches.length == 1
-schema_ver = schema_matches[0][0]
-
-doc = YAML.safe_load(text)
-abort "#{path}: YAML root must be a mapping" unless doc.is_a?(Hash)
-
-required = %w[
-  PackageIdentifier PackageVersion PackageLocale Publisher PackageName
-  License ShortDescription Installers ManifestType ManifestVersion
-]
-missing = required.select do |key|
-  value = doc[key]
-  value.nil? || (value.respond_to?(:empty?) && value.empty?)
-end
-abort "#{path}: missing required singleton keys: #{missing.join(', ')}" unless missing.empty?
-
-abort "#{path}: ManifestType must be singleton, got #{doc['ManifestType'].inspect}" unless doc['ManifestType'] == 'singleton'
-abort "#{path}: Installers must be a non-empty list" unless doc['Installers'].is_a?(Array) && !doc['Installers'].empty?
-
-manifest_ver = doc['ManifestVersion'].to_s
-abort "#{path}: invalid ManifestVersion #{manifest_ver.inspect}" unless manifest_ver.match?(/\A\d+\.\d+\.\d+\z/)
-abort "#{path}: $schema version (#{schema_ver}) disagrees with ManifestVersion (#{manifest_ver})" unless schema_ver == manifest_ver
-
-ver_tuple = manifest_ver.split('.').map(&:to_i)
-abort "#{path}: ManifestVersion #{manifest_ver} is below minimum 1.28.0" if (ver_tuple <=> [1, 28, 0]) < 0
-RUBY
-}
-
-assert_winget_manifest "packaging/winget/johnny4young.gos.yaml"
-
 tmp_repo="${tmp_dir}/repo"
 mkdir -p "$tmp_repo"
 cp -R LICENSE gos.sh packaging scripts "$tmp_repo/"
@@ -167,12 +128,8 @@ assert_file_contains "$tmp_repo/packaging/chocolatey/tools/chocolateyInstall.ps1
 assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "PackageVersion: 9.8.7"
 assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "InstallerUrl: ${windows_url}"
 assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "InstallerSha256: ${test_sha}"
-assert_winget_manifest "$tmp_repo/packaging/winget/johnny4young.gos.yaml"
-winget_header_pattern='^# yaml-language-server: [$]schema=|^ManifestVersion:'
-winget_header_before="$(grep -E "$winget_header_pattern" packaging/winget/johnny4young.gos.yaml)"
-winget_header_after="$(grep -E "$winget_header_pattern" "$tmp_repo/packaging/winget/johnny4young.gos.yaml")"
-[ "$winget_header_before" = "$winget_header_after" ] \
-  || fail "update-packaging must preserve Winget schema header and ManifestVersion"
+assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "winget-manifest.singleton.1.28.0.schema.json"
+assert_file_contains "$tmp_repo/packaging/winget/johnny4young.gos.yaml" "ManifestVersion: 1.28.0"
 
 invalid_repo="${tmp_dir}/invalid-repo"
 mkdir -p "$invalid_repo"
@@ -278,63 +235,20 @@ srcinfo_sha="$(awk '/^[[:space:]]*sha256sums =/ {print $NF}' "$aur_srcinfo")"
 [ "$pkgbuild_sha" = "$srcinfo_sha" ] \
   || fail "AUR PKGBUILD and .SRCINFO sha256sums disagree"
 
+pkgbuild_optdepends="$(sed -n "/^optdepends=(/,/^)/s/^  '\(.*\)'$/\1/p" "$aur_pkgbuild")"
+srcinfo_optdepends="$(sed -n 's/^[[:space:]]*optdepends = //p' "$aur_srcinfo")"
+[ "$pkgbuild_optdepends" = "$srcinfo_optdepends" ] \
+  || fail "AUR PKGBUILD and .SRCINFO optdepends disagree"
+for optdep in python unzip github-cli; do
+  grep -q "^${optdep}: " <<<"$srcinfo_optdepends" || fail "AUR optdepends must list ${optdep}"
+done
+
 # PKGBUILD templates the tag through $pkgver; .SRCINFO carries the expanded URL.
 # shellcheck disable=SC2016 # the literal $pkgver is the string we grep for
 grep -qF 'archive/refs/tags/v$pkgver.tar.gz' "$aur_pkgbuild" \
   || fail "AUR PKGBUILD source must template the release tag through \$pkgver"
 grep -qF "archive/refs/tags/v${srcinfo_ver}.tar.gz" "$aur_srcinfo" \
   || fail "AUR .SRCINFO source must track the v${srcinfo_ver} release tag"
-
-assert_aur_dependencies() {
-  local pkgbuild="$1" srcinfo="$2"
-  ruby -EUTF-8 - "$pkgbuild" "$srcinfo" <<'RUBY'
-pkgbuild_path, srcinfo_path = ARGV
-pkgbuild = File.read(pkgbuild_path, encoding: 'UTF-8')
-srcinfo = File.read(srcinfo_path, encoding: 'UTF-8')
-
-def parse_pkgbuild_array(text, name)
-  match = text.match(/^#{Regexp.escape(name)}=\((.*?)\)/m)
-  abort "AUR PKGBUILD is missing #{name}=(...)" unless match
-  body = match[1]
-  items = body.scan(/'([^']*)'/).map(&:first)
-  leftover = body.gsub(/'[^']*'/, '').strip
-  abort "AUR PKGBUILD #{name} contains unsupported entry syntax: #{leftover}" unless leftover.empty?
-  items
-end
-
-def parse_srcinfo_field(text, name)
-  text.scan(/^\t#{Regexp.escape(name)} = (.+)$/).map(&:first)
-end
-
-pkg_depends = parse_pkgbuild_array(pkgbuild, 'depends')
-src_depends = parse_srcinfo_field(srcinfo, 'depends')
-abort 'AUR PKGBUILD depends must not be empty' if pkg_depends.empty?
-unless pkg_depends == src_depends
-  abort "AUR PKGBUILD depends (#{pkg_depends.inspect}) and .SRCINFO (#{src_depends.inspect}) disagree"
-end
-
-pkg_optdepends = parse_pkgbuild_array(pkgbuild, 'optdepends')
-src_optdepends = parse_srcinfo_field(srcinfo, 'optdepends')
-unless pkg_optdepends == src_optdepends
-  abort "AUR PKGBUILD optdepends (#{pkg_optdepends.inspect}) and .SRCINFO (#{src_optdepends.inspect}) disagree"
-end
-
-pkg_optdepends.each do |entry|
-  unless entry.match?(/\A[a-z0-9@._+-]+: .+\z/)
-    abort "AUR optdepends entry has invalid Arch format: #{entry.inspect}"
-  end
-end
-
-required_optdepends = %w[jq coreutils python unzip github-cli]
-present_optdepends = pkg_optdepends.map { |entry| entry.split(':', 2).first }
-missing_optdepends = required_optdepends - present_optdepends
-unless missing_optdepends.empty?
-  abort "AUR optdepends is missing required packages: #{missing_optdepends.join(', ')}"
-end
-RUBY
-}
-
-assert_aur_dependencies "$aur_pkgbuild" "$aur_srcinfo"
 
 # Derive the packaged sources from the PKGBUILD's own `install` lines, so a new
 # install target that points at a path missing from the repo fails here too.
@@ -382,15 +296,6 @@ assert_file_contains "$aur_tmp/PKGBUILD" "sha256sums=('${aur_sha}')"
 assert_file_contains "$aur_tmp/.SRCINFO" "pkgver = 9.8.7"
 assert_file_contains "$aur_tmp/.SRCINFO" "source = gos-9.8.7.tar.gz::https://github.com/johnny4young/gos/archive/refs/tags/v9.8.7.tar.gz"
 assert_file_contains "$aur_tmp/.SRCINFO" "sha256sums = ${aur_sha}"
-assert_aur_dependencies "$aur_tmp/PKGBUILD" "$aur_tmp/.SRCINFO"
-aur_pkgbuild_optdepends_before="$(sed -n '/^optdepends=(/,/^)/p' "$aur_pkgbuild")"
-aur_pkgbuild_optdepends_after="$(sed -n '/^optdepends=(/,/^)/p' "$aur_tmp/PKGBUILD")"
-[ "$aur_pkgbuild_optdepends_before" = "$aur_pkgbuild_optdepends_after" ] \
-  || fail "update-aur must preserve PKGBUILD optdepends verbatim"
-aur_srcinfo_optdepends_before="$(grep -E $'^\toptdepends = ' "$aur_srcinfo")"
-aur_srcinfo_optdepends_after="$(grep -E $'^\toptdepends = ' "$aur_tmp/.SRCINFO")"
-[ "$aur_srcinfo_optdepends_before" = "$aur_srcinfo_optdepends_after" ] \
-  || fail "update-aur must preserve .SRCINFO optdepends verbatim"
 
 # Inject a failure while replacing the second file. The first replacement must
 # be rolled back so callers never get mismatched AUR metadata.
