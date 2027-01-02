@@ -118,7 +118,7 @@ one:
    server cannot downgrade the check. Any mismatch or fetch error aborts with
    exit `4` without caching or touching `GOS_INSTALL_DIR`. Preflight rejects
    credentials in either URL (they would show in `ps`); only endpoints changed
-   from the public defaults may read `~/.netrc` (`--netrc-optional` for
+   from the public defaults turn `~/.netrc` on (`--netrc-optional` for
    `curl`), and every other request passes `-e netrc=off` to `wget`.
 5. Activate. Flat layout: rename the staged tree into `GOS_INSTALL_DIR`.
    Side-by-side layout (`GOS_VERSIONS_DIR` or Unix `GOS_HOME` set): move it to

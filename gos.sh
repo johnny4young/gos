@@ -1095,7 +1095,7 @@ _gos_download_progress_enabled() {
 #
 # Usage: _gos_http_get <url> [<output-file> [resume|netrc|no-netrc]]
 # Without an output file the body goes to stdout under the metadata limits; "-"
-# keeps the archive limits. Only "netrc" lets curl or wget read ~/.netrc.
+# keeps the archive limits. Only "netrc" turns ~/.netrc on; a curlrc still can.
 _GOS_WGET_STRICT_TLS=""
 
 _gos_wget_supports_strict_tls() {

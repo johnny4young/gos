@@ -143,12 +143,15 @@ For Go toolchain installs:
 - `GOS_SUMDB_URL` and `GOS_GOPROXY_URL` reject an embedded user, password, or
   token with exit `2` before any network access, without printing it: it would
   be visible to other local users in the `curl` or `wget` command line. Private
-  endpoints authenticate through `~/.netrc`. Only `GOS_SUMDB_URL` and
-  `GOS_GOPROXY_URL` endpoints changed from the public defaults may read it:
-  `gos` passes `curl --netrc-optional` or leaves `wget` at its default. Every
-  other request, including `go.dev`, `dl.google.com`, `GOS_DOWNLOAD_MIRROR`,
-  GitHub releases, `sum.golang.org` and `proxy.golang.org`, skips it (`wget`
-  runs with `-e netrc=off`), so a `default` entry never reaches those hosts.
+  endpoints authenticate through `~/.netrc`. `gos` turns it on only for
+  `GOS_SUMDB_URL` and `GOS_GOPROXY_URL` endpoints changed from the public
+  defaults (`curl --netrc-optional`, or `wget`'s default). Direct requests to
+  anything else, such as `go.dev`, `GOS_DOWNLOAD_MIRROR` or
+  `proxy.golang.org`, run `wget` with `-e netrc=off` and do not ask `curl` to
+  read it. A redirect from a custom endpoint keeps it on, so prefer `machine`
+  entries over `default`. `netrc-optional` in your own `~/.curlrc` still applies
+  to every `curl` request, which is how a mirror that needs netrc credentials
+  works with `curl`.
 - Go replacement is transactional: the new archive is staged, verified,
   activated, and rolled back if activation fails.
 
@@ -157,7 +160,7 @@ For `gos` installer assets:
 - The recommended macOS/Linux/Git Bash install path downloads
   `https://github.com/johnny4young/gos/releases/latest/download/install.sh`.
 - Release `install.sh` is patched with the expected `gos.sh` SHA256 before
-  publication, and never reads `~/.netrc` with either `curl` or `wget`.
+  publication, and does not turn `~/.netrc` on for its downloads.
 - Release `install.ps1` is patched with the expected `gos-windows.zip` SHA256
   before publication.
 - The Windows bootstrap stages its owned files before publication and keeps
