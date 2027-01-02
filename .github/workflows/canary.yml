@@ -121,6 +121,8 @@ jobs:
           printf '%s\n' "$verify_json" | grep -F '"ok":true' >/dev/null
 
       - name: Verify toolchain against sumdb
+        # Own install dir, so an earlier failure must not hide sumdb drift.
+        if: ${{ !cancelled() }}
         timeout-minutes: 10
         env:
           GOS_REQUIRE_CHECKSUM: feed

@@ -631,7 +631,7 @@ canary_pre_run = canary_pre_step["run"].to_s
 end
 canary_sumdb_step = step_named(canary_steps, "Verify toolchain against sumdb")
 assert(canary_sumdb_step, "canary must define a sumdb verification step")
-assert(!canary_sumdb_step.key?("if"), "canary sumdb step must run on every OS in the matrix")
+assert(canary_sumdb_step["if"] == "${{ !cancelled() }}", "canary sumdb step must run on every OS, even after an earlier step fails")
 assert(canary_sumdb_step.dig("env", "GOS_REQUIRE_CHECKSUM") == "feed", "canary sumdb step must require feed checksums")
 assert(canary_sumdb_step.dig("env", "GOS_VERIFY") == "sumdb", "canary sumdb step must enable sumdb verification")
 assert(canary_sumdb_step.dig("env", "GOS_REQUIRE_SUMDB_SIGNATURE") == "1", "canary sumdb step must require sumdb signature verification")
