@@ -512,7 +512,7 @@ assert(update_formula_checkout, "update-formula must checkout the released gos s
 assert(update_formula_checkout.dig("with", "ref").nil?, "update-formula must checkout the pushed tag through the event, which fails if it moved")
 update_formula_runs = update_formula_steps.map { |step| step["run"].to_s }.join("\n")
 assert(update_formula_runs.include?('TAG:?missing release tag'), "update-formula must use the validated release tag")
-assert(update_formula_runs.include?("scripts/update-homebrew-tap.sh"), "update-formula must use the vendored central-tap bump script")
+assert(update_formula_runs.include?("scripts/update-homebrew-tap.sh"), "update-formula must use the in-repo central-tap bump script")
 tap_key_guard = update_formula_steps.find { |step| step["name"].to_s.include?("Require the tap deploy key") }
 assert(tap_key_guard, "update-formula must fail on the canonical repository when TAP_DEPLOY_KEY is missing")
 assert(tap_key_guard["if"].to_s.include?("github.repository == 'johnny4young/gos'"), "the tap deploy key guard must apply only to the canonical repository")
@@ -1258,7 +1258,9 @@ end
 support_step = action_steps.find { |step| step["id"] == "support" }
 assert(support_step && support_step["run"].include?("check --json") && support_step["run"].include?("INPUT_FAIL_ON_UNSUPPORTED"), "action.yml must check Go support status and honor fail-on-unsupported")
 assert(action.dig("inputs", "fail-on-unsupported", "default") == "false", "action.yml fail-on-unsupported must default to false")
+assert(action.dig("inputs", "latest-patch", "default") == "false", "action.yml latest-patch must default to false")
 assert(action.dig("outputs", "supported", "value") == "${{ steps.support.outputs.supported }}", "action.yml must expose the supported output")
+assert(action.dig("outputs", "patch-behind", "value") == "${{ steps.support.outputs.patch-behind }}", "action.yml must expose the patch-behind output")
 action_inputs = action.fetch("inputs").keys
 action_inputs.each do |name|
   assert(readme.include?("`#{name}`"), "README must document the action input #{name}")
