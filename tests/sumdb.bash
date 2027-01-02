@@ -764,28 +764,28 @@ grep -qx "https://mirror.example/dl/go1.24.0.darwin-arm64.tar.gz" "${case_dir}/u
   || fail "mirror download must not read netrc: $(cat "${case_dir}/urls-netrc.log")"
 pass "custom endpoints accept '@' in the path and only they read netrc"
 
-# wget reads netrc by default, so it must be told not to for the public hosts.
+# wget reads netrc by default, so only the custom endpoints may leave it on.
 wget_bin="${test_root}/wget-bin"
 mkdir -p "$wget_bin"
 ln -s "$(command -v bash)" "${wget_bin}/bash"
 cat >"${wget_bin}/wget" <<'FAKE_WGET'
 #!/usr/bin/env bash
-[ "$1" != "--help" ] || { echo "--https-only --secure-protocol ${GOS_TEST_WGET_HELP:-}"; exit 0; }
+[ "$1" != "--help" ] || { echo "--https-only --secure-protocol"; exit 0; }
 printf '%s ' "$@"
 FAKE_WGET
 chmod +x "${wget_bin}/wget"
-for wget_case in "--no-netrc|no-netrc|yes" "|no-netrc|no" "--no-netrc|netrc|no" "--no-netrc||no"; do
-  IFS='|' read -r wget_help wget_mode wget_expected <<<"$wget_case"
+for wget_case in "no-netrc|yes" "|yes" "resume|yes" "netrc|no"; do
+  IFS='|' read -r wget_mode wget_expected <<<"$wget_case"
   # shellcheck disable=SC2016
-  wget_argv="$(PATH="$wget_bin" GOS_TEST_WGET_HELP="$wget_help" "${wget_bin}/bash" -c \
+  wget_argv="$(PATH="$wget_bin" "${wget_bin}/bash" -c \
     '. "$1"; _gos_http_get https://corp.example/x - "$2"' bash "$sourceable_script" "$wget_mode" 2>&1)"
   assert_contains "$wget_argv" "https://corp.example/x" "wget request (${wget_case})"
   case "${wget_argv}:${wget_expected}" in
-    *--no-netrc*:yes) ;;
-    *--no-netrc*:no | *:yes) fail "wget --no-netrc expected=${wget_expected} (${wget_case}): ${wget_argv}" ;;
+    *"-e netrc=off"*:yes) ;;
+    *"-e netrc=off"*:no | *:yes) fail "wget -e netrc=off expected=${wget_expected} (${wget_case}): ${wget_argv}" ;;
   esac
 done
-pass "wget skips netrc for the public endpoints when it supports --no-netrc"
+pass "wget skips netrc for everything but the custom endpoints"
 
 # ---- 5. Tampered zip (h1: mismatch) fails with exit 4 and never activates ---
 
