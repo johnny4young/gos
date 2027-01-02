@@ -140,9 +140,11 @@ For Go toolchain installs:
   from `/`, so a version pinned only in the current directory is not used. `gos`
   does not check the database's second signature (ML-DSA-44), which recent Go
   releases also require, or that the tree is consistent between runs.
-- For `~/.netrc`, a `GOS_SUMDB_URL` or `GOS_GOPROXY_URL` on `sum.golang.org` or
-  `proxy.golang.org` counts as public whatever its letter case, port, path, or
-  trailing dot. Neither variable accepts a percent-encoded host name.
+- For `~/.netrc`, a `GOS_SUMDB_URL` or `GOS_GOPROXY_URL` on `sum.golang.org`,
+  `sum.golang.google.cn`, or `proxy.golang.org` counts as public whatever its
+  letter case, port, path, or trailing dot. A host written with anything but
+  ASCII letters, digits, `.`, `_`, and `-` (or a bracketed IPv6 address) never
+  gets it, so name an internationalized host in punycode.
 - `GOS_SUMDB_URL` and `GOS_GOPROXY_URL` reject an embedded user, password, or
   token with exit `2` before any network access, without printing it: it would
   be visible to other local users in the `curl` or `wget` command line. Private

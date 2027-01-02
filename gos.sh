@@ -1891,17 +1891,19 @@ _gos_url_host() {
   printf '%s' "${host%.}" | LC_ALL=C tr '[:upper:]' '[:lower:]'
 }
 
-_gos_is_public_go_host() {
+# curl expands globs and maps Unicode, which can spell a public host, so netrc is
+# only for a plainly written host that is not public.
+_gos_url_may_use_netrc() {
+  local LC_ALL=C re='^https://([0-9A-Za-z._-]+|\[[0-9A-Fa-f]*:[0-9A-Za-z:.%]*\])(:[0-9]+)?(/|$)'
+  [[ "$1" =~ $re ]] || return 1
   case "$(_gos_url_host "$1")" in
-    sum.golang.org | proxy.golang.org) return 0 ;;
+    sum.golang.org | sum.golang.google.cn | proxy.golang.org) return 1 ;;
   esac
-  return 1
 }
 
 _gos_is_valid_https_base_url() {
   # No commas: GOPROXY-style lists ("https://a,direct") are not supported.
-  # No % in a host name: curl decodes it, past the public host check.
-  local LC_ALL=C re='^https://([^][:space:]/?#,:@[%]+|\[[0-9A-Za-z:.%]+\])(:[0-9]+)?(/[^[:space:]?#,]*)?$'
+  local LC_ALL=C re='^https://([^][:space:]/?#,:@[]+|\[[0-9A-Za-z:.%]+\])(:[0-9]+)?(/[^[:space:]?#,]*)?$'
   [[ "$1" =~ $re ]]
 }
 
@@ -3745,7 +3747,7 @@ _gos_verify_sumdb() {
   local extra_dirs="${6:-}" quiet="${7:-false}"
   local hash_tool sumdb_arch mod_path="golang.org/toolchain" mod_ver mod_prefix
   local sumdb_base goproxy_base lookup_url zip_url rc
-  local sumdb_netrc="netrc" goproxy_netrc="netrc"
+  local sumdb_netrc="no-netrc" goproxy_netrc="no-netrc"
   local expected_h1 actual_h1 zip_stage zip_root
   local ver_major ver_minor ver_rest LC_ALL=C digits_re='^[0-9]+$' python=""
   _GOS_SUMDB_ERROR=""
@@ -3791,8 +3793,8 @@ _gos_verify_sumdb() {
   sumdb_base=$(_gos_sumdb_base_url)
   goproxy_base=$(_gos_goproxy_base_url)
   # A netrc "default" entry matches any host, so keep it from the public ones.
-  ! _gos_is_public_go_host "$sumdb_base" || sumdb_netrc="no-netrc"
-  ! _gos_is_public_go_host "$goproxy_base" || goproxy_netrc="no-netrc"
+  ! _gos_url_may_use_netrc "$sumdb_base" || sumdb_netrc="netrc"
+  ! _gos_url_may_use_netrc "$goproxy_base" || goproxy_netrc="netrc"
   if ! python=$(_gos_sumdb_python); then
     if [ "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" = "1" ]; then
       _gos_sumdb_fail "$quiet" "$_GOS_SUMDB_PYTHON_REQUIRED"

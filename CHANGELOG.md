@@ -27,7 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
-- **Security:** `GOS_VERIFY=sumdb` no longer lets `~/.netrc` reach `sum.golang.org` or `proxy.golang.org` when `GOS_SUMDB_URL` or `GOS_GOPROXY_URL` spells them with another case, an explicit port, a path, or a trailing dot, and `sum.golang.org` written that way no longer counts as a custom database in the no-`python3` notices. Both variables now reject a percent-encoded host with exit `2`.
+- **Security:** `GOS_VERIFY=sumdb` no longer lets `~/.netrc` reach `sum.golang.org`, its alias `sum.golang.google.cn`, or `proxy.golang.org` when `GOS_SUMDB_URL` or `GOS_GOPROXY_URL` spells them another way (case, port, path, trailing dot, curl glob, or Unicode look-alike); an internationalized host now needs its punycode name to use `~/.netrc`. `sum.golang.org` written with another case, port, path, or trailing dot also no longer counts as a custom database in the no-`python3` notices.
 - Two `gos` processes started at the same moment can no longer both hold the install, versions, self-update or partial-download lock on systems whose `mkdir` reports success to both, such as Ubuntu 26.04 with uutils coreutils.
 - A command no longer fails with "could not create gos lock" and exit 1 when another `gos` takes and releases the lock while it is being created; it tries again.
 - Offline support-window lookups (`gos status`, `gos current`, and `gos doctor`) now use a fresh `feed-all.json` cache when it is newer than `feed-default.json`, instead of an older or stale window.

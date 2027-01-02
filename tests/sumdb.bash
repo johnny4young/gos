@@ -137,24 +137,40 @@ done
 pass "sumdb lookup parser extracts exact h1: and rejects malformed responses"
 
 # '@' and ':' are legal in a path, and IPv6 hosts and ports stay valid.
-for good_url in "https://corp.example/@team/go@v1" "https://corp.example:8443/a:b" "https://[::1]:8443" "https://[fe80::1%25en0]:8443"; do
+for good_url in "https://corp.example/@team/go@v1" "https://corp.example:8443/a:b" "https://[::1]:8443"; do
   bash -c '. "$1"; _gos_validate_sumdb_endpoint GOS_GOPROXY_URL "$2"' bash "$sourceable_script" "$good_url" \
     || fail "valid endpoint URL was rejected: ${good_url}"
 done
 pass "sumdb endpoint validation accepts '@' in paths, ports, and IPv6 hosts"
 
-bash -c '
-  . "$1"
-  for url in https://SUM.GOLANG.ORG https://Proxy.Golang.Org/ https://proxy.golang.org:443 \
-    https://sum.golang.org:0443 https://sum.golang.org. https://PROXY.GOLANG.ORG.:8443/prefix; do
-    _gos_is_public_go_host "$url" || { echo "expected public: $url" >&2; exit 1; }
-  done
-  for url in https://sum.golang.org.corp.example https://sub.proxy.golang.org \
-    https://corp.example/sum.golang.org "https://[::1]:443"; do
-    ! _gos_is_public_go_host "$url" || { echo "expected custom: $url" >&2; exit 1; }
-  done
-' bash "$sourceable_script" || fail "public Go hosts must be matched by host alone"
-pass "public Go hosts are matched whatever the case, port, path, or trailing dot"
+# curl globs and maps Unicode, so only a plainly written custom host may use netrc.
+while read -r netrc url; do
+  got=no-netrc
+  bash -c '. "$1"; _gos_url_may_use_netrc "$2"' bash "$sourceable_script" "$url" && got=netrc
+  [ "$got" = "$netrc" ] || fail "expected ${netrc} for ${url}, got ${got}"
+done <<'CASES'
+no-netrc https://SUM.GOLANG.ORG
+no-netrc https://Proxy.Golang.Org/
+no-netrc https://proxy.golang.org:443
+no-netrc https://sum.golang.org:0443
+no-netrc https://sum.golang.org.
+no-netrc https://PROXY.GOLANG.ORG.:8443/prefix
+no-netrc https://SUM.GOLANG.GOOGLE.CN.:443
+no-netrc https://{sum.golang.org}
+no-netrc https://sum.golang.{org}
+no-netrc https://sum%2egolang.org
+no-netrc https://ｓum.golang.org
+no-netrc https://sum。golang.org
+no-netrc https://sum.go­lang.org
+netrc https://sum.golang.org.corp.example
+netrc https://sub.proxy.golang.org
+netrc https://corp.example/sum.golang.org
+netrc https://my_host-1.corp.example:8443/{a}
+netrc https://xn--bcher-kva.example
+netrc https://[::1]:443
+netrc https://[fe80::1%25en0]:8443
+CASES
+pass "only a plainly written custom host may use netrc"
 
 # ---- Fixture builder for real tar.gz + module zip + sumdb lookup ------------
 
@@ -503,7 +519,8 @@ printf '%s%s\n' "$url" "$netrc" >>"${GOS_TEST_URL_LOG%.log}-netrc.log"
 dispatch_url="$url"
 case "$url" in
   https://SUM.GOLANG.ORG.:443/*) dispatch_url="https://sum.golang.org/${url#https://*/}" ;;
-  https://Proxy.Golang.Org:443/*) dispatch_url="https://proxy.golang.org/${url#https://*/}" ;;
+  https://Proxy.Golang.Org:443/* | 'https://{proxy.golang.org}/'*) dispatch_url="https://proxy.golang.org/${url#https://*/}" ;;
+  https://sum.golang.google.cn/*) dispatch_url="https://sum.golang.org/${url#https://*/}" ;;
 esac
 
 case "$dispatch_url" in
@@ -648,8 +665,7 @@ for bad_url in \
   "https://sum.golang.org evil" \
   "https://sum.golang.org?foo=1" \
   "https://sum.golang.org#frag" \
-  "https://sum.golang.org:port" \
-  "https://sum%2egolang.org"; do
+  "https://sum.golang.org:port"; do
   GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="$bad_url" run_sumdb_gos "$case_dir" install 1.24.0
   assert_status 2 "$status" "malformed GOS_SUMDB_URL (${bad_url})" "$output"
 done
@@ -766,14 +782,17 @@ grep -qx "https://proxy.corp.example/golang.org/toolchain/@v/v0.0.1-go1.27rc1.da
   || fail "custom goproxy URL or prerelease zip mismatch: $(cat "${case_dir}/urls.log")"
 pass "GOS_VERIFY=sumdb supports prerelease module names and custom HTTPS endpoints"
 
-case_dir="${test_root}/sumdb-public-spellings"
-GOS_TEST_VERIFY="sumdb" \
-  GOS_TEST_SUMDB_URL="https://SUM.GOLANG.ORG.:443/" \
-  GOS_TEST_GOPROXY_URL="https://Proxy.Golang.Org:443" \
-  run_sumdb_gos "$case_dir" install 1.24.0
-assert_status 0 "$status" "other spellings of the public endpoints" "$output"
-! grep -q ' netrc$' "${case_dir}/urls-netrc.log" \
-  || fail "other spellings of the public endpoints must not read netrc: $(cat "${case_dir}/urls-netrc.log")"
+while read -r name sumdb_url proxy_url; do
+  case_dir="${test_root}/sumdb-public-${name}"
+  GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="$sumdb_url" GOS_TEST_GOPROXY_URL="$proxy_url" \
+    run_sumdb_gos "$case_dir" install 1.24.0
+  assert_status 0 "$status" "public endpoints (${name})" "$output"
+  ! grep -q ' netrc$' "${case_dir}/urls-netrc.log" \
+    || fail "public endpoints (${name}) must not read netrc: $(cat "${case_dir}/urls-netrc.log")"
+done <<'CASES'
+spellings https://SUM.GOLANG.ORG.:443/ https://Proxy.Golang.Org:443
+alias-and-glob https://sum.golang.google.cn https://{proxy.golang.org}
+CASES
 pass "other spellings of the public endpoints never read netrc"
 
 # An '@' in the path is not userinfo. Only overridden endpoints may read netrc,
