@@ -250,42 +250,19 @@ tap_file="${tap_dir}/${subdir}/${name}.rb"
 newer_version=""
 if [ -e "$tap_file" ]; then
   newer_version="$(ruby -EUTF-8 -e '
-    semver = /\A([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*))?\z/
-    parse = lambda do |v|
-      m = semver.match(v)
-      return nil unless m
-      [[m[1].to_i, m[2].to_i, m[3].to_i], m[4] ? m[4].split(".") : nil]
-    end
-    cmp = lambda do |a, b|
-      c = a[0] <=> b[0]
-      return c unless c == 0
-      pa, pb = a[1], b[1]
-      return 0 if pa.nil? && pb.nil?
-      return 1 if pa.nil?
-      return -1 if pb.nil?
-      [pa.length, pb.length].min.times do |i|
-        ia, ib = pa[i], pb[i]
-        next if ia == ib
-        na = ia =~ /\A[0-9]+\z/
-        nb = ib =~ /\A[0-9]+\z/
-        if na && nb
-          c = ia.to_i <=> ib.to_i
-          return c unless c == 0
-        elsif na || nb
-          return na ? -1 : 1
-        else
-          return ia <=> ib
-        end
-      end
-      pa.length <=> pb.length
+    # SemVer precedence as a sortable array: a release outranks its prereleases,
+    # and numeric identifiers sort below alphanumeric ones.
+    precedence = lambda do |v|
+      core, pre = v.split("-", 2)
+      ids = pre.to_s.split(".").map { |id| id.match?(/\A[0-9]+\z/) ? [0, id.to_i] : [1, id] }
+      [core.split(".").map(&:to_i), pre ? 0 : 1, ids]
     end
     found = File.read(ARGV[0]).scan(/^  version "(.*)"$/).flatten
-    cur = found.length == 1 ? parse.call(found[0]) : nil
-    unless cur
+    unless found.length == 1 && found[0].match?(/\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?\z/)
       warn "::error::cannot read the version published in #{ARGV[0]}"
       exit 1
     end
-    puts found[0] if cmp.call(cur, parse.call(ARGV[1])) > 0
+    puts found[0] if (precedence.call(found[0]) <=> precedence.call(ARGV[1])) > 0
   ' -- "$tap_file" "$version")"
 fi
 if [ -n "$newer_version" ]; then

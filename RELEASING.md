@@ -160,9 +160,7 @@ git fetch origin main && git tag vX.Y.Z "$(gh pr view release/vX.Y.Z --json merg
      (`packaging/Formula/gos.rb`) and pushes it to `johnny4young/homebrew-tap`
      over `TAP_DEPLOY_KEY` via `scripts/update-homebrew-tap.sh`. It skips with a
      warning when the tap already serves a newer version (edit the tap by hand
-     to roll back on purpose). Tags `v1.14.0` and earlier run the old script
-     without that guard, so do not rerun their `update-formula` job once a newer
-     version is published.
+     to roll back on purpose).
    - `update-aur` opens the `chore/aur-vX.Y.Z` PR updating `PKGBUILD`/`.SRCINFO`;
      merge once green, approving its workflows first if CI has not started.
 
