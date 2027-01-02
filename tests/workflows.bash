@@ -168,8 +168,8 @@ end
 # A persisted checkout token stays readable by every later step, so only the
 # jobs that push with it may keep it.
 jobs_pushing_with_checkout_token = { ".github/workflows/release.yml" => %w[version-bump update-aur] }
-%w[release ci canary].map { |name| ".github/workflows/#{name}.yml" }.each do |path|
-  workflows.fetch(path).fetch("jobs").each do |job_name, job|
+workflows.each do |path, config|
+  config.fetch("jobs").each do |job_name, job|
     next if jobs_pushing_with_checkout_token.fetch(path, []).include?(job_name)
 
     (job["steps"] || []).select { |step| step["uses"].to_s.start_with?("actions/checkout@") }.each do |checkout|
@@ -339,8 +339,6 @@ assert(scorecard_analysis["permissions"] == {
   "id-token" => "write"
 }, "Scorecard analysis must keep its exact least-privilege permissions")
 scorecard_steps = steps_for(scorecard_jobs, "analysis")
-scorecard_checkout = step_named(scorecard_steps, "Checkout code")
-assert(scorecard_checkout&.dig("with", "persist-credentials") == false, "Scorecard checkout must not persist credentials")
 scorecard_run = step_named(scorecard_steps, "Run analysis")
 assert(scorecard_run&.dig("with", "results_file") == "results.sarif", "Scorecard must write results.sarif")
 assert(scorecard_run&.dig("with", "results_format") == "sarif", "Scorecard must emit SARIF")
@@ -369,8 +367,6 @@ assert(codeql_analyze["permissions"] == {
   "security-events" => "write"
 }, "CodeQL analyze must keep its exact least-privilege permissions")
 codeql_steps = steps_for(codeql_jobs, "analyze")
-codeql_checkout = step_named(codeql_steps, "Checkout repository")
-assert(codeql_checkout&.dig("with", "persist-credentials") == false, "CodeQL checkout must not persist credentials")
 codeql_init = step_named(codeql_steps, "Initialize CodeQL")
 assert(codeql_init&.fetch("uses", "").start_with?("github/codeql-action/init@"), "CodeQL must initialize with github/codeql-action/init")
 assert(codeql_init&.dig("with", "build-mode") == "none", "CodeQL must use build-mode: none")
@@ -689,7 +685,7 @@ assert(canary_success_step, "canary must close its resolved tracking issue when 
 assert(canary_success_step["run"].to_s.include?("gh issue close"), "canary success step must close matching open issues")
 assert(canary_success_step["timeout-minutes"].is_a?(Integer), "canary issue closer must have its own timeout")
 [canary_failure_step, canary_success_step].each do |step|
-  assert(step["run"].to_s.include?("--label canary --state open --limit 100"), "canary issue steps must list only open canary issues")
+  assert(step["run"].to_s.include?('--author "app/github-actions" --label canary --state open --limit 100 --json number,title'), "canary issue steps must list the titles of open canary issues the workflow opened")
 end
 
 # Run both issue steps against a fake gh that ends lines with CRLF like gh.exe.

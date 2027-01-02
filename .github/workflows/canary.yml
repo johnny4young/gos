@@ -152,7 +152,7 @@ jobs:
         run: |
           title="Canary failed on ${OS_NAME}"
           gh label create canary --description "Nightly live-feed canary failures" --color B60205 --force
-          existing="$(TITLE="$title" gh issue list --label canary --state open --limit 100 --json number,title --jq '[.[] | select(.title == env.TITLE)][0].number // empty')"
+          existing="$(TITLE="$title" gh issue list --author "app/github-actions" --label canary --state open --limit 100 --json number,title --jq '[.[] | select(.title == env.TITLE)][0].number // empty')"
           existing="${existing%$'\r'}"
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --body "Still failing: ${RUN_URL}"
@@ -170,7 +170,7 @@ jobs:
           OS_NAME: ${{ matrix.os }}
         run: |
           title="Canary failed on ${OS_NAME}"
-          existing="$(TITLE="$title" gh issue list --label canary --state open --limit 100 --json number,title --jq '.[] | select(.title == env.TITLE) | .number')"
+          existing="$(TITLE="$title" gh issue list --author "app/github-actions" --label canary --state open --limit 100 --json number,title --jq '.[] | select(.title == env.TITLE) | .number')"
           while IFS= read -r num; do
             num="${num%$'\r'}"
             [ -n "$num" ] || continue
