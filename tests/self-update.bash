@@ -244,6 +244,15 @@ assert_contains "$output" "Attestation verified" "non-root unusable gh cache"
   || fail "non-root self-update must try the caller's gh cache first: $(cat "${case_dir}/gh-env.log")"
 assert_temporary_gh_env "$(sed -n '2p' "${case_dir}/gh-env.log")"
 
+new_gh_cache_case "retry-offline"
+original_self_update_sha="$(sha256_file "${case_dir}/app/gos")"
+GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 GOS_TEST_CALLER_CACHE="${case_dir}/caller-cache" \
+  XDG_CACHE_HOME="${case_dir}/caller-cache" XDG_STATE_HOME="${case_dir}/caller-state" \
+  run_self_update_with_gh "$case_dir" unusable-caller-cache-offline "" "${case_dir}/app/gos" "${case_dir}/release-gos.sh"
+assert_status 4 "$status" "self-update whose gh cache retry is offline" "$output"
+assert_contains "$output" "Update gh, or allow access to" "self-update offline retry keeps the trust root hint"
+[ "$(sha256_file "${case_dir}/app/gos")" = "$original_self_update_sha" ] || fail "offline retry modified the installed script"
+
 new_gh_cache_case "no-trusted-root"
 GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 \
   run_self_update_with_gh "$case_dir" no-trusted-root "" "${case_dir}/app/gos" "${case_dir}/release-gos.sh"

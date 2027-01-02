@@ -601,6 +601,16 @@ assert_contains "$output" "Update gh, or allow access to" "non-root no-trusted-r
   || fail "non-root no-trusted-root must retry gh exactly once: $(cat "$gh_log")"
 pass "non-root installer retries only trust-root failures, not verification failures"
 
+GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 \
+  GOS_TEST_CALLER_CACHE="$caller_cache" \
+  XDG_CACHE_HOME="$caller_cache" XDG_STATE_HOME="$caller_state" \
+  GOS_TEST_GH_MODE=unusable-caller-cache-offline \
+  run_installer "attestation_cache_nonroot_retry_offline" "existing"
+assert_status 1 "$status" "non-root offline retry" "$output"
+assert_not_installed "$bin_dir" "non-root offline retry"
+assert_contains "$output" "Update gh, or allow access to" "non-root offline retry hint"
+pass "an unavailable retry does not soften a trust-root failure"
+
 # curl | bash: gh must not swallow the rest of the script from stdin.
 stdin_dir="${test_root}/attestation_stdin"
 mkdir -p "${stdin_dir}/bin"

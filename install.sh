@@ -238,13 +238,20 @@ _gh_trust_root_hint() {
 # Root must not write to the user's HOME, and without HOME gh writes to the shared
 # temp and current directories. Others fall back if their own cache fails.
 _gos_verify_release_attestation_isolating() {
-  local file="$1" cache_dir="$2" uid isolate=0
+  local file="$1" cache_dir="$2" uid isolate=0 trust_root_detail=""
   uid=$(id -u 2>/dev/null) || uid="${EUID:-}"
   if [ "$uid" = "0" ] || [ -z "${HOME:-}" ]; then isolate=1; fi
-  [ "$isolate" = "1" ] || _gos_verify_release_attestation "$file"
-  if [ "$isolate" = "1" ] || _gh_lacks_trust_root; then
-    XDG_CACHE_HOME="$cache_dir" XDG_STATE_HOME="$cache_dir" \
-      _gos_verify_release_attestation "$file"
+  if [ "$isolate" = "0" ]; then
+    _gos_verify_release_attestation "$file"
+    _gh_lacks_trust_root || return 0
+    trust_root_detail="$_GOS_ATTESTATION_DETAIL"
+  fi
+  XDG_CACHE_HOME="$cache_dir" XDG_STATE_HOME="$cache_dir" \
+    _gos_verify_release_attestation "$file"
+  # A retry that could not check must not soften the trust-root failure.
+  if [ -n "$trust_root_detail" ] && [ "$_GOS_ATTESTATION_STATE" = "unavailable" ]; then
+    _GOS_ATTESTATION_STATE="failed"
+    _GOS_ATTESTATION_DETAIL="$trust_root_detail"
   fi
 }
 
