@@ -1407,3 +1407,111 @@ assert_status 5 "$status" "a held lock still fails after GOS_LOCK_WAIT" "$output
 uname_n_count="$(grep -cx -- '-n' "${case_dir}/uname.log" || true)"
 [ "$uname_n_count" -eq 1 ] || fail "expected uname -n once while waiting for a held lock, got ${uname_n_count}"
 pass "waiting for a held lock resolves the host once"
+
+# uutils mkdir can report success to two callers racing for one directory. This
+# mkdir always does, so only the pid file can decide who owns the lock.
+case_dir="${test_root}/lock-mkdir-race"
+mkdir -p "${case_dir}/bin" "${case_dir}/release-bin" "${case_dir}/cache" "${case_dir}/go.gos-lock"
+cat >"${case_dir}/bin/mkdir" <<'RACY_MKDIR'
+#!/usr/bin/env bash
+case "${!#}" in
+  *.gos-lock | *.partial.lock | *.partial.lock.reclaim) [ ! -d "${!#}" ] || exit 0 ;;
+esac
+exec "$GOS_TEST_REAL_MKDIR" "$@"
+RACY_MKDIR
+# Another process claims the lock just before its directory is removed.
+cat >"${case_dir}/release-bin/rmdir" <<'RACY_RMDIR'
+#!/usr/bin/env bash
+printf '4242\n' >"${!#}/pid"
+exec "$GOS_TEST_REAL_RMDIR" "$@"
+RACY_RMDIR
+chmod +x "${case_dir}/bin/mkdir" "${case_dir}/release-bin/rmdir"
+run_racing() {
+  local racing_bin="$1"
+  shift
+  run_gos "$case_dir" env PATH="${case_dir}/${racing_bin}:${fake_bin}:${original_path}" \
+    GOS_TEST_REAL_MKDIR="$real_mkdir" GOS_TEST_REAL_RMDIR="$(command -v rmdir)" "$@"
+}
+
+printf '%s\n' "$$" >"${case_dir}/go.gos-lock/pid"
+run_racing bin bash "$script" install 1.21.6
+assert_status 5 "$status" "install that loses the mkdir race" "$output"
+assert_contains "$output" "another gos operation is running (pid $$)" "the mkdir race loser names the holder"
+[ "$(<"${case_dir}/go.gos-lock/pid")" = "$$" ] || fail "the mkdir race loser replaced the holder's pid"
+[ ! -s "${case_dir}/urls.log" ] || fail "the mkdir race loser accessed the network"
+
+run_racing bin bash -c '
+  . "$1"
+  holder="$3"
+  check_lost() {
+    local lock="$1"
+    shift
+    mkdir -p "$lock"
+    printf "%s\n" "$holder" >"$lock/pid"
+    if "$@" 2>/dev/null; then echo "$lock: claimed twice"; fi
+    _gos_release_partial_lock
+    _gos_release_lock
+    [ "$(cat "$lock/pid")" = "$holder" ] || echo "$lock: holder lost its pid"
+  }
+  GOS_VERSIONS_DIR="$2/versions"
+  check_lost "$2/versions/.gos-lock" _gos_acquire_versions_lock
+  check_lost "$2/cache/go.tar.gz.partial.lock" _gos_acquire_partial_lock "$2/cache/go.tar.gz.partial.lock"
+' bash "$sourceable_script" "$case_dir" "$$"
+assert_status 0 "$status" "versions and partial locks that lose the mkdir race" "$output"
+[ -z "$output" ] || fail "versions and partial locks that lose the mkdir race: ${output}"
+
+run_racing release-bin bash -c '
+  . "$1"
+  for pid_written in true false; do
+    lock="$2/release-${pid_written}.gos-lock"
+    mkdir "$lock"
+    [ "$pid_written" = false ] || printf "%s\n" "$$" >"$lock/pid"
+    _gos_release_lock_dir "$lock" "$pid_written"
+    [ "$(cat "$lock/pid" 2>/dev/null)" = 4242 ] || echo "pid_written=$pid_written deleted another claim"
+  done
+' bash "$sourceable_script" "$case_dir"
+assert_status 0 "$status" "release during another claim" "$output"
+[ -z "$output" ] || fail "release during another claim: ${output}"
+
+# Two processes that find the same crashed download must not both reclaim it.
+run_racing bin bash -c '
+  . "$1"
+  lock="$2/cache/go1.21.6.tar.gz.partial.lock"
+  mkdir -p "$lock" "$lock.reclaim"
+  printf "99999999\n" >"$lock/pid"
+  printf "%s\n" "$3" >"$lock.reclaim/pid"
+  if _gos_reclaim_stale_partial_lock "$lock"; then echo "reclaimed during another reclaim"; fi
+  [ "$(cat "$lock/pid")" = 99999999 ] || echo "the crashed lock changed"
+' bash "$sourceable_script" "$case_dir" "$$"
+assert_status 0 "$status" "partial lock reclaimed by another process" "$output"
+[ -z "$output" ] || fail "partial lock reclaimed by another process: ${output}"
+reclaim_guard="${case_dir}/cache/go1.21.6.tar.gz.partial.lock.reclaim"
+run_gos "$case_dir" bash "$script" prune
+[ "$(<"${reclaim_guard}/pid")" = "$$" ] || fail "prune removed a live reclaim guard: ${output}"
+printf '99999999\n' >"${reclaim_guard}/pid"
+run_gos "$case_dir" bash "$script" prune
+[ ! -e "$reclaim_guard" ] || fail "prune kept a crashed reclaim guard: ${output}"
+
+# The winner records its pid after our own write failed, right before sudo runs.
+mkdir -p "${case_dir}/sudo-bin" "${case_dir}/sudo-probe"
+if ! readonly_bit_enforced "${case_dir}/sudo-probe"; then
+  skip_assertion "root-owned mkdir race skipped: this filesystem does not enforce the read-only bit"
+else
+  cat >"${case_dir}/sudo-bin/sudo" <<'RACY_SUDO'
+#!/usr/bin/env bash
+"$GOS_TEST_REAL_CHMOD" 755 "$GOS_TEST_RACED_LOCK"
+printf '%s\n' "$GOS_TEST_HOLDER" >"${GOS_TEST_RACED_LOCK}/pid"
+"$@"
+RACY_SUDO
+  chmod +x "${case_dir}/sudo-bin/sudo"
+  raced_lock="${case_dir}/sudo.gos-lock"
+  mkdir "$raced_lock"
+  chmod 555 "$raced_lock"
+  run_racing sudo-bin env PATH="${case_dir}/sudo-bin:${case_dir}/bin:${fake_bin}:${original_path}" \
+    GOS_TEST_REAL_CHMOD="$real_chmod" GOS_TEST_RACED_LOCK="$raced_lock" GOS_TEST_HOLDER="$$" \
+    bash -c '. "$1"; _gos_acquire_lock_path "$2" install true' bash "$sourceable_script" "$raced_lock"
+  [ "$status" -ne 0 ] || fail "a root-owned lock was claimed twice: ${output}"
+  assert_contains "$output" "another gos operation is running (pid $$)" "root-owned mkdir race"
+  [ "$(<"${raced_lock}/pid")" = "$$" ] || fail "sudo replaced the holder's pid"
+fi
+pass "a lock has one owner even when mkdir succeeds for two callers"
