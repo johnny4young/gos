@@ -161,7 +161,7 @@ if [ "${GOS_TEST_DOWNLOAD_MODE:-ok}" = "fail-all" ]; then
 fi
 
 case "$url" in
-  https://mirror.test.invalid/dl/go*)
+  https://mirror.test.invalid/dl/go* | https://ci-user:s3cr3t@mirror.test.invalid/dl/go*)
     if [ "${GOS_TEST_DOWNLOAD_MODE:-ok}" = "fail-archives" ]; then
       echo "archive download disabled" >&2
       exit 1

@@ -81,10 +81,12 @@ For Go toolchain installs:
   Version and checksum metadata always come from `go.dev`, and mirror
   downloads fail closed when no official checksum is available or no local
   SHA256 tool exists — a mirror can therefore deny service but cannot serve
-  tampered archives undetected. Values containing embedded credentials, queries,
-  fragments, commas, whitespace, or control or non-ASCII bytes are rejected
-  before network access with exit `2` without echoing the URL, and `gos doctor`
-  hides the configured value.
+  tampered archives undetected. Values with a query, fragment, comma,
+  whitespace or control byte are rejected before network access with exit `2`,
+  and neither that error nor `gos doctor` prints the URL. A `user:password@` in
+  the URL is still accepted, since `curl` does not read `~/.netrc` for the
+  mirror, but `ps` shows it to other local users in the `curl` or `wget`
+  command line, so prefer a mirror that needs no secret.
 - `gos self-update` downloads the latest released `gos.sh` over HTTPS,
   verifies it against the release `checksums.txt` manifest, verifies its GitHub
   release build attestation with `gh attestation verify` pinned to

@@ -1050,12 +1050,22 @@ _gos_version_dir_for() {
   printf '%s/go%s' "$GOS_VERSIONS_DIR" "$1"
 }
 
-# Validate the optional archive download mirror. HTTPS is required because the
-# download helpers refuse plaintext HTTP, and credentials, queries, fragments,
-# or control characters must fail fast before network access without echoing.
+# Validate the optional archive download mirror without echoing it: the value may
+# hold a secret. user:password@ stays accepted, unlike GOS_SUMDB_URL, because
+# curl has no ~/.netrc fallback for the mirror.
 _gos_validate_mirror() {
   [ -z "$GOS_DOWNLOAD_MIRROR" ] && return 0
-  _gos_validate_https_base_url GOS_DOWNLOAD_MIRROR "$GOS_DOWNLOAD_MIRROR"
+  local LC_ALL=C rest authority
+  case "$GOS_DOWNLOAD_MIRROR" in
+    *[[:space:][:cntrl:]]*) ;;
+    https://*)
+      rest="${GOS_DOWNLOAD_MIRROR#https://}"
+      authority="${rest%%[/?#]*}"
+      _gos_is_valid_https_base_url "https://${authority##*@}${rest#"$authority"}" && return 0
+      ;;
+  esac
+  _gos_fail usage "GOS_DOWNLOAD_MIRROR must be a single https:// base URL without a query, a fragment, commas, spaces, or control characters."
+  return 1
 }
 
 # Base URL that Go archives are downloaded from. The mirror only replaces the
@@ -1842,27 +1852,20 @@ _gos_goproxy_base_url() {
 }
 
 _gos_is_valid_https_base_url() {
-  # Reject whitespace, control bytes, DEL, C1, and non-ASCII bytes byte-wise;
-  # the trailing space keeps command substitution from stripping a trailing LF.
-  [ "$(printf '%s ' "$1" | LC_ALL=C tr -d '!-~')" = " " ] || return 1
   # No commas: GOPROXY-style lists ("https://a,direct") are not supported.
-  local LC_ALL=C re='^https://([^][:space:][:cntrl:]/?#,:@[]+|\[[0-9A-Za-z:.%]+\])(:[0-9]+)?(/[^[:space:][:cntrl:]?#,]*)?$'
+  local LC_ALL=C re='^https://([^][:space:]/?#,:@[]+|\[[0-9A-Za-z:.%]+\])(:[0-9]+)?(/[^[:space:]?#,]*)?$'
   [[ "$1" =~ $re ]]
 }
 
 # Credentials in the URL would reach curl/wget argv, which `ps` shows to other
 # local users. Only the authority holds userinfo; '@' is legal in a path.
-_gos_validate_https_base_url() {
-  local name="$1" url="$2" auth_mode="${3:-}" authority
+_gos_validate_sumdb_endpoint() {
+  local name="$1" url="$2" authority
   authority="${url#*://}"
   authority="${authority%%[/?#]*}"
   case "$authority" in
     *@*)
-      if [ "$auth_mode" = "netrc" ]; then
-        _gos_fail usage "${name} must not contain credentials. Remove them from the URL and add the host to ~/.netrc instead."
-      else
-        _gos_fail usage "${name} must not contain credentials. Remove them from the URL."
-      fi
+      _gos_fail usage "${name} must not contain credentials. Remove them from the URL and add the host to ~/.netrc instead."
       return 1
       ;;
   esac
@@ -1870,10 +1873,6 @@ _gos_validate_https_base_url() {
   # Never echo the URL: a malformed one may hold a password or a token.
   _gos_fail usage "${name} must be a single https:// base URL without credentials, a query, or a fragment."
   return 1
-}
-
-_gos_validate_sumdb_endpoint() {
-  _gos_validate_https_base_url "$1" "$2" netrc
 }
 
 _gos_validate_verify_policy() {
@@ -9920,7 +9919,7 @@ cmd_doctor() {
     if mirror_error=$(_gos_validate_mirror 2>&1); then
       _gos_doctor_check "ok" "mirror" "custom HTTPS mirror configured via GOS_DOWNLOAD_MIRROR (value hidden)"
     else
-      _gos_doctor_check "problem" "mirror" "$mirror_error" "Set GOS_DOWNLOAD_MIRROR to an https:// base URL without credentials, query, or fragment, or unset it."
+      _gos_doctor_check "problem" "mirror" "$mirror_error" "Set GOS_DOWNLOAD_MIRROR to an https:// base URL without a query or fragment, or unset it."
     fi
   fi
 

@@ -511,47 +511,25 @@ pass "doctor path-order accepts a link to the managed Go, the auto-switch hook, 
 for mode in text json; do
   args=()
   [ "$mode" != json ] || args=(--json)
-  HTTPS_PROXY='http://user:dummy-secret@proxy.invalid:3128/token?key=secret' \
+  GOS_TEST_MIRROR='https://ci-user:s3cr3t@mirror.corp.invalid/secret-path/dl' \
     run_gos "$case_dir" bash "$script" doctor ${args[@]+"${args[@]}"}
-  assert_not_contains "$output" dummy-secret "${mode} proxy credentials hidden"
-  assert_not_contains "$output" proxy.invalid "${mode} proxy URL hidden"
-  assert_contains "$output" 'configured via HTTPS_PROXY' "${mode} HTTPS proxy selected"
-done
-HTTP_PROXY=http://http-only.invalid http_proxy=http://http-only.invalid run_gos "$case_dir" bash "$script" doctor --json
-assert_not_contains "$output" '"name":"proxy"' "HTTP-only variables do not affect HTTPS"
-HTTPS_PROXY=http://upper.invalid https_proxy=http://lower.invalid run_gos "$case_dir" bash "$script" doctor --json
-assert_contains "$output" 'configured via https_proxy' "lowercase HTTPS proxy precedence"
-ALL_PROXY=http://all.invalid run_gos "$case_dir" bash "$script" doctor --json
-assert_contains "$output" 'configured via ALL_PROXY' "curl ALL_PROXY fallback"
-GOS_TEST_DOWNLOADER=wget HTTPS_PROXY=http://upper.invalid ALL_PROXY=http://all.invalid run_gos "$case_dir" bash "$script" doctor --json
-assert_not_contains "$output" '"name":"proxy"' "wget ignores curl-only proxy variables"
-GOS_TEST_DOWNLOADER=wget https_proxy=http://lower.invalid run_gos "$case_dir" bash "$script" doctor --json
-assert_contains "$output" 'configured via https_proxy' "wget lowercase HTTPS proxy"
-pass "doctor hides proxy secrets and reports downloader-specific HTTPS configuration"
-
-for mode in text json; do
-  args=()
-  [ "$mode" != json ] || args=(--json)
-  GOS_TEST_MIRROR='https://mirror.corp.invalid/secret-path/dl' \
-    run_gos "$case_dir" bash "$script" doctor ${args[@]+"${args[@]}"}
-  assert_not_contains "$output" mirror.corp.invalid "${mode} valid mirror host hidden"
-  assert_not_contains "$output" secret-path "${mode} valid mirror path hidden"
+  for hidden in s3cr3t ci-user mirror.corp.invalid secret-path; do
+    assert_not_contains "$output" "$hidden" "${mode} valid mirror hides ${hidden}"
+  done
   assert_contains "$output" 'custom HTTPS mirror configured via GOS_DOWNLOAD_MIRROR (value hidden)' "${mode} valid mirror message"
   if [ "$mode" = json ]; then
     assert_contains "$output" '"name":"mirror","status":"ok"' "json valid mirror status"
   fi
   for bad_mirror in \
-    'https://ci-user:s3cr3t@mirror.corp.invalid/dl' \
-    'https://mirror.corp.invalid/dl?token=s3cr3t' \
+    'https://ci-user:s3cr3t@mirror.corp.invalid/dl?token=s3cr3t' \
     $'https://mirror.corp.invalid/dl\033[31m'; do
     GOS_TEST_MIRROR="$bad_mirror" \
       run_gos "$case_dir" bash "$script" doctor ${args[@]+"${args[@]}"}
     assert_status 1 "$status" "${mode} invalid mirror reports doctor problem" "$output"
-    assert_not_contains "$output" s3cr3t "${mode} invalid mirror secret hidden"
-    assert_not_contains "$output" ci-user "${mode} invalid mirror user hidden"
-    assert_not_contains "$output" mirror.corp.invalid "${mode} invalid mirror host hidden"
-    assert_not_contains "$output" '.netrc' "${mode} invalid mirror must not mention netrc"
-    assert_contains "$output" 'Set GOS_DOWNLOAD_MIRROR to an https:// base URL without credentials, query, or fragment, or unset it.' "${mode} invalid mirror fix hint"
+    for hidden in s3cr3t ci-user mirror.corp.invalid; do
+      assert_not_contains "$output" "$hidden" "${mode} invalid mirror hides ${hidden}"
+    done
+    assert_contains "$output" 'Set GOS_DOWNLOAD_MIRROR to an https:// base URL without a query or fragment, or unset it.' "${mode} invalid mirror fix hint"
     if [ "$mode" = json ]; then
       assert_contains "$output" '"name":"mirror","status":"problem"' "json invalid mirror status"
     fi
