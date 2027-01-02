@@ -440,8 +440,6 @@ jobs:
           TAG: ${{ needs.validate-release-ref.outputs.tag }}
         run: |
           : "${TAG:?missing release tag}"
-          : "${GH_TOKEN:?missing GitHub token}"
-          : "${GITHUB_SERVER_URL:?missing GitHub server URL}"
           major="${TAG%%.*}"
           case "$major" in
             v[0-9] | v[0-9][0-9]) ;;
@@ -451,14 +449,8 @@ jobs:
               ;;
           esac
           git tag -f "$major" "$GITHUB_SHA"
-          basic_auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')
-          printf '::add-mask::%s\n' "$basic_auth"
-          GIT_TERMINAL_PROMPT=0 \
-            GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL%/}/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${basic_auth}" \
-            git push -f origin "refs/tags/${major}"
-          unset basic_auth
+          # The checkout leaves no token on disk; gh hands GH_TOKEN to this push only.
+          git -c credential.helper= -c credential.helper='!gh auth git-credential' push -f origin "refs/tags/${major}"
 
   update-formula:
     name: Update Homebrew Formula

@@ -66,15 +66,8 @@ assert_validate_invalid_usage "invalid-option" --bogus
 assert_validate_invalid_usage "extra-argument" --help extra
 assert_validate_invalid_usage "required-only-extra-argument" --required-only extra
 
-gos_test_bash="$BASH"
-if command -v cygpath >/dev/null 2>&1; then
-  gos_test_bash="$(cygpath -w "$BASH")"
-fi
-
 # -EUTF-8 keeps file parsing locale-independent (repo files contain UTF-8).
-GOS_TEST_BASH="$gos_test_bash" ruby -EUTF-8 <<'RUBY'
-require "open3"
-require "tmpdir"
+ruby -EUTF-8 <<'RUBY'
 require "yaml"
 
 def fail!(message)
@@ -170,6 +163,19 @@ workflows.each do |path, config|
   end
 end
 
+# A persisted checkout token stays readable by every later step, so only the
+# jobs that push with it may keep it.
+jobs_pushing_with_checkout_token = { ".github/workflows/release.yml" => %w[version-bump update-aur] }
+[".github/workflows/release.yml"].each do |path|
+  workflows.fetch(path).fetch("jobs").each do |job_name, job|
+    next if jobs_pushing_with_checkout_token.fetch(path, []).include?(job_name)
+
+    (job["steps"] || []).select { |step| step["uses"].to_s.start_with?("actions/checkout@") }.each do |checkout|
+      assert(checkout.dig("with", "persist-credentials") == false, "#{path} #{job_name} checkout must set persist-credentials: false")
+    end
+  end
+end
+
 # Any workflow step that downloads files with curl must verify a pinned SHA-256
 # digest before unpacking or installing them. The sole exception is release.yml's
 # update-formula step, which hashes this repository's own just-tagged source
@@ -192,15 +198,6 @@ def curl_step_violation(path, job_name, step, job_env)
         code_lines.any? { |line| line.include?("rm /tmp/gos-release.tar.gz") } &&
         code_lines.none? { |line| line.match?(use_re) }
       return "#{path} #{job_name} (#{step_label}) must only hash and delete the release tarball"
-    end
-    curl_line = code_lines[curl_indices.first]
-    unless curl_line.include?("--proto '=https'") &&
-        curl_line.include?("--proto-redir '=https'") &&
-        curl_line.include?("--tlsv1.2") &&
-        curl_line.match?(/--connect-timeout\s+[1-9][0-9]*\b/) &&
-        curl_line.match?(/--max-time\s+[1-9][0-9]*\b/) &&
-        curl_line.match?(/--retry\s+[1-9][0-9]*\b/)
-      return "#{path} #{job_name} (#{step_label}) must harden its curl download with HTTPS-only redirects, TLS 1.2+, and positive timeouts/retries"
     end
     return nil
   end
@@ -285,27 +282,6 @@ assert(
     "run" => "curl -fsSL -o /tmp/bin https://example.invalid/bin\nprintf '%s  %s\\n' \"$(sha256sum /tmp/bin)\" | sha256sum -c -\n"
   }, sample_sha_env).nil?,
   "inherited *_SHA256 env var that is never referenced in code_lines must be rejected"
-)
-assert(
-  !curl_step_violation(".github/workflows/release.yml", "update-formula", {
-    "name" => "Publish the formula to the central Homebrew tap",
-    "run" => "curl -fsSL \"$ARCHIVE_URL\" -o /tmp/gos-release.tar.gz\nSHA=$(sha256sum /tmp/gos-release.tar.gz | cut -d' ' -f1)\nrm /tmp/gos-release.tar.gz\n"
-  }, {}).nil?,
-  "update-formula bare curl download must be rejected"
-)
-assert(
-  !curl_step_violation(".github/workflows/release.yml", "update-formula", {
-    "name" => "Publish the formula to the central Homebrew tap",
-    "run" => "curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 0 --retry 2 -fsSL \"$ARCHIVE_URL\" -o /tmp/gos-release.tar.gz\nSHA=$(sha256sum /tmp/gos-release.tar.gz | cut -d' ' -f1)\nrm /tmp/gos-release.tar.gz\n"
-  }, {}).nil?,
-  "update-formula curl download with zero timeout must be rejected"
-)
-assert(
-  curl_step_violation(".github/workflows/release.yml", "update-formula", {
-    "name" => "Publish the formula to the central Homebrew tap",
-    "run" => "curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --retry 2 -fsSL \"$ARCHIVE_URL\" -o /tmp/gos-release.tar.gz\nSHA=$(sha256sum /tmp/gos-release.tar.gz | cut -d' ' -f1)\nrm /tmp/gos-release.tar.gz\n"
-  }, {}).nil?,
-  "update-formula hardened curl download must pass"
 )
 
 validate_powershell_files = script_array(validate_local, "powershell_files")
@@ -553,6 +529,10 @@ assert(update_formula_checkout.dig("with", "ref").nil?, "update-formula must che
 publish_formula_step = step_named(update_formula_steps, "Publish the formula to the central Homebrew tap")
 assert(publish_formula_step, "update-formula must define the formula publish step")
 assert(publish_formula_step.dig("env", "GH_TOKEN") == "${{ secrets.GITHUB_TOKEN }}", "update-formula publish step must pass GH_TOKEN for tag-SHA verification")
+assert(
+  publish_formula_step["run"].to_s.include?(%q(curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --retry 2 -fsSL "$ARCHIVE_URL")),
+  "update-formula must download the release tarball over HTTPS only, with TLS 1.2+, timeouts and retries"
+)
 update_formula_runs = update_formula_steps.map { |step| step["run"].to_s }.join("\n")
 assert(update_formula_runs.include?('TAG:?missing release tag'), "update-formula must use the validated release tag")
 assert(update_formula_runs.include?("scripts/update-homebrew-tap.sh"), "update-formula must use the in-repo central-tap bump script")
@@ -621,15 +601,6 @@ pr_jobs.each do |name, job|
   assert(checkout.dig("with", "token") == app_token_or_default && checkout.dig("with", "persist-credentials") != false, "#{name} must push with the App token, or GITHUB_TOKEN without it")
   pr_step = steps.find { |step| step["run"].to_s.include?("gh pr create") }
   assert(pr_step.dig("env", "GH_TOKEN") == app_token_or_default, "#{name} must open its PR with the App token, or GITHUB_TOKEN without it")
-end
-release_jobs.each do |job_name, job|
-  next if %w[version-bump update-aur].include?(job_name)
-  (job["steps"] || []).select { |step| step["uses"].to_s.start_with?("actions/checkout@") }.each do |checkout|
-    assert(
-      checkout.dig("with", "persist-credentials") == false,
-      "release.yml #{job_name} checkout must set persist-credentials: false"
-    )
-  end
 end
 # In the release job, an App token would make the v1 tag push start another Release run.
 other_jobs.each do |name, job|
@@ -1369,101 +1340,12 @@ end
 major_tag_step = release_jobs.fetch("release").fetch("steps").find { |step| step["name"] == "Move the major version tag" }
 assert(major_tag_step, "release job must move the major version tag for uses: johnny4young/gos@v1")
 assert(major_tag_step["if"].to_s.include?("is_prerelease != 'true'"), "the major tag must only follow stable releases")
-assert(major_tag_step.dig("env", "GH_TOKEN") == "${{ secrets.GITHUB_TOKEN }}", "the major tag step must pass GH_TOKEN for ephemeral git push auth")
-major_tag_run = major_tag_step["run"].to_s
-assert(major_tag_run.include?('git tag -f "$major" "$GITHUB_SHA"'), "the major tag must point at the validated release commit")
-push_idx = major_tag_run.index('git push -f origin "refs/tags/${major}"')
-assert(push_idx, "the major tag step must push the tag explicitly")
-[
-  ': "${GH_TOKEN:?',
-  ': "${GITHUB_SERVER_URL:?',
-  "::add-mask::",
-  "GIT_TERMINAL_PROMPT=0",
-  "GIT_CONFIG_COUNT=1",
-  "GIT_CONFIG_KEY_0=",
-  'GIT_CONFIG_VALUE_0="AUTHORIZATION: basic '
-].each do |fragment|
-  idx = major_tag_run.index(fragment)
-  assert(idx && idx < push_idx, "the major tag step must configure #{fragment} before pushing")
-end
-
-Dir.mktmpdir do |dir|
-  fake_bin = File.join(dir, "bin")
-  Dir.mkdir(fake_bin)
-  fake_git = File.join(fake_bin, "git")
-  File.binwrite(fake_git, <<~'SH')
-    #!/usr/bin/env bash
-    {
-      printf 'ARGS\t%s\n' "$*"
-      printf 'PROMPT\t%s\n' "${GIT_TERMINAL_PROMPT:-}"
-      printf 'COUNT\t%s\n' "${GIT_CONFIG_COUNT:-}"
-      printf 'KEY0\t%s\n' "${GIT_CONFIG_KEY_0:-}"
-      printf 'VAL0\t%s\n' "${GIT_CONFIG_VALUE_0:-}"
-      printf 'END\n'
-    } >>"$FAKE_GIT_LOG"
-  SH
-  File.chmod(0o755, fake_git)
-
-  script_path = File.join(dir, "major-tag.bash")
-  File.binwrite(script_path, major_tag_run.gsub("\r\n", "\n"))
-  bash_bin = ENV["GOS_TEST_BASH"].to_s.empty? ? "bash" : ENV["GOS_TEST_BASH"]
-  fake_bin_path = File::ALT_SEPARATOR ? fake_bin.tr("/", File::ALT_SEPARATOR) : fake_bin
-  test_path = [fake_bin_path, ENV["PATH"]].compact.join(File::PATH_SEPARATOR)
-
-  run_major_tag = lambda do |extra_env, log_name|
-    log_path = File.join(dir, log_name)
-    File.delete(log_path) if File.exist?(log_path)
-    env = {
-      "PATH" => test_path,
-      "FAKE_GIT_LOG" => log_path,
-      "TAG" => "v1.2.3",
-      "GITHUB_SHA" => "deadbeef",
-      "GH_TOKEN" => "dummy-token-123",
-      "GITHUB_SERVER_URL" => "https://github.example.test/"
-    }.merge(extra_env)
-    stdout, stderr, status = Open3.capture3(env, bash_bin, "--noprofile", "--norc", "-eo", "pipefail", script_path, chdir: dir)
-    [stdout, stderr, status, log_path]
-  end
-
-  stdout, stderr, status, log_path = run_major_tag.call({}, "happy.log")
-  assert(status.success?, "major tag step must succeed on valid inputs (stderr: #{stderr})")
-  assert(File.exist?(log_path), "major tag step must invoke git")
-  records = []
-  current = {}
-  File.read(log_path).each_line do |line|
-    line = line.chomp
-    if line == "END"
-      records << current
-      current = {}
-    else
-      key, value = line.split("\t", 2)
-      current[key] = value.to_s
-    end
-  end
-  assert(records.length == 2, "major tag step must invoke git tag then git push, got #{records.inspect}")
-  assert(records[0]["ARGS"] == "tag -f v1 deadbeef", "first git call must create major tag v1 at GITHUB_SHA, got #{records[0].inspect}")
-  assert(records[0]["COUNT"] == "" && records[0]["VAL0"] == "", "ephemeral auth env must not leak to git tag")
-  assert(records[1]["ARGS"] == "push -f origin refs/tags/v1", "second git call must push refs/tags/v1, got #{records[1].inspect}")
-  assert(records[1]["PROMPT"] == "0", "git push must disable interactive credential prompts")
-  assert(records[1]["COUNT"] == "1", "git push must set GIT_CONFIG_COUNT=1")
-  assert(records[1]["KEY0"] == "http.https://github.example.test/.extraheader", "git push must scope extraheader to normalized GITHUB_SERVER_URL, got #{records[1]["KEY0"].inspect}")
-  auth_match = records[1]["VAL0"].match(/\AAUTHORIZATION: basic ([A-Za-z0-9+\/=]+)\z/)
-  assert(auth_match, "git push extraheader must carry HTTP Basic authorization")
-  b64 = auth_match[1]
-  assert(b64.unpack1("m0") == "x-access-token:dummy-token-123", "git push Basic header must encode x-access-token:<GH_TOKEN>")
-  assert(stdout.lines.map(&:chomp).include?("::add-mask::#{b64}"), "major tag step must mask the base64 credential with ::add-mask::")
-  all_argv = records.map { |rec| rec["ARGS"] }.join("\n")
-  assert(!all_argv.include?("dummy-token-123") && !all_argv.include?(b64), "git argv must never contain the raw or base64 token")
-  assert(!stdout.include?("dummy-token-123") && !stderr.include?("dummy-token-123") && !stderr.include?(b64), "raw or unmasked token must not leak to stdout/stderr")
-
-  _, _, empty_token_status, empty_token_log = run_major_tag.call({ "GH_TOKEN" => "" }, "empty-token.log")
-  assert(!empty_token_status.success?, "major tag step must fail when GH_TOKEN is empty")
-  assert(!File.exist?(empty_token_log), "major tag step must not invoke git when GH_TOKEN is empty")
-
-  _, _, empty_url_status, empty_url_log = run_major_tag.call({ "GITHUB_SERVER_URL" => "" }, "empty-url.log")
-  assert(!empty_url_status.success?, "major tag step must fail when GITHUB_SERVER_URL is empty")
-  assert(!File.exist?(empty_url_log), "major tag step must not invoke git when GITHUB_SERVER_URL is empty")
-end
+assert(major_tag_step["run"].include?('git tag -f "$major" "$GITHUB_SHA"'), "the major tag must point at the validated release commit")
+assert(major_tag_step.dig("env", "GH_TOKEN") == "${{ secrets.GITHUB_TOKEN }}", "the major tag step must give gh the job token")
+assert(
+  major_tag_step["run"].include?(%q(git -c credential.helper= -c credential.helper='!gh auth git-credential' push -f origin "refs/tags/${major}")),
+  "the major tag push must take its credential from gh, since the checkout persists none"
+)
 
 # Shared Windows PowerShell helpers duplicated between install.ps1 and
 # packaging/windows/uninstall.ps1 must stay identical so receipt/registry logic never drifts.
