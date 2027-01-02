@@ -21,7 +21,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
-- `gos platforms` now queries the small default go.dev downloads feed first (reusing it when resolving the latest version) and escalates to `include=all` only for older or unlisted releases.
 - Failed or unavailable `sudo` when taking a mutation lock or creating its parent directory now reports a single actionable error naming both `GOS_HOME="$HOME/.gos"` and running from an interactive terminal, with error class `"permission"` (added to `docs/schema/error.schema.json`) and exit code `6` (previously exit `1`; still non-zero, so only scripts comparing strictly against `1` are affected).
 - Updated the draft WinGet manifest schema (`packaging/winget/johnny4young.gos.yaml`) from `1.6.0` to `1.28.0` and added `python`, `unzip`, and `github-cli` to the draft AUR `optdepends` (`packaging/aur/PKGBUILD`, `packaging/aur/.SRCINFO`).
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.
@@ -40,6 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Performance
 
+- `gos platforms` reads the small default go.dev downloads feed first (about 23 KB, and enough to resolve the latest version) and downloads the 2.3 MB `include=all` feed only for a release the small one does not list; a fresh full cache still answers when there is no default one. A feed response with no releases now exits `3` instead of reporting that the version has no platforms.
 - Commands that take a mutation lock no longer fork `sed` to read its metadata, and resolve the host name once however many locks they take or how long they wait for one.
 
 ## [1.14.0] - 2026-12-25

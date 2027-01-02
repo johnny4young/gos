@@ -7015,7 +7015,7 @@ EOF
 }
 
 cmd_platforms() {
-  local version="" arg platforms
+  local version="" arg platforms include_all="false"
   for arg in "$@"; do
     case "$arg" in
       --json) GOS_OUTPUT_JSON=1 ;;
@@ -7038,11 +7038,10 @@ cmd_platforms() {
   _gos_validate_feed_ttl || return 1
 
   if [ -z "$version" ]; then
-    if ! _gos_feed_json false true >/dev/null; then
-      [ -n "$GOS_EXIT_CODE" ] || _gos_fail network "could not fetch latest version. Check your internet connection."
-      return 1
+    # Warm the default feed in the parent shell so the lookup below reuses it.
+    if _gos_feed_json false true >/dev/null; then
+      version=$(_gos_latest_from_json "$GOS_FEED_JSON_DEFAULT") || version=""
     fi
-    version=$(_gos_latest_from_json "$GOS_FEED_JSON_DEFAULT") || version=""
     if [ -z "$version" ]; then
       _gos_fail network "could not fetch latest version. Check your internet connection."
       return 1
@@ -7050,23 +7049,33 @@ cmd_platforms() {
   fi
 
   _gos_validate_version "$version" || return 1
-  # Warm the feed in the parent shell so classified failures survive and the
-  # subshell reuses the memoized copy; escalate to include=all only on a miss.
-  if ! _gos_feed_json false true >/dev/null; then
-    [ -n "$GOS_EXIT_CODE" ] || _gos_fail network "could not fetch the Go downloads feed. Check your internet connection."
-    return 1
-  fi
-  platforms=$(_gos_platforms_for_version "$version" false) || platforms=""
 
-  if [ -z "$platforms" ]; then
-    if ! _gos_feed_json true true >/dev/null; then
-      [ -n "$GOS_EXIT_CODE" ] || _gos_fail network "could not fetch the Go downloads feed. Check your internet connection."
+  # A fresh full cache answers without the network when there is no default one.
+  if [ -z "$GOS_FEED_JSON_DEFAULT" ] \
+    && ! _gos_feed_cache_fresh "$(_gos_feed_cache_path false)" \
+    && _gos_feed_cache_fresh "$(_gos_feed_cache_path true)"; then
+    include_all="true"
+  fi
+  # The small default feed first, then include=all when it has no archives for
+  # the version. Fetched in the parent shell so classified failures survive.
+  while :; do
+    if ! _gos_feed_json "$include_all" true >/dev/null; then
+      _gos_fail network "could not fetch the Go downloads feed. Check your internet connection."
       return 1
     fi
-    platforms=$(_gos_platforms_for_version "$version" true) || platforms=""
-  fi
+    platforms=$(_gos_platforms_for_version "$version" "$include_all") || platforms=""
+    if [ -n "$platforms" ] || [ "$include_all" = "true" ]; then
+      break
+    fi
+    include_all="true"
+  done
 
   if [ -z "$platforms" ]; then
+    # A body with no releases cannot say that the version is missing.
+    if [ -z "$(_gos_feed_versions "$GOS_FEED_JSON_ALL" 2>/dev/null)" ]; then
+      _gos_fail network "could not read the Go downloads feed. Check your internet connection."
+      return 1
+    fi
     _gos_error "no supported platforms found for go${version}."
     return 1
   fi
