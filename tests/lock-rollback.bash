@@ -1619,6 +1619,12 @@ run_partial() {
     ! _gos_acquire_partial_lock "$lock" && has "$lock" "$live" && has "$guard" "$live"'
   assert_status 0 "$status" "a reclaimer that lost its guard leaves the new lock alone" "$output"
 
+  run_partial '
+    put "$lock" 99999999; : >"$partial"
+    after_check "$lock" "[ ! . -ef \"\$guard\" ] || { rm -rf \"\$guard\" \"\$lock\"; put \"\$guard\" \$live; put \"\$lock\" \$live; }"
+    ! _gos_clean_partial "$partial" false && [ -e "$partial" ] && has "$lock" "$live"'
+  assert_status 0 "$status" "a cleaner that lost its guard keeps the .partial" "$output"
+
   # gos 1.14 takes the guard, which it keeps empty, right after our check.
   run_partial '
     put "$guard" 99999999
@@ -1659,7 +1665,7 @@ run_partial() {
     touch -t 202001010000 "$lock"
     _gos_acquire_partial_lock "$lock" && has "$lock" "$$"'
   assert_status 0 "$status" "partial lock without a pid" "$output"
-  run_partial 'mkdir "$lock"; : >"$partial"; touch -t 202001010000 "$lock"; cmd_prune; [ ! -e "$lock" ] && [ ! -e "$partial" ]'
+  run_partial 'mkdir "$lock"; : >"$partial"; touch -t 202001010000 "$lock" "$partial"; cmd_prune; [ ! -e "$lock" ] && [ ! -e "$partial" ]'
   assert_status 0 "$status" "prune clears an old partial lock without a pid" "$output"
   # Ctrl-C reaches every process: the one that runs mkdir and gos itself.
   run_partial '
@@ -1674,6 +1680,53 @@ run_partial() {
     ! _gos_acquire_partial_lock "$lock" && cmd_prune && [ -L "$guard" ] && has "$partial.elsewhere" 99999999'
   assert_status 0 "$status" "a symlinked reclaim guard is not followed" "$output"
   rm -rf "${partial}.elsewhere"
+
+  # gos 1.14 may be downloading without a pid, or one may appear after our check.
+  run_partial '
+    mkdir "$lock"; : >"$partial"
+    touch -t 202001010000 "$lock"
+    ! _gos_acquire_partial_lock "$lock" && [ -d "$lock" ] || exit 1
+    rm "$partial"
+    after_check "$lock" "put \"\$lock\" \$live"
+    ! _gos_acquire_partial_lock "$lock" && has "$lock" "$live"'
+  assert_status 0 "$status" "a partial lock without a pid can still be in use" "$output"
+
+  # One failed mkdir can be a release; two without a lock mean no room for one.
+  run_partial '
+    : >"$partial"
+    mkdir() { [ -e "$partial.tried" ] || { : >"$partial.tried"; return 1; }; "$GOS_TEST_REAL_MKDIR" "$@"; }
+    _gos_acquire_partial_lock "$lock" && has "$lock" "$$"'
+  assert_status 0 "$status" "a lock released after mkdir is tried again" "$output"
+  rm -f "${partial}.tried"
+  for lock_pid in "" 99999999; do
+    run_partial '
+      : >"$partial"
+      [ -z "'"$lock_pid"'" ] || put "$lock" 99999999
+      mkdir() { return 1; }
+      cmd_prune && [ ! -e "$partial" ]'
+    assert_status 0 "$status" "prune without room for a lock (crashed lock: '${lock_pid}')" "$output"
+  done
+
+  # A crashed lock that cannot be cleared does not keep its .partial.
+  run_partial 'put "$lock" 99999999; : >"$lock/.DS_Store"; : >"$partial"; cmd_prune; [ ! -e "$partial" ] && has "$lock" 99999999'
+  assert_status 0 "$status" "prune with a stray file in a crashed lock" "$output"
+  assert_not_contains "$output" "Skipping active" "prune with a stray file in a crashed lock"
+  if ! readonly_bit_enforced "${case_dir}/cache"; then
+    skip_assertion "read-only partial lock cases skipped: this filesystem does not enforce the read-only bit"
+  else
+    run_partial 'put "$lock" 99999999; : >"$partial"; chmod 555 "$lock"; cmd_prune; [ ! -e "$partial" ] && has "$lock" 99999999'
+    chmod 755 "${partial}.lock"
+    assert_status 0 "$status" "prune with a crashed lock of another user" "$output"
+    for clean_command in prune self-uninstall; do
+      cp "$script" "${case_dir}/gos-copy"
+      run_partial ': >"$partial"; chmod 555 "${partial%/*}"'
+      run_gos "$case_dir" bash "${case_dir}/gos-copy" "$clean_command"
+      chmod 755 "${case_dir}/cache"
+      assert_status 1 "$status" "${clean_command} with a read-only cache" "$output"
+      assert_contains "$output" "ermission denied" "${clean_command} names the read-only cache error"
+      [ -e "${case_dir}/gos-copy" ] || fail "self-uninstall removed the script although the cache stayed"
+    done
+  fi
 
   # Without room for a pid, cleaning must still free the space, as the dry run says.
   for clean_command in cmd_prune cmd_self_uninstall; do
