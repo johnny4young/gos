@@ -19,7 +19,7 @@ _gos() {
     'bisect:Binary search Go versions in side-by-side mode to find the first release where a command fails (defaults to GOTOOLCHAIN=local)'
     'check:Check whether newer stable Go or gos releases are available (no install)'
     'current:Show the currently active Go version'
-    'list:List available Go versions (or locally installed ones); --minor keeps the newest per minor'
+    'list:List available Go versions (or locally installed ones); --minor keeps the newest per minor, --supported limits to security-supported lines'
     'platforms:List supported OS/arch archives for a Go version'
     'status:Show an offline dashboard for gos and the active Go'
     'which:Show the active or side-by-side Go binary path'
@@ -151,7 +151,7 @@ _gos() {
           _arguments '--json[Output machine-readable JSON]'
           ;;
         list)
-          _arguments '--installed[List locally installed versions]' '--minor[Keep only the newest version per minor]' '--json[Output machine-readable JSON]'
+          _arguments '--installed[List locally installed versions]' '--minor[Keep only the newest version per minor]' '--supported[Limit to security-supported Go release lines]' '--json[Output machine-readable JSON]'
           ;;
         rollback)
           _arguments '--dry-run[Preview the rollback without switching]' '--json[Output machine-readable JSON]'
