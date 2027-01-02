@@ -744,7 +744,16 @@ mkdir -p ~/.config/direnv/lib
 gos env --direnv > ~/.config/direnv/lib/gos.sh
 ```
 
-Or add `eval "$(gos env --direnv)"` to `~/.config/direnv/direnvrc`, then put `use gos` in a project's `.envrc` and run `direnv allow`. Like `--auto`, `use_gos` stays offline, watches `.go-version`, `.tool-versions`, `go.work` (including explicit `GOWORK`), and `go.mod`, adds the installed version under `GOS_VERSIONS_DIR` (or `$GOS_HOME/versions`) via `PATH_add`, and hints to run `gos use` when the version is missing.
+Then put `use gos` in a project's `.envrc` and run `direnv allow`. Like the hook,
+`use_gos` stays offline, needs `GOS_HOME` or `GOS_VERSIONS_DIR`, and prints a hint
+when the project version is not installed. direnv reloads the project when a
+version file, here or in a parent directory, or the set of installed versions
+changes.
+
+Use the hook or direnv, not both: each restores `PATH` on its own, so a project's Go
+can stay on `PATH` after you leave it. To keep the hook line in your shell profile,
+add `export GOS_AUTO_SWITCH=0` before it. That variable pauses only the hook, not
+`use gos`.
 
 > **Note:** For safety, `GOS_INSTALL_DIR` must have at least 2 path components and the basename must contain "go" (e.g. `mygo`, `golang`, `.go` all work). System-critical paths like `/usr` or `/etc` are rejected.
 

@@ -8459,7 +8459,7 @@ GOS_ENV_AUTO_FISH
 _gos_env_direnv() {
   cat <<'GOS_ENV_DIRENV'
 # shellcheck shell=bash
-# gos direnv helper — add to ~/.config/direnv/direnvrc or ~/.config/direnv/lib/gos.sh,
+# gos direnv helper: save it as ~/.config/direnv/lib/gos.sh,
 # then put `use gos` in a project's .envrc.
 use_gos() {
   if [ "$#" -gt 0 ]; then
@@ -8467,7 +8467,7 @@ use_gos() {
     return 1
   fi
 
-  local gos_versions_dir="" gos_home="" gos_file="" gos_found="" gos_dir="" gos_version="" gos_bin=""
+  local gos_versions_dir="" gos_dir="$PWD" gos_version gos_bin
   if [ "${GOS_VERSIONS_DIR+x}" = "x" ]; then
     gos_versions_dir="$GOS_VERSIONS_DIR"
   elif [ -n "${GOS_HOME:-}" ]; then
@@ -8476,49 +8476,28 @@ use_gos() {
       *)
         case "${OSTYPE:-}" in
           msys* | mingw* | cygwin*) ;;
-          *)
-            gos_home="$GOS_HOME"
-            while [ "$gos_home" != "/" ] && [ "$gos_home" != "${gos_home%/}" ]; do
-              gos_home="${gos_home%/}"
-            done
-            gos_versions_dir="${gos_home%/}/versions"
-            ;;
+          *) gos_versions_dir="${GOS_HOME%/}/versions" ;;
         esac
         ;;
     esac
   fi
-
-  while [ -n "$gos_versions_dir" ] && [ "$gos_versions_dir" != "/" ] && [ "$gos_versions_dir" != "${gos_versions_dir%/}" ]; do
-    gos_versions_dir="${gos_versions_dir%/}"
-  done
-
   if [ -z "$gos_versions_dir" ]; then
     echo "gos: set GOS_HOME or GOS_VERSIONS_DIR for per-project switching" >&2
     return 0
   fi
 
-  for gos_file in .go-version .tool-versions go.work go.mod; do
-    watch_file "$gos_file"
-    if [ "$gos_file" != ".tool-versions" ] && command -v find_up >/dev/null 2>&1; then
-      gos_found="$(find_up "$gos_file" 2>/dev/null || true)"
-      if [ -n "$gos_found" ] && [ "$gos_found" != "${PWD%/}/${gos_file}" ]; then
-        watch_file "$gos_found"
-      fi
-    fi
+  # A parent's manifest can set the version, even one created later.
+  while :; do
+    watch_file "${gos_dir%/}/.go-version" "${gos_dir%/}/.tool-versions" \
+      "${gos_dir%/}/go.work" "${gos_dir%/}/go.mod"
+    [ "$gos_dir" != "/" ] || break
+    gos_dir="${gos_dir%/*}"
+    [ -n "$gos_dir" ] || gos_dir="/"
   done
-  if command -v find_up >/dev/null 2>&1; then
-    gos_dir="$PWD"
-    while [ "$gos_dir" != "/" ]; do
-      gos_dir="${gos_dir%/*}"
-      [ -n "$gos_dir" ] || gos_dir="/"
-      if [ -e "${gos_dir%/}/.tool-versions" ]; then
-        watch_file "${gos_dir%/}/.tool-versions"
-      fi
-    done
-  fi
   case "${GOWORK:-}" in
     /*) watch_file "$GOWORK" ;;
   esac
+  # Installing or removing a version reloads the project.
   watch_file "$gos_versions_dir"
 
   if ! command -v gos >/dev/null 2>&1; then
@@ -8530,10 +8509,15 @@ use_gos() {
   [ -n "$gos_version" ] || return 0
 
   gos_bin="${gos_versions_dir%/}/go${gos_version}/bin"
-  if [ -x "${gos_bin}/go" ]; then
-    PATH_add "$gos_bin"
-  else
+  if [ ! -x "${gos_bin}/go" ]; then
     echo "gos: go${gos_version} is not installed; run: gos use" >&2
+    return 0
+  fi
+  PATH_add "$gos_bin"
+
+  # direnv restores the PATH it found on entry, with any entry the prompt hook had added.
+  if [ "${GOS_AUTO_STATE:-paused}" != "paused" ] && [ "${GOS_AUTO_SWITCH:-}" != "0" ]; then
+    echo "gos: the gos env --auto hook is active too, so a project's Go can stay on PATH after you leave it; remove the hook from your shell profile, or export GOS_AUTO_SWITCH=0 there" >&2
   fi
 }
 GOS_ENV_DIRENV
