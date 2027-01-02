@@ -91,6 +91,14 @@ shfmt -d -i 2 -ci -bn .
 fish --no-config --no-execute completions/gos.fish
 ```
 
+9. Check that the GitHub SSH host keys pinned in `scripts/update-homebrew-tap.sh`
+   are current. No output means they match; otherwise update the script and the
+   fingerprints in `tests/homebrew-tap.bash` together before tagging.
+
+```bash
+diff <(sed -n 's/^github\.com //p' scripts/update-homebrew-tap.sh | sort) <(gh api meta --jq '.ssh_keys[]' | sort)
+```
+
 ## Release App (optional)
 
 CI on a PR opened with `GITHUB_TOKEN` waits for approval. To have a GitHub App
