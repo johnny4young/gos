@@ -1,69 +1,66 @@
 # Migrating to gos
 
-This guide covers switching from common Go installation setups to `gos` without
-losing your existing projects, caches, or rollback safety.
+How to switch from another Go setup. [Install gos](../README.md#installation)
+first. The shell commands are for macOS, Linux, BSD and WSL.
 
-## Choosing the right layout first
+## Choose a layout
 
-Before installing Go with `gos`, pick one of two layouts:
+- **Default:** gos manages `/usr/local/go`, where the official go.dev tarballs
+  go. It keeps one Go at a time, plus a rollback copy.
+- **Side-by-side (no `sudo`):** set `GOS_HOME` to keep every version under
+  `~/.gos/versions` and switch instantly. `gos run`, `gos each`, `gos bisect`
+  and auto-switching need this layout.
 
-- **Side-by-side (recommended for multi-repo setups, no `sudo`):** set
-  `GOS_HOME="$HOME/.gos"` in your shell profile. Every Go version stays under
-  `~/.gos/versions/go<version>` and `~/.gos/go` symlinks to the active one.
-- **Single directory (default):** leave `GOS_HOME` unset to manage
-  `/usr/local/go` directly (the same location as official go.dev tarballs).
+For side-by-side, add this to `~/.zshrc` or `~/.bashrc`:
 
 ```bash
-# Example: side-by-side setup in ~/.zshrc or ~/.bashrc
 export GOS_HOME="$HOME/.gos"
 eval "$(gos env)"
-# Optional: switch automatically on cd when the project's Go is already installed
+# Optional: switch on cd when the project's Go is already installed
 eval "$(gos env --auto)"
 ```
 
-## From manual `/usr/local/go` tarballs
+In fish, add this to `~/.config/fish/config.fish`:
 
-No cleanup is needed first. `gos` manages `/usr/local/go` by default, backs up
-your existing tree to `/usr/local/go.gos-rollback` before activating the new
-one, and lets you revert with `gos rollback`.
+```fish
+set -gx GOS_HOME "$HOME/.gos"
+gos env --fish | source
+gos env --auto --fish | source   # optional
+```
+
+## From a manual `/usr/local/go` tarball
+
+No cleanup is needed. With the default layout, when gos replaces your Go it keeps
+the old tree at `/usr/local/go.gos-rollback`, and `gos rollback` restores it.
 
 ```bash
 gos latest
 gos doctor
 ```
 
-If you prefer moving to a rootless side-by-side setup instead:
+To move to side-by-side instead, add the profile lines above, open a new shell,
+then run:
 
 ```bash
-export GOS_HOME="$HOME/.gos"
 gos latest
-eval "$(gos env)"
-# Once `gos doctor` reports path-order ok, remove the old copy if no longer needed:
-sudo rm -rf /usr/local/go
+gos doctor
 ```
+
+Once `gos doctor` reports `path-order` as ok, you no longer need the old
+`/usr/local/go`. Remove it with `sudo` if nothing else uses it.
 
 ## From Homebrew `go`
 
-Homebrew places `go` under `/opt/homebrew/bin/go` (Apple Silicon) or
-`/usr/local/bin/go` (Intel), which often sits ahead of `/usr/local/go/bin` on
-`PATH`.
-
-1. Install `gos` and your target Go version:
+1. Add the side-by-side lines to your profile, after `brew shellenv` so that
+   gos comes first on `PATH`. Open a new shell.
+2. Install Go and check which one wins:
 
    ```bash
-   brew install johnny4young/tap/gos
-   export GOS_HOME="$HOME/.gos"   # add to your shell profile
    gos latest
-   eval "$(gos env)"              # add to your shell profile after Homebrew shellenv
-   ```
-
-2. Verify `gos`-managed Go wins on `PATH`:
-
-   ```bash
    gos doctor
    ```
 
-3. Remove Homebrew's Go formula if nothing else depends on it:
+3. Remove the formula if nothing else depends on it:
 
    ```bash
    brew uninstall go
@@ -71,51 +68,45 @@ Homebrew places `go` under `/opt/homebrew/bin/go` (Apple Silicon) or
 
 ## From `gvm`
 
-`gvm` hooks into your shell via `~/.gvm/scripts/gvm` and manages its own
-`GOROOT` and `GOPATH` exports.
+1. Remove the `source "$HOME/.gvm/scripts/gvm"` line from your shell profile,
+   add the gos setup and open a new shell.
+2. Check that `echo "$GOROOT"` no longer points into `~/.gvm`, then run
+   `gos latest` and `gos doctor`.
 
-1. Remove the `source "$HOME/.gvm/scripts/gvm"` line from your shell profile.
-2. Add `gos` setup (`export GOS_HOME="$HOME/.gos"` and `eval "$(gos env)"`),
-   then open a new shell and verify `GOROOT` is no longer forced to `~/.gvm`:
-
-   ```bash
-   unset GOROOT
-   gos latest
-   gos doctor
-   ```
-
-3. Once verified, remove `~/.gvm` if you no longer need its stored toolchains.
+`~/.gvm/pkgsets` holds gvm's `GOPATH` directories, which may contain your source
+code and `go install`ed binaries. Copy what you need before removing `~/.gvm`.
 
 ## From `asdf` or `mise`
 
-`gos` reads `.tool-versions` (`go` and `golang` entries), `.go-version`,
-`go.work`, and `go.mod`, so existing team repositories keep working without
-renaming version files.
+gos reads `.go-version`, `.tool-versions` (`go` and `golang` entries), `go.work`
+and `go.mod`. It does not read `mise.toml`: run `gos pin <version>` in projects
+that declare Go only there.
 
-- **Keeping `asdf`/`mise` for other languages (Node, Python, Rust):** remove
-  only the Go plugin (`asdf plugin remove golang` or `mise uninstall go` /
-  remove `go` from `mise.toml`) and put `eval "$(gos env)"` after your
-  `asdf`/`mise` activation in your shell profile so `gos`-managed `go` comes
-  first on `PATH`.
-- **Per-project auto-switching:** add `eval "$(gos env --auto)"` (or
-  `gos env --auto --fish | source`) after `gos env`. The hook stays offline and
-  adjusts only the current shell's `PATH` when the pinned version is installed.
-- **One-off commands without switching:** use `gos run -- go test ./...` or
-  `gos each 1.24,1.25 -- go test ./...`.
+You can keep either tool for other languages. Stop it from managing Go, and put
+the gos lines after its activation in your shell profile.
 
-## From `actions/setup-go` (GitHub Actions)
+- **asdf:** this also deletes every Go version the plugin installed.
 
-`uses: johnny4young/gos@v1` reads `.go-version`, `.tool-versions`, `go.work`,
-and `go.mod` with the same resolver you run locally and verifies every archive
-against the official `go.dev` checksum feed.
+  ```bash
+  asdf plugin remove golang
+  ```
+
+- **mise:** remove its Go versions, then ignore the Go entries that shared
+  project files still list.
+
+  ```bash
+  mise uninstall --all go
+  mise settings add disable_tools go
+  ```
+
+## From `actions/setup-go`
 
 Before:
 
 ```yaml
-- uses: actions/setup-go@v5
+- uses: actions/setup-go@v7
   with:
     go-version-file: go.mod
-    cache: true
 ```
 
 After:
@@ -126,23 +117,19 @@ After:
     cache-go: 'true'
 ```
 
-Common input equivalents:
+What changes (all inputs are in the [README](../README.md#github-actions)):
 
-| `actions/setup-go` | `johnny4young/gos@v1` | Notes |
-|---|---|---|
-| `go-version: '1.25'` | `go-version: '1.25'` | Resolves to the newest `1.25.x` patch. |
-| `go-version-file: go.mod` | *(automatic)* | Reads `.go-version`, `.tool-versions`, `go.work`, or `go.mod` in `project-dir`. |
-| `cache: true` | `cache-go: 'true'` | Caches `GOMODCACHE` and `GOCACHE`; archive caching (`cache: 'true'`) is on by default. |
-| `cache-dependency-path` | `cache-dependency-path` | Same glob syntax (default `**/go.sum`). |
-| *(not available)* | `verify: 'true'` | Re-verifies every extracted file against the official archive. |
-| *(not available)* | `fail-on-unsupported: 'true'` | Fails when the Go minor no longer receives security patches. |
+| `actions/setup-go` | `johnny4young/gos@v1` |
+|---|---|
+| `go-version: '1.25'` | Same input; installs the newest `1.25.x` patch. |
+| `stable`, `1.25.x` or semver ranges | Use `latest`, a minor (`1.25`) or an exact version. |
+| `go-version-file` | No such input. With `go-version` empty, gos searches from `project-dir` upward; `.go-version` and `.tool-versions` can win over `go.mod`. |
+| `cache` (on by default) | `cache-go: 'true'` caches modules and build output (off by default). |
+| `GOTOOLCHAIN=local` exported (v6 and later) | Not set. Add it under `env:` if your jobs rely on it. |
 
 ## When another tool fits better
 
-- **Managing many languages in one config file:** `mise` or `asdf` is built for
-  polyglot toolchains; `gos` is intentionally Go-only.
-- **Zero global switcher needed when Go 1.21+ is already installed:** Go's
-  built-in `GOTOOLCHAIN=auto` handles per-module upgrades on its own. `gos`
-  complements it by installing the bootstrap Go, switching down or globally,
-  testing matrices (`gos each` / `gos bisect`), and verifying toolchains
-  (`gos verify`, `GOS_VERIFY=sumdb`).
+- For many languages in one config file, use `mise` or `asdf`; gos only manages Go.
+- If you already have Go 1.21+ and only need newer toolchains per module,
+  `GOTOOLCHAIN` may be enough. See
+  [gos and GOTOOLCHAIN](../README.md#gos-and-gotoolchain).

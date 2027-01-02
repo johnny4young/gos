@@ -43,7 +43,7 @@ body:
     id: gos-version
     attributes:
       label: gos version
-      placeholder: gos v1.14.0
+      placeholder: gos vX.Y.Z
     validations:
       required: true
   - type: input
