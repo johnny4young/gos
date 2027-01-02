@@ -151,6 +151,85 @@ FEED_SELECTION_OUTPUT
   || fail "unordered feed selection failed. Output: ${feed_selection_output}"
 pass "latest and bare-minor resolution are independent of feed ordering"
 
+newest_in_minor_output="$(
+  PATH="${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="${test_root}/newest-in-minor/go" \
+    GOS_CACHE_DIR="${test_root}/newest-in-minor/cache" \
+    GOS_TEST_REAL_MV="$real_mv" \
+    bash -c '
+      set -euo pipefail
+      . "$1"
+      json=$(cat <<"JSON"
+[
+  {"version":"go1.20.14"},
+  {"version":"go1.2.1"},
+  {"version":"go1.2"},
+  {"version":"go1.2.2"},
+  {"version":"go1.21.4"},
+  {"version":"go1.21.10"},
+  {"version":"go1.21.6"},
+  {"version":"go1.22rc1"}
+]
+JSON
+)
+      printf "m1.2=%s\n" "$(_gos_newest_in_minor "$json" 1.2)"
+      printf "m1.20=%s\n" "$(_gos_newest_in_minor "$json" 1.20)"
+      printf "m1.21=%s\n" "$(_gos_newest_in_minor "$json" 1.21)"
+      if _gos_newest_in_minor "$json" 1.22 >/dev/null 2>&1; then
+        printf "m1.22=unexpected\n"
+      else
+        printf "m1.22=none\n"
+      fi
+      printf "m1.22pre=%s\n" "$(_gos_newest_in_minor "$json" 1.22 true)"
+      if _gos_newest_in_minor "$json" 1.99 >/dev/null 2>&1; then
+        printf "m1.99=unexpected\n"
+      else
+        printf "m1.99=none\n"
+      fi
+      if _gos_newest_in_minor "$json" "1.2.0" >/dev/null 2>&1; then
+        printf "bad=unexpected\n"
+      else
+        printf "bad=rejected\n"
+      fi
+    ' bash "$sourceable_script"
+)"
+expected_newest_in_minor="$(
+  cat <<'NEWEST_IN_MINOR_OUTPUT'
+m1.2=1.2.2
+m1.20=1.20.14
+m1.21=1.21.10
+m1.22=none
+m1.22pre=1.22rc1
+m1.99=none
+bad=rejected
+NEWEST_IN_MINOR_OUTPUT
+)"
+[ "$newest_in_minor_output" = "$expected_newest_in_minor" ] \
+  || fail "_gos_newest_in_minor failed. Output: ${newest_in_minor_output}"
+pass "_gos_newest_in_minor handles unordered feeds, 1.2 vs 1.20, pre-releases, and misses"
+
+# Native Windows jq/python3 emit CRLF; _gos_feed_versions / _gos_newest_in_minor must strip CR.
+mkdir -p "${test_root}/crlf-jq-bin"
+cat >"${test_root}/crlf-jq-bin/jq" <<'CRLF_FEED_JQ'
+#!/usr/bin/env bash
+printf 'go1.26.0\r\ngo1.26.12\r\ngo1.26.2\r\n'
+CRLF_FEED_JQ
+chmod +x "${test_root}/crlf-jq-bin/jq"
+crlf_newest_output="$(
+  PATH="${test_root}/crlf-jq-bin:${fake_bin}:${original_path}" \
+    GOS_INSTALL_DIR="${test_root}/newest-in-minor-crlf/go" \
+    GOS_CACHE_DIR="${test_root}/newest-in-minor-crlf/cache" \
+    GOS_TEST_REAL_MV="$real_mv" \
+    bash -c '
+      set -euo pipefail
+      . "$1"
+      _gos_newest_in_minor "[{\"version\":\"go1.26.12\"}]" 1.26 || true
+    ' bash "$sourceable_script"
+)"
+[ "$crlf_newest_output" = "1.26.12" ] \
+  || fail "_gos_newest_in_minor failed with CRLF jq output: $(printf '%q' "$crlf_newest_output")"
+pass "_gos_newest_in_minor strips CR from CRLF feed parser output"
+
 # The helper must honor the same output routing as all install progress,
 # including when it is called from a recovery path.
 case_dir="${test_root}/restore-progress"
@@ -270,3 +349,60 @@ expected_sudo_stderr="$(printf '%s\n' direct-warning after-direct-err sudo-warni
 [ "$(cat "${sudo_case}/stdout")" = "$expected_sudo_stdout" ] || fail "sudo replay stdout lost line endings: $(cat "${sudo_case}/stdout")"
 [ "$(cat "${sudo_case}/stderr")" = "$expected_sudo_stderr" ] || fail "sudo replay stderr lost line endings: $(cat "${sudo_case}/stderr")"
 pass "sudo wrapper replays captured output with its line endings on every path"
+
+PATH="${fake_bin}:${original_path}" \
+  GOS_INSTALL_DIR="${test_root}/normalize/go" \
+  GOS_CACHE_DIR="${test_root}/normalize/cache" \
+  GOS_TEST_REAL_MV="$real_mv" \
+  bash -c '
+    set -euo pipefail
+    . "$1"
+
+    for pair in \
+      "1.28.0-rc.1=1.28rc1" \
+      "go1.28.0-rc.1=1.28rc1" \
+      "1.28.0-rc1=1.28rc1" \
+      "1.28-rc.1=1.28rc1" \
+      "1.28-rc1=1.28rc1" \
+      "1.28.0-beta.2=1.28beta2" \
+      "1.28rc1=1.28rc1" \
+      "1.27.5=1.27.5" \
+      "1.27=1.27" \
+      "latest=latest" \
+      "1.9.2rc2=1.9.2rc2"; do
+      input="${pair%%=*}"
+      expected="${pair#*=}"
+      _gos_normalize_version version "$input"
+      if [ "$version" != "$expected" ]; then
+        printf "normalize %s: got %s, want %s\n" "$input" "$version" "$expected" >&2
+        exit 1
+      fi
+      if [ "$expected" != "latest" ] && ! _gos_version_syntax_is_valid "$version"; then
+        printf "normalized %s -> %s was not valid\n" "$input" "$version" >&2
+        exit 1
+      fi
+    done
+
+    for bad in \
+      "1.28.1-rc.1" \
+      "1.28.0-alpha.1" \
+      "1.28.0-RC.1" \
+      "1.28.0-rc." \
+      "1.28.0-rc" \
+      "1.28.0-rc.1+x" \
+      "../1.28.0-rc.1"; do
+      _gos_normalize_version line "$bad"
+      if _gos_version_syntax_is_valid "$line"; then
+        printf "invalid %s normalized to valid %s\n" "$bad" "$line" >&2
+        exit 1
+      fi
+    done
+
+    nl_input=$'\''1.28.0-rc.1\n'\''
+    _gos_normalize_version out "$nl_input"
+    if _gos_version_syntax_is_valid "$out"; then
+      printf "trailing-newline input normalized to valid %s\n" "$out" >&2
+      exit 1
+    fi
+  ' bash "$sourceable_script" || fail "_gos_normalize_version unit checks failed"
+pass "_gos_normalize_version rewrites SemVer pre-releases and rejects unsupported forms"

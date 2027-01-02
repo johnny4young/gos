@@ -254,12 +254,12 @@ assert_contains "$commands_json" '"commands":["latest","install","rollback","uni
 commands_details="$(bash "$script" __commands --details)"
 printf '%s\n' "$commands_details" | awk -F'|' 'NF != 3 { exit 1 }' \
   || fail "__commands --details must retain exactly three fields for existing consumers"
-assert_contains "$commands_details" "latest|latest [--pre]|Install the latest stable Go version (or newest pre-release with --pre)" "__commands details latest"
+assert_contains "$commands_details" "latest|latest [--pre] [--json]|Install the latest stable Go version (or newest pre-release with --pre)" "__commands details latest"
 assert_contains "$commands_details" "self-update|self-update|Update gos itself to the latest verified release" "__commands details self-update"
 
 commands_details_json="$(bash "$script" __commands --details --json)"
 assert_json "$commands_details_json" "__commands --details --json"
-assert_contains "$commands_details_json" '"name":"latest","usage":"latest [--pre]","description":"Install the latest stable Go version (or newest pre-release with --pre)","group":"Install & switch"' "__commands details json latest"
+assert_contains "$commands_details_json" '"name":"latest","usage":"latest [--pre] [--json]","description":"Install the latest stable Go version (or newest pre-release with --pre)","group":"Install & switch"' "__commands details json latest"
 assert_contains "$commands_details_json" '"name":"self-update","usage":"self-update","description":"Update gos itself to the latest verified release"' "__commands details json self-update"
 
 help_output="$(bash "$script" help)"
@@ -291,7 +291,7 @@ shell_block() {
 # Independently guard JSON coverage rather than assuming the manifest happens
 # to include it: removing a JSON suffix must fail this test too.
 json_commands=$(sed -n 's/^GOS_JSON_COMMANDS="\(.*\)"$/\1/p' "$script")
-for command_name in $json_commands use; do
+for command_name in $json_commands; do
   # Hidden helpers (__commands, __env, ...) have no manifest entry or help topic.
   case "$command_name" in __*) continue ;; esac
   command_usage=$(bash "$script" help "$command_name")

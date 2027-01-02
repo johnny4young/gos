@@ -31,7 +31,7 @@ tag="v${version}"
 windows_url="https://github.com/johnny4young/gos/releases/download/${tag}/gos-windows.zip"
 
 # -EUTF-8 keeps file rewriting locale-independent (manifests may contain UTF-8).
-ruby -EUTF-8 - "$version" "$windows_url" "$windows_sha" <<'RUBY'
+ruby -EUTF-8 -r "${repo_root}/scripts/transactional-write.rb" - "$version" "$windows_url" "$windows_sha" <<'RUBY'
 version, windows_url, windows_sha = ARGV
 
 def replace!(updates, path, pattern, replacement)
@@ -89,7 +89,5 @@ replace!(
   "    InstallerSha256: #{windows_sha}"
 )
 
-updates.each do |path, updated|
-  File.write(path, updated)
-end
+write_transactionally(updates, "package metadata")
 RUBY
