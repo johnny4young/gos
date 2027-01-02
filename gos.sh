@@ -221,10 +221,30 @@ _gos_acquire_partial_lock() {
   { printf '%s\n' "$$" >"${lock_dir}/pid"; } 2>/dev/null || true
 }
 
+_GOS_FIRST_LINE=""
+# Read line 1 without forking sed, dropping NULs and a trailing CR; returns 1
+# when there is nothing. Byte by byte and capped, because Bash 3.2 cuts a line
+# at a NUL and strips a huge one very slowly.
+_gos_read_first_line() {
+  local char left=256
+  _GOS_FIRST_LINE=""
+  {
+    while [ "$left" -gt 0 ] && IFS= read -r -d '' -n 1 char; do
+      [ "$char" != $'\n' ] || break
+      _GOS_FIRST_LINE="${_GOS_FIRST_LINE}${char}"
+      left=$((left - 1))
+    done <"$1"
+  } 2>/dev/null
+  _GOS_FIRST_LINE="${_GOS_FIRST_LINE%$'\r'}"
+  [ -n "$_GOS_FIRST_LINE" ]
+}
+
 _gos_release_partial_lock() {
   local owner=""
   if [ -n "$_GOS_PARTIAL_LOCK_DIR" ] && [ -d "$_GOS_PARTIAL_LOCK_DIR" ] && [ ! -L "$_GOS_PARTIAL_LOCK_DIR" ]; then
-    [ -f "${_GOS_PARTIAL_LOCK_DIR}/pid" ] && owner=$(sed -n '1p' "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true)
+    if [ -f "${_GOS_PARTIAL_LOCK_DIR}/pid" ] && _gos_read_first_line "${_GOS_PARTIAL_LOCK_DIR}/pid"; then
+      owner="$_GOS_FIRST_LINE"
+    fi
     if [ -z "$owner" ] || [ "$owner" = "$$" ]; then
       rm -f "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true
       rmdir "$_GOS_PARTIAL_LOCK_DIR" 2>/dev/null || true
@@ -2360,9 +2380,16 @@ _gos_versions_lock_dir() {
   printf '%s/.gos-lock' "$GOS_VERSIONS_DIR"
 }
 
+_GOS_LOCK_HOST_CACHE=""
+_GOS_LOCK_HOST_PROBED=0
+
 # Ask the kernel: bash imports HOSTNAME from the environment, so two processes
 # on one machine could otherwise record different hosts.
 _gos_lock_host() {
+  if [ "$_GOS_LOCK_HOST_PROBED" -eq 1 ]; then
+    printf '%s\n' "$_GOS_LOCK_HOST_CACHE"
+    return 0
+  fi
   local host=""
   if command -v uname >/dev/null 2>&1; then
     host=$(uname -n 2>/dev/null) || host=""
@@ -2374,6 +2401,13 @@ _gos_lock_host() {
   host="${host%%$'\n'*}"
   host="${host//|/}"
   printf '%s\n' "$host"
+}
+
+_gos_init_lock_host() {
+  if [ "$_GOS_LOCK_HOST_PROBED" -eq 0 ]; then
+    _GOS_LOCK_HOST_CACHE=$(_gos_lock_host)
+    _GOS_LOCK_HOST_PROBED=1
+  fi
 }
 
 _gos_lock_is_unreadable() {
@@ -2401,8 +2435,9 @@ _gos_lock_owned_by_self() {
     return 0
   fi
   if [ -f "${lock_dir}/pid" ]; then
-    recorded_pid=$(sed -n '1p' "${lock_dir}/pid" 2>/dev/null || true)
-    recorded_pid="${recorded_pid%$'\r'}"
+    if _gos_read_first_line "${lock_dir}/pid"; then
+      recorded_pid="$_GOS_FIRST_LINE"
+    fi
     [ "$recorded_pid" = "$$" ] || return 1
   elif [ "$pid_written" = "true" ]; then
     # Our pid was recorded on acquire, so a missing pid file means the lock
@@ -2410,8 +2445,9 @@ _gos_lock_owned_by_self() {
     return 1
   fi
   if [ -f "${lock_dir}/host" ]; then
-    recorded_host=$(sed -n '1p' "${lock_dir}/host" 2>/dev/null || true)
-    recorded_host="${recorded_host%$'\r'}"
+    if _gos_read_first_line "${lock_dir}/host"; then
+      recorded_host="$_GOS_FIRST_LINE"
+    fi
     local_host=$(_gos_lock_host)
     if [ -n "$recorded_host" ] && [ -n "$local_host" ] && [ "$recorded_host" != "$local_host" ]; then
       return 1
@@ -2490,14 +2526,14 @@ _gos_lock_state_once() {
     fi
     return 0
   fi
-  [ -f "${lock_dir}/pid" ] && pid=$(sed -n '1p' "${lock_dir}/pid" 2>/dev/null || true)
-  pid="${pid%$'\r'}"
+  if [ -f "${lock_dir}/pid" ] && _gos_read_first_line "${lock_dir}/pid"; then
+    pid="$_GOS_FIRST_LINE"
+  fi
   case "$pid" in
     '' | *[!0-9]*) pid="" ;;
   esac
-  if [ -f "${lock_dir}/host" ]; then
-    lock_host=$(sed -n '1p' "${lock_dir}/host" 2>/dev/null || true)
-    lock_host=$(_gos_cut_text "${lock_host%$'\r'}")
+  if [ -f "${lock_dir}/host" ] && _gos_read_first_line "${lock_dir}/host"; then
+    lock_host=$(_gos_cut_text "$_GOS_FIRST_LINE")
     lock_host="${lock_host//|/}"
   fi
   if [ -n "$lock_host" ]; then
@@ -2610,6 +2646,8 @@ _gos_acquire_lock_path() {
     [ -z "$mkdir_output" ] || printf '%s\n' "$mkdir_output" >&2
   fi
 
+  # Before the loop, so the probes of a contended lock reuse it too.
+  _gos_init_lock_host
   deadline=$((SECONDS + wait_seconds))
   while :; do
     mkdir "$lock_dir" 2>/dev/null && break
@@ -9368,6 +9406,23 @@ _gos_go_version_output_is_valid() {
   [[ "$1" =~ $pattern ]]
 }
 
+_gos_doctor_check_lock() {
+  local check_name="$1" lock_dir="$2" none_msg="$3" held_prefix="$4" noun="$5"
+  local raw rest state pid host
+  raw=$(_gos_lock_state "$lock_dir")
+  state="${raw%%|*}"
+  rest="${raw#*|}"
+  pid="${rest%%|*}"
+  host="${rest#*|}"
+  case "$state" in
+    none) _gos_doctor_check "ok" "$check_name" "$none_msg" ;;
+    held) _gos_doctor_check "ok" "$check_name" "${held_prefix} (pid ${pid:-unknown})" ;;
+    unknown) _gos_doctor_check "warn" "$check_name" "a ${noun} at ${lock_dir} is owned by host ${host:-unknown} (pid ${pid:-unknown}) and cannot be verified locally" "Verify no gos operation is running on ${host:-that host} before removing ${lock_dir}." ;;
+    unreadable) _gos_doctor_check "warn" "$check_name" "${lock_dir} cannot be read, which blocks mutating commands" "Check permissions or inspect ${lock_dir} with sudo before removing it." ;;
+    *) _gos_doctor_check "warn" "$check_name" "a stale ${noun} at ${lock_dir} blocks mutating commands" "Remove it if no gos install/update is active: rm -rf \"${lock_dir}\"" ;;
+  esac
+}
+
 cmd_doctor() {
   local go_status
   local os arch macos_version raw_os raw_arch arch_error arch_note rosetta install_error mirror_error versions_error feed_ttl_error cache_dir_error go_path go_version go_valid go_bin arg hooked="" doctor_fix="false" cache_dir_valid="true"
@@ -9696,36 +9751,16 @@ cmd_doctor() {
     _gos_doctor_check "ok" "residue" "no orphaned backups or staging directories from interrupted installs"
   fi
 
-  local doctor_lock_dir doctor_lock_raw doctor_lock_rest doctor_lock_state doctor_lock_pid doctor_lock_host
-  doctor_lock_dir=$(_gos_lock_dir)
-  doctor_lock_raw=$(_gos_lock_state "$doctor_lock_dir")
-  doctor_lock_state="${doctor_lock_raw%%|*}"
-  doctor_lock_rest="${doctor_lock_raw#*|}"
-  doctor_lock_pid="${doctor_lock_rest%%|*}"
-  doctor_lock_host="${doctor_lock_rest#*|}"
-  case "$doctor_lock_state" in
-    none) _gos_doctor_check "ok" "lock" "no gos operation lock is present" ;;
-    held) _gos_doctor_check "ok" "lock" "another gos operation is running (pid ${doctor_lock_pid:-unknown})" ;;
-    unknown) _gos_doctor_check "warn" "lock" "a lock at ${doctor_lock_dir} is owned by host ${doctor_lock_host:-unknown} (pid ${doctor_lock_pid:-unknown}) and cannot be verified locally" "Verify no gos operation is running on ${doctor_lock_host:-that host} before removing ${doctor_lock_dir}." ;;
-    unreadable) _gos_doctor_check "warn" "lock" "${doctor_lock_dir} cannot be read, which blocks mutating commands" "Check permissions or inspect ${doctor_lock_dir} with sudo before removing it." ;;
-    *) _gos_doctor_check "warn" "lock" "a stale lock at ${doctor_lock_dir} blocks mutating commands" "Remove it if no gos install/update is active: rm -rf \"${doctor_lock_dir}\"" ;;
-  esac
+  _gos_doctor_check_lock "lock" "$(_gos_lock_dir)" \
+    "no gos operation lock is present" \
+    "another gos operation is running" \
+    "lock"
 
   if _gos_versions_dir_is_valid; then
-    local doctor_versions_lock_dir doctor_versions_lock_raw doctor_versions_lock_rest doctor_versions_lock_state doctor_versions_lock_pid doctor_versions_lock_host
-    doctor_versions_lock_dir=$(_gos_versions_lock_dir)
-    doctor_versions_lock_raw=$(_gos_lock_state "$doctor_versions_lock_dir")
-    doctor_versions_lock_state="${doctor_versions_lock_raw%%|*}"
-    doctor_versions_lock_rest="${doctor_versions_lock_raw#*|}"
-    doctor_versions_lock_pid="${doctor_versions_lock_rest%%|*}"
-    doctor_versions_lock_host="${doctor_versions_lock_rest#*|}"
-    case "$doctor_versions_lock_state" in
-      none) _gos_doctor_check "ok" "versions-lock" "no gos versions lock is present" ;;
-      held) _gos_doctor_check "ok" "versions-lock" "another gos operation is using ${GOS_VERSIONS_DIR} (pid ${doctor_versions_lock_pid:-unknown})" ;;
-      unknown) _gos_doctor_check "warn" "versions-lock" "a versions lock at ${doctor_versions_lock_dir} is owned by host ${doctor_versions_lock_host:-unknown} (pid ${doctor_versions_lock_pid:-unknown}) and cannot be verified locally" "Verify no gos operation is running on ${doctor_versions_lock_host:-that host} before removing ${doctor_versions_lock_dir}." ;;
-      unreadable) _gos_doctor_check "warn" "versions-lock" "${doctor_versions_lock_dir} cannot be read, which blocks mutating commands" "Check permissions or inspect ${doctor_versions_lock_dir} with sudo before removing it." ;;
-      *) _gos_doctor_check "warn" "versions-lock" "a stale versions lock at ${doctor_versions_lock_dir} blocks mutating commands" "Remove it if no gos install/update is active: rm -rf \"${doctor_versions_lock_dir}\"" ;;
-    esac
+    _gos_doctor_check_lock "versions-lock" "$(_gos_versions_lock_dir)" \
+      "no gos versions lock is present" \
+      "another gos operation is using ${GOS_VERSIONS_DIR}" \
+      "versions lock"
   fi
 
   if _gos_has_checksum_parser; then
