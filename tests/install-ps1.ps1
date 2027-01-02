@@ -23,7 +23,11 @@ function Assert-File {
 # answers without a certificate.
 class LoopbackRequest : Net.IWebRequestCreate {
   [int]$Port
-  [Net.WebRequest] Create([Uri]$Uri) { return [Net.WebRequest]::Create("http://127.0.0.1:$($this.Port)$($Uri.PathAndQuery)") }
+  static [Net.WebRequest]$Last
+  [Net.WebRequest] Create([Uri]$Uri) {
+    [LoopbackRequest]::Last = [Net.WebRequest]::Create("http://127.0.0.1:$($this.Port)$($Uri.PathAndQuery)")
+    return [LoopbackRequest]::Last
+  }
 }
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -111,22 +115,22 @@ try {
       '/hop1'      = '302 Found', 'Location: /file', ''
       '/downgrade' = '302 Found', "Location: http://127.0.0.1:$port/file", ''
       '/cut'       = '200 OK', 'Content-Length: 99', 'payload'
-      'proxied.test:443' = '407 Proxy Authentication Required', 'Proxy-Authenticate: Basic realm="gos"', ''
     }
+    # The same file as asked for through a proxy.
+    $routes["http://127.0.0.1:$port/file"] = $routes['/file']
     foreach ($hop in 2..6) { $routes["/hop$hop"] = '302 Found', "Location: /hop$($hop - 1)", '' }
-    $headers = [Collections.ArrayList]::Synchronized((New-Object Collections.ArrayList))
     $server = [PowerShell]::Create().AddScript({
-        param($Listener, $Routes, $Headers)
+        param($Listener, $Routes)
         while ($true) {
           $client = $Listener.AcceptTcpClient()
           $reader = New-Object IO.StreamReader $client.GetStream()
           $status, $header, $body = $Routes[$reader.ReadLine().Split(' ')[1]]
-          while ($line = $reader.ReadLine()) { [void]$Headers.Add($line) }
+          while ($reader.ReadLine()) { }
           $bytes = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $status`r`n$header`r`nConnection: close`r`n`r`n$body")
           $client.GetStream().Write($bytes, 0, $bytes.Length)
           $client.Close()
         }
-      }).AddArgument($listener).AddArgument($routes).AddArgument($headers)
+      }).AddArgument($listener).AddArgument($routes)
     try {
       [void]$server.BeginInvoke()
       [void][Net.WebRequest]::RegisterPrefix('https://gos.test/', [LoopbackRequest]@{ Port = $port })
@@ -137,7 +141,8 @@ try {
         "http://127.0.0.1:$port/file" = 'Refusing a non-HTTPS download'
         'https://gos.test/downgrade'  = 'Refusing a non-HTTPS download'
         'https://gos.test/hop6'       = 'Too many redirects'
-        'https://gos.test/cut'        = ''
+        # PowerShell 7 reports a cut transfer itself, in its own words.
+        'https://gos.test/cut'        = $(if ($PSVersionTable.PSVersion.Major -lt 6) { 'Incomplete download' } else { '' })
       }
       foreach ($uri in $refused.Keys) {
         $caught = $null
@@ -146,10 +151,17 @@ try {
       }
       Pass 'downloads follow up to five HTTPS redirects and refuse plain HTTP and cut transfers'
 
-      $credential = New-Object PSCredential 'user', (New-Object Net.NetworkCredential '', 'pass').SecurePassword
-      $PSDefaultParameterValues = @{ '*:Proxy' = "http://127.0.0.1:$port"; 'Invoke-WebRequest:ProxyCredential' = $credential }
-      try { Invoke-Download -Uri 'https://proxied.test/file' -OutFile $download 3>$null } catch { $caught = $_.Exception.Message }
-      if ($headers -cnotcontains 'Proxy-Authorization: Basic dXNlcjpwYXNz') { Fail "the Invoke-WebRequest proxy defaults were ignored: $caught" }
+      # Inspect the request, not the wire: .NET versions differ on a proxy for loopback.
+      $password = (New-Object Net.NetworkCredential '', 'pass').SecurePassword
+      $credential = New-Object PSCredential 'user', $password
+      foreach ($default in @(@('ProxyUseDefaultCredentials', $true), @('ProxyCredential', $credential))) {
+        $PSDefaultParameterValues = @{ '*:Proxy' = "http://127.0.0.1:$port"; "Invoke-WebRequest:$($default[0])" = $default[1] }
+        (Open-HttpsResponse -Uri 'https://gos.test/file').Close()
+        $proxy = [LoopbackRequest]::Last.Proxy
+        if ("$($proxy.GetProxy([Uri]'https://gos.test/'))" -cne "http://127.0.0.1:$port/") { Fail 'the Invoke-WebRequest proxy default was ignored' }
+        $applied = if ($default[1] -is [PSCredential]) { $proxy.Credentials.UserName -ceq 'user' -and $proxy.Credentials.Password -ceq 'pass' } else { $proxy.UseDefaultCredentials }
+        if (-not $applied) { Fail "the Invoke-WebRequest default $($default[0]) was ignored" }
+      }
       Pass 'downloads use the proxy set for Invoke-WebRequest in PSDefaultParameterValues'
     } finally {
       $listener.Stop()

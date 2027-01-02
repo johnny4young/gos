@@ -102,7 +102,11 @@ function Invoke-Download {
       $response = Open-HttpsResponse -Uri $Uri
       try {
         $file = [IO.File]::Create($OutFile)
-        try { $response.GetResponseStream().CopyTo($file) } finally { $file.Dispose() }
+        try {
+          $response.GetResponseStream().CopyTo($file)
+          # .NET Framework ends a cut transfer without an error.
+          if ($response.ContentLength -ge 0 -and $file.Length -ne $response.ContentLength) { throw 'Incomplete download' }
+        } finally { $file.Dispose() }
       } finally { $response.Close() }
       return
     } catch {
