@@ -353,6 +353,7 @@ steps:
 | `verify` | `false` | Run `gos verify` after installing: every file the official archive ships is compared with the installed copy. |
 | `require-checksum` | `feed` | `GOS_REQUIRE_CHECKSUM` policy; `feed` refuses to install anything the go.dev feed cannot vouch for. |
 | `fail-on-unsupported` | `false` | Fail the job when the installed Go minor no longer receives security patches (outside the two newest stable release lines). |
+| `latest-patch` | `false` | Install the newest patch of the minor declared by a `go.mod` or `go.work` `go X.Y.Z` line. Ignored for `go-version`, `toolchain`, `.go-version`, and `.tool-versions`. |
 
 | Output | What it contains |
 |---|---|
@@ -365,6 +366,7 @@ steps:
 | `go-env-version` | `GOVERSION` reported by the installed toolchain (`GOTOOLCHAIN=local`, for example `go1.26.1`); empty when unavailable (Go < 1.16). |
 | `go-toolchain` | `GOTOOLCHAIN` setting reported by `go env` without triggering a download or resolving against `go.mod` (for example `auto` or `local`); empty when unavailable (Go < 1.21). |
 | `supported` | Whether the installed Go minor still receives security patches: `true`, `false`, or `unknown`. |
+| `patch-behind` | Whether a newer stable patch exists for the installed Go minor: `true`, `false`, or `unknown` (`unknown` when the feed is unavailable or lists no stable release of the installed minor, as it covers only the supported lines). |
 
 A `go env` query that fails (for example a relative `GOPATH`) leaves its output empty and adds a `::warning::` annotation; only `cache-go: 'true'` turns a failed `GOMODCACHE` or `GOCACHE` query into a job failure. Values containing a line break always fail the step.
 
@@ -387,7 +389,7 @@ steps:
       printf 'GOPATH=%s\nGOMODCACHE=%s\nGOCACHE=%s\n' "$GO_PATH" "$GO_MOD_CACHE" "$GO_CACHE"
 ```
 
-When the installed minor no longer receives security patches, the action emits a `::warning` annotation (pointing at the project manifest when applicable), or fails with `::error` when `fail-on-unsupported` is `true`. The action exports `GOROOT` in native path syntax and keeps `GOS_INSTALL_DIR`/`GOS_CACHE_DIR` aligned with its installation and archive cache. Native Windows paths are accepted for `install-dir`. Both `go` and `gos` are on `PATH` afterwards, so later steps can run `gos verify`, `gos status`, or `gos each 1.25,1.26 -- go test ./...`. The action installs through Git Bash on Windows and provides launchers for subsequent Bash, PowerShell, and cmd steps. CI exercises a custom installation path on all three runner OSes and native PowerShell/cmd invocation on Windows.
+When the installed minor no longer receives security patches, the action emits a `::warning` annotation (pointing at the project manifest when applicable), or fails with `::error` when `fail-on-unsupported` is `true`. When a `go X.Y.Z` directive in `go.mod` or `go.work` installs an older patch of a supported minor, the action keeps the declared version and emits a `::warning` annotation pointing at that file; set `latest-patch: true` to install the newest patch of that minor instead, or pin the exact version in `.go-version` to keep it without the warning. The action exports `GOROOT` in native path syntax and keeps `GOS_INSTALL_DIR`/`GOS_CACHE_DIR` aligned with its installation and archive cache. Native Windows paths are accepted for `install-dir`. Both `go` and `gos` are on `PATH` afterwards, so later steps can run `gos verify`, `gos status`, or `gos each 1.25,1.26 -- go test ./...`. The action installs through Git Bash on Windows and provides launchers for subsequent Bash, PowerShell, and cmd steps. CI exercises a custom installation path on all three runner OSes and native PowerShell/cmd invocation on Windows.
 
 Why not `actions/setup-go`? It also reads `.go-version` and `.tool-versions`, but it does not verify the checksum of what it downloads ([actions/setup-go#678](https://github.com/actions/setup-go/issues/678)) and resolves versions through an intermediate manifest repository. gos verifies every archive against the go.dev feed and resolves the version with the same code path as your laptop, so "what I tested locally is what CI runs" is something you can check with `gos verify` rather than assume.
 
@@ -550,7 +552,7 @@ Update available. Install it with: gos latest
 gos v1.10.0 is available. Update with: gos self-update
 
 $ gos check --json
-{"current":"go1.24.0","latest":"go1.24.1","up_to_date":false,"supported":true,"gos":{"current":"v1.9.0","latest":"v1.10.0","up_to_date":false}}
+{"current":"go1.24.0","latest":"go1.24.1","up_to_date":false,"supported":true,"latest_patch":"go1.24.1","patch_behind":true,"gos":{"current":"v1.9.0","latest":"v1.10.0","up_to_date":false}}
 
 $ gos current --json
 {"found":true,"version":"1.24.1","current":"go1.24.1","supported":true}
