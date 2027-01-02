@@ -9866,9 +9866,22 @@ cmd_doctor() {
     fi
   fi
 
+  # Resolved here so inactive-support can mark the pin; `project` reports it.
+  local doctor_project_resolved="" doctor_project_status=0 doctor_project_version="" doctor_project_source="" doctor_project_installed=""
+  doctor_project_resolved=$(_gos_resolve_project_version "$PWD" 2>/dev/null) || doctor_project_status=$?
+  if [ "$doctor_project_status" -eq 0 ] && [ -n "$doctor_project_resolved" ]; then
+    doctor_project_version="${doctor_project_resolved%%|*}"
+    doctor_project_source="${doctor_project_resolved#*|*|}"
+    doctor_project_version="${doctor_project_version#go}"
+    doctor_project_installed="$doctor_project_version"
+    if _gos_versions_mode; then
+      doctor_project_installed=$(_gos_resolve_installed_version "$doctor_project_version")
+    fi
+  fi
+
   if [ "$versions_dir_valid" = "true" ]; then
-    local inactive_rollback_dir="" installed_versions="" installed_ver="" inactive_ver_dir="" inactive_status="" inactive_fix=""
-    local inactive_count=0 unsupported_count=0 unknown_count=0 unsupported_list="" first_unsupported="" unsupported_has_rollback="false" inactive_active_excluded="false"
+    local inactive_rollback_dir="" installed_versions="" installed_ver="" inactive_ver_dir="" inactive_status="" inactive_marks=""
+    local inactive_count=0 unsupported_count=0 unknown_count=0 unsupported_list="" removable="" unknown_reason="pre-release"
     inactive_rollback_dir=$(_gos_rollback_dir)
     installed_versions=$(_gos_installed_versions | _gos_sort_versions) || installed_versions=""
     while IFS= read -r installed_ver; do
@@ -9878,19 +9891,24 @@ cmd_doctor() {
         continue
       fi
       if [ -n "$active_go_ver" ] && [ "$installed_ver" = "$active_go_ver" ]; then
-        inactive_active_excluded="true"
         continue
       fi
       inactive_count=$((inactive_count + 1))
       inactive_status=$(_gos_version_support "$installed_ver" "$support_minors")
+      # As in `gos list --supported`, an rc or beta in the window is not supported.
+      case "${inactive_status}:${installed_ver}" in
+        supported:*rc* | supported:*beta*)
+          _gos_go_version_is_newer "$(_gos_version_minor_line "$installed_ver")" "$support_newest" || inactive_status="unknown"
+          ;;
+      esac
       case "$inactive_status" in
         unsupported)
           unsupported_count=$((unsupported_count + 1))
-          [ -n "$first_unsupported" ] || first_unsupported="$installed_ver"
-          unsupported_list="${unsupported_list:+${unsupported_list}, }go${installed_ver}"
-          if [ -e "$inactive_rollback_dir" ] && [ "$inactive_rollback_dir" -ef "$inactive_ver_dir" ]; then
-            unsupported_has_rollback="true"
-          fi
+          inactive_marks=""
+          [ "$installed_ver" != "$doctor_project_installed" ] || inactive_marks=" (pinned here)"
+          [ ! "$inactive_rollback_dir" -ef "$inactive_ver_dir" ] || inactive_marks="${inactive_marks} (rollback)"
+          [ -n "${inactive_marks}${removable}" ] || removable="$installed_ver"
+          unsupported_list="${unsupported_list:+${unsupported_list}, }go${installed_ver}${inactive_marks}"
           ;;
         unknown)
           unknown_count=$((unknown_count + 1))
@@ -9899,21 +9917,15 @@ cmd_doctor() {
     done <<<"$installed_versions"
     if [ "$inactive_count" -gt 0 ]; then
       if [ "$unsupported_count" -gt 0 ]; then
-        if [ "$unsupported_count" -eq 1 ]; then
-          inactive_fix="Remove it with: gos uninstall ${first_unsupported}"
-        elif [ "$unsupported_count" -eq "$inactive_count" ] \
-          && [ "$unsupported_has_rollback" = "false" ] \
-          && [ "$inactive_active_excluded" = "false" ]; then
-          inactive_fix="Remove them with: gos uninstall --inactive"
-        else
-          inactive_fix="Remove unsupported versions with: gos uninstall <version> (e.g. gos uninstall ${first_unsupported})"
-        fi
         _gos_doctor_check "warn" "inactive-support" \
           "${unsupported_count} inactive Go toolchain(s) no longer receive security patches: ${unsupported_list} (supported: ${support_newest}, ${support_older})" \
-          "$inactive_fix"
+          "${removable:+Remove with: gos uninstall ${removable}}"
       elif [ "$unknown_count" -gt 0 ]; then
+        case "$support_minors" in
+          '' | *'|stale') unknown_reason="no fresh feed metadata; run 'gos check' or 'gos list' to refresh" ;;
+        esac
         _gos_doctor_check "ok" "inactive-support" \
-          "inactive support status unknown for ${inactive_count} toolchain(s) (no fresh feed metadata; run 'gos check' or 'gos list' to refresh)"
+          "inactive support status unknown for ${unknown_count} toolchain(s) (${unknown_reason})"
       else
         _gos_doctor_check "ok" "inactive-support" \
           "all ${inactive_count} inactive Go toolchain(s) receive security patches (supported: ${support_newest}, ${support_older})"
@@ -10008,16 +10020,7 @@ cmd_doctor() {
     fi
   fi
 
-  local doctor_project_resolved="" doctor_project_status=0 doctor_project_version="" doctor_project_source="" doctor_project_installed=""
-  doctor_project_resolved=$(_gos_resolve_project_version "$PWD" 2>/dev/null) || doctor_project_status=$?
   if [ "$doctor_project_status" -eq 0 ] && [ -n "$doctor_project_resolved" ]; then
-    doctor_project_version="${doctor_project_resolved%%|*}"
-    doctor_project_source="${doctor_project_resolved#*|*|}"
-    doctor_project_version="${doctor_project_version#go}"
-    doctor_project_installed="$doctor_project_version"
-    if _gos_versions_mode; then
-      doctor_project_installed=$(_gos_resolve_installed_version "$doctor_project_version")
-    fi
     if [ "$doctor_project_installed" != "$doctor_project_version" ]; then
       _gos_doctor_check "ok" "project" "project requests go${doctor_project_version} (from ${doctor_project_source}), resolves to installed go${doctor_project_installed}"
     else

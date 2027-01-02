@@ -896,8 +896,7 @@ create_old_install "${sbs_eol_dir}/versions/go1.25.9" "1.25.9"
 run_sbs_eol_doctor
 assert_status 0 "$status" "doctor with single EOL inactive warns without failing" "$output"
 assert_contains "$output" "warn - inactive-support: 1 inactive Go toolchain(s) no longer receive security patches: go1.25.9 (supported: 1.27, 1.26)" "doctor single EOL inactive warning"
-assert_contains "$output" "fix - Remove it with: gos uninstall 1.25.9" "doctor single EOL inactive targeted fix"
-assert_not_contains "$output" "gos uninstall --inactive" "single EOL inactive does not suggest --inactive"
+assert_contains "$output" "fix - Remove with: gos uninstall 1.25.9" "doctor single EOL inactive targeted fix"
 [ ! -s "${sbs_eol_dir}/urls.log" ] || fail "doctor single EOL inactive must stay offline"
 
 run_sbs_eol_doctor --json
@@ -905,42 +904,38 @@ assert_status 0 "$status" "doctor --json with single EOL inactive" "$output"
 assert_json "$output" "doctor --json with single EOL inactive"
 assert_contains "$output" '"warnings":1' "doctor --json counts single EOL inactive warning"
 assert_contains "$output" '"name":"inactive-support","status":"warn"' "doctor --json inactive-support warn"
-assert_contains "$output" '"fix":"Remove it with: gos uninstall 1.25.9"' "doctor --json single EOL inactive fix"
+assert_contains "$output" '"fix":"Remove with: gos uninstall 1.25.9"' "doctor --json single EOL inactive fix"
 [ ! -s "${sbs_eol_dir}/urls.log" ] || fail "doctor --json single EOL inactive must stay offline"
 
-# Multiple EOL inactive (all inactive EOL, no rollback): semantic order + --inactive hint.
+# Several EOL versions: semantic order, and one explicit version to remove.
 create_old_install "${sbs_eol_dir}/versions/go1.24.2" "1.24.2"
 create_old_install "${sbs_eol_dir}/versions/go1.24.10" "1.24.10"
 run_sbs_eol_doctor
 assert_status 0 "$status" "doctor with multiple EOL inactive" "$output"
 assert_contains "$output" "warn - inactive-support: 3 inactive Go toolchain(s) no longer receive security patches: go1.24.2, go1.24.10, go1.25.9 (supported: 1.27, 1.26)" "doctor multiple EOL inactive semantic order"
-assert_contains "$output" "fix - Remove them with: gos uninstall --inactive" "doctor multiple EOL inactive bulk hint"
-[ ! -s "${sbs_eol_dir}/urls.log" ] || fail "doctor multiple EOL inactive must stay offline"
+assert_contains "$output" "fix - Remove with: gos uninstall 1.24.2" "doctor names the first removable version"
+assert_not_contains "$output" "gos uninstall --inactive" "doctor never suggests --inactive"
 
-# Rollback points to an EOL inactive version: never suggest --inactive (it skips rollback).
-ln -s "${sbs_eol_dir}/versions/go1.25.9" "${sbs_eol_dir}/go.gos-rollback"
+# The project pin (a bare minor here) and the rollback target are reported but
+# never suggested for removal.
+mkdir -p "${sbs_eol_dir}/project"
+printf '1.24\n' >"${sbs_eol_dir}/project/.go-version"
+ln -s "${sbs_eol_dir}/versions/go1.24.2" "${sbs_eol_dir}/go.gos-rollback"
+previous_dir="$PWD"
+cd "${sbs_eol_dir}/project" || exit 1
 run_sbs_eol_doctor
-assert_status 0 "$status" "doctor with rollback pointing to EOL inactive" "$output"
-assert_contains "$output" "warn - inactive-support: 3 inactive Go toolchain(s) no longer receive security patches: go1.24.2, go1.24.10, go1.25.9 (supported: 1.27, 1.26)" "doctor rollback EOL inactive warning"
-assert_contains "$output" "fix - Remove unsupported versions with: gos uninstall <version> (e.g. gos uninstall 1.24.2)" "doctor rollback EOL inactive avoids --inactive"
-assert_not_contains "$output" "gos uninstall --inactive" "doctor must not suggest --inactive when rollback targets an EOL version"
+assert_contains "$output" "go1.24.2 (rollback), go1.24.10 (pinned here), go1.25.9 (supported:" "doctor marks the rollback target and the pin"
+assert_contains "$output" "fix - Remove with: gos uninstall 1.25.9" "doctor skips the pin and the rollback target"
+assert_contains "$output" "resolves to installed go1.24.10" "project check reports the same pin"
+rm -rf "${sbs_eol_dir}/versions/go1.25.9"
+run_sbs_eol_doctor
+assert_contains "$output" "warn - inactive-support: 2 inactive" "doctor still warns with nothing removable"
+assert_not_contains "$output" "gos uninstall" "doctor gives no removal hint for the pin or rollback target"
+cd "$previous_dir" || exit 1
 rm -f "${sbs_eol_dir}/go.gos-rollback"
-
-# Mixed inactive: multiple EOL + supported inactive must not suggest --inactive.
-create_old_install "${sbs_eol_dir}/versions/go1.27.5" "1.27.5"
-run_sbs_eol_doctor
-assert_status 0 "$status" "doctor with mixed multiple EOL and supported inactive" "$output"
-assert_contains "$output" "warn - inactive-support: 3 inactive Go toolchain(s) no longer receive security patches: go1.24.2, go1.24.10, go1.25.9 (supported: 1.27, 1.26)" "doctor mixed multiple EOL warning excludes supported"
-assert_contains "$output" "fix - Remove unsupported versions with: gos uninstall <version> (e.g. gos uninstall 1.24.2)" "doctor mixed multiple EOL avoids --inactive"
-assert_not_contains "$output" "gos uninstall --inactive" "mixed inactive never suggests --inactive"
-
-# Mixed inactive: single EOL + supported inactive uses targeted single-version hint.
 rm -rf "${sbs_eol_dir}/versions/go1.24.2" "${sbs_eol_dir}/versions/go1.24.10"
-run_sbs_eol_doctor
-assert_status 0 "$status" "doctor with single EOL and supported inactive" "$output"
-assert_contains "$output" "warn - inactive-support: 1 inactive Go toolchain(s) no longer receive security patches: go1.25.9 (supported: 1.27, 1.26)" "doctor single EOL with supported inactive"
-assert_contains "$output" "fix - Remove it with: gos uninstall 1.25.9" "doctor single EOL with supported inactive fix"
-assert_not_contains "$output" "gos uninstall --inactive" "single EOL with supported inactive never suggests --inactive"
+create_old_install "${sbs_eol_dir}/versions/go1.25.9" "1.25.9"
+create_old_install "${sbs_eol_dir}/versions/go1.27.5" "1.27.5"
 
 # Stale feed cache: EOL inactive still warns (monotonic, without |stale), while
 # unknown inactive prevents --inactive and yields ok when alone.
@@ -950,8 +945,7 @@ run_sbs_eol_doctor
 assert_status 0 "$status" "doctor stale cache with EOL and unknown inactive" "$output"
 assert_contains "$output" "warn - inactive-support: 2 inactive Go toolchain(s) no longer receive security patches: go1.24.0, go1.25.9 (supported: 1.27, 1.26)" "stale cache proves EOL without |stale"
 assert_not_contains "$output" "|stale" "stale marker never leaks into doctor copy"
-assert_contains "$output" "fix - Remove unsupported versions with: gos uninstall <version> (e.g. gos uninstall 1.24.0)" "stale cache with unknown inactive avoids --inactive"
-assert_not_contains "$output" "gos uninstall --inactive" "stale cache with unknown inactive never suggests --inactive"
+assert_contains "$output" "fix - Remove with: gos uninstall 1.24.0" "stale cache names one version to remove"
 [ ! -s "${sbs_eol_dir}/urls.log" ] || fail "doctor stale cache must stay offline"
 
 rm -rf "${sbs_eol_dir}/versions/go1.24.0" "${sbs_eol_dir}/versions/go1.25.9"
@@ -961,13 +955,20 @@ assert_contains "$output" '"warnings":0' "stale cache in-window inactive emits z
 assert_contains "$output" "\"name\":\"inactive-support\",\"status\":\"ok\",\"message\":\"inactive support status unknown for 1 toolchain(s) (no fresh feed metadata; run 'gos check' or 'gos list' to refresh)\"" "stale cache cannot prove inactive supported"
 [ ! -s "${sbs_eol_dir}/urls.log" ] || fail "doctor stale cache in-window must stay offline"
 
-# Fresh cache + all inactive supported -> ok with zero warnings.
+# A pre-release inside the window is not claimed as patched; a newer one counts
+# as supported, like the active version.
 printf '%s\n' "$sbs_eol_feed" >"${sbs_eol_dir}/cache/feed-default.json"
+create_old_install "${sbs_eol_dir}/versions/go1.28rc1" "1.28rc1"
 run_sbs_eol_doctor --json
 assert_status 0 "$status" "doctor with all inactive supported" "$output"
 assert_contains "$output" '"warnings":0' "all inactive supported has zero warnings"
-assert_contains "$output" '"name":"inactive-support","status":"ok","message":"all 1 inactive Go toolchain(s) receive security patches (supported: 1.27, 1.26)"' "all inactive supported ok message"
-[ ! -s "${sbs_eol_dir}/urls.log" ] || fail "doctor all inactive supported must stay offline"
+assert_contains "$output" '"name":"inactive-support","status":"ok","message":"all 2 inactive Go toolchain(s) receive security patches (supported: 1.27, 1.26)"' "all inactive supported ok message"
+create_old_install "${sbs_eol_dir}/versions/go1.26rc1" "1.26rc1"
+run_sbs_eol_doctor --json
+assert_contains "$output" '"warnings":0' "in-window pre-release does not warn"
+assert_contains "$output" '"message":"inactive support status unknown for 1 toolchain(s) (pre-release)"' "only the pre-release is unknown"
+[ ! -s "${sbs_eol_dir}/urls.log" ] || fail "doctor pre-release inactive must stay offline"
+rm -rf "${sbs_eol_dir}/versions/go1.26rc1" "${sbs_eol_dir}/versions/go1.28rc1"
 
 # GOS_FEED_TTL=0 and missing feed cache -> ok unknown, zero warnings, offline.
 create_old_install "${sbs_eol_dir}/versions/go1.25.9" "1.25.9"
@@ -993,7 +994,7 @@ run_sbs_eol_doctor
 assert_status 0 "$status" "doctor with active EOL and inactive EOL" "$output"
 assert_contains "$output" "warn - support: Go 1.25 (active: go1.25.9) no longer receives security patches (supported: 1.27, 1.26)" "active EOL reported by support"
 assert_contains "$output" "warn - inactive-support: 1 inactive Go toolchain(s) no longer receive security patches: go1.24.0 (supported: 1.27, 1.26)" "inactive EOL excludes active version"
-assert_contains "$output" "fix - Remove it with: gos uninstall 1.24.0" "inactive EOL fix names only inactive version"
+assert_contains "$output" "fix - Remove with: gos uninstall 1.24.0" "inactive EOL fix names only inactive version"
 
 # go absent from PATH (active_go_ver="") while GOS_INSTALL_DIR links to go1.26.12
 # and go1.25.9 is inactive: active target skipped via -ef, inactive reported.
@@ -1012,17 +1013,11 @@ assert_contains "$output" "warn - inactive-support: 1 inactive Go toolchain(s) n
 assert_not_contains "$output" "go1.26.12" "doctor without go on PATH skips GOS_INSTALL_DIR target via -ef"
 [ ! -s "${sbs_eol_dir}/urls.log" ] || fail "doctor without go on PATH must stay offline"
 
-# Active PATH version (e.g. gos env --auto) differs from GOS_INSTALL_DIR:
-# never suggest gos uninstall --inactive because it would delete the PATH version.
+# The go on PATH (e.g. under gos env --auto) is not inactive.
 create_old_install "${sbs_eol_dir}/versions/go1.24.0" "1.24.0"
-create_old_install "${sbs_eol_dir}/versions/go1.27.5" "1.27.5"
-GOS_TEST_PATH="${sbs_eol_dir}/versions/go1.27.5/bin:${sbs_eol_dir}/go/bin:${fake_bin}:${original_path}" \
-  GOS_TEST_AUTO_BIN="${sbs_eol_dir}/versions/go1.27.5/bin" run_sbs_eol_doctor
-assert_status 0 "$status" "doctor with auto-switched PATH version differing from GOS_INSTALL_DIR" "$output"
-assert_contains "$output" "warn - inactive-support: 2 inactive Go toolchain(s) no longer receive security patches: go1.24.0, go1.25.9 (supported: 1.27, 1.26)" "doctor warns on EOL inactive versions under auto-switch"
-assert_contains "$output" "fix - Remove unsupported versions with: gos uninstall <version> (e.g. gos uninstall 1.24.0)" "doctor avoids --inactive when PATH version differs from GOS_INSTALL_DIR"
-assert_not_contains "$output" "gos uninstall --inactive" "doctor must not suggest --inactive when it would delete the active PATH toolchain"
-[ ! -s "${sbs_eol_dir}/urls.log" ] || fail "doctor under auto-switch must stay offline"
+GOS_TEST_PATH="${sbs_eol_dir}/versions/go1.24.0/bin:${fake_bin}:${original_path}" \
+  GOS_TEST_AUTO_BIN="${sbs_eol_dir}/versions/go1.24.0/bin" run_sbs_eol_doctor
+assert_contains "$output" "warn - inactive-support: 1 inactive Go toolchain(s) no longer receive security patches: go1.25.9 (supported: 1.27, 1.26)" "doctor skips the go on PATH"
 pass "doctor audits inactive side-by-side toolchains for EOL status offline"
 
 # install-ownership: only a tree that other accounts can write inside a
