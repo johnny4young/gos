@@ -1619,7 +1619,7 @@ _gos_supported_minors_from_json() {
 # Reads only in-memory feed data or existing on-disk discovery caches; never
 # contacts the network or mutates parent error state.
 _gos_supported_minors() {
-  local json file window stale_window=""
+  local json file window
   for json in "${GOS_FEED_JSON_DEFAULT:-}" "${GOS_FEED_JSON_ALL:-}"; do
     [ -n "$json" ] && _gos_supported_minors_from_json "$json" && return 0
   done
@@ -1627,44 +1627,54 @@ _gos_supported_minors() {
   (_gos_validate_cache_dir >/dev/null 2>&1) || return 1
   (_gos_feed_cache_enabled >/dev/null 2>&1) || return 1
   # Prefer the small default feed (~20 KB) over the full history feed (~2 MB),
-  # but never return a stale window when a fresh cache is available.
-  for file in "$(_gos_feed_cache_path false)" "$(_gos_feed_cache_path true)"; do
+  # unless the full one is fresh and was fetched later.
+  set -- "$(_gos_feed_cache_path false)" "$(_gos_feed_cache_path true)"
+  if [ "$2" -nt "$1" ] && (_gos_feed_cache_fresh "$2"); then
+    set -- "$2" "$1"
+  fi
+  for file in "$@"; do
     [ -f "$file" ] && [ -r "$file" ] || continue
     json=$(cat "$file" 2>/dev/null) && [ -n "$json" ] || continue
     window=$(_gos_supported_minors_from_json "$json") || continue
-    if (_gos_feed_cache_fresh "$file"); then
-      printf '%s\n' "$window"
-      return 0
-    fi
-    [ -z "$stale_window" ] && stale_window="${window}|stale"
-  done
-  if [ -n "$stale_window" ]; then
-    printf '%s\n' "$stale_window"
+    (_gos_feed_cache_fresh "$file") || window="${window}|stale"
+    printf '%s\n' "$window"
     return 0
-  fi
+  done
   return 1
 }
 
 # Set _GOS_SUPPORTED_MINORS to a fresh support window, fetching the default feed
-# when no fresh cache has one. Call it in the parent shell: a command
-# substitution would lose the network exit code.
+# when no fresh cache has one or $1, the newest installed stable version, is from
+# a later minor. Call it in the parent shell: a command substitution would lose
+# the network exit code.
 _GOS_SUPPORTED_MINORS=""
 _gos_resolve_supported_minors() {
+  local newest_installed="$1" window error
   _gos_validate_feed_ttl || return 1
   _GOS_SUPPORTED_MINORS=$(_gos_supported_minors) || _GOS_SUPPORTED_MINORS=""
-  case "$_GOS_SUPPORTED_MINORS" in
-    '' | *'|stale') ;;
-    *) return 0 ;;
-  esac
-
-  if ! _gos_feed_json false true >/dev/null; then
-    _gos_fail network "could not fetch the Go version list. Check your internet connection."
-    return 1
+  case "$_GOS_SUPPORTED_MINORS" in *'|stale') _GOS_SUPPORTED_MINORS="" ;; esac
+  if [ -n "$_GOS_SUPPORTED_MINORS" ] && { [ -z "$newest_installed" ] \
+    || ! _gos_go_version_is_newer "$(_gos_version_minor_line "$newest_installed")" "${_GOS_SUPPORTED_MINORS%%|*}"; }; then
+    return 0
   fi
-  _GOS_SUPPORTED_MINORS=$(_gos_supported_minors_from_json "$GOS_FEED_JSON_DEFAULT") || {
-    _gos_fail network "could not determine supported Go versions from the go.dev feed."
-    return 1
-  }
+
+  # Skip the disk cache, and replace it only with a usable feed: a fresh but
+  # broken file would otherwise fail every run until GOS_FEED_TTL expires.
+  error="could not fetch the Go version list. Check your internet connection."
+  if _gos_feed_json false >/dev/null; then
+    if window=$(_gos_supported_minors_from_json "$GOS_FEED_JSON_DEFAULT"); then
+      _gos_write_feed_cache false "$GOS_FEED_JSON_DEFAULT"
+      _GOS_SUPPORTED_MINORS="$window"
+      return 0
+    fi
+    error="could not determine supported Go versions from the go.dev feed."
+  fi
+  if [ -n "$_GOS_SUPPORTED_MINORS" ]; then
+    _gos_warning "could not refresh the Go version list; using the cached one."
+    return 0
+  fi
+  _gos_fail network "$error"
+  return 1
 }
 
 # Report whether a Go version falls within the two supported stable release
@@ -6791,10 +6801,16 @@ _gos_newest_per_minor() {
   '
 }
 
-# Keep only stable versions in the "<newest>|<older>" window, which doubles as
-# the regex alternation. No match is an empty list, not a failure.
+# Keep the stable versions of the older supported minor and later. Like
+# _gos_version_support, this counts a minor newer than the feed as supported.
 _gos_filter_supported_versions() {
-  grep -E "^go(${1//./[.]})([.][0-9]+)?\$" || [ "$?" -eq 1 ]
+  awk -F. -v older="${1#*|}" '
+    BEGIN { split(older, min, ".") }
+    /^go[0-9]+[.][0-9]+([.][0-9]+)?$/ {
+      major = substr($1, 3) - min[1]
+      if (major > 0 || (major == 0 && $2 >= min[2] + 0)) print
+    }
+  '
 }
 
 cmd_list() {
@@ -6815,13 +6831,11 @@ cmd_list() {
   done
 
   if [ "$installed" = "true" ]; then
-    if [ "$supported" = "true" ]; then
-      _gos_resolve_supported_minors || return 1
-      supported_minors="$_GOS_SUPPORTED_MINORS"
-    fi
     versions=$(_gos_installed_versions | _gos_sort_versions | sed 's/^/go/')
     if [ "$supported" = "true" ]; then
-      versions=$(printf '%s\n' "$versions" | _gos_filter_supported_versions "$supported_minors")
+      # From 0.0 up, the filter keeps every stable version.
+      _gos_resolve_supported_minors "$(printf '%s\n' "$versions" | _gos_filter_supported_versions 0.0 | tail -n 1)" || return 1
+      versions=$(printf '%s\n' "$versions" | _gos_filter_supported_versions "$_GOS_SUPPORTED_MINORS")
     fi
     if [ "$minor_only" = "true" ]; then
       versions=$(printf '%s\n' "$versions" | _gos_newest_per_minor)

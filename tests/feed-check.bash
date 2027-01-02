@@ -733,6 +733,38 @@ assert_status 0 "$status" "stale cache online refresh" "$output"
 GOS_TEST_FEED_TTL=forever run_installed_supported --json
 assert_status 2 "$status" "invalid GOS_FEED_TTL list --installed --supported" "$output"
 
+# An unusable but fresh cache is replaced, and an unusable response is not cached.
+printf '<html>sign in</html>\n' >"${case_dir}/cache/feed-default.json"
+GOS_TEST_FEED_DEFAULT_FILE="$supported_feed_default" run_installed_supported --json
+assert_status 0 "$status" "unusable fresh cache" "$output"
+assert_contains "$output" "\"installed\":${supported_json}" "unusable fresh cache refresh"
+cmp -s "$supported_feed_default" "${case_dir}/cache/feed-default.json" || fail "a usable feed must replace the unusable cache"
+printf '<html>sign in</html>\n' >"${case_dir}/portal.html"
+rm -f "${case_dir}/cache/feed-default.json"
+GOS_TEST_FEED_DEFAULT_FILE="${case_dir}/portal.html" run_installed_supported --json
+assert_status 3 "$status" "unusable default feed" "$output"
+[ ! -e "${case_dir}/cache/feed-default.json" ] || fail "an unusable response must not be cached"
+
+# An installed minor newer than a fresh cache refreshes the window. Offline it
+# stays listed, as `gos current` calls it supported.
+new_minor_dir="${case_dir}/new-minor-versions"
+for v in 1.20.14 1.21.6 1.22.0; do
+  create_old_install "${new_minor_dir}/go${v}" "$v" "v-${v}"
+done
+new_minor_feed="${case_dir}/new-minor.json"
+printf '[{"version":"go1.22.0"},{"version":"go1.21.6"}]\n' >"$new_minor_feed"
+cp "$supported_feed_default" "${case_dir}/cache/feed-default.json"
+sbs_dir="$new_minor_dir" GOS_TEST_DOWNLOAD_MODE=fail-all run_installed_supported --json
+assert_status 0 "$status" "newer installed minor offline" "$output"
+assert_contains "$output" '"installed":["go1.20.14","go1.21.6","go1.22.0"]' "newer installed minor offline"
+assert_contains "$(cat "${case_dir}/stderr")" "could not refresh the Go version list" "newer installed minor offline warning"
+sbs_dir="$new_minor_dir" GOS_TEST_FEED_DEFAULT_FILE="$new_minor_feed" run_installed_supported --json
+assert_status 0 "$status" "newer installed minor online" "$output"
+assert_contains "$output" '"installed":["go1.21.6","go1.22.0"]' "newer installed minor online"
+sbs_dir="$new_minor_dir" GOS_TEST_DOWNLOAD_MODE=fail-all run_installed_supported --json
+assert_contains "$output" '"installed":["go1.21.6","go1.22.0"]' "refreshed window is cached"
+[ ! -s "${case_dir}/urls.log" ] || fail "refreshed window should answer offline"
+
 # A feed without two stable minors fails instead of printing an empty list.
 bad_feed="${case_dir}/single-minor.json"
 printf '[{"version":"go1.21.6"}]\n' >"$bad_feed"

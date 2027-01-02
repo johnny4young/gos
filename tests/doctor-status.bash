@@ -748,6 +748,9 @@ assert_contains "$output" '"supported":true' "fresh feed-all beats stale feed-de
 GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" current --json
 assert_contains "$output" '"supported":false' "fresh feed-all flags older minor as unsupported"
 [ ! -s "${case_dir}/urls.log" ] || fail "fresh feed-all lookup must stay offline"
+# Of two fresh caches, the one fetched last wins.
+GOS_TEST_FEED_TTL=999999999 GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" current --json
+assert_contains "$output" '"supported":false' "later feed-all beats an earlier fresh feed-default"
 rm -f "${case_dir}/cache/feed-all.json"
 printf '%s\n' "$eol_feed" >"${case_dir}/cache/feed-default.json"
 

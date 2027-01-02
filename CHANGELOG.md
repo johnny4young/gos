@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
-- `gos list --supported` filters remote or locally `--installed` Go versions to stable releases within Go's two security-supported `major.minor` release lines, composing with `--minor` and `--json`. With `--installed`, it reuses a fresh local feed cache offline and otherwise fetches the default `go.dev` feed (failing closed with exit `3` when offline or unparseable).
+- `gos list --supported` filters remote or locally `--installed` Go versions to stable releases within Go's two security-supported `major.minor` release lines, composing with `--minor` and `--json`. With `--installed`, it reuses a fresh local feed cache offline and otherwise fetches the default `go.dev` feed (failing closed with exit `3` when offline or unparseable); an installed minor newer than the cache refreshes it, and stays listed when offline.
 - Optional Claude Code plugin and reusable agent skill in `skills/gos/SKILL.md` (`.claude-plugin/marketplace.json`) teaching coding agents to inspect, run, and switch Go versions with an installed `gos` (no hook, no pre-approved permissions).
 - `docs/MIGRATION.md`, a guide for switching from a manual `/usr/local/go`, Homebrew, `gvm`, `asdf`, `mise` or `actions/setup-go`; the issue templates and support checklist now cover BSD, the GitHub Action and `gos status`.
 - GitHub Action (`action.yml`) now warns when a `go X.Y.Z` directive in `go.mod` or `go.work` keeps the job on an older patch of a supported minor, adds the opt-in `latest-patch` input (default `false`) to install the newest patch of that minor without affecting `go-version`, `toolchain`, `.go-version`, or `.tool-versions` pins, and exposes the `patch-behind` output (`true`, `false`, or `unknown`).
@@ -24,7 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
-- Offline support-window lookups (`gos status`, `gos current`, and `gos doctor`) now prefer a fresh `feed-all.json` cache over a stale `feed-default.json` cache instead of treating the window as stale.
+- Offline support-window lookups (`gos status`, `gos current`, and `gos doctor`) now use a fresh `feed-all.json` cache when it is newer than `feed-default.json`, instead of an older or stale window.
 - Non-root `install.sh` runs now verify the release attestation with the caller's `gh` Sigstore cache first instead of starting with a cold temporary cache on every install, falling back to an isolated temporary cache when the caller's cache cannot load Sigstore's trust root; root runs still isolate the cache so `sudo` never writes root-owned files into the user's `HOME`, and so do runs without `HOME`, where `gh` would write to a shared temporary directory and the current one.
 - **Security:** `scripts/update-homebrew-tap.sh` now keeps `StrictHostKeyChecking=yes` by falling back to GitHub's pinned SSH host keys when `api.github.com/meta` is unreachable (removing the `accept-new` fallback), and skips with a warning instead of downgrading the Homebrew tap when an older release is republished.
 
