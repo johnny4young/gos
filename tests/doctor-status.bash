@@ -529,6 +529,35 @@ GOS_TEST_DOWNLOADER=wget https_proxy=http://lower.invalid run_gos "$case_dir" ba
 assert_contains "$output" 'configured via https_proxy' "wget lowercase HTTPS proxy"
 pass "doctor hides proxy secrets and reports downloader-specific HTTPS configuration"
 
+for mode in text json; do
+  args=()
+  [ "$mode" != json ] || args=(--json)
+  GOS_TEST_MIRROR='https://ci-user:s3cr3t@mirror.corp.invalid/secret-path/dl' \
+    run_gos "$case_dir" bash "$script" doctor ${args[@]+"${args[@]}"}
+  for hidden in s3cr3t ci-user mirror.corp.invalid secret-path; do
+    assert_not_contains "$output" "$hidden" "${mode} valid mirror hides ${hidden}"
+  done
+  assert_contains "$output" 'custom HTTPS mirror configured via GOS_DOWNLOAD_MIRROR (value hidden)' "${mode} valid mirror message"
+  if [ "$mode" = json ]; then
+    assert_contains "$output" '"name":"mirror","status":"ok"' "json valid mirror status"
+  fi
+  for bad_mirror in \
+    'https://ci-user:s3cr3t@mirror.corp.invalid/dl?token=s3cr3t' \
+    $'https://mirror.corp.invalid/dl\033[31m'; do
+    GOS_TEST_MIRROR="$bad_mirror" \
+      run_gos "$case_dir" bash "$script" doctor ${args[@]+"${args[@]}"}
+    assert_status 1 "$status" "${mode} invalid mirror reports doctor problem" "$output"
+    for hidden in s3cr3t ci-user mirror.corp.invalid; do
+      assert_not_contains "$output" "$hidden" "${mode} invalid mirror hides ${hidden}"
+    done
+    assert_contains "$output" 'Set GOS_DOWNLOAD_MIRROR to an https:// base URL without a query or fragment, or unset it.' "${mode} invalid mirror fix hint"
+    if [ "$mode" = json ]; then
+      assert_contains "$output" '"name":"mirror","status":"problem"' "json invalid mirror status"
+    fi
+  done
+done
+pass "doctor hides valid and invalid GOS_DOWNLOAD_MIRROR values in text and JSON"
+
 case_dir="${test_root}/doctor-rosetta"
 mkdir -p "${case_dir}/go/bin" "${case_dir}/go/pkg/tool/darwin_amd64"
 cat >"${case_dir}/go/bin/go" <<'ROSETTA_AMD64_GO'
