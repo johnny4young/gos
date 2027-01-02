@@ -8010,12 +8010,10 @@ __gos_auto_unswitch() {
 __gos_auto_switch_run() {
   # Paused: drop the injected entry once, and forget PWD so resuming switches again.
   if [ "${GOS_AUTO_SWITCH:-}" = "0" ]; then
-    if [ -n "${GOS_AUTO_PWD:-}${GOS_AUTO_BIN:-}" ] || [ "${GOS_AUTO_STATE:-}" != "paused" ]; then
-      __gos_auto_unswitch
-      unset GOS_AUTO_PWD
-      GOS_AUTO_STATE="paused"
-      export GOS_AUTO_STATE
-    fi
+    __gos_auto_unswitch
+    unset GOS_AUTO_PWD
+    GOS_AUTO_STATE="paused"
+    export GOS_AUTO_STATE
     return 0
   fi
 
@@ -8255,11 +8253,9 @@ end
 
 function __gos_auto_switch --on-variable PWD --on-event fish_prompt
   if test "$GOS_AUTO_SWITCH" = 0
-    if test -n "$GOS_AUTO_PWD$GOS_AUTO_BIN"; or test "$GOS_AUTO_STATE" != paused
-      __gos_auto_unswitch
-      set -e GOS_AUTO_PWD
-      set -gx GOS_AUTO_STATE paused
-    end
+    __gos_auto_unswitch
+    set -e GOS_AUTO_PWD
+    set -gx GOS_AUTO_STATE paused
     return 0
   end
 

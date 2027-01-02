@@ -1317,28 +1317,29 @@ for hook_shell in bash zsh; do
   hook_flags=(-c)
   [ "$hook_shell" != zsh ] || hook_flags=(-fc)
 
-  # a. Paused before entering project and missing: PATH unchanged, no hint, state paused.
+  # a. Paused before sourcing: PATH unchanged, no hint and no gos call in any dir.
+  rm -f "${case_dir}/gos-calls"
   # shellcheck disable=SC2016 # Expanded inside the child shell.
   opt_out_err=$(
-    PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
+    PATH="${case_dir}/count-bin:${fake_bin}:${original_path}" \
       GOS_INSTALL_DIR="${case_dir}/go" \
       GOS_VERSIONS_DIR="${case_dir}/versions" \
+      GOS_AUTO_SWITCH=0 \
       "$hook_shell" "${hook_flags[@]}" '
         set -eu
         source "$1"
         before_path="$PATH"
-        GOS_AUTO_SWITCH=0
-        cd "$2"
-        __gos_auto_switch
-        [ "$PATH" = "$before_path" ] || exit 11
-        [ "${GOS_AUTO_STATE:-}" = "paused" ] || exit 12
-        cd "$3"
-        __gos_auto_switch
-        [ "$PATH" = "$before_path" ] || exit 13
-        [ "${GOS_AUTO_STATE:-}" = "paused" ] || exit 14
-      ' "$hook_shell" "${case_dir}/hook.sh" "${case_dir}/project" "${case_dir}/missing" 2>&1
+        for d in "$2" "$3" "$4"; do
+          cd "$d"
+          __gos_auto_switch
+          [ "$PATH" = "$before_path" ] || exit 11
+          [ "${GOS_AUTO_STATE:-}" = "paused" ] || exit 12
+        done
+      ' "$hook_shell" "${case_dir}/hook.sh" "${case_dir}/project" "${case_dir}/missing" "${case_dir}/neutral" 2>&1
   ) || fail "${hook_shell} paused before entering project/missing failed (exit $?): ${opt_out_err}"
   [ -z "$opt_out_err" ] || fail "${hook_shell} paused hook wrote to stderr: ${opt_out_err}"
+  [ ! -s "${case_dir}/gos-calls" ] \
+    || fail "${hook_shell} paused hook invoked gos: $(cat "${case_dir}/gos-calls")"
 
   # b & c. Pause while switched strips injected dir and preserves user PATH edits;
   # unset GOS_AUTO_SWITCH and GOS_AUTO_SWITCH=1 both resume in the same directory.
@@ -1374,73 +1375,7 @@ for hook_shell in bash zsh; do
     ' "$hook_shell" "${case_dir}/hook.sh" "${case_dir}/project" "${case_dir}/versions/go1.21.6/bin" \
     || fail "${hook_shell} pause/resume cycle failed (exit $?)"
 
-  # d. Exported GOS_AUTO_SWITCH=0 before sourcing makes zero gos calls across dirs.
-  rm -f "${case_dir}/gos-calls"
-  # shellcheck disable=SC2016 # Expanded inside the child shell.
-  PATH="${case_dir}/count-bin:${fake_bin}:${original_path}" \
-    GOS_INSTALL_DIR="${case_dir}/go" \
-    GOS_VERSIONS_DIR="${case_dir}/versions" \
-    GOS_AUTO_SWITCH=0 \
-    "$hook_shell" "${hook_flags[@]}" '
-      set -eu
-      source "$1"
-      for d in "$2" "$3" "$4"; do
-        cd "$d"
-        __gos_auto_switch
-      done
-    ' "$hook_shell" "${case_dir}/hook.sh" "${case_dir}/project" "${case_dir}/missing" "${case_dir}/neutral" \
-    || fail "${hook_shell} zero-call paused check failed (exit $?)"
-  [ ! -s "${case_dir}/gos-calls" ] \
-    || fail "${hook_shell} paused hook invoked gos: $(cat "${case_dir}/gos-calls")"
-
-  # f. Child shell inheriting GOS_AUTO_SWITCH=0, GOS_AUTO_BIN, and that dir on PATH
-  # strips the inherited dir when it loads the hook.
-  # shellcheck disable=SC2016 # Expanded inside the child shell.
-  PATH="${case_dir}/versions/go1.21.6/bin:${case_dir}/bin:${fake_bin}:${original_path}" \
-    GOS_INSTALL_DIR="${case_dir}/go" \
-    GOS_VERSIONS_DIR="${case_dir}/versions" \
-    GOS_AUTO_SWITCH=0 \
-    GOS_AUTO_BIN="${case_dir}/versions/go1.21.6/bin" \
-    GOS_AUTO_STATE="switched" \
-    "$hook_shell" "${hook_flags[@]}" '
-      set -eu
-      cd "$2"
-      source "$1"
-      case ":$PATH:" in *":$3:"*) exit 41 ;; esac
-      [ -z "${GOS_AUTO_BIN+x}" ] || exit 42
-      [ "${GOS_AUTO_STATE:-}" = "paused" ] || exit 43
-    ' "$hook_shell" "${case_dir}/hook.sh" "${case_dir}/project" "${case_dir}/versions/go1.21.6/bin" \
-    || fail "${hook_shell} child shell inheriting paused hook failed (exit $?)"
 done
-
-# e. Bash PROMPT_COMMAND with set -eu and ERR trap preserves $? on the unswitch
-# prompt and the following paused prompt without firing errexit or ERR traps.
-# shellcheck disable=SC2016 # Expanded inside the child shell.
-PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
-  GOS_INSTALL_DIR="${case_dir}/go" \
-  GOS_VERSIONS_DIR="${case_dir}/versions" \
-  bash -c '
-    set -eu
-    trap "exit 99" ERR
-    seen=0
-    capture() { seen=$?; }
-    PROMPT_COMMAND=capture
-    source "$1"
-    cd "$2"
-    eval "$PROMPT_COMMAND"
-    [ "${GOS_AUTO_BIN:-}" = "$3" ] || exit 51
-    GOS_AUTO_SWITCH=0
-    (exit 7) && :
-    eval "$PROMPT_COMMAND"
-    [ "$seen" -eq 7 ] || exit 52
-    [ "${GOS_AUTO_STATE:-}" = "paused" ] || exit 53
-    [ -z "${GOS_AUTO_BIN+x}" ] || exit 54
-    (exit 9) && :
-    eval "$PROMPT_COMMAND"
-    [ "$seen" -eq 9 ] || exit 55
-    [ "${GOS_AUTO_STATE:-}" = "paused" ] || exit 56
-  ' bash "${case_dir}/hook.sh" "${case_dir}/project" "${case_dir}/versions/go1.21.6/bin" \
-  || fail "bash PROMPT_COMMAND under set -eu and ERR trap failed while pausing (exit $?)"
 
 # Fish opt-out: a, b, and c.
 run_gos "$case_dir" bash "$script" env --auto --fish

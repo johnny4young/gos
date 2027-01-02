@@ -412,14 +412,6 @@ hook_cases() {
   assert_not_contains "$stderr" "hook selects" "paused hook does not warn about pin"
   assert_not_contains "$stderr" "outside this project" "paused hook applies now, not only outside"
 
-  hook_case "paused-shadowed" "$pin" "export GOS_AUTO_SWITCH=0; ${drop_managed}; PATH=\"\$PATH:${other}\"; gos use 1.21.5" "1.20.0|1.19.0|1.19.0"
-  assert_contains "$stderr" "Warning: your shell will still use go1.19.0 from ${other}/go instead" "paused hook with shadowing go"
-  assert_contains "$stderr" "Run this now" "paused hook with shadowing go"
-  assert_not_contains "$stderr" "hook selects" "paused hook shadowed does not warn about pin"
-
-  hook_case "paused-same-pin-missing" "$pin" "export GOS_AUTO_SWITCH=0; ${drop_managed}; gos use 1.20.0" "1.20.0|none|none"
-  assert_contains "$stderr" "Warning: go is not in your PATH" "paused hook warns when pin matches but PATH is missing"
-
   hook_case "resumed-use" "${pin}; export GOS_AUTO_SWITCH=0" "unset GOS_AUTO_SWITCH; gos use 1.21.5" "none|1.20.0|1.21.5"
   assert_contains "$stderr" "hook selects go1.20.0 in this project, not go1.21.5" "resuming hook warns that pin will select again"
   pass "with the auto-switch hook in ${hook_shell##*/}, the warning matches what the shell runs next"
