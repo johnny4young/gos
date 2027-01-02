@@ -679,6 +679,7 @@ With `--json`, a failed command prints one `{"error":{"code":"usage|network|veri
 | `GOS_REQUIRE_ATTESTATION` | `gos`, `install.sh`, `install.ps1` | unset | Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update, gos self-verify, and installs with install.sh or install.ps1. When unset or 0, unavailable attestation verification warns during self-update and installs and reports unavailable in self-verify. An explicit verification failure always aborts: gos exits 4, install.sh exits 1, and install.ps1 stops with an error. Setting 1 also makes unpinned installers from main fail, and checks a local install.ps1 package, which is otherwise not checked. |
 | `GOS_FEED_TTL` | `gos` | `600` | Non-negative integer seconds that discovery commands (list, platforms, check, bare-minor resolution, shell completion suggestions) may reuse cached feed metadata. Set to 0 to disable. Invalid values fail before remote discovery and are reported by gos doctor; checksum verification always fetches fresh metadata. |
 | `GOS_LOCK_WAIT` | `gos` | `0` | Non-negative integer seconds mutating commands wait for each held mutation lock (per lock, not per command) before failing with exit 5. Set to 0 (default) to fail fast; stale and foreign-host locks always fail fast. Invalid values fail with exit 2 and are reported by gos doctor. |
+| `GOS_AUTO_SWITCH` | `gos` | unset | Set to 0 to pause the gos env --auto hook in this shell and the shells it starts: at the next prompt the project's Go leaves PATH, and the version activated with gos use applies. Unset it, or set it to 1, to resume. |
 | `GOS_NO_COLOR` | `gos` | unset | Set to 1 to disable interactive color and symbol styling. |
 | `NO_COLOR` | `gos` | unset | The standard no-color convention: when set to a non-empty value, color and symbols are disabled (same as GOS\_NO\_COLOR=1). |
 | `TERM` | `gos` | from the terminal | TERM=dumb disables color and symbols; output is never colored when it is not a terminal or under --json. |
@@ -734,6 +735,12 @@ an rc or beta when no stable patch is installed. An installed release with exact
 that name, such as `go1.20`, comes first. If the version is missing, it prints a one-line
 hint to run `gos use`; it never edits shell startup files or repoints the
 global `GOS_INSTALL_DIR` symlink.
+
+To pause the hook temporarily (for example, to run `gos use <version>` inside a
+pinned project), run `export GOS_AUTO_SWITCH=0` (`set -gx GOS_AUTO_SWITCH 0` in
+Fish). At the next prompt the project's Go leaves `PATH` and the version
+activated with `gos use` applies. Resume with `unset GOS_AUTO_SWITCH`
+(`set -e GOS_AUTO_SWITCH` in Fish) or `export GOS_AUTO_SWITCH=1`.
 
 > **Note:** For safety, `GOS_INSTALL_DIR` must have at least 2 path components and the basename must contain "go" (e.g. `mygo`, `golang`, `.go` all work). System-critical paths like `/usr` or `/etc` are rejected.
 

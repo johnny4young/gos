@@ -205,6 +205,17 @@ run_gos "$case_dir" bash "$script" status
 popd >/dev/null
 [ "$status" -eq 0 ] || fail "status failed: ${output}"
 assert_contains "$output" "Project:      go1.20rc1" "status human project"
+assert_not_contains "$output" "Auto-switch:" "status human hides auto-switch when unset"
+pushd "$case_dir/project" >/dev/null
+GOS_TEST_AUTO_SWITCH=0 run_gos "$case_dir" bash "$script" status
+popd >/dev/null
+[ "$status" -eq 0 ] || fail "status with GOS_AUTO_SWITCH=0 failed: ${output}"
+assert_contains "$output" "Auto-switch:  paused (GOS_AUTO_SWITCH=0)" "status human shows paused auto-switch"
+pushd "$case_dir/project" >/dev/null
+GOS_TEST_AUTO_SWITCH=1 run_gos "$case_dir" bash "$script" status
+popd >/dev/null
+[ "$status" -eq 0 ] || fail "status with GOS_AUTO_SWITCH=1 failed: ${output}"
+assert_not_contains "$output" "Auto-switch:" "status human hides auto-switch when 1"
 
 mkdir -p "$case_dir/minor-project" "$case_dir/versions/go1.20.5/bin"
 printf 'module example.com/status\n\ngo 1.20\n' >"$case_dir/minor-project/go.mod"
