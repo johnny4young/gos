@@ -137,7 +137,7 @@ _gos_completions() {
         words="--json"
         ;;
       list)
-        words="--installed --minor --json"
+        words="--installed --minor --supported --json"
         ;;
       rollback)
         words="--dry-run --json"
@@ -146,7 +146,7 @@ _gos_completions() {
         words="$commands"
         ;;
       env)
-        words="--fish --auto --json"
+        words="--fish --auto --direnv --json"
         ;;
       completions)
         words="bash zsh fish --install"

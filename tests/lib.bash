@@ -165,6 +165,14 @@ case "${GOS_TEST_GH_MODE:-verified}" in
     fi
     mkdir -p "${XDG_CACHE_HOME}/gh" "${XDG_STATE_HOME}/gh"
     ;;
+  unusable-caller-cache-offline)
+    if [ "${XDG_CACHE_HOME:-}" = "${GOS_TEST_CALLER_CACHE:-}" ]; then
+      echo 'error creating Sigstore verifier: no valid Sigstore verifiers could be initialized' >&2
+    else
+      echo 'error connecting to api.github.com' >&2
+    fi
+    exit 1
+    ;;
   writes-cache) mkdir -p "${XDG_CACHE_HOME}/gh" "${XDG_STATE_HOME}/gh" ;;
   reads-stdin) cat >/dev/null; exit 0 ;;
 esac

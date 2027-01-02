@@ -12,6 +12,8 @@ real_mkdir="$(command -v mkdir)"
 real_mv="$(command -v mv)"
 real_ln="$(command -v ln)"
 real_rm="$(command -v rm)"
+GOS_TEST_REAL_RMDIR="$(command -v rmdir)"
+export GOS_TEST_REAL_RMDIR
 real_chmod="$(command -v chmod)"
 GOS_TEST_REAL_STAT="$(command -v stat)"
 GOS_TEST_REAL_MKTEMP="$(command -v mktemp)"
@@ -439,6 +441,19 @@ fi
 exec "$GOS_TEST_REAL_RM" "$@"
 FAKE_RM
 
+# Root may remove a lock directory from the protected parent.
+cat >"${fake_bin}/rmdir" <<'FAKE_RMDIR'
+#!/usr/bin/env bash
+if [ "${GOS_TEST_UNDER_SUDO:-}" != "1" ] || [ "$(dirname "$1")" != "${GOS_TEST_PROTECTED_PARENT:-}" ]; then
+  exec "$GOS_TEST_REAL_RMDIR" "$@"
+fi
+"$GOS_TEST_REAL_CHMOD" u+w "$GOS_TEST_PROTECTED_PARENT"
+"$GOS_TEST_REAL_RMDIR" "$@"
+status=$?
+"$GOS_TEST_REAL_CHMOD" u-w "$GOS_TEST_PROTECTED_PARENT"
+exit "$status"
+FAKE_RMDIR
+
 cat >"${fake_bin}/chown" <<'FAKE_CHOWN'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -497,7 +512,7 @@ FAKE_SUDO
 chmod +x "${fake_bin}/uname" "${fake_bin}/curl" "${fake_bin}/jq" \
   "${fake_bin}/sha256sum" "${fake_bin}/tar" "${fake_bin}/unzip" \
   "${fake_bin}/go" "${fake_bin}/mkdir" "${fake_bin}/mv" \
-  "${fake_bin}/rm" "${fake_bin}/ln" "${fake_bin}/chown" "${fake_bin}/sudo" \
+  "${fake_bin}/rm" "${fake_bin}/rmdir" "${fake_bin}/ln" "${fake_bin}/chown" "${fake_bin}/sudo" \
   "${fake_bin}/id" "${fake_bin}/stat" "${fake_bin}/mktemp"
 
 create_old_install() {

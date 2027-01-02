@@ -9,6 +9,9 @@ pkgbase = gos
 	depends = curl
 	optdepends = jq: faster release-metadata parsing
 	optdepends = coreutils: SHA-256 archive verification
+	optdepends = python: faster feed parsing and GOS_VERIFY=sumdb signature verification
+	optdepends = unzip: toolchain module zip extraction under GOS_VERIFY=sumdb
+	optdepends = github-cli: release build attestation verification in self-verify and self-update
 	source = gos-1.14.0.tar.gz::https://github.com/johnny4young/gos/archive/refs/tags/v1.14.0.tar.gz
 	sha256sums = dae0c9c8b3bec0cc0ed8ca41a1771dbff117de88d96b5132e823320b85812c36
 

@@ -45,8 +45,8 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .B gos current [\-\-json]
 \&Show the currently active Go version
 .TP
-.B gos list [\-\-installed] [\-\-minor] [\-\-json]
-\&List available Go versions (or locally installed ones); \-\-minor keeps the newest per minor
+.B gos list [\-\-installed] [\-\-minor] [\-\-supported] [\-\-json]
+\&List available Go versions (or locally installed ones); \-\-minor keeps the newest per minor, \-\-supported limits to security-supported lines
 .TP
 .B gos platforms [version] [\-\-json]
 \&List supported OS/arch archives for a Go version
@@ -66,8 +66,8 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .B gos doctor [\-\-fix] [\-\-json]
 \&Diagnose gos, Go, PATH, and local tool dependencies; \-\-fix creates safe missing directories and prints the shell setup line
 .TP
-.B gos env [\-\-fish] [\-\-auto] [\-\-json]
-\&Print the PATH setup line or an opt-in per-shell auto-switch hook
+.B gos env [\-\-fish] [\-\-auto] [\-\-direnv] [\-\-json]
+\&Print the PATH setup line, per-shell auto-switch hook, or direnv helper
 .TP
 .B gos completions <shell> [\-\-install]
 \&Print a Bash, Zsh, or Fish completion script (or install it with \-\-install)
@@ -132,6 +132,9 @@ nothing but \fBcurl\fR (or \fBwget\fR) and \fBbash\fR.
 .TP
 .B GOS_LOCK_WAIT
 \&Non-negative integer seconds mutating commands wait for each held mutation lock (per lock, not per command) before failing with exit 5. Set to 0 (default) to fail fast; stale and foreign-host locks always fail fast. Invalid values fail with exit 2 and are reported by gos doctor. Default: 0.
+.TP
+.B GOS_AUTO_SWITCH
+\&Set to 0 to pause the gos env \-\-auto hook in this shell and the shells it starts: at the next prompt the project's Go leaves PATH, and the version activated with gos use applies. Unset it, or set it to 1, to resume. Default: unset.
 .TP
 .B GOS_NO_COLOR
 \&Set to 1 to disable interactive color and symbol styling. Default: unset.

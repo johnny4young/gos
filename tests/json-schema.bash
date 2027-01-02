@@ -132,12 +132,23 @@ run_json list --json
 assert_schema list "$output" "list"
 run_json list --minor --json
 assert_schema list "$output" "list --minor"
+run_json list --supported --json
+assert_schema list "$output" "list --supported"
 run_json list --installed --json
 assert_schema list-installed "$output" "list --installed"
+run_json list --installed --supported --json
+assert_schema list-installed "$output" "list --installed --supported"
 run_json platforms --json
 assert_schema platforms "$output" "platforms"
 run_json status --json
 assert_schema status "$output" "status (flat)"
+assert_contains "$output" '"auto_switch_paused":false' "status auto_switch_paused default"
+GOS_TEST_AUTO_SWITCH=0 run_json status --json
+assert_schema status "$output" "status (auto-switch paused)"
+assert_contains "$output" '"auto_switch_paused":true' "status auto_switch_paused=0"
+GOS_TEST_AUTO_SWITCH=1 run_json status --json
+assert_schema status "$output" "status (auto-switch active)"
+assert_contains "$output" '"auto_switch_paused":false' "status auto_switch_paused=1"
 run_json which --json
 assert_schema which "$output" "which"
 run_json verify --json
