@@ -137,9 +137,10 @@ function Invoke-HttpRequest {
       $location = $null
       $multipleLocations = $false
       if ($null -ne $rawLocations) {
-        if ($rawLocations.Length -eq 1) {
-          $location = $rawLocations[0]
-        } elseif ($rawLocations.Length -gt 1) {
+        $locationList = @($rawLocations)
+        if ($locationList.Count -eq 1) {
+          $location = $locationList[0]
+        } elseif ($locationList.Count -gt 1) {
           $multipleLocations = $true
         }
       }
@@ -697,7 +698,19 @@ function Assert-SafeZipEntries {
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $zip = [IO.Compression.ZipFile]::OpenRead($Path)
   try {
-    if ($zip.Entries.Count -eq 0) {
+    # On .NET Framework 4.8, ZipArchive.Entries throws on entries with invalid
+    # Win32 path chars (0x00-0x1F, <, >, |, ") and Windows PowerShell 5.1 turns
+    # a failing property getter into $null; fail closed before reading .Count.
+    $entries = $null
+    try {
+      $entries = $zip.Entries
+    } catch {
+      throw "Unsafe archive entry: $($_.Exception.Message)"
+    }
+    if ($null -eq $entries) {
+      throw 'Unsafe archive entry: archive contains invalid entry names.'
+    }
+    if (@($entries).Count -eq 0) {
       throw 'Archive is empty.'
     }
 
@@ -705,7 +718,7 @@ function Assert-SafeZipEntries {
     [long]$totalBytes = 0
     $buffer = New-Object byte[] 65536
 
-    foreach ($entry in $zip.Entries) {
+    foreach ($entry in $entries) {
       $rawName = $entry.FullName
       $safeName = if ($null -eq $rawName) { '' } else { $rawName -replace '[\x00-\x1F\x7F]', '?' }
 

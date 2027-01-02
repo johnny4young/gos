@@ -940,7 +940,7 @@ try {
         $archive.Dispose()
       }
 
-      if ($patches.Count -gt 0) {
+      if (@($patches).Count -gt 0) {
         $raw = [IO.File]::ReadAllBytes($Path)
         foreach ($patch in $patches) {
           $needle = [Text.Encoding]::UTF8.GetBytes($patch.From)
@@ -1035,7 +1035,8 @@ try {
         @{ Label = 'win32 trailing dot'; Entries = ($baseEntries + @(@{ Name = 'gos/gos.sh.'; Content = 'x' })); Expected = 'Unsafe archive entry' },
         @{ Label = 'win32 trailing space'; Entries = ($baseEntries + @(@{ Name = 'gos/gos.sh '; Content = 'x' })); Expected = 'Unsafe archive entry' },
         @{ Label = 'win32 trailing dot segment'; Entries = ($baseEntries + @(@{ Name = 'gos/sub./extra.txt'; Content = 'x' })); Expected = 'Unsafe archive entry' },
-        @{ Label = 'control char in name'; Entries = ($baseEntries + @(@{ Name = 'gos/badXname.txt'; Content = 'x'; PatchFrom = 'gos/badXname.txt'; PatchTo = "gos/bad`nname.txt" })); Expected = 'Unsafe archive entry' },
+        @{ Label = 'control char in name (LF)'; Entries = ($baseEntries + @(@{ Name = 'gos/badXname.txt'; Content = 'x'; PatchFrom = 'gos/badXname.txt'; PatchTo = "gos/bad`nname.txt" })); Expected = 'Unsafe archive entry' },
+        @{ Label = 'control char in name (DEL)'; Entries = ($baseEntries + @(@{ Name = "gos/bad$([char]0x7F)name.txt"; Content = 'x' })); Expected = 'Unsafe archive entry' },
         @{ Label = 'other root'; Entries = ($baseEntries + @(@{ Name = 'other/gos.sh'; Content = 'x' })); Expected = 'Unsafe archive entry' },
         @{ Label = 'prefix confusion root'; Entries = ($baseEntries + @(@{ Name = 'gos2/gos.sh'; Content = 'x' })); Expected = 'Unsafe archive entry' },
         @{ Label = 'flat root'; Entries = @(@{ Name = 'gos.sh'; Content = $baseGosSh }, @{ Name = 'gos.cmd'; Content = $baseGosCmd }, @{ Name = 'uninstall.ps1'; Content = $baseUninstall }); Expected = 'Unsafe archive entry' },
@@ -1063,8 +1064,11 @@ try {
         if ($null -eq $caught -or $caught -notlike "*$($rc.Expected)*") {
           Fail "zip case '$($rc.Label)' expected '$($rc.Expected)', got '$caught'"
         }
-        if ($rc.Label -eq 'control char in name' -and (($caught -match "[\r\n]") -or ($caught -notlike '*gos/bad?name.txt*'))) {
-          Fail "control char was not sanitized in zip error: $caught"
+        if ($rc.Label -eq 'control char in name (LF)' -and ($caught -match "[\r\n]")) {
+          Fail "control char LF leaked unescaped in zip error: $caught"
+        }
+        if ($rc.Label -eq 'control char in name (DEL)' -and (($caught -match '[\x00-\x1F\x7F]') -or ($caught -notlike '*gos/bad?name.txt*'))) {
+          Fail "control char DEL was not sanitized in zip error: $caught"
         }
         if ($extractSpy.Calls -ne 0) { Fail "zip case '$($rc.Label)' invoked Expand-Archive before rejection" }
         if (Test-Path -LiteralPath $target) { Fail "zip case '$($rc.Label)' created target directory" }
