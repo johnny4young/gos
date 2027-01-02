@@ -1,0 +1,51 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/johnny4young/gos/main/docs/schema/activation.schema.json",
+  "title": "gos install|latest|use|rollback --json",
+  "description": "Result of an install, switch, or rollback command.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "action": {
+      "type": "string",
+      "enum": [
+        "installed",
+        "activated",
+        "rolled_back",
+        "unchanged"
+      ],
+      "description": "What changed in GOS_INSTALL_DIR."
+    },
+    "changed": {
+      "type": "boolean",
+      "description": "False when action is unchanged, true otherwise."
+    },
+    "previous_version": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^go[0-9]+\\.[0-9]+(\\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$",
+      "description": "go-prefixed version reported by GOS_INSTALL_DIR/bin/go before the command, or null when none or unreadable."
+    },
+    "version": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^go[0-9]+\\.[0-9]+(\\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$",
+      "description": "go-prefixed version reported by GOS_INSTALL_DIR/bin/go after the command, or null when none."
+    },
+    "install_dir": {
+      "type": "string",
+      "description": "GOS_INSTALL_DIR."
+    }
+  },
+  "required": [
+    "action",
+    "changed",
+    "previous_version",
+    "version",
+    "install_dir"
+  ]
+}

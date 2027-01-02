@@ -205,6 +205,17 @@ run_gos "$case_dir" bash "$script" status
 popd >/dev/null
 [ "$status" -eq 0 ] || fail "status failed: ${output}"
 assert_contains "$output" "Project:      go1.20rc1" "status human project"
+assert_not_contains "$output" "Auto-switch:" "status human hides auto-switch when unset"
+pushd "$case_dir/project" >/dev/null
+GOS_TEST_AUTO_SWITCH=0 run_gos "$case_dir" bash "$script" status
+popd >/dev/null
+[ "$status" -eq 0 ] || fail "status with GOS_AUTO_SWITCH=0 failed: ${output}"
+assert_contains "$output" "Auto-switch:  paused (GOS_AUTO_SWITCH=0)" "status human shows paused auto-switch"
+pushd "$case_dir/project" >/dev/null
+GOS_TEST_AUTO_SWITCH=1 run_gos "$case_dir" bash "$script" status
+popd >/dev/null
+[ "$status" -eq 0 ] || fail "status with GOS_AUTO_SWITCH=1 failed: ${output}"
+assert_not_contains "$output" "Auto-switch:" "status human hides auto-switch when 1"
 
 mkdir -p "$case_dir/minor-project" "$case_dir/versions/go1.20.5/bin"
 printf 'module example.com/status\n\ngo 1.20\n' >"$case_dir/minor-project/go.mod"
@@ -347,9 +358,6 @@ run_gos "$case_dir" bash "$script" use --print --json "$case_dir/project"
 assert_json "$output" "use --print --json"
 assert_contains "$output" '"version":"go1.21.6"' "use print json version"
 assert_contains "$output" "\"source\":\"${case_dir}/project/.go-version\"" "use print json source"
-run_gos "$case_dir" bash "$script" use --json "$case_dir/project"
-[ "$status" -ne 0 ] || fail "use --json without --print should fail"
-assert_contains "$output" "supports --json only together with --print" "use json requires print"
 mkdir -p "${case_dir}/go.gos-lock"
 run_gos "$case_dir" bash "$script" use --print "$case_dir/project"
 [ "$status" -eq 0 ] || fail "use --print must not take or be blocked by the mutation lock: ${output}"
@@ -423,7 +431,6 @@ for cmd in $help_json_cmds; do
   grep -Eq "(^|[[:space:]])${cmd}(,|$|[[:space:]])" <<<"$help_options" \
     || fail "gos help OPTIONS --json missing token '${cmd}': ${help_options}"
 done
-assert_contains "$help_options" "use --print" "gos help OPTIONS --json lists use --print"
 pass "gos help OPTIONS --json lists every public JSON command"
 
 case_dir="${test_root}/multi-archive-cache-stats"

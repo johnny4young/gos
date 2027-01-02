@@ -146,14 +146,35 @@ CYGWIN_NT-10.0|x86_64|windows/amd64
 TABLE
 }
 
-while IFS='|' read -r uname_s uname_m expected; do
-  [ -n "$uname_s" ] || continue
+sed '$d' "$script" >"$test_root/functions.bash"
+
+# Verify the full uname mapping table directly in one shell process, then run
+# representative OS families end-to-end through `gos doctor --json`.
+PATH="${fake_bin}:${original_path}" GOS_TEST_PROC_TRANSLATED=0 GOS_TEST_HW_ARM64=0 \
+  bash -c '
+    set -euo pipefail
+    . "$1"
+    while IFS="|" read -r uname_s uname_m expected; do
+      [ -n "$uname_s" ] || continue
+      _GOS_OS_CACHE=""
+      _GOS_ARCH_CACHE=""
+      export GOS_TEST_UNAME_S="$uname_s" GOS_TEST_UNAME_M="$uname_m"
+      actual="$(_gos_detect_os)/$(_gos_detect_arch)"
+      if [ "$actual" != "$expected" ]; then
+        printf "detection mismatch for %s/%s: expected %s, got %s\n" "$uname_s" "$uname_m" "$expected" "$actual" >&2
+        exit 1
+      fi
+    done
+  ' bash "$test_root/functions.bash" < <(detection_table) || fail "uname mapping table failed"
+
+for sample in "Darwin|arm64|darwin/arm64" "Linux|x86_64|linux/amd64" "FreeBSD|amd64|freebsd/amd64" "MINGW64_NT-10.0|x86_64|windows/amd64"; do
+  IFS='|' read -r uname_s uname_m expected <<<"$sample"
   doctor_for "$uname_s" "$uname_m"
   [ "$status" -eq 0 ] || fail "doctor --json failed for ${uname_s}/${uname_m}: ${output}"
   assert_json "$output" "detection ${uname_s}/${uname_m}"
   assert_contains "$output" "\"message\":\"detected ${expected} from ${uname_s}/${uname_m}\"" \
     "detection ${uname_s}/${uname_m}"
-done < <(detection_table)
+done
 pass "supported uname pairs map to the expected Go os/arch targets"
 
 doctor_for "Darwin" "arm64" "15.3"
@@ -243,7 +264,6 @@ pass "invalid GOS_ARCH is rejected with exit 2 and reported by doctor"
 # OS and arch detection are lazy at source time, and once warmed in the parent
 # shell repeated command substitutions inherit the cached results without
 # re-running uname or sysctl.
-sed '$d' "$script" >"$test_root/functions.bash"
 : >"$test_root/uname.log"
 : >"$test_root/sysctl.log"
 GOS_TEST_UNAME_S="Darwin" GOS_TEST_UNAME_M="x86_64" GOS_TEST_PROC_TRANSLATED=1 \
