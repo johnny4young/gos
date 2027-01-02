@@ -1336,7 +1336,7 @@ run_gos "$case_dir" bash -c '
 assert_status 0 "$status" "a lock released before its pid is read is not reported without one" "$output"
 pass "stale and pid-less locks are confirmed before being reported or reclaimed"
 
-# Builtin first-line reading, lock-host memoization, and stat-flavor memoization.
+# Lock metadata is read with builtins, and the host is asked for once.
 case_dir="${test_root}/helper-perf"
 mkdir -p "${case_dir}/bin"
 printf 'first-line\r\nsecond-line\n' >"${case_dir}/crlf.txt"
@@ -1363,47 +1363,27 @@ case "${1:-}" in
   *) printf 'Darwin\n' ;;
 esac
 COUNT_UNAME
-chmod +x "${case_dir}/bin/uname"
+cat >"${case_dir}/bin/sed" <<'COUNT_SED'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GOS_TEST_SED_LOG"
+exit 1
+COUNT_SED
+chmod +x "${case_dir}/bin/uname" "${case_dir}/bin/sed"
 : >"${case_dir}/uname.log"
+: >"${case_dir}/sed.log"
 run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
-  GOS_TEST_UNAME_LOG="${case_dir}/uname.log" bash -c '
+  GOS_TEST_UNAME_LOG="${case_dir}/uname.log" GOS_TEST_SED_LOG="${case_dir}/sed.log" bash -c '
   . "$1"
   _gos_acquire_lock_path "$2/one.gos-lock" install true
   _gos_acquire_lock_path "$2/two.gos-lock" versions true
+  case "$(_gos_lock_state "$2/one.gos-lock")" in "held|$$|"*) ;; *) exit 1 ;; esac
   _gos_release_lock
+  _gos_acquire_partial_lock "$2/feed.partial.lock"
+  _gos_release_partial_lock
+  [ ! -e "$2/one.gos-lock" ] && [ ! -e "$2/two.gos-lock" ] && [ ! -e "$2/feed.partial.lock" ]
 ' bash "$sourceable_script" "$case_dir"
-assert_status 0 "$status" "lock acquire and release succeed with memoized host" "$output"
+assert_status 0 "$status" "locks are taken, read, and released without sed" "$output"
+[ ! -s "${case_dir}/sed.log" ] || fail "lock metadata was read with sed: $(cat "${case_dir}/sed.log")"
 uname_n_count="$(grep -cx -- '-n' "${case_dir}/uname.log" || true)"
-[ "$uname_n_count" -eq 1 ] || fail "expected uname -n once across dual-lock acquire+release, got ${uname_n_count}"
-
-cat >"${case_dir}/bin/stat" <<'COUNT_STAT'
-#!/usr/bin/env bash
-printf '%s\n' "$1 $2" >>"$GOS_TEST_STAT_LOG"
-case "$1" in
-  -c) exit 1 ;;
-  -f)
-    case "$2" in
-      %m) printf '1700000000\n' ;;
-      %u) printf '0\n' ;;
-      %Lp) printf '755\n' ;;
-      *) exit 1 ;;
-    esac
-    ;;
-  *) exit 1 ;;
-esac
-COUNT_STAT
-chmod +x "${case_dir}/bin/stat"
-: >"${case_dir}/stat.log"
-run_gos "$case_dir" env PATH="${case_dir}/bin:${fake_bin}:${original_path}" \
-  GOS_TEST_STAT_LOG="${case_dir}/stat.log" bash -c '
-  . "$1"
-  _gos_init_stat_flavor
-  [ "$_GOS_STAT_FLAVOR" = "bsd" ] || { echo "flavor=$_GOS_STAT_FLAVOR"; exit 1; }
-  [ "$(_gos_path_uid /)" = "0" ] || exit 1
-  [ "$(_gos_path_mode /)" = "755" ] || exit 1
-  [ "$(_gos_file_mtime /)" = "1700000000" ] || exit 1
-' bash "$sourceable_script" "$case_dir"
-assert_status 0 "$status" "stat flavor memoizes BSD stat without repeated failing -c probes" "$output"
-stat_c_count="$(grep -c '^-c ' "${case_dir}/stat.log" || true)"
-[ "$stat_c_count" -eq 1 ] || fail "expected only one initial -c probe on BSD stat, got ${stat_c_count}"
-pass "builtin first-line reader, lock host, and stat flavor avoid redundant subprocess forks"
+[ "$uname_n_count" -eq 1 ] || fail "expected uname -n once across dual-lock acquire, read, and release, got ${uname_n_count}"
+pass "lock metadata is read without sed and the lock host is resolved once"

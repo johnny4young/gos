@@ -1215,48 +1215,25 @@ _gos_feed_cache_path() {
   fi
 }
 
-_GOS_STAT_FLAVOR=""
-
-_gos_init_stat_flavor() {
-  [ -z "$_GOS_STAT_FLAVOR" ] || return 0
-  # Probe %Y (not %u): GNU stat accepts -c and BSD stat rejects it, and test
-  # doubles that intercept %u delegate %Y to the real stat binary.
-  if stat -c %Y / >/dev/null 2>&1; then
-    _GOS_STAT_FLAVOR="gnu"
-  elif stat -f %m / >/dev/null 2>&1; then
-    _GOS_STAT_FLAVOR="bsd"
-  fi
-}
-
-_gos_stat_field() {
-  local gnu_fmt="$1" bsd_fmt="$2" path="$3"
-  case "$_GOS_STAT_FLAVOR" in
-    gnu)
-      stat -c "$gnu_fmt" "$path" 2>/dev/null
-      return $?
-      ;;
-    bsd)
-      stat -f "$bsd_fmt" "$path" 2>/dev/null
-      return $?
-      ;;
-  esac
+_gos_file_mtime() {
+  local file="$1"
   # GNU stat first: on GNU coreutils (Linux, Windows Git Bash) `-f` means
   # --file-system and would succeed with a non-mtime value, so a BSD-first form
   # never falls through and the feed cache is never honored. BSD stat rejects
   # `-c`, which lets it fall through to its own `-f` format.
-  stat -c "$gnu_fmt" "$path" 2>/dev/null || stat -f "$bsd_fmt" "$path" 2>/dev/null
-}
-
-_gos_file_mtime() {
-  _gos_stat_field %Y %m "$1"
+  stat -c %Y "$file" 2>/dev/null || stat -f %m "$file" 2>/dev/null
 }
 
 _gos_path_uid() {
-  _gos_stat_field %u %u "$1"
+  local path="$1"
+  # GNU stat first for the same reason as _gos_file_mtime.
+  stat -c %u "$path" 2>/dev/null || stat -f %u "$path" 2>/dev/null
 }
 
 _gos_path_mode() {
-  _gos_stat_field %a %Lp "$1"
+  local path="$1"
+  # GNU stat first for the same reason as _gos_file_mtime.
+  stat -c %a "$path" 2>/dev/null || stat -f %Lp "$path" 2>/dev/null
 }
 
 _gos_feed_cache_fresh() {
@@ -1265,7 +1242,6 @@ _gos_feed_cache_fresh() {
   _gos_feed_cache_enabled || return 1
   ttl=$(_gos_feed_ttl_seconds) || return 1
   [ -f "$cache_file" ] || return 1
-  _gos_init_stat_flavor
   mtime=$(_gos_file_mtime "$cache_file") || return 1
   case "$mtime" in '' | *[!0-9]*) return 1 ;; esac
   now=$(date +%s 2>/dev/null) || return 1
@@ -2226,7 +2202,6 @@ _gos_check_tree_ownership() {
     return 0
   fi
 
-  _gos_init_stat_flavor
   for path in "$tree" "${tree}/bin" "${tree}/bin/go"; do
     uid=$(_gos_path_uid "$path") || continue
     if [ "$uid" != "0" ]; then
