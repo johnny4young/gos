@@ -739,6 +739,19 @@ GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" doctor
 assert_contains "$output" "security patches (supported: 1.27, 1.26)" "stale marker stays out of doctor copy"
 GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" status
 assert_contains "$output" "security patches; supported: 1.27, 1.26)" "stale marker stays out of status copy"
+# Stale feed-default.json must not shadow a fresh feed-all.json.
+printf '[{"version":"go1.25.9"},{"version":"go1.24.11"}]\n' >"${case_dir}/cache/feed-default.json"
+touch -t 202001010000 "${case_dir}/cache/feed-default.json"
+printf '%s\n' "$eol_feed" >"${case_dir}/cache/feed-all.json"
+GOS_TEST_GO_VERSION="1.26.12" run_gos "$case_dir" bash "$script" current --json
+assert_contains "$output" '"supported":true' "fresh feed-all beats stale feed-default"
+GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" current --json
+assert_contains "$output" '"supported":false' "fresh feed-all flags older minor as unsupported"
+[ ! -s "${case_dir}/urls.log" ] || fail "fresh feed-all lookup must stay offline"
+# Of two fresh caches, the one fetched last wins.
+GOS_TEST_FEED_TTL=999999999 GOS_TEST_GO_VERSION="1.25.9" run_gos "$case_dir" bash "$script" current --json
+assert_contains "$output" '"supported":false' "later feed-all beats an earlier fresh feed-default"
+rm -f "${case_dir}/cache/feed-all.json"
 printf '%s\n' "$eol_feed" >"${case_dir}/cache/feed-default.json"
 
 # doctor warns on EOL active Go and stays ok on supported Go.

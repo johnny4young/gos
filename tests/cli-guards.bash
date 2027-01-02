@@ -315,7 +315,7 @@ pass "unknown commands suggest close-typo commands by edit distance"
 case_dir="${test_root}/help-topic"
 run_gos "$case_dir" bash "$script" help list
 [ "$status" -eq 0 ] || fail "help list failed: ${output}"
-assert_contains "$output" "Usage: gos list [--installed] [--minor]" "help topic usage"
+assert_contains "$output" "Usage: gos list [--installed] [--minor] [--supported] [--json]" "help topic usage"
 assert_contains "$output" "List available Go versions" "help topic description"
 assert_not_contains "$output" "COMMANDS:" "help topic omits the full listing"
 run_gos "$case_dir" bash "$script" help isntall
