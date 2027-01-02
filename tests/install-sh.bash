@@ -424,6 +424,7 @@ shared_curl_flags="--proto '=https' --proto-redir '=https' --tlsv1.2 --connect-t
 grep -Fq -- "$shared_curl_flags" "$script" || fail "install.sh must keep the shared curl hardening flags: ${shared_curl_flags}"
 grep -Fq -- "$shared_curl_flags" "${repo_root}/gos.sh" || fail "gos.sh must keep the shared curl hardening flags: ${shared_curl_flags}"
 grep -Fq -- "--secure-protocol=TLSv1_2" "$script" || fail "install.sh wget path must enforce the TLS 1.2 floor"
+grep -Fq -- "-e netrc=off" "$script" || fail "install.sh wget path must not read ~/.netrc"
 pass "release-pinned installer downloads the release asset and verifies its checksum"
 
 pinned_bad_script="${test_root}/install-pinned-bad.sh"

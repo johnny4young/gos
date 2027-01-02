@@ -511,6 +511,9 @@ while [ "$#" -gt 0 ]; do
     -q | --show-progress | --https-only | --secure-protocol=* | --timeout=* | --tries=*)
       shift
       ;;
+    -e)
+      shift 2
+      ;;
     *)
       url="$1"
       shift

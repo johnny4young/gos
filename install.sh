@@ -128,7 +128,8 @@ _download() {
         return 1
         ;;
     esac
-    wget --https-only --secure-protocol=TLSv1_2 --timeout=15 --tries=3 -qO "$output" "$url"
+    # wget reads ~/.netrc unless told not to; curl does not by default.
+    wget --https-only --secure-protocol=TLSv1_2 --timeout=15 --tries=3 -e netrc=off -qO "$output" "$url"
   else
     echo "Error: neither curl nor wget found. Install one and try again." >&2
     return 1

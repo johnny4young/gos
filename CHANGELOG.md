@@ -27,6 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **Security:** On hosts without `curl`, `gos` and `install.sh` now run `wget` with `-e netrc=off` for every download except overridden `GOS_SUMDB_URL` and `GOS_GOPROXY_URL` endpoints, matching `curl`, so `~/.netrc` credentials are no longer offered to `go.dev`, `dl.google.com`, `GOS_DOWNLOAD_MIRROR` or GitHub. A private `GOS_DOWNLOAD_MIRROR` that relied on `~/.netrc` under `wget` now fails with exit `3`, as it already did with `curl` unless `~/.curlrc` enables netrc.
 - Two `gos` processes started at the same moment can no longer both hold the install, versions, self-update or partial-download lock on systems whose `mkdir` reports success to both, such as Ubuntu 26.04 with uutils coreutils.
 - A command no longer fails with "could not create gos lock" and exit 1 when another `gos` takes and releases the lock while it is being created; it tries again.
 - Offline support-window lookups (`gos status`, `gos current`, and `gos doctor`) now use a fresh `feed-all.json` cache when it is newer than `feed-default.json`, instead of an older or stale window.
