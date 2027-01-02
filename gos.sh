@@ -1323,7 +1323,7 @@ _gos_feed_cache_fresh() {
 
   _gos_feed_cache_enabled || return 1
   ttl=$(_gos_feed_ttl_seconds) || return 1
-  [ -f "$cache_file" ] || return 1
+  [ -f "$cache_file" ] && [ -r "$cache_file" ] || return 1
   mtime=$(_gos_file_mtime "$cache_file") || return 1
   case "$mtime" in '' | *[!0-9]*) return 1 ;; esac
   now=$(date +%s 2>/dev/null) || return 1
@@ -1343,6 +1343,8 @@ _gos_write_feed_cache() {
   local include_all="$1" json="$2" cache_file tmp_file
 
   _gos_feed_cache_enabled || return 0
+  # A captive portal answers 200 too; caching it would outlast the portal.
+  [ -n "$(_gos_feed_versions "$json" 2>/dev/null)" ] || return 0
   cache_file=$(_gos_feed_cache_path "$include_all")
   if ! mkdir -p "$GOS_CACHE_DIR" 2>/dev/null; then
     _gos_warning "could not write Go downloads feed cache at ${GOS_CACHE_DIR}."
@@ -5418,9 +5420,9 @@ _gos_list_versions() {
 }
 
 _gos_platforms_for_version() {
-  local version="$1" json go_version
+  local version="$1" include_all="${2:-false}" json go_version
   go_version="go${version#go}"
-  json=$(_gos_feed_json true true) || {
+  json=$(_gos_feed_json "$include_all" true) || {
     _gos_fail network "could not fetch the Go downloads feed. Check your internet connection."
     return 1
   }
@@ -7093,7 +7095,7 @@ EOF
 }
 
 cmd_platforms() {
-  local version="" arg platforms
+  local version="" arg platforms include_all="false"
   for arg in "$@"; do
     case "$arg" in
       --json) GOS_OUTPUT_JSON=1 ;;
@@ -7116,7 +7118,10 @@ cmd_platforms() {
   _gos_validate_feed_ttl || return 1
 
   if [ -z "$version" ]; then
-    version=$(_gos_fetch_latest true) || version=""
+    # Warm the default feed in the parent shell so the lookup below reuses it.
+    if _gos_feed_json false true >/dev/null; then
+      version=$(_gos_latest_from_json "$GOS_FEED_JSON_DEFAULT") || version=""
+    fi
     if [ -z "$version" ]; then
       _gos_fail network "could not fetch latest version. Check your internet connection."
       return 1
@@ -7124,16 +7129,33 @@ cmd_platforms() {
   fi
 
   _gos_validate_version "$version" || return 1
-  # Fetch in the parent shell: a failure classified inside the command
-  # substitution below would not survive the subshell, and the memoized feed
-  # is reused there anyway.
-  if ! _gos_feed_json true true >/dev/null; then
-    _gos_fail network "could not fetch the Go downloads feed. Check your internet connection."
-    return 1
+
+  # A fresh full cache answers without the network when there is no default one.
+  if [ -z "$GOS_FEED_JSON_DEFAULT" ] \
+    && ! _gos_feed_cache_fresh "$(_gos_feed_cache_path false)" \
+    && _gos_feed_cache_fresh "$(_gos_feed_cache_path true)"; then
+    include_all="true"
   fi
-  platforms=$(_gos_platforms_for_version "$version") || platforms=""
+  # The small default feed first, then include=all when it has no archives for
+  # the version. Fetched in the parent shell so classified failures survive.
+  while :; do
+    if ! _gos_feed_json "$include_all" true >/dev/null; then
+      _gos_fail network "could not fetch the Go downloads feed. Check your internet connection."
+      return 1
+    fi
+    platforms=$(_gos_platforms_for_version "$version" "$include_all") || platforms=""
+    if [ -n "$platforms" ] || [ "$include_all" = "true" ]; then
+      break
+    fi
+    include_all="true"
+  done
 
   if [ -z "$platforms" ]; then
+    # A body with no releases cannot say that the version is missing.
+    if [ -z "$(_gos_feed_versions "$GOS_FEED_JSON_ALL" 2>/dev/null)" ]; then
+      _gos_fail network "could not read the Go downloads feed. Check your internet connection."
+      return 1
+    fi
     _gos_error "no supported platforms found for go${version}."
     return 1
   fi
