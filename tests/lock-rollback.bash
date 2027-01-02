@@ -1020,10 +1020,11 @@ run_gos "$case_dir" bash -c '
   . "$1"
   lock="$2/sole-owner.partial.lock"
   rival_pid="$3"
+  real_mkdir="$4"
   mkdir -p "$lock"
   printf "99999999\n" >"${lock}/pid"
   mkdir() {
-    command mkdir "$@" || return $?
+    "$real_mkdir" "$@" || return $?
     if [ "$1" = "${lock}.reclaim" ]; then
       printf "%s\n" "$rival_pid" >"${1}/pid.${rival_pid}"
     fi
@@ -1036,7 +1037,7 @@ run_gos "$case_dir" bash -c '
   [ -f "${lock}.reclaim/pid.${rival_pid}" ] || { echo "reclaim deleted rival pid file"; exit 1; }
   [ ! -e "${lock}.reclaim/pid.$$" ] || { echo "reclaim leaked its own pid file on back-off"; exit 1; }
   rm -rf "$lock" "${lock}.reclaim"
-' bash "$sourceable_script" "$case_dir" "$$"
+' bash "$sourceable_script" "$case_dir" "$$" "$real_mkdir"
 assert_status 0 "$status" "post-write sole-owner scan backs off without disturbing rival pid or lock" "$output"
 
 run_gos "$case_dir" bash -c '
@@ -1151,6 +1152,7 @@ assert_status 0 "$status" "cmd_prune and cmd_self_uninstall check .reclaim befor
 run_gos "$handoff_dir" bash -c '
   . "$1"
   lock="$2/acquire-handoff.partial.lock"
+  real_mkdir="$3"
   mkdir -p "$lock"
   printf "99999999\n" >"${lock}/pid"
   lock_mkdir_calls=0
@@ -1162,13 +1164,13 @@ run_gos "$handoff_dir" bash -c '
         reclaim_held_on_handoff="yes"
       fi
     fi
-    command mkdir "$@"
+    "$real_mkdir" "$@"
   }
   _gos_acquire_partial_lock "$lock"
   [ "$reclaim_held_on_handoff" = "yes" ] || { echo "reclaim guard dropped before replacement mkdir"; exit 1; }
   [ -d "$lock" ] && [ ! -d "${lock}.reclaim" ] || { echo "handoff left unexpected lock state"; exit 1; }
   _gos_release_partial_lock
-' bash "$sourceable_script" "$handoff_dir"
+' bash "$sourceable_script" "$handoff_dir" "$real_mkdir"
 assert_status 0 "$status" "_gos_acquire_partial_lock holds .reclaim across replacement mkdir" "$output"
 
 # Multiple dead pid.<dead> files in .reclaim are cleaned in one pass while
@@ -1220,14 +1222,15 @@ if readonly_bit_enforced "$case_dir"; then
   run_gos "$case_dir" bash -c '
     . "$1"
     lock="$2/prewrite-fail.partial.lock"
+    real_mkdir="$3"
     mkdir -p "$lock"
     printf "99999999\n" >"${lock}/pid"
     mkdir() {
       if [ "$1" = "${lock}.reclaim" ]; then
-        command mkdir -m 0500 "$1"
+        "$real_mkdir" -m 0500 "$1"
         return $?
       fi
-      command mkdir "$@"
+      "$real_mkdir" "$@"
     }
     if _gos_reclaim_stale_partial_lock "$lock"; then
       echo "reclaim unexpectedly succeeded on 0500 .reclaim dir"
@@ -1235,7 +1238,7 @@ if readonly_bit_enforced "$case_dir"; then
     fi
     [ ! -d "${lock}.reclaim" ] || { echo "leaked empty 0500 .reclaim dir after pre-write failure"; exit 1; }
     rm -rf "$lock"
-  ' bash "$sourceable_script" "$case_dir"
+  ' bash "$sourceable_script" "$case_dir" "$real_mkdir"
   assert_status 0 "$status" "pre-write failure on 0500 .reclaim cleans directory immediately" "$output"
 fi
 pass "partial reclaim guards serialize prune/reclaimers, recover stale/aged guards, clean up on TERM, and protect replacement partial locks"
