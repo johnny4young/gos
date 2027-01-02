@@ -30,6 +30,8 @@ jobs:
       SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       # Pinned like shfmt: the apt package moves with the runner image, so an
       # image refresh could turn CI red with no change in the repository.
@@ -54,6 +56,8 @@ jobs:
       SHFMT_SHA256: f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install shfmt
         run: |
@@ -78,14 +82,12 @@ jobs:
           - ubuntu-latest
           - windows-latest
     steps:
+      # Fetch tags during checkout while auth is active so the AUR drift check
+      # sees published versions on private forks without post-checkout git fetch.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      # The AUR drift check needs release tags to tell a release PR from a
-      # published version, and the shallow checkout has none.
-      - name: Fetch release tags
-        if: runner.os == 'Linux'
-        run: |
-          git fetch --depth=1 origin '+refs/tags/v*:refs/tags/v*'
+        with:
+          persist-credentials: false
+          fetch-tags: true
 
       # A failing third-party apt source (packages.microsoft.com 403s) makes
       # `apt-get update` exit 100 although the Ubuntu indexes refreshed; warn and
@@ -243,6 +245,8 @@ jobs:
           - windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Write a project file
         run: |
@@ -384,6 +388,8 @@ jobs:
       ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       # Pinned like shfmt and ShellCheck; actionlint checks expression and
       # shell mistakes in the workflows that tests/workflows.bash's semantic
@@ -406,6 +412,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Validate workflow YAML and invariants
         run: |
@@ -425,6 +433,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Compare the AUR package with the latest release
         env:

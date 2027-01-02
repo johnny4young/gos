@@ -43,6 +43,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Make script executable
         run: chmod +x gos.sh
@@ -131,7 +133,8 @@ jobs:
         run: |
           title="Canary failed on ${OS_NAME}"
           gh label create canary --description "Nightly live-feed canary failures" --color B60205 --force
-          existing="$(gh issue list --label canary --state open --search "\"${title}\" in:title" --json number --jq '.[0].number // empty')"
+          existing="$(TITLE="$title" gh issue list --label canary --state open --limit 100 --json number,title --jq '[.[] | select(.title == env.TITLE)][0].number // empty')"
+          existing="${existing%$'\r'}"
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --body "Still failing: ${RUN_URL}"
           else
@@ -148,7 +151,7 @@ jobs:
           OS_NAME: ${{ matrix.os }}
         run: |
           title="Canary failed on ${OS_NAME}"
-          existing="$(gh issue list --label canary --state open --search "\"${title}\" in:title" --json number,title --jq ".[] | select(.title == \"${title}\") | .number")"
+          existing="$(TITLE="$title" gh issue list --label canary --state open --limit 100 --json number,title --jq '.[] | select(.title == env.TITLE) | .number')"
           while IFS= read -r num; do
             num="${num%$'\r'}"
             [ -n "$num" ] || continue
