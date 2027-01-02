@@ -22,6 +22,7 @@ It skips ShellCheck, shfmt, zsh, Fish or PowerShell when they are not installed;
 
 - `gos.sh` stays one Bash script with no dependencies to install, because people pipe it to `bash` and should be able to read it first. `jq` and `python3` are optional: every feed path needs its fallback.
 - Bash 3.2 is the floor, because macOS ships it and CI runs the suites with it. No `mapfile`, `declare -A`, `${var^^}` or `local -n`; expand a possibly empty array as `${arr[@]:+"${arr[@]}"}`. Also avoid GNU-only flags such as `sed -i`, `sort -V` and `readlink -f`.
+- Never compare unbounded numbers from manifests or environment variables with shell `[ -gt ]`/`[ -eq ]` (use `_gos_decimal_is_greater` or normalized string comparison), and strip and test CRLF (`\r`) on every path that reads `jq` or `python3` output.
 - Commands and `GOS_*` variables are declared in `_gos_command_manifest` and `_gos_env_manifest`. Help, the README tables, the man page and the completions are generated from them: edit the manifest, then run `scripts/sync-command-surfaces.bash --write`. Per-command flags in the three completion files are written by hand.
 - Agent usage steps live only in `skills/gos/SKILL.md`; the README links to it.
 - stdout is data and stderr is diagnostics. JSON fields are only ever added, and `docs/schema/` describes them.

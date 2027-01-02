@@ -602,6 +602,16 @@ assert_contains "$output" "Update gh, or allow access to" "non-root no-trusted-r
   || fail "non-root no-trusted-root must retry gh exactly once: $(cat "$gh_log")"
 pass "non-root installer retries only trust-root failures, not verification failures"
 
+GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 \
+  GOS_TEST_CALLER_CACHE="$caller_cache" \
+  XDG_CACHE_HOME="$caller_cache" XDG_STATE_HOME="$caller_state" \
+  GOS_TEST_GH_MODE=unusable-caller-cache-offline \
+  run_installer "attestation_cache_nonroot_retry_offline" "existing"
+assert_status 1 "$status" "non-root offline retry" "$output"
+assert_not_installed "$bin_dir" "non-root offline retry"
+assert_contains "$output" "Update gh, or allow access to" "non-root offline retry hint"
+pass "an unavailable retry does not soften a trust-root failure"
+
 # curl | bash: gh must not swallow the rest of the script from stdin.
 stdin_dir="${test_root}/attestation_stdin"
 mkdir -p "${stdin_dir}/bin"
@@ -634,10 +644,13 @@ assert_contains "$output" "install.sh | GOS_REQUIRE_ATTESTATION=1 bash" "the sug
 pass "the main installer skips the attestation, and refuses to run when it is required"
 
 # install.sh runs before gos.sh is trusted, so it carries its own copy.
-verifier_copy() { sed -n '/^_gos_verify_release_attestation() {/,/^}/p' "$1"; }
-[ -n "$(verifier_copy "$script")" ] || fail "install.sh must define _gos_verify_release_attestation"
-[ "$(verifier_copy "$script")" = "$(verifier_copy "${repo_root}/gos.sh")" ] \
-  || fail "_gos_verify_release_attestation differs between install.sh and gos.sh"
+function_copy() { sed -n "/^$1() {/,/^}/p" "$2"; }
+for name in _gos_verify_release_attestation _gh_lacks_trust_root _gh_trust_root_hint \
+  _gos_verify_release_attestation_isolating; do
+  [ -n "$(function_copy "$name" "$script")" ] || fail "install.sh must define ${name}"
+  [ "$(function_copy "$name" "$script")" = "$(function_copy "$name" "${repo_root}/gos.sh")" ] \
+    || fail "${name} differs between install.sh and gos.sh"
+done
 pass "install.sh and gos.sh share an identical attestation verifier"
 
 # Under a restrictive umask (0077), install.sh must still install 0755 on POSIX

@@ -7373,6 +7373,38 @@ _gos_verify_release_attestation() {
   return 0
 }
 
+_gh_lacks_trust_root() {
+  [ "$_GOS_ATTESTATION_STATE" = "failed" ] || return 1
+  case "$_GOS_ATTESTATION_DETAIL" in
+    *"igstore verifier"* | *"trusted root"* | *"verifier is not available"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_gh_trust_root_hint() {
+  echo "gh could not load Sigstore's trust root, so it checked nothing. Update gh, or allow access to tuf-repo-cdn.sigstore.dev and tuf-repo.github.com, then retry." >&2
+}
+
+# Root must not write to the user's HOME, and without HOME gh writes to the shared
+# temp and current directories. Others fall back if their own cache fails.
+_gos_verify_release_attestation_isolating() {
+  local file="$1" cache_dir="$2" uid isolate=0 trust_root_detail=""
+  uid=$(id -u 2>/dev/null) || uid="${EUID:-}"
+  if [ "$uid" = "0" ] || [ -z "${HOME:-}" ]; then isolate=1; fi
+  if [ "$isolate" = "0" ]; then
+    _gos_verify_release_attestation "$file"
+    _gh_lacks_trust_root || return 0
+    trust_root_detail="$_GOS_ATTESTATION_DETAIL"
+  fi
+  XDG_CACHE_HOME="$cache_dir" XDG_STATE_HOME="$cache_dir" \
+    _gos_verify_release_attestation "$file"
+  # A retry that could not check must not soften the trust-root failure.
+  if [ -n "$trust_root_detail" ] && [ "$_GOS_ATTESTATION_STATE" = "unavailable" ]; then
+    _GOS_ATTESTATION_STATE="failed"
+    _GOS_ATTESTATION_DETAIL="$trust_root_detail"
+  fi
+}
+
 # Verify the running script against the checksums published with its own
 # release, and, when the GitHub CLI can do it, against the release's build
 # attestation pinned to the release workflow. A checksum mismatch or a failed
@@ -7429,8 +7461,6 @@ cmd_self_verify() {
     return 1
   fi
   expected=$(printf '%s' "$expected_candidates" | tr '[:upper:]' '[:lower:]')
-  rm -rf "$tmp_dir"
-  GOS_TMP_DIR=""
 
   if [ "$actual" = "$expected" ]; then
     checksum_state="match"
@@ -7441,15 +7471,18 @@ cmd_self_verify() {
 
   # Provenance: only meaningful once the bytes are the released ones.
   if [ "$checksum_state" = "match" ]; then
-    _gos_verify_release_attestation "$script_path"
+    _gos_verify_release_attestation_isolating "$script_path" "${tmp_dir}/gh"
     attestation="$_GOS_ATTESTATION_STATE"
     attestation_detail="$_GOS_ATTESTATION_DETAIL"
     if [ "$attestation" = "failed" ]; then
       ok="false"
+      ! _gh_lacks_trust_root || _gh_trust_root_hint
     elif [ "$attestation" = "unavailable" ] && _gos_require_attestation; then
       ok="false"
     fi
   fi
+  rm -rf "$tmp_dir"
+  GOS_TMP_DIR=""
 
   if _gos_json_enabled; then
     printf '{"version":'
@@ -8904,13 +8937,14 @@ cmd_self_update() {
 
   # Verify the release build attestation pinned to the release workflow so
   # self-update does not rely solely on checksums.txt from the same release.
-  _gos_verify_release_attestation "$new_script"
+  _gos_verify_release_attestation_isolating "$new_script" "${tmp_dir}/gh"
   case "$_GOS_ATTESTATION_STATE" in
     verified)
       echo "Attestation verified (${GOS_RELEASE_SIGNER_WORKFLOW})."
       ;;
     failed)
       _gos_fail verification "release attestation verification failed for gos v${new_version}${_GOS_ATTESTATION_DETAIL:+ (${_GOS_ATTESTATION_DETAIL})}. Aborting."
+      ! _gh_lacks_trust_root || _gh_trust_root_hint
       return 1
       ;;
     *)

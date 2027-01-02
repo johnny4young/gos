@@ -776,3 +776,15 @@ GOS_TEST_FEED_TTL=0 GOS_TEST_FEED_DEFAULT_FILE="$bad_feed" run_installed_support
 assert_status 3 "$status" "single-minor default feed" "$output"
 assert_contains "$output" "could not determine supported Go versions" "single-minor default feed document"
 pass "gos list --supported filters remote and installed versions across parsers and cache states"
+
+# Windows jq ends lines with CRLF; LF-only hosts would not notice a lost strip.
+crlf_bin="${test_root}/crlf-jq-bin"
+mkdir -p "$crlf_bin"
+cat >"${crlf_bin}/jq" <<'JQ_STUB'
+#!/usr/bin/env bash
+printf '1.27.5\r\n1.26.12\r\n1.25.9\r\n'
+JQ_STUB
+chmod +x "${crlf_bin}/jq"
+crlf_window="$(PATH="${crlf_bin}:${original_path}" bash -c '. "$1"; _gos_supported_minors_from_json "[]"' bash "$sourceable_script")" || true
+[ "$crlf_window" = "1.27|1.26" ] || fail "CRLF jq output broke the support window: ${crlf_window}"
+pass "the feed support window tolerates CRLF jq output"
