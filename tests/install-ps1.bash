@@ -44,6 +44,16 @@ assert_file_contains install.ps1 "IsNullOrWhiteSpace(\$env:ProgramFiles)"
 assert_file_contains install.ps1 "IsNullOrWhiteSpace(\${env:ProgramFiles(x86)})"
 assert_file_contains install.ps1 "IsNullOrWhiteSpace(\$env:LocalAppData)"
 assert_file_contains install.ps1 '-TimeoutSec 60'
+assert_file_contains install.ps1 'function Assert-HttpsUri'
+# shellcheck disable=SC2016
+assert_file_contains install.ps1 'AllowAutoRedirect = $false'
+assert_file_contains install.ps1 'function Assert-SafeZipEntries'
+assert_file_contains install.ps1 'ZipFile]::OpenRead'
+# shellcheck disable=SC2016
+assert_file_contains install.ps1 'Assert-SafeZipEntries -Path $zipPath'
+# shellcheck disable=SC2016
+assert_file_contains install.ps1 'Assert-SafeZipEntries -Path $snapshotPath'
+assert_file_not_contains install.ps1 'Invoke-WebRequest'
 # Uninstall ownership and preservation are exercised by windows-lifecycle.ps1.
 # The uninstaller lives inside the directory it removes; it must find it from
 # there so a GOS_HOME install is removable from a fresh shell.

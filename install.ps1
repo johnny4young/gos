@@ -42,11 +42,162 @@ function New-TempDir {
   return $path
 }
 
+function Assert-HttpsUri {
+  param([string]$Uri)
+
+  $parsed = $null
+  if ([string]::IsNullOrWhiteSpace($Uri) -or
+      $Uri -match '[\x00-\x1F\x7F]' -or
+      -not [Uri]::TryCreate($Uri, [UriKind]::Absolute, [ref]$parsed) -or
+      $parsed.Scheme -cne 'https' -or
+      [string]::IsNullOrWhiteSpace($parsed.Host)) {
+    $displayUri = if ($null -ne $parsed -and $parsed.IsAbsoluteUri -and $parsed.Scheme -in @('http', 'https', 'ftp', 'file')) {
+      $parsed.GetLeftPart([UriPartial]::Path)
+    } elseif ($null -eq $Uri) {
+      ''
+    } else {
+      ($Uri -split '[?#]', 2)[0]
+    }
+    $displayUri = $displayUri -replace '[\x00-\x1F\x7F]', '?'
+    throw "Refusing non-HTTPS URL: $displayUri"
+  }
+
+  return $parsed
+}
+
+function New-HttpRequest {
+  param([Uri]$Uri)
+
+  return [Net.WebRequest]::CreateHttp($Uri)
+}
+
+function Invoke-HttpRequest {
+  param(
+    [Uri]$Uri,
+    [string]$OutFile,
+    [int]$TimeoutSec
+  )
+
+  if ($null -eq $Uri -or -not $Uri.IsAbsoluteUri -or $Uri.Scheme -cne 'https' -or [string]::IsNullOrWhiteSpace($Uri.Host)) {
+    $displayUri = if ($null -ne $Uri -and $Uri.IsAbsoluteUri -and $Uri.Scheme -in @('http', 'https', 'ftp', 'file')) {
+      $Uri.GetLeftPart([UriPartial]::Path)
+    } elseif ($null -eq $Uri) {
+      ''
+    } else {
+      ([string]$Uri -split '[?#]', 2)[0]
+    }
+    $displayUri = $displayUri -replace '[\x00-\x1F\x7F]', '?'
+    throw "Refusing non-HTTPS URL: $displayUri"
+  }
+
+  $safeUri = $Uri.GetLeftPart([UriPartial]::Path)
+  $request = New-HttpRequest -Uri $Uri
+  $request.Method = 'GET'
+  $request.AllowAutoRedirect = $false
+  $request.Timeout = $TimeoutSec * 1000
+  $request.ReadWriteTimeout = $TimeoutSec * 1000
+  $request.UserAgent = 'gos-installer'
+
+  $response = $null
+  try {
+    $response = $request.GetResponse()
+  } catch {
+    # PowerShell wraps .NET method exceptions in MethodInvocationException;
+    # walk InnerException before reading WebException.Response under StrictMode.
+    $webEx = $_.Exception
+    while ($null -ne $webEx -and -not ($webEx -is [Net.WebException])) {
+      $webEx = $webEx.InnerException
+    }
+    if ($webEx -is [Net.WebException] -and $webEx.Response -is [Net.HttpWebResponse]) {
+      $httpResponse = [Net.HttpWebResponse]$webEx.Response
+      if ([int]$httpResponse.StatusCode -in @(301, 302, 303, 307, 308)) {
+        $response = $httpResponse
+      } else {
+        $httpResponse.Close()
+        throw
+      }
+    } else {
+      if ($webEx -is [Net.WebException] -and $null -ne $webEx.Response) {
+        $webEx.Response.Close()
+      }
+      throw
+    }
+  }
+
+  try {
+    $statusCode = [int]$response.StatusCode
+    if ($statusCode -in @(301, 302, 303, 307, 308)) {
+      $rawLocations = $response.Headers.GetValues('Location')
+      $location = $null
+      $multipleLocations = $false
+      if ($null -ne $rawLocations) {
+        if ($rawLocations.Length -eq 1) {
+          $location = $rawLocations[0]
+        } elseif ($rawLocations.Length -gt 1) {
+          $multipleLocations = $true
+        }
+      }
+      return [pscustomobject]@{
+        StatusCode        = $statusCode
+        Location          = $location
+        MultipleLocations = $multipleLocations
+      }
+    }
+
+    if ($statusCode -lt 200 -or $statusCode -ge 300) {
+      throw "HTTP $statusCode ($($response.StatusDescription)) downloading $safeUri"
+    }
+
+    $outPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile)
+    $responseStream = $response.GetResponseStream()
+    if ($null -eq $responseStream) {
+      throw "Empty response stream downloading $safeUri"
+    }
+
+    $fileStream = $null
+    $completed = $false
+    try {
+      $fileStream = [IO.File]::Create($outPath)
+      $buffer = New-Object byte[] 65536
+      [long]$bytesWritten = 0
+      while (($read = $responseStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+        $fileStream.Write($buffer, 0, $read)
+        $bytesWritten += $read
+      }
+      if ($response.ContentLength -ge 0 -and $bytesWritten -ne $response.ContentLength) {
+        throw "Incomplete download from ${safeUri}: expected $($response.ContentLength) bytes, got $bytesWritten."
+      }
+      $completed = $true
+    } finally {
+      if ($null -ne $fileStream) { $fileStream.Dispose() }
+      if ($null -ne $responseStream) {
+        try { $responseStream.Dispose() } catch { Write-Verbose 'Response stream disposal failed.' }
+      }
+      if (-not $completed -and (Test-Path -LiteralPath $outPath)) {
+        Remove-Item -LiteralPath $outPath -Force -ErrorAction SilentlyContinue
+      }
+    }
+
+    return [pscustomobject]@{
+      StatusCode        = $statusCode
+      Location          = $null
+      MultipleLocations = $false
+    }
+  } finally {
+    if ($null -ne $response) {
+      $response.Close()
+    }
+  }
+}
+
 function Invoke-Download {
   param(
     [string]$Uri,
     [string]$OutFile
   )
+
+  $initialUri = Assert-HttpsUri -Uri $Uri
+  $safeInitialUri = $initialUri.GetLeftPart([UriPartial]::Path)
 
   # Enforce a TLS 1.2 floor without downgrading runtimes that support TLS 1.3
   # (the Tls13 enum value is missing on older .NET Framework builds).
@@ -57,17 +208,71 @@ function Invoke-Download {
     Write-Verbose 'TLS 1.3 is not available on this runtime; keeping the TLS 1.2 floor.'
   }
   [Net.ServicePointManager]::SecurityProtocol = $protocols
+
   # Bounded and retried like install.sh's curl invocation: without a timeout a
   # stalled connection blocks the installer indefinitely.
+  $maxRedirects = 5
   $attempt = 0
   while ($true) {
     $attempt++
+    $retryable = $true
     try {
-      Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile -TimeoutSec 60 -MaximumRedirection 5
-      return
+      $currentUri = $initialUri
+      $redirects = 0
+      while ($true) {
+        $result = Invoke-HttpRequest -Uri $currentUri -OutFile $OutFile -TimeoutSec 60
+        if ($null -eq $result) {
+          throw "Download returned no response for $($currentUri.GetLeftPart([UriPartial]::Path))."
+        }
+        $statusCode = [int]$result.StatusCode
+        if ($statusCode -in @(301, 302, 303, 307, 308)) {
+          $safeCurrentUri = $currentUri.GetLeftPart([UriPartial]::Path)
+          if ($redirects -ge $maxRedirects) {
+            $retryable = $false
+            throw "Exceeded maximum redirection count ($maxRedirects) downloading $safeInitialUri."
+          }
+          if ($null -ne $result.PSObject.Properties['MultipleLocations'] -and $result.MultipleLocations) {
+            $retryable = $false
+            throw "Redirect response from $safeCurrentUri contained multiple Location headers."
+          }
+          $rawLocation = if ($null -ne $result.PSObject.Properties['Location']) { [string]$result.Location } else { '' }
+          if ([string]::IsNullOrWhiteSpace($rawLocation)) {
+            $retryable = $false
+            throw "Redirect response from $safeCurrentUri is missing a Location header."
+          }
+          $trimmedLocation = $rawLocation.Trim()
+          $nextUri = $null
+          if ($trimmedLocation -match '[\x00-\x1F\x7F]' -or
+              -not [Uri]::TryCreate($currentUri, $trimmedLocation, [ref]$nextUri) -or
+              -not $nextUri.IsAbsoluteUri) {
+            $retryable = $false
+            throw "Invalid redirect Location from $safeCurrentUri."
+          }
+          if ($nextUri.Scheme -cne 'https') {
+            $retryable = $false
+            $safeNextUri = if ($nextUri.Scheme -in @('http', 'ftp', 'file')) {
+              $nextUri.GetLeftPart([UriPartial]::Path)
+            } else {
+              "$($nextUri.Scheme):"
+            }
+            throw "Refusing non-HTTPS redirect from $safeCurrentUri to $safeNextUri."
+          }
+          if ([string]::IsNullOrWhiteSpace($nextUri.Host)) {
+            $retryable = $false
+            throw "Invalid redirect Location from $safeCurrentUri."
+          }
+          $currentUri = $nextUri
+          $redirects++
+          continue
+        }
+        return
+      }
     } catch {
+      if (-not $retryable) {
+        throw
+      }
       if ($attempt -ge 3) {
-        throw "Could not download $Uri after $attempt attempts: $($_.Exception.Message)"
+        throw "Could not download $safeInitialUri after $attempt attempts: $($_.Exception.Message)"
       }
       Write-Warning "Download attempt $attempt failed ($($_.Exception.Message)); retrying."
       Start-Sleep -Seconds 2
@@ -474,6 +679,75 @@ function Install-Payload {
   }
 }
 
+function Assert-SafeZipEntries {
+  param(
+    [string]$Path,
+    [string]$ExpectedRoot = 'gos',
+    [long]$MaxUncompressedBytes = 16777216
+  )
+
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $zip = [IO.Compression.ZipFile]::OpenRead($Path)
+  try {
+    if ($zip.Entries.Count -eq 0) {
+      throw 'Archive is empty.'
+    }
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    [long]$totalBytes = 0
+    $buffer = New-Object byte[] 65536
+
+    foreach ($entry in $zip.Entries) {
+      $rawName = $entry.FullName
+      $safeName = if ($null -eq $rawName) { '' } else { $rawName -replace '[\x00-\x1F\x7F]', '?' }
+
+      if ([string]::IsNullOrEmpty($rawName) -or
+          $rawName -match '[\x00-\x1F\x7F]' -or
+          $rawName -match '^([A-Za-z]:|/|\\)') {
+        throw "Unsafe archive entry: $safeName"
+      }
+
+      $normalized = ($rawName -replace '\\', '/') -replace '^(\./)+', ''
+      if ([string]::IsNullOrEmpty($normalized) -or
+          $normalized -match '^([A-Za-z]:|/)' -or
+          $normalized.Contains(':') -or
+          $normalized -match '//' -or
+          $normalized -match '[. ](/|$)' -or
+          "/$normalized/" -match '/\.\./' -or
+          (($normalized -cne $ExpectedRoot) -and (-not $normalized.StartsWith($ExpectedRoot + '/', [StringComparison]::Ordinal)))) {
+        throw "Unsafe archive entry: $safeName"
+      }
+
+      # Shift as signed Int32 then mask so regular Unix modes with bit 31 set
+      # never trigger a uint32 overflow on .NET Framework.
+      if ($null -ne $entry.PSObject.Properties['ExternalAttributes']) {
+        if ((([int]$entry.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000) {
+          throw "Archive contains symlink entry: $safeName"
+        }
+      }
+
+      $dedupKey = $normalized.TrimEnd('/')
+      if (-not $seen.Add($dedupKey)) {
+        throw "Archive contains duplicate entry: $safeName"
+      }
+
+      $stream = $entry.Open()
+      try {
+        while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+          $totalBytes += $read
+          if ($totalBytes -gt $MaxUncompressedBytes) {
+            throw "Archive uncompressed size exceeds limit of $MaxUncompressedBytes bytes."
+          }
+        }
+      } finally {
+        $stream.Dispose()
+      }
+    }
+  } finally {
+    $zip.Dispose()
+  }
+}
+
 function Get-PayloadFromRelease {
   param(
     [string]$TempDir,
@@ -487,14 +761,10 @@ function Get-PayloadFromRelease {
   Invoke-Download -Uri $zipUrl -OutFile $zipPath
   Assert-Sha256 -Path $zipPath -ExpectedSha256 $GosExpectedZipSha256
   Assert-Attestation -Path $zipPath
+  Assert-SafeZipEntries -Path $zipPath
   Expand-Archive -LiteralPath $zipPath -DestinationPath $StageDir -Force
 
-  $payloadDir = Join-Path $StageDir 'gos'
-  if (Test-Path -LiteralPath (Join-Path $payloadDir 'gos.sh') -PathType Leaf) {
-    return $payloadDir
-  }
-
-  return $StageDir
+  return (Join-Path $StageDir 'gos')
 }
 
 function Get-PayloadFromLocalPackage {
@@ -514,14 +784,10 @@ function Get-PayloadFromLocalPackage {
   Assert-Sha256 -Path $snapshotPath -ExpectedSha256 $ExpectedPackageSha256
   # A local package can be an unattested development build.
   if ((Get-AttestationPolicy) -eq '1') { Assert-Attestation -Path $snapshotPath }
+  Assert-SafeZipEntries -Path $snapshotPath
   Expand-Archive -LiteralPath $snapshotPath -DestinationPath $StageDir -Force
 
-  $payloadDir = Join-Path $StageDir 'gos'
-  if (Test-Path -LiteralPath (Join-Path $payloadDir 'gos.sh') -PathType Leaf) {
-    return $payloadDir
-  }
-
-  return $StageDir
+  return (Join-Path $StageDir 'gos')
 }
 
 function Get-PayloadFromMain {

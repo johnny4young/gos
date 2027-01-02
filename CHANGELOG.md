@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- **Security:** `install.ps1` now enforces HTTPS-only URLs and redirects (with a 5-redirect cap, query-string redaction in error messages, and truncated-download detection) and validates zip archive entries before extraction (requiring a top-level `gos/` directory and rejecting empty archives, path traversal, symlinks, duplicate entries, and archives exceeding 16 MiB uncompressed).
 - Pinned Centinela (pull request triage) bumped from 1.14.0 to 1.16.2, which applies the monthly spending cap for automatic AI reviews.
 
 ## [1.14.0] - 2026-12-25
