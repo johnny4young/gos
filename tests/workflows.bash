@@ -789,7 +789,16 @@ assert(workflow_validation_runs.include?("bash tests/workflows.bash"), "workflow
 assert(workflow_validation_runs.include?("git diff --check \"$(git hash-object -t tree /dev/null)\" HEAD"), "workflow-validation job must check every tracked file for whitespace errors and conflict markers")
 
 shellcheck_runs = ci_jobs.dig("shellcheck", "steps").map { |step| step["run"].to_s }.join("\n")
-assert(shellcheck_runs.include?("shellcheck gos.sh") && shellcheck_runs.include?("install.sh completions/gos.bash scripts/*.bash scripts/*.sh tests/*.bash"), "ShellCheck job must cover gos.sh, scripts, completions, and tests")
+shellcheck_run = step_named(ci_jobs.dig("shellcheck", "steps"), "Run ShellCheck")
+assert(shellcheck_run && shellcheck_run["run"].to_s.lines.map(&:strip) == [
+  "shellcheck gos.sh &",
+  "gos_pid=$!",
+  "rc=0",
+  %q{printf '%s\0' install.sh completions/gos.bash scripts/*.bash scripts/*.sh tests/*.bash \\},
+  '| xargs -0 -P "$(nproc)" -n 4 shellcheck -x || rc=$?',
+  'wait "$gos_pid" || rc=$?',
+  'exit "$rc"',
+], "ShellCheck job must cover gos.sh, scripts, completions, and tests, and fail when either run fails")
 assert(ci_jobs.dig("shellcheck", "env", "SHELLCHECK_VERSION").to_s.match?(/\Av\d+\.\d+\.\d+\z/), "ShellCheck job must pin an exact koalaman/shellcheck release")
 assert(ci_jobs.dig("shellcheck", "env", "SHELLCHECK_SHA256").to_s.match?(/\A[0-9a-f]{64}\z/), "ShellCheck job must pin a SHA-256 checksum")
 assert(shellcheck_runs.include?("koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"), "ShellCheck job must install the pinned release binary")
@@ -823,6 +832,9 @@ bash32_sha256 = bash32_build.dig("env", "BASH32_SHA256").to_s
 assert(bash32_version.match?(/\A3\.2\.\d+\z/), "the Bash 3.2 build must pin a 3.2 release")
 assert(bash32_sha256.match?(/\A[0-9a-f]{64}\z/), "the Bash 3.2 build must pin a SHA-256 checksum")
 assert(bash32_cache.dig("with", "key").to_s.include?(bash32_version) && bash32_cache.dig("with", "key").to_s.include?(bash32_sha256), "Bash 3.2 cache key must pin the Bash version and tarball SHA-256")
+runner_image = step_named(smoke_steps, "Identify runner image")
+assert(runner_image && runner_image["id"] == "runner-image" && smoke_steps.index(runner_image) < smoke_steps.index(bash32_cache) && runner_image["run"] == 'echo "os=${ImageOS:?}" >>"$GITHUB_OUTPUT"', "smoke job must identify the runner image before restoring Bash 3.2")
+assert(["${{ steps.runner-image.outputs.os }}", "${{ hashFiles('.github/workflows/ci.yml') }}"].all? { |part| bash32_cache.dig("with", "key").to_s.include?(part) }, "Bash 3.2 cache key must change with the runner image and the build recipe")
 bash32_suites = step_named(smoke_steps, "Bash 3.2 compatibility")
 assert(bash32_suites && bash32_suites["if"] == "runner.os == 'Linux'", "smoke job must run the suites under Bash 3.2 on Linux")
 bash32_build_run = bash32_build["run"].to_s

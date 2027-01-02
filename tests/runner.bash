@@ -153,6 +153,33 @@ expected_headers=$'=== tests/pool-slow.bash (ok) ===\n=== tests/pool-fast-1.bash
 git -C "$fixture" rm -qf tests/pool-slow.bash tests/pool-fast-1.bash tests/pool-fast-2.bash tests/pool-fast-3.bash
 pass 'runner schedules suites with a dynamic worker pool without wave stalls'
 
+# Reports keep selection order, so progress lines must show what a still
+# running suite would otherwise hide. The first suite waits to see them.
+cat >"${fixture}/tests/hang-wait.bash" <<'SUITE'
+#!/usr/bin/env bash
+for ((i = 0; i < 200; i++)); do
+  if grep -qx 'start - tests/hang-wait.bash' "$GOS_TEST_HANG_OUTPUT" \
+    && grep -qx 'finished - tests/hang-fail.bash (status 3)' "$GOS_TEST_HANG_OUTPUT" \
+    && grep -qx 'not ok - hang marker' "$GOS_TEST_HANG_OUTPUT"; then
+    exit 0
+  fi
+  sleep 0.05
+done
+echo 'finished suite hidden behind a running one' >&2
+exit 1
+SUITE
+cat >"${fixture}/tests/hang-fail.bash" <<'SUITE'
+#!/usr/bin/env bash
+printf 'not ok - hang marker\n'
+exit 3
+SUITE
+git -C "$fixture" add tests/hang-wait.bash tests/hang-fail.bash
+GOS_TEST_HANG_OUTPUT="${pool_dir}/hang.log" GITHUB_STEP_SUMMARY='' \
+  "$BASH" "${fixture}/scripts/run-tests.bash" --os linux --jobs 2 hang-wait hang-fail >"${pool_dir}/hang.log" 2>&1 || :
+assert_file_contains "${pool_dir}/hang.log" '=== tests/hang-wait.bash (ok) ==='
+git -C "$fixture" rm -qf tests/hang-wait.bash tests/hang-fail.bash
+pass 'runner shows finished suites while another is still running'
+
 # Missing status/log data must not be masked by a successful child status.
 mkdir -p "${test_root}/tools"
 cat >"${test_root}/tools/cat" <<'TOOL'

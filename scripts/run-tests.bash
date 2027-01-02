@@ -441,11 +441,18 @@ if [ "$jobs" -eq 1 ]; then
 else
   # Fixed worker pool, since bash 3.2 has no `wait -n`. Claims use noclobber
   # (O_EXCL): uutils mkdir can let two workers create the same directory.
+  # Reports wait for every worker to keep selection order, so these progress
+  # lines are all that a run killed on a hung suite leaves behind.
   run_worker() {
-    local idx=0
+    local idx=0 path state
     while [ "$idx" -lt "${#to_run[@]}" ]; do
       if (set -o noclobber && : >"${log_dir}/claim.${idx}") 2>/dev/null; then
-        run_suite "${to_run[idx]}"
+        path="${to_run[idx]}"
+        printf 'start - %s\n' "$path" >&2
+        run_suite "$path"
+        IFS= read -r state <"${log_dir}/${path}.status" || state=unknown
+        printf 'finished - %s (status %s)\n' "$path" "$state" >&2
+        grep '^not ok - ' "${log_dir}/${path}.log" >&2 || :
       fi
       idx=$((idx + 1))
     done
