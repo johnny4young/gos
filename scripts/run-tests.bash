@@ -239,7 +239,7 @@ trap 'rm -rf "$log_dir"' EXIT
 log_dir="$(cd "$log_dir" && pwd)"
 
 # Opt-in measurements use Bash's portable elapsed-seconds clock. Whole-second
-# resolution is explicit; this observes the existing waves, not a new scheduler.
+# resolution is explicit; each worker claims suites atomically without wave stalls.
 summary_count=0
 summary_paths=()
 summary_states=()
@@ -439,26 +439,37 @@ if [ "$jobs" -eq 1 ]; then
     tally_suite "$path"
   done
 else
-  # Waves of $jobs suites: bash 3.2 has no `wait -n`, and a wave that is
-  # bounded by its slowest suite is still several times faster than serial.
-  wave=()
-  flush_wave() {
-    local path
-    [ "${#wave[@]}" -gt 0 ] || return 0
-    for path in "${wave[@]}"; do
-      run_suite "$path" &
+  # Fixed worker pool, since bash 3.2 has no `wait -n`. Claims use noclobber
+  # (O_EXCL): uutils mkdir can let two workers create the same directory.
+  # Reports wait for every worker to keep selection order, so these progress
+  # lines are all that a run killed on a hung suite leaves behind.
+  run_worker() {
+    local idx=0 path state
+    while [ "$idx" -lt "${#to_run[@]}" ]; do
+      if (set -o noclobber && : >"${log_dir}/claim.${idx}") 2>/dev/null; then
+        path="${to_run[idx]}"
+        printf 'start - %s\n' "$path" >&2
+        run_suite "$path"
+        IFS= read -r state <"${log_dir}/${path}.status" || state=unknown
+        printf 'finished - %s (status %s)\n' "$path" "$state" >&2
+        grep '^not ok - ' "${log_dir}/${path}.log" >&2 || :
+      fi
+      idx=$((idx + 1))
     done
-    wait
-    for path in "${wave[@]}"; do
-      tally_suite "$path"
-    done
-    wave=()
   }
-  for path in ${to_run[@]:+"${to_run[@]}"}; do
-    wave=(${wave[@]:+"${wave[@]}"} "$path")
-    [ "${#wave[@]}" -lt "$jobs" ] || flush_wave
+  worker_count="$jobs"
+  if [ "${#to_run[@]}" -lt "$worker_count" ]; then
+    worker_count="${#to_run[@]}"
+  fi
+  worker_idx=0
+  while [ "$worker_idx" -lt "$worker_count" ]; do
+    run_worker &
+    worker_idx=$((worker_idx + 1))
   done
-  flush_wave
+  wait
+  for path in ${to_run[@]:+"${to_run[@]}"}; do
+    tally_suite "$path"
+  done
 fi
 
 summary_written=1
