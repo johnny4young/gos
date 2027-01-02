@@ -1152,6 +1152,12 @@ _gos_versions_mode() {
   [ -n "$GOS_VERSIONS_DIR" ]
 }
 
+# Validate GOS_INSTALL_DIR in a subshell so diagnostic callers do not mutate
+# classified error globals when GOS_INSTALL_DIR is invalid.
+_gos_install_dir_is_valid() {
+  (_gos_validate_install_dir "$GOS_INSTALL_DIR") >/dev/null 2>&1
+}
+
 # Validate GOS_VERSIONS_DIR in a subshell so diagnostic callers do not mutate
 # classified error globals when GOS_VERSIONS_DIR is invalid.
 _gos_versions_dir_is_valid() {
@@ -1427,7 +1433,7 @@ _gos_feed_cache_fresh() {
 
   _gos_feed_cache_enabled || return 1
   ttl=$(_gos_feed_ttl_seconds) || return 1
-  [ -f "$cache_file" ] || return 1
+  [ -f "$cache_file" ] && [ -r "$cache_file" ] || return 1
   mtime=$(_gos_file_mtime "$cache_file") || return 1
   case "$mtime" in '' | *[!0-9]*) return 1 ;; esac
   now=$(date +%s 2>/dev/null) || return 1
@@ -1447,6 +1453,8 @@ _gos_write_feed_cache() {
   local include_all="$1" json="$2" cache_file tmp_file
 
   _gos_feed_cache_enabled || return 0
+  # A captive portal answers 200 too; caching it would outlast the portal.
+  [ -n "$(_gos_feed_versions "$json" 2>/dev/null)" ] || return 0
   cache_file=$(_gos_feed_cache_path "$include_all")
   if ! mkdir -p "$GOS_CACHE_DIR" 2>/dev/null; then
     _gos_warning "could not write Go downloads feed cache at ${GOS_CACHE_DIR}."
@@ -5522,9 +5530,9 @@ _gos_list_versions() {
 }
 
 _gos_platforms_for_version() {
-  local version="$1" json go_version
+  local version="$1" include_all="${2:-false}" json go_version
   go_version="go${version#go}"
-  json=$(_gos_feed_json true true) || {
+  json=$(_gos_feed_json "$include_all" true) || {
     _gos_fail network "could not fetch the Go downloads feed. Check your internet connection."
     return 1
   }
@@ -5557,6 +5565,26 @@ _gos_path_is_under() {
   esac
 }
 
+# True when the go at $1 is the one in GOS_INSTALL_DIR/bin, also via a symlink.
+_gos_is_install_go() {
+  local bin="${GOS_INSTALL_DIR}/bin"
+  [ "$1" = "${bin}/go" ] || [ "$1" = "${bin}/go.exe" ] || [ "$1" -ef "${bin}/go" ]
+}
+
+# True when the go at $1 belongs to gos: under GOS_INSTALL_DIR or
+# GOS_VERSIONS_DIR, by name or through a symlink. An invalid directory owns none.
+_gos_path_is_managed() {
+  local path="$1" root="${1%/bin/*}"
+  [ -n "$path" ] || return 1
+  if { _gos_path_is_under "$path" "$GOS_INSTALL_DIR" || _gos_is_install_go "$path"; } \
+    && _gos_install_dir_is_valid; then
+    return 0
+  fi
+  _gos_versions_mode \
+    && { _gos_path_is_under "$path" "$GOS_VERSIONS_DIR" || [ "${root%/*}" -ef "$GOS_VERSIONS_DIR" ]; } \
+    && _gos_versions_dir_is_valid
+}
+
 _gos_active_go_path() {
   command -v go 2>/dev/null || return 1
 }
@@ -5565,12 +5593,11 @@ _gos_active_go_path() {
 # missing, ok (the managed one) or shadowed. Always returns 0: callers run
 # under errexit.
 _gos_check_path_go() {
-  local bin="${GOS_INSTALL_DIR}/bin" PATH="$1"
+  local PATH="$1"
   _gos_path_go=$(_gos_active_go_path) || _gos_path_go=""
   if [ -z "$_gos_path_go" ]; then
     _gos_path_state="missing"
-  elif [ "$_gos_path_go" = "${bin}/go" ] || [ "$_gos_path_go" = "${bin}/go.exe" ] \
-    || [ "$_gos_path_go" -ef "${bin}/go" ]; then
+  elif _gos_is_install_go "$_gos_path_go"; then
     _gos_path_state="ok"
   else
     _gos_path_state="shadowed"
@@ -7178,7 +7205,7 @@ EOF
 }
 
 cmd_platforms() {
-  local version="" arg platforms
+  local version="" arg platforms include_all="false"
   for arg in "$@"; do
     case "$arg" in
       --json) GOS_OUTPUT_JSON=1 ;;
@@ -7201,7 +7228,10 @@ cmd_platforms() {
   _gos_validate_feed_ttl || return 1
 
   if [ -z "$version" ]; then
-    version=$(_gos_fetch_latest true) || version=""
+    # Warm the default feed in the parent shell so the lookup below reuses it.
+    if _gos_feed_json false true >/dev/null; then
+      version=$(_gos_latest_from_json "$GOS_FEED_JSON_DEFAULT") || version=""
+    fi
     if [ -z "$version" ]; then
       _gos_fail network "could not fetch latest version. Check your internet connection."
       return 1
@@ -7209,16 +7239,33 @@ cmd_platforms() {
   fi
 
   _gos_validate_version "$version" || return 1
-  # Fetch in the parent shell: a failure classified inside the command
-  # substitution below would not survive the subshell, and the memoized feed
-  # is reused there anyway.
-  if ! _gos_feed_json true true >/dev/null; then
-    _gos_fail network "could not fetch the Go downloads feed. Check your internet connection."
-    return 1
+
+  # A fresh full cache answers without the network when there is no default one.
+  if [ -z "$GOS_FEED_JSON_DEFAULT" ] \
+    && ! _gos_feed_cache_fresh "$(_gos_feed_cache_path false)" \
+    && _gos_feed_cache_fresh "$(_gos_feed_cache_path true)"; then
+    include_all="true"
   fi
-  platforms=$(_gos_platforms_for_version "$version") || platforms=""
+  # The small default feed first, then include=all when it has no archives for
+  # the version. Fetched in the parent shell so classified failures survive.
+  while :; do
+    if ! _gos_feed_json "$include_all" true >/dev/null; then
+      _gos_fail network "could not fetch the Go downloads feed. Check your internet connection."
+      return 1
+    fi
+    platforms=$(_gos_platforms_for_version "$version" "$include_all") || platforms=""
+    if [ -n "$platforms" ] || [ "$include_all" = "true" ]; then
+      break
+    fi
+    include_all="true"
+  done
 
   if [ -z "$platforms" ]; then
+    # A body with no releases cannot say that the version is missing.
+    if [ -z "$(_gos_feed_versions "$GOS_FEED_JSON_ALL" 2>/dev/null)" ]; then
+      _gos_fail network "could not read the Go downloads feed. Check your internet connection."
+      return 1
+    fi
     _gos_error "no supported platforms found for go${version}."
     return 1
   fi
@@ -7276,7 +7323,7 @@ cmd_which() {
       _gos_error "no go binary found on PATH."
       return 1
     fi
-    if _gos_path_is_under "$go_path" "$GOS_INSTALL_DIR"; then
+    if _gos_path_is_managed "$go_path"; then
       managed="true"
     fi
   fi
@@ -7836,7 +7883,7 @@ cmd_status() {
   go_path=$(_gos_active_go_path 2>/dev/null) || go_path=""
   source="none"
   if [ -n "$go_path" ]; then
-    if _gos_path_is_under "$go_path" "$GOS_INSTALL_DIR"; then
+    if _gos_path_is_managed "$go_path"; then
       source="managed"
     else
       source="path"
@@ -10035,10 +10082,9 @@ cmd_doctor() {
       hw_arm64=$(_gos_sysctl -n hw.optional.arm64 2>/dev/null) || hw_arm64=""
     fi
     if [ "$hw_arm64" = "1" ]; then
-      if [ -n "$go_path" ] \
-        && { _gos_path_is_under "$go_path" "$GOS_INSTALL_DIR" || { _gos_versions_mode && _gos_path_is_under "$go_path" "$GOS_VERSIONS_DIR"; }; }; then
+      if _gos_path_is_managed "$go_path"; then
         [ "$go_valid" = "true" ] && managed_go_version="$go_version"
-      elif [ -x "${go_bin}/go" ]; then
+      elif [ -x "${go_bin}/go" ] && _gos_install_dir_is_valid; then
         managed_go_version=$(_gos_run_go_version "${go_bin}/go" 2>/dev/null) || managed_go_version=""
         managed_go_version="${managed_go_version%$'\r'}"
         _gos_go_version_output_is_valid "$managed_go_version" || managed_go_version=""

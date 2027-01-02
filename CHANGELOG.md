@@ -27,6 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- A go.dev feed response with no releases, such as a captive portal page, is no longer written to the feed cache, so commands recover as soon as the network does instead of reusing it for `GOS_FEED_TTL`; a feed cache file that cannot be read is skipped without a `cat` error.
+- `gos which` and `gos status` now classify an active `go` binary under `GOS_VERSIONS_DIR` (such as one selected by `gos env --auto`, direnv or `GOS_HOME`), or one reached through a symlink to the versions directory or to the `go` in `GOS_INSTALL_DIR`, as managed (`"managed":true` / `"source":"managed"` / `(managed)`), and `gos which`, `gos status`, and `gos doctor` no longer treat external `go` binaries as managed when `GOS_INSTALL_DIR` or `GOS_VERSIONS_DIR` is invalid (such as `/`).
 - **Security:** `GOS_VERIFY=sumdb` no longer lets `~/.netrc` reach `sum.golang.org`, its alias `sum.golang.google.cn`, or `proxy.golang.org` when `GOS_SUMDB_URL` or `GOS_GOPROXY_URL` spells them another way (case, port, path, trailing dot, curl glob, or Unicode look-alike); an internationalized host now needs its punycode name to use `~/.netrc`. `sum.golang.org` written with another case, port, path, or trailing dot also no longer counts as a custom database in the no-`python3` notices.
 - **Security:** `GOS_DOWNLOAD_MIRROR` with a query, fragment, whitespace or control byte is now rejected before an archive is requested (exit `2`) without printing the URL, multiple trailing slashes are stripped, and `gos doctor` (text and `--json`) hides the configured mirror. A `user:password@` in the URL is still accepted, and `curl` no longer expands `[]{}` in URLs, which made it print a mirror URL and its password when they did not balance.
 - On Windows, `install`, `verify` and `platforms` no longer keep the CRLF line endings of native `jq.exe` or `python3`, which caused false checksum mismatches, and a `null` or mistyped go.dev feed field is skipped instead of crashing a feed query or printing `null` or `None`.
@@ -44,6 +46,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Performance
 
+- `gos platforms` reads the small default go.dev downloads feed first (about 23 KB, and enough to resolve the latest version) and downloads the 2.3 MB `include=all` feed only for a release the small one does not list; a fresh full cache still answers when there is no default one. A feed response with no releases now exits `3` instead of reporting that the version has no platforms.
 - Commands that take a mutation lock no longer fork `sed` to read its metadata, and resolve the host name once however many locks they take or how long they wait for one.
 
 ## [1.14.0] - 2026-12-25
