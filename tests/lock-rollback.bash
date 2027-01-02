@@ -1674,6 +1674,13 @@ run_partial() {
     sleep 5'
   assert_status 143 "$status" "interrupt while taking a partial lock" "$output"
   [ ! -e "${partial}.lock" ] || fail "an interrupt left a partial lock behind"
+  run_partial '
+    _gos_acquire_partial_lock "$lock"
+    rm() { command rm "$@"; [ "${2:-}" != "$lock/pid" ] || sh -c "kill -TERM \$PPID $$"; }
+    _gos_release_partial_lock
+    sleep 5'
+  assert_status 143 "$status" "interrupt while releasing a partial lock" "$output"
+  [ ! -e "${partial}.lock" ] || fail "an interrupt while releasing left a partial lock behind"
 
   run_partial '
     put "$lock" 99999999; put "$partial.elsewhere" 99999999; ln -s "$partial.elsewhere" "$guard"
@@ -1743,6 +1750,25 @@ run_partial() {
       cmd_self_uninstall'
     assert_status 0 "$status" "self-uninstall when another gos clears the ${cleared} first" "$output"
   done
+
+  # A stray file in a crashed guard does not block the lock for good.
+  for clean_command in cmd_prune cmd_self_uninstall '_gos_acquire_partial_lock "$lock" && _gos_release_partial_lock && rm "$partial"'; do
+    for guard_pid in "" 99999999; do
+      run_partial '
+        put "$lock" 99999999; put "$guard" 99999999; : >"$partial"
+        : >"$guard/.DS_Store"; : >"$guard/stray file"
+        [ -n "'"$guard_pid"'" ] || { rm "$guard/pid"; touch -t 202001010000 "$guard"; }
+        _gos_self_path() { return 1; }
+        { '"$clean_command"'; } && [ ! -e "$guard" ] && [ ! -e "$lock" ] && [ ! -e "$partial" ]'
+      assert_status 0 "$status" "stray files in a crashed guard (pid '${guard_pid}'): ${clean_command}" "$output"
+    done
+  done
+  # A late cleaner does not take the pid of a new owner.
+  run_partial '
+    mkdir "$guard"; : >"$guard/.DS_Store"; touch -t 202001010000 "$guard"
+    after_check "$guard" "put \"\$guard\" \$live"
+    ! _gos_clear_crashed_reclaim_guard "$guard" && has "$guard" "$live"'
+  assert_status 0 "$status" "a late cleaner keeps the pid of a new guard" "$output"
 
   # A crashed lock that cannot be cleared does not keep its .partial.
   run_partial 'put "$lock" 99999999; : >"$lock/.DS_Store"; : >"$partial"; cmd_prune; [ ! -e "$partial" ] && has "$lock" 99999999'

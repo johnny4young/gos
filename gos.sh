@@ -279,13 +279,18 @@ _gos_partial_lock_is_crashed() {
   _gos_is_minute_old "$file"
 }
 
+# Files that gos did not create, such as .DS_Store, go too: they would keep the
+# guard, and nobody could reclaim its lock.
 _gos_clear_crashed_reclaim_guard() {
-  local guard="$1" pid_file=""
+  local guard="$1" pid_file="" file
   [ ! -e "${guard}/pid" ] || pid_file="${guard}/pid"
   _gos_partial_lock_is_crashed "$guard" "${2:-}" || return 1
   # A late process can take a new owner's pid: harmless, it works inside its guard.
   [ -z "$pid_file" ] || mv -f "$pid_file" "${guard}/old" 2>/dev/null || return 1
-  rm -f "${guard}/old" 2>/dev/null || true
+  for file in "$guard"/* "$guard"/.[!.]*; do
+    # A pid that is here now belongs to a new owner.
+    [ "$file" = "${guard}/pid" ] || rm -f "$file" 2>/dev/null || true
+  done
   rmdir "$guard" 2>/dev/null
 }
 
@@ -366,9 +371,13 @@ _gos_release_partial_lock() {
       owner="$_GOS_FIRST_LINE"
     fi
     if [ "$owner" = "$$" ]; then
-      rm -f "${_GOS_PARTIAL_LOCK_DIR}/pid" 2>/dev/null || true
-      # Only an empty directory may go: another claim may be in it.
-      rmdir "$_GOS_PARTIAL_LOCK_DIR" 2>/dev/null || true
+      (
+        # An interrupt between the two would leave a lock without a pid.
+        trap '' HUP INT TERM
+        rm -f "${_GOS_PARTIAL_LOCK_DIR}/pid"
+        # Only an empty directory may go: another claim may be in it.
+        rmdir "$_GOS_PARTIAL_LOCK_DIR"
+      ) 2>/dev/null || true
     fi
   fi
   _GOS_PARTIAL_LOCK_DIR=""
