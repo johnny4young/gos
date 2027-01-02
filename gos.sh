@@ -5328,54 +5328,68 @@ _gos_check_path_go() {
   fi
 }
 
-# Print PATH without the entry added by the gos env --auto hook: what the shell
-# uses where no installed pin applies.
-_gos_path_without_hook() {
-  local path=":${PATH}:"
-  if [ -n "${GOS_AUTO_BIN:-}" ]; then
+# Print PATH without the entries added by the gos env --auto hook and by use_gos
+# in direnv: what the shell uses where no installed pin applies.
+_gos_path_without_project() {
+  local path=":${PATH}:" entry
+  for entry in "${GOS_AUTO_BIN:-}" "${GOS_DIRENV_BIN:-}"; do
+    [ -n "$entry" ] || continue
     case "$path" in
-      *":${GOS_AUTO_BIN}:"*) path="${path%%":${GOS_AUTO_BIN}:"*}:${path#*":${GOS_AUTO_BIN}:"}" ;;
+      *":${entry}:"*) path="${path%%":${entry}:"*}:${path#*":${entry}:"}" ;;
     esac
-  fi
+  done
   path="${path#:}"
   printf '%s\n' "${path%:}"
 }
 
 # Predict the go that runs after the next prompt. _gos_path_go and _gos_path_state
-# ignore the hook's PATH entry; _gos_path_hook is "pin" when the hook puts its pin
-# first. Returns 1 when the activated version will run or gos cannot tell.
+# ignore project entries in PATH; _gos_path_hook is "pin" when _gos_path_selector
+# (the hook or direnv) puts its pin first. Returns 1 when the activated version
+# will run or gos cannot tell.
 _gos_predict_path_go() {
-  local pinned_go
-  _gos_path_hook="" _gos_path_pin=""
-  if [ -n "${GOS_AUTO_BIN:-}" ] && ! [ "${GOS_AUTO_BIN%/*/bin}" -ef "$GOS_VERSIONS_DIR" ]; then
-    # The hook reads another versions directory than this run.
+  local pinned_go entry="${GOS_AUTO_BIN:-}" start_dir="" selected_dir="${GOS_AUTO_PWD:-}"
+  _gos_path_hook="" _gos_path_pin="" _gos_path_selector="the auto-switch hook"
+  if [ -n "${GOS_DIRENV_DIR:-}" ] && _gos_path_is_under "$PWD" "$GOS_DIRENV_DIR"; then
+    # direnv resolves from the directory that runs use_gos, not from PWD.
+    _gos_path_selector="direnv"
+    entry="${GOS_DIRENV_BIN:-}" start_dir="$GOS_DIRENV_DIR" selected_dir="$GOS_DIRENV_DIR"
+  elif [ -n "${GOS_AUTO_STATE:-}" ] \
+    && ! { [ "${GOS_AUTO_SWITCH:-}" = "0" ] && [ "$GOS_AUTO_STATE" = "paused" ]; }; then
+    # GOS_AUTO_SWITCH=0 may be set for this command only: trust it once the
+    # hook has paused too.
+    start_dir="$PWD"
+  fi
+  if [ -n "$entry" ] && ! [ "${entry%/*/bin}" -ef "$GOS_VERSIONS_DIR" ]; then
+    # The hook or direnv reads another versions directory than this run.
     return 1
   fi
 
-  # GOS_AUTO_SWITCH=0 may be set for this command only: trust it once the hook
-  # has paused too.
-  if [ -n "${GOS_AUTO_STATE:-}" ] && _gos_versions_mode \
-    && ! { [ "${GOS_AUTO_SWITCH:-}" = "0" ] && [ "$GOS_AUTO_STATE" = "paused" ]; }; then
-    _gos_path_pin=$(cmd___project_version "$PWD" 2>/dev/null) || _gos_path_pin=""
+  if [ -n "$start_dir" ] && _gos_versions_mode; then
+    _gos_path_pin=$(cmd___project_version "$start_dir" 2>/dev/null) || _gos_path_pin=""
     pinned_go="${GOS_VERSIONS_DIR}/go${_gos_path_pin}/bin/go"
     if [ -n "$_gos_path_pin" ] && [ -x "$pinned_go" ]; then
       _gos_path_hook="pin"
-      # With this pin already selected here, the hook may see no change and
-      # leave alone a PATH that was edited since.
-      if [ "${GOS_AUTO_PWD:-}" = "$PWD" ] && [ "${pinned_go%/*}" -ef "${GOS_AUTO_BIN:-}" ] \
+      # With this pin already selected here, the hook or direnv may see no change
+      # and leave alone a PATH that was edited since.
+      if [ "$selected_dir" = "$start_dir" ] && [ "${pinned_go%/*}" -ef "$entry" ] \
         && ! [ "$(_gos_active_go_path)" -ef "$pinned_go" ]; then
         _gos_path_hook="unsure"
       elif [ "$pinned_go" -ef "${GOS_INSTALL_DIR}/bin/go" ] \
         || [ "$_gos_path_pin" = "$(_gos_extract_go_version "$_gos_checked_version")" ]; then
-        [ "${GOS_AUTO_SWITCH:-}" = "0" ] || return 1
+        _gos_hook_may_pause || return 1
         # Same Go while switching; check PATH as if the hook pauses.
         _gos_path_hook=""
       fi
     fi
   fi
 
-  _gos_check_path_go "$(_gos_path_without_hook)"
+  _gos_check_path_go "$(_gos_path_without_project)"
   [ -n "$_gos_path_hook" ] || [ "$_gos_path_state" != "ok" ]
+}
+
+# GOS_AUTO_SWITCH=0 pauses the hook, not direnv.
+_gos_hook_may_pause() {
+  [ "${GOS_AUTO_SWITCH:-}" = "0" ] && [ "$_gos_path_selector" != "direnv" ]
 }
 
 # Print the version of a working managed Go when PATH has no go at all.
@@ -5421,8 +5435,8 @@ _gos_warn_path_go() {
   if [ "$_gos_path_hook" = "pin" ]; then
     new=$(_gos_extract_go_version "$_gos_checked_version") || new=""
     new="${new:+go${new}}"
-    version="the auto-switch hook selects go${_gos_path_pin} in this project, not ${new:-the activated Go}"
-    if [ "${GOS_AUTO_SWITCH:-}" = "0" ]; then
+    version="${_gos_path_selector} selects go${_gos_path_pin} in this project, not ${new:-the activated Go}"
+    if _gos_hook_may_pause; then
       version="${version}, unless GOS_AUTO_SWITCH=0 is exported in your shell"
     elif [ "$_gos_path_state" = "ok" ]; then
       version="${version}, which applies outside it or after you change the pin"
@@ -8552,6 +8566,84 @@ __gos_auto_switch
 GOS_ENV_AUTO_FISH
 }
 
+_gos_env_direnv() {
+  cat <<'GOS_ENV_DIRENV'
+# shellcheck shell=bash
+# gos direnv helper: save it as ~/.config/direnv/lib/gos.sh,
+# then put `use gos` in a project's .envrc.
+use_gos() {
+  if [ "$#" -gt 0 ]; then
+    echo "gos: use_gos does not take arguments; set the version in .go-version, .tool-versions, go.work, or go.mod" >&2
+    return 1
+  fi
+
+  local gos_versions_dir="" gos_dir="$PWD" gos_version gos_bin gos_error
+  if [ "${GOS_VERSIONS_DIR+x}" = "x" ]; then
+    gos_versions_dir="$GOS_VERSIONS_DIR"
+  elif [ -n "${GOS_HOME:-}" ]; then
+    case "$GOS_HOME" in
+      [A-Za-z]:\\* | [A-Za-z]:/* | \\\\*) ;;
+      *)
+        case "${OSTYPE:-}" in
+          msys* | mingw* | cygwin*) ;;
+          *) gos_versions_dir="${GOS_HOME%/}/versions" ;;
+        esac
+        ;;
+    esac
+  fi
+  if [ -z "$gos_versions_dir" ]; then
+    echo "gos: set GOS_HOME or GOS_VERSIONS_DIR for per-project switching" >&2
+    return 0
+  fi
+  # gos doctor and gos use read GOS_DIRENV_*; direnv unsets them on exit.
+  export GOS_DIRENV_DIR="$PWD"
+
+  # A parent's manifest can set the version, even one created later.
+  while :; do
+    watch_file "${gos_dir%/}/.go-version" "${gos_dir%/}/.tool-versions" \
+      "${gos_dir%/}/go.work" "${gos_dir%/}/go.mod"
+    [ "$gos_dir" != "/" ] || break
+    gos_dir="${gos_dir%/*}"
+    [ -n "$gos_dir" ] || gos_dir="/"
+  done
+  case "${GOWORK:-}" in
+    /*) watch_file "$GOWORK" ;;
+  esac
+  # Installing or removing a version reloads the project.
+  watch_file "$gos_versions_dir"
+
+  if ! command -v gos >/dev/null 2>&1; then
+    echo "gos: command not found" >&2
+    return 0
+  fi
+
+  gos_version="$(GOS_VERSIONS_DIR="$gos_versions_dir" gos __project-version 2>/dev/null || true)"
+  if [ -z "$gos_version" ]; then
+    # Nothing was resolved, so this only prints the reason.
+    gos_error="$(GOS_VERSIONS_DIR="$gos_versions_dir" gos use --print 2>&1 >/dev/null || true)"
+    gos_error="${gos_error%%$'\n'*}"
+    [ -z "$gos_error" ] || echo "gos: ${gos_error#Error: }" >&2
+    return 0
+  fi
+
+  gos_bin="${gos_versions_dir%/}/go${gos_version}/bin"
+  if [ ! -x "${gos_bin}/go" ]; then
+    echo "gos: go${gos_version} is not installed; run: gos use" >&2
+    return 0
+  fi
+
+  # direnv restores the PATH it found on entry, including the prompt hook's entry.
+  case "${GOS_AUTO_BIN:+:${PATH}:}" in
+    *":${GOS_AUTO_BIN:-}:"*)
+      echo "gos: the gos env --auto hook had already put a Go on PATH, and direnv will put it back when you leave; use only one of them: remove the hook from your shell profile, or export GOS_AUTO_SWITCH=0 there" >&2
+      ;;
+  esac
+  PATH_add "$gos_bin"
+  export GOS_DIRENV_BIN="$gos_bin"
+}
+GOS_ENV_DIRENV
+}
+
 # Print the line that puts the managed Go on PATH, for posix shells or fish.
 # "move" makes fish reorder a directory that PATH already lists.
 _gos_path_setup_line() {
@@ -8569,13 +8661,14 @@ _gos_path_setup_line() {
 # Print the shell configuration needed to put the managed Go on PATH.
 # Usage: eval "$(gos env)"    or    gos env --fish | source
 cmd_env() {
-  local arg shell_kind="posix" go_bin auto="false"
+  local arg shell_kind="posix" go_bin auto="false" direnv="false"
 
   for arg in "$@"; do
     case "$arg" in
       --json) GOS_OUTPUT_JSON=1 ;;
       --fish) shell_kind="fish" ;;
       --auto) auto="true" ;;
+      --direnv) direnv="true" ;;
       *)
         _gos_fail usage "unknown option for gos env: ${arg}"
         _gos_usage env
@@ -8583,6 +8676,26 @@ cmd_env() {
         ;;
     esac
   done
+
+  if [ "$direnv" = "true" ]; then
+    if [ "$shell_kind" = "fish" ]; then
+      _gos_fail usage "gos env --direnv cannot be combined with --fish."
+      _gos_usage env
+      return 1
+    fi
+    if [ "$auto" = "true" ]; then
+      _gos_fail usage "gos env --direnv cannot be combined with --auto."
+      _gos_usage env
+      return 1
+    fi
+    if _gos_json_enabled; then
+      _gos_fail usage "gos env --direnv cannot be combined with --json."
+      _gos_usage env
+      return 1
+    fi
+    _gos_env_direnv
+    return 0
+  fi
 
   go_bin="${GOS_INSTALL_DIR}/bin"
 
@@ -9522,7 +9635,7 @@ _gos_doctor_check_lock() {
 
 cmd_doctor() {
   local go_status
-  local os arch macos_version raw_os raw_arch arch_error arch_note rosetta install_error mirror_error versions_error feed_ttl_error cache_dir_error go_path go_version go_valid go_bin arg hooked="" doctor_fix="false" cache_dir_valid="true"
+  local os arch macos_version raw_os raw_arch arch_error arch_note rosetta install_error mirror_error versions_error feed_ttl_error cache_dir_error go_path go_version go_valid go_bin arg selector="" doctor_fix="false" cache_dir_valid="true"
   GOS_DOCTOR_PROBLEMS=0
   GOS_DOCTOR_WARNINGS=0
   GOS_DOCTOR_JSON_ITEMS=""
@@ -9647,13 +9760,17 @@ cmd_doctor() {
 
   go_bin="${GOS_INSTALL_DIR}/bin"
   if [ -d "$go_bin" ]; then
-    # Judge what is left where no pin applies: the hook's own entry hides it.
-    _gos_check_path_go "$(_gos_path_without_hook)"
-    [ -z "${GOS_AUTO_BIN:-}" ] || [ "${go_path%/*}" != "$GOS_AUTO_BIN" ] || hooked="true"
+    # Judge what is left where no pin applies: a project entry hides it.
+    _gos_check_path_go "$(_gos_path_without_project)"
+    case "${go_path%/*}" in
+      "") ;;
+      "${GOS_DIRENV_BIN:-}") selector="direnv" ;;
+      "${GOS_AUTO_BIN:-}") selector="gos env --auto" ;;
+    esac
     case "$_gos_path_state" in
-      ok) _gos_doctor_check "ok" "path-order" "PATH resolves go from ${go_path%/*}${hooked:+ (set by gos env --auto)}" ;;
-      missing) _gos_doctor_check "problem" "path-order" "${go_bin} exists but go is not on PATH${hooked:+ outside the pinned project}" "Add ${go_bin} to PATH." ;;
-      *) _gos_doctor_check "problem" "path-order" "${hooked:+outside the pinned project, }PATH resolves go from ${_gos_path_go}, not ${go_bin}" "Put ${go_bin} before other Go installations in PATH." ;;
+      ok) _gos_doctor_check "ok" "path-order" "PATH resolves go from ${go_path%/*}${selector:+ (set by ${selector})}" ;;
+      missing) _gos_doctor_check "problem" "path-order" "${go_bin} exists but go is not on PATH${selector:+ outside the pinned project}" "Add ${go_bin} to PATH." ;;
+      *) _gos_doctor_check "problem" "path-order" "${selector:+outside the pinned project, }PATH resolves go from ${_gos_path_go}, not ${go_bin}" "Put ${go_bin} before other Go installations in PATH." ;;
     esac
   else
     _gos_doctor_check "warn" "path-order" "${go_bin} does not exist yet"
@@ -10149,7 +10266,7 @@ _gos_completions() {
         words="$commands"
         ;;
       env)
-        words="--fish --auto --json"
+        words="--fish --auto --direnv --json"
         ;;
       completions)
         words="bash zsh fish --install"
@@ -10219,7 +10336,7 @@ _gos() {
     'verify:Re-verify an installed Go file by file against the official go.dev archive and its checksum'
     'prune:Remove cached Go archives; --rollback also removes the rollback copy, --dry-run only previews'
     'doctor:Diagnose gos, Go, PATH, and local tool dependencies; --fix creates safe missing directories and prints the shell setup line'
-    'env:Print the PATH setup line or an opt-in per-shell auto-switch hook'
+    'env:Print the PATH setup line, per-shell auto-switch hook, or direnv helper'
     'completions:Print a Bash, Zsh, or Fish completion script (or install it with --install)'
     'self-update:Update gos itself to the latest verified release'
     'self-verify:Verify the running gos script against its release checksums and build attestation'
@@ -10353,7 +10470,7 @@ _gos() {
           _describe -t commands 'gos command' commands
           ;;
         env)
-          _arguments '--fish[Emit fish shell syntax]' '--auto[Emit opt-in auto-switch hook]' '--json[Output machine-readable JSON]'
+          _arguments '--fish[Emit fish shell syntax]' '--auto[Emit opt-in auto-switch hook]' '--direnv[Emit direnv use_gos helper]' '--json[Output machine-readable JSON]'
           ;;
         completions)
           _arguments '--install[Write the completion to the standard per-user directory]' '*:shell:(bash zsh fish)'
@@ -10503,7 +10620,7 @@ complete -c gos -n '__gos_needs_command' -a 'which' -d 'Show the active or side-
 complete -c gos -n '__gos_needs_command' -a 'verify' -d 'Re-verify an installed Go file by file against the official go.dev archive and its checksum'
 complete -c gos -n '__gos_needs_command' -a 'prune' -d 'Remove cached Go archives; --rollback also removes the rollback copy, --dry-run only previews'
 complete -c gos -n '__gos_needs_command' -a 'doctor' -d 'Diagnose gos, Go, PATH, and local tool dependencies; --fix creates safe missing directories and prints the shell setup line'
-complete -c gos -n '__gos_needs_command' -a 'env' -d 'Print the PATH setup line or an opt-in per-shell auto-switch hook'
+complete -c gos -n '__gos_needs_command' -a 'env' -d 'Print the PATH setup line, per-shell auto-switch hook, or direnv helper'
 complete -c gos -n '__gos_needs_command' -a 'completions' -d 'Print a Bash, Zsh, or Fish completion script (or install it with --install)'
 complete -c gos -n '__gos_needs_command' -a 'self-update' -d 'Update gos itself to the latest verified release'
 complete -c gos -n '__gos_needs_command' -a 'self-verify' -d 'Verify the running gos script against its release checksums and build attestation'
@@ -10547,6 +10664,7 @@ complete -c gos -n '__gos_using_command uninstall' -l inactive -d 'Remove all in
 complete -c gos -n '__gos_using_command uninstall' -l dry-run -d 'Preview removals without deleting'
 complete -c gos -n '__gos_using_command env' -l fish -d 'Emit fish shell syntax'
 complete -c gos -n '__gos_using_command env' -l auto -d 'Emit opt-in auto-switch hook'
+complete -c gos -n '__gos_using_command env' -l direnv -d 'Emit direnv use_gos helper'
 complete -c gos -n '__gos_using_command use' -a '(__fish_complete_directories)' -d 'Project directory'
 complete -c gos -n '__gos_using_command completions' -a 'bash zsh fish' -d 'Shell'
 complete -c gos -n '__gos_using_command completions' -l install -d 'Write the completion to the standard per-user directory'
@@ -10659,7 +10777,7 @@ which|which [version]|Show the active or side-by-side Go binary path|Inspect
 verify|verify [version]|Re-verify an installed Go file by file against the official go.dev archive and its checksum|Inspect
 prune|prune [--rollback] [--dry-run]|Remove cached Go archives; --rollback also removes the rollback copy, --dry-run only previews|Maintain
 doctor|doctor [--fix]|Diagnose gos, Go, PATH, and local tool dependencies; --fix creates safe missing directories and prints the shell setup line|Maintain
-env|env [--fish] [--auto]|Print the PATH setup line or an opt-in per-shell auto-switch hook|Maintain
+env|env [--fish] [--auto] [--direnv]|Print the PATH setup line, per-shell auto-switch hook, or direnv helper|Maintain
 completions|completions <shell> [--install]|Print a Bash, Zsh, or Fish completion script (or install it with --install)|Maintain
 self-update|self-update|Update gos itself to the latest verified release|Maintain
 self-verify|self-verify|Verify the running gos script against its release checksums and build attestation|Maintain

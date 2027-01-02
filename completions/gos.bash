@@ -146,7 +146,7 @@ _gos_completions() {
         words="$commands"
         ;;
       env)
-        words="--fish --auto --json"
+        words="--fish --auto --direnv --json"
         ;;
       completions)
         words="bash zsh fish --install"
