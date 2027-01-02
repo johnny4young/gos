@@ -19,6 +19,17 @@ function Assert-File {
   }
 }
 
+# Sends https://gos.test/ requests to a loopback port, so the real HTTP stack
+# answers without a certificate.
+class LoopbackRequest : Net.IWebRequestCreate {
+  [int]$Port
+  static [Net.WebRequest]$Last
+  [Net.WebRequest] Create([Uri]$Uri) {
+    [LoopbackRequest]::Last = [Net.WebRequest]::Create("http://127.0.0.1:$($this.Port)$($Uri.PathAndQuery)")
+    return [LoopbackRequest]::Last
+  }
+}
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $tmpRoot = Join-Path ([IO.Path]::GetTempPath()) ("gos-install-ps1-" + [Guid]::NewGuid().ToString('N'))
 $payloadRoot = Join-Path $tmpRoot 'payload'
@@ -87,15 +98,108 @@ try {
 
   }
 
+  & {
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($installer, [ref]$null, [ref]$null)
+    foreach ($name in @('Open-HttpsResponse', 'Invoke-Download')) {
+      $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+      if ($null -eq $definition) { Fail "could not load $name" }
+      . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    function Start-Sleep { param($Seconds) }
+
+    $listener = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $port = $listener.LocalEndpoint.Port
+    $routes = @{
+      '/file'      = '200 OK', 'Content-Length: 7', 'payload'
+      '/hop1'      = '302 Found', 'Location: /file', ''
+      '/downgrade' = '302 Found', "Location: http://127.0.0.1:$port/file", ''
+      '/cut'       = '200 OK', 'Content-Length: 99', 'payload'
+    }
+    # The same file as asked for through a proxy.
+    $routes["http://127.0.0.1:$port/file"] = $routes['/file']
+    foreach ($hop in 2..6) { $routes["/hop$hop"] = '302 Found', "Location: /hop$($hop - 1)", '' }
+    $server = [PowerShell]::Create().AddScript({
+        param($Listener, $Routes)
+        while ($true) {
+          $client = $Listener.AcceptTcpClient()
+          $reader = New-Object IO.StreamReader $client.GetStream()
+          $status, $header, $body = $Routes[$reader.ReadLine().Split(' ')[1]]
+          while ($reader.ReadLine()) { }
+          $bytes = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $status`r`n$header`r`nConnection: close`r`n`r`n$body")
+          $client.GetStream().Write($bytes, 0, $bytes.Length)
+          $client.Close()
+        }
+      }).AddArgument($listener).AddArgument($routes)
+    try {
+      [void]$server.BeginInvoke()
+      [void][Net.WebRequest]::RegisterPrefix('https://gos.test/', [LoopbackRequest]@{ Port = $port })
+      $download = Join-Path $tmpRoot 'download'
+      Invoke-Download -Uri 'https://gos.test/hop5' -OutFile $download
+      if ([IO.File]::ReadAllText($download) -cne 'payload') { Fail 'five HTTPS redirects were not followed' }
+      $refused = [ordered]@{
+        "http://127.0.0.1:$port/file" = 'Refusing a non-HTTPS download'
+        'https://gos.test/downgrade'  = 'Refusing a non-HTTPS download'
+        'https://gos.test/hop6'       = 'Too many redirects'
+        # PowerShell 7 reports a cut transfer itself, in its own words.
+        'https://gos.test/cut'        = $(if ($PSVersionTable.PSVersion.Major -lt 6) { 'Incomplete download' } else { '' })
+      }
+      foreach ($uri in $refused.Keys) {
+        $caught = $null
+        try { Invoke-Download -Uri $uri -OutFile $download 3>$null } catch { $caught = $_.Exception.Message }
+        if ($null -eq $caught -or -not $caught.Contains($refused[$uri])) { Fail "${uri}: expected '$($refused[$uri])', got '$caught'" }
+      }
+      Pass 'downloads follow up to five HTTPS redirects and refuse plain HTTP and cut transfers'
+
+      # Inspect the request, not the wire: .NET versions differ on a proxy for loopback.
+      $password = (New-Object Net.NetworkCredential '', 'pass').SecurePassword
+      $credential = New-Object PSCredential 'user', $password
+      foreach ($default in @(@('ProxyUseDefaultCredentials', $true), @('ProxyCredential', $credential))) {
+        $PSDefaultParameterValues = @{ '*:Proxy' = "http://127.0.0.1:$port"; "Invoke-WebRequest:$($default[0])" = $default[1] }
+        (Open-HttpsResponse -Uri 'https://gos.test/file').Close()
+        $proxy = [LoopbackRequest]::Last.Proxy
+        if ("$($proxy.GetProxy([Uri]'https://gos.test/'))" -cne "http://127.0.0.1:$port/") { Fail 'the Invoke-WebRequest proxy default was ignored' }
+        $applied = if ($default[1] -is [PSCredential]) { $proxy.Credentials.UserName -ceq 'user' -and $proxy.Credentials.Password -ceq 'pass' } else { $proxy.UseDefaultCredentials }
+        if (-not $applied) { Fail "the Invoke-WebRequest default $($default[0]) was ignored" }
+      }
+      Pass 'downloads use the proxy set for Invoke-WebRequest in PSDefaultParameterValues'
+    } finally {
+      $listener.Stop()
+      $server.Dispose()
+    }
+  }
+
+  # Expand-Archive itself refuses an entry outside its destination, so
+  # install.ps1 has no check of its own for an unverified -PackagePath.
+  & {
+    $escapeName = 'gos-escape-' + [Guid]::NewGuid().ToString('N')
+    $escaped = Join-Path ([IO.Path]::GetTempPath()) $escapeName
+    $escapeZip = Join-Path $tmpRoot 'escape.zip'
+    Copy-Item -LiteralPath $zipPath -Destination $escapeZip
+    Add-Type -AssemblyName System.IO.Compression
+    $zip = [IO.Compression.ZipFile]::Open($escapeZip, 'Update')
+    $zip.CreateEntry("../../$escapeName").Open().Dispose()
+    $zip.Dispose()
+    try {
+      & $installer -InstallDir (Join-Path $tmpRoot 'escape') -NoPath -PackagePath $escapeZip *>$null
+    } catch { Write-Verbose 'Refusing the whole archive is fine too.' }
+    if (Test-Path -LiteralPath $escaped) {
+      Remove-Item -LiteralPath $escaped
+      Fail 'a zip entry was extracted outside the staging directory'
+    }
+    Pass 'a zip entry cannot leave the staging directory'
+  }
+
   # Run the actual entrypoint, not just the hash helper. Mock all network
   # access so a policy regression fails hermetically instead of downloading.
   & {
     $network = @{ Calls = 0 }
-    function Invoke-WebRequest {
+    function Invoke-MockDownload {
       $network.Calls++
       throw 'Unexpected network access in offline installer tests'
     }
-    function Start-Sleep { param($Seconds) }
+    # An alias wins over the function that install.ps1 defines.
+    Set-Alias Invoke-Download Invoke-MockDownload
     function Assert-InstallerRejected {
       param([string]$Policy, [string]$Package, [string]$Digest, [string]$ExpectedError)
       $env:GOS_REQUIRE_CHECKSUM = $Policy
@@ -152,8 +256,9 @@ try {
 
     # Names the installer does not use: its variables shadow ours inside the mock.
     $network = @{ Calls = 0; Package = $zipPath; Payload = $payloadDir }
-    function Invoke-WebRequest {
-      param([switch]$UseBasicParsing, [string]$Uri, [string]$OutFile, [int]$TimeoutSec, [int]$MaximumRedirection)
+    Set-Alias Invoke-Download Invoke-MockDownload
+    function Invoke-MockDownload {
+      param([string]$Uri, [string]$OutFile)
       $network.Calls++
       $leaf = $Uri.Split('/')[-1]
       $source = if ($leaf -eq 'gos-windows.zip') { $network.Package } else { Join-Path $network.Payload $leaf }
