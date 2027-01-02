@@ -1134,8 +1134,7 @@ _gos_download_progress_enabled() {
 # gzip-encoded (~4x smaller); for archives it is a no-op, and if a mirror
 # ever sends Content-Encoding: gzip on one, curl restores the exact bytes the
 # checksum is computed against. wget cannot resume with -O and cannot ask for
-# compression portably, so it just fetches. --globoff: curl otherwise expands
-# []{} and, when they do not balance, prints the URL with its password.
+# compression portably, so it just fetches.
 #
 # Usage: _gos_http_get <url> [<output-file> [resume|netrc|no-netrc]]
 # Without an output file the body goes to stdout under the metadata limits; "-"
@@ -1166,6 +1165,7 @@ _gos_http_get() {
   local url="$1" output="${2:-}" mode="${3:-}"
   if command -v curl &>/dev/null; then
     local -a args
+    # Unbalanced []{} would otherwise make curl print the URL, password included.
     args=(--globoff --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15)
     [ "$mode" = "netrc" ] && args=("${args[@]}" --netrc-optional)
     if [ -n "$output" ]; then
