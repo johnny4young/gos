@@ -7,7 +7,7 @@ branding:
 
 inputs:
   go-version:
-    description: 'Go version to install: exact (1.26.1), a minor (1.26 installs its newest patch), or latest. Empty resolves it from .go-version, .tool-versions, go.work, or go.mod in project-dir.'
+    description: 'Go version to install: exact (1.26.1, 1.28rc1, or 1.28.0-rc.1), a minor (1.26 installs its newest patch), or latest. Empty resolves it from .go-version, .tool-versions, go.work, or go.mod in project-dir.'
     required: false
     default: ''
   project-dir:
@@ -40,6 +40,14 @@ inputs:
     default: 'feed'
   fail-on-unsupported:
     description: 'Fail the job when the installed Go minor no longer receives security patches (outside the two newest stable release lines). Emits a warning instead of failing when support status is unknown (for example during a transient feed outage).'
+    required: false
+    default: 'false'
+  verify-sumdb:
+    description: 'Verify the installed Go toolchain (Go 1.21+) against sum.golang.org and proxy.golang.org (GOS_VERIFY=sumdb). When combined with verify: ''true'', sumdb verification runs once during install instead of twice.'
+    required: false
+    default: 'false'
+  require-sumdb-signature:
+    description: 'Fail with exit 4 when python3 cannot verify the sumdb Ed25519 signature and Merkle inclusion proof (GOS_REQUIRE_SUMDB_SIGNATURE=1). Requires verify-sumdb: ''true'' or ambient GOS_VERIFY=sumdb.'
     required: false
     default: 'false'
   latest-patch:
@@ -75,6 +83,9 @@ outputs:
   supported:
     description: 'Whether the installed Go minor still receives security patches: true, false, or unknown.'
     value: ${{ steps.support.outputs.supported }}
+  sumdb-signature:
+    description: 'Sumdb Ed25519 signature and Merkle inclusion-proof verification status: verified, unchecked, or skipped.'
+    value: ${{ steps.install.outputs.sumdb-signature }}
   patch-behind:
     description: 'Whether a newer stable patch exists for the installed Go minor: true, false, or unknown (unknown when the feed is unavailable or lists no stable release of the installed minor, as it covers only the supported lines).'
     value: ${{ steps.support.outputs.patch-behind }}
@@ -89,6 +100,8 @@ runs:
         INPUT_GO_VERSION: ${{ inputs.go-version }}
         INPUT_PROJECT_DIR: ${{ inputs.project-dir }}
         INPUT_INSTALL_DIR: ${{ inputs.install-dir }}
+        INPUT_VERIFY_SUMDB: ${{ inputs.verify-sumdb }}
+        INPUT_REQUIRE_SUMDB_SIGNATURE: ${{ inputs.require-sumdb-signature }}
         INPUT_LATEST_PATCH: ${{ inputs.latest-patch }}
       run: |
         set -euo pipefail
@@ -107,6 +120,31 @@ runs:
             *$'\n'* | *$'\r'*) echo '::error::action inputs and HOME must be single-line'; exit 1 ;;
           esac
         done
+        case "$INPUT_VERIFY_SUMDB" in
+          true | false) ;;
+          *)
+            echo "::error::verify-sumdb must be 'true' or 'false'"
+            exit 1
+            ;;
+        esac
+        case "$INPUT_REQUIRE_SUMDB_SIGNATURE" in
+          true | false) ;;
+          *)
+            echo "::error::require-sumdb-signature must be 'true' or 'false'"
+            exit 1
+            ;;
+        esac
+        if [ "$INPUT_REQUIRE_SUMDB_SIGNATURE" = "true" ] && [ "$INPUT_VERIFY_SUMDB" != "true" ] && [ "${GOS_VERIFY:-}" != "sumdb" ]; then
+          echo "::error::require-sumdb-signature requires verify-sumdb: 'true' (or GOS_VERIFY=sumdb)"
+          exit 1
+        fi
+        # Export active sumdb policy before gos use --print runs preflight validation.
+        if [ "$INPUT_VERIFY_SUMDB" = "true" ]; then
+          export GOS_VERIFY=sumdb
+        fi
+        if [ "$INPUT_REQUIRE_SUMDB_SIGNATURE" = "true" ]; then
+          export GOS_REQUIRE_SUMDB_SIGNATURE=1
+        fi
         export GOS_CACHE_DIR="${HOME}/.cache/gos" GOS_VERSIONS_DIR=""
         requested="${INPUT_GO_VERSION#go}"
         manifest_file=""
@@ -159,10 +197,16 @@ runs:
           case "$manifest_file" in
             *$'\n'* | *$'\r'* | *:* | *,* | *%*) manifest_file="" ;;
           esac
+        else
+          # Same rule as _gos_normalize_version in gos.sh: 1.28.0-rc.1 is 1.28rc1.
+          semver_pre='^([0-9]+\.[0-9]+)(\.0)?-(rc|beta)\.?([0-9]+)$'
+          if [[ "$requested" =~ $semver_pre ]]; then
+            requested="${BASH_REMATCH[1]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+          fi
         fi
         version_pattern='^[0-9]+\.[0-9]+(\.[0-9]+)?(rc[0-9]+|beta[0-9]+)?$'
         if [ "$requested" != latest ] && ! [[ "$requested" =~ $version_pattern ]]; then
-          echo '::error::go-version must be latest or a Go version X.Y[.Z][rcN|betaN]'
+          echo '::error::go-version must be latest or a Go version X.Y[.Z][rcN|betaN] (or SemVer pre-release X.Y[.0]-(rc|beta)[.]N)'
           exit 1
         fi
         # Pin the cache key to an exact version so a bare minor or latest
@@ -219,11 +263,66 @@ runs:
         GOS_INSTALL_DIR: ${{ steps.resolve.outputs.install-dir }}
         GOS_REQUIRE_CHECKSUM: ${{ inputs.require-checksum }}
         GOS_VERSION_TO_INSTALL: ${{ steps.resolve.outputs.version }}
+        INPUT_VERIFY_SUMDB: ${{ inputs.verify-sumdb }}
+        INPUT_REQUIRE_SUMDB_SIGNATURE: ${{ inputs.require-sumdb-signature }}
       run: |
         set -euo pipefail
         gos="${GITHUB_ACTION_PATH}/gos.sh"
         export GOS_CACHE_DIR="${HOME}/.cache/gos" GOS_VERSIONS_DIR=""
-        bash "$gos" install "$GOS_VERSION_TO_INSTALL"
+        if [ "${INPUT_VERIFY_SUMDB:-false}" = "true" ]; then
+          export GOS_VERIFY=sumdb
+        fi
+        if [ "${INPUT_REQUIRE_SUMDB_SIGNATURE:-false}" = "true" ]; then
+          export GOS_REQUIRE_SUMDB_SIGNATURE=1
+        fi
+        install_log=$(mktemp)
+        trap 'rm -f "${install_log:-}"' EXIT
+        bash "$gos" install "$GOS_VERSION_TO_INSTALL" | tee "$install_log"
+        sumdb_ran="false"
+        installation_verified="false"
+        sumdb_signature="skipped"
+        if [ "${GOS_VERIFY:-}" = "sumdb" ]; then
+          while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            case "$line" in
+              'Sumdb verified (h1:'*', signature verified).')
+                sumdb_ran="true"
+                sumdb_signature="verified"
+                ;;
+              'Sumdb verified (h1:'*', signature unchecked).')
+                sumdb_ran="true"
+                sumdb_signature="unchecked"
+                ;;
+            esac
+          done <"$install_log"
+          if [ "$sumdb_ran" != "true" ]; then
+            # gos install exited early on an already-installed toolchain; verify it
+            # before exposing paths or outputs.
+            status=0
+            verify_json=$(bash "$gos" verify --json "$GOS_VERSION_TO_INSTALL") || status=$?
+            if [ -n "$verify_json" ]; then
+              printf '%s\n' "$verify_json"
+            fi
+            if [ "$status" -ne 0 ]; then
+              echo "::error::gos verify failed for the existing installation (exit ${status}); see the JSON report above"
+              exit "$status"
+            fi
+            case "$verify_json" in
+              *'"sumdb_signature":"verified"'*) sumdb_signature="verified" ;;
+              *'"sumdb_signature":"unchecked"'*) sumdb_signature="unchecked" ;;
+              *)
+                echo "::error::gos verify did not report sumdb_signature"
+                exit 1
+                ;;
+            esac
+            sumdb_ran="true"
+            installation_verified="true"
+          fi
+          if [ "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" = "1" ] && [ "$sumdb_signature" != "verified" ]; then
+            echo "::error::sumdb signature verification was required, but signature status was '${sumdb_signature}'"
+            exit 4
+          fi
+        fi
         # Later steps get go and gos on PATH; GOS_INSTALL_DIR keeps gos
         # pointed at this toolchain.
         gos_bin="${HOME}/.gos/bin"
@@ -246,6 +345,9 @@ runs:
         {
           printf 'go-version=%s\n' "${installed#go}"
           printf 'go-root=%s\n' "$(native "$GOS_INSTALL_DIR")"
+          printf 'sumdb-ran=%s\n' "$sumdb_ran"
+          printf 'installation-verified=%s\n' "$installation_verified"
+          printf 'sumdb-signature=%s\n' "$sumdb_signature"
         } >>"$GITHUB_OUTPUT"
         echo "Installed ${installed} at ${GOS_INSTALL_DIR}."
 
@@ -324,14 +426,22 @@ runs:
         fi
 
     - name: Verify the installation
-      if: ${{ inputs.verify == 'true' }}
+      id: verify
+      if: ${{ inputs.verify == 'true' && steps.install.outputs.installation-verified != 'true' }}
       shell: bash
       env:
         GOS_INSTALL_DIR: ${{ steps.resolve.outputs.install-dir }}
         GOS_REQUIRE_CHECKSUM: ${{ inputs.require-checksum }}
+        INSTALL_SUMDB_RAN: ${{ steps.install.outputs.sumdb-ran }}
       run: |
         set -euo pipefail
         export GOS_CACHE_DIR="${HOME}/.cache/gos" GOS_VERSIONS_DIR=""
+        if [ "${INSTALL_SUMDB_RAN:-false}" = "true" ]; then
+          # Install Go already verified the staged tree against sumdb; skip a
+          # second toolchain module download while still checking installed files
+          # against the official archive.
+          unset GOS_VERIFY GOS_REQUIRE_SUMDB_SIGNATURE
+        fi
         bash "${GITHUB_ACTION_PATH}/gos.sh" verify
 
     - name: Read Go environment

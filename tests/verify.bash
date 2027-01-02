@@ -4,7 +4,7 @@ set -euo pipefail
 # gos verify re-checks an installed Go tree against the official archive and
 # checksum; gos self-verify checks the running script against its release.
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 # shellcheck source=tests/lib.bash
 . "${repo_root}/tests/lib.bash"
 script="${repo_root}/gos.sh"
