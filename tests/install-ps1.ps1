@@ -108,33 +108,35 @@ try {
     $port = $listener.LocalEndpoint.Port
     $routes = @{
       '/file'      = '200 OK', 'Content-Length: 7', 'payload'
-      '/relative'  = '302 Found', 'Location: /file', ''
+      '/hop1'      = '302 Found', 'Location: /file', ''
       '/downgrade' = '302 Found', "Location: http://127.0.0.1:$port/file", ''
-      '/loop'      = '302 Found', 'Location: /loop', ''
       '/cut'       = '200 OK', 'Content-Length: 99', 'payload'
+      'proxied.test:443' = '407 Proxy Authentication Required', 'Proxy-Authenticate: Basic realm="gos"', ''
     }
+    foreach ($hop in 2..6) { $routes["/hop$hop"] = '302 Found', "Location: /hop$($hop - 1)", '' }
+    $headers = [Collections.ArrayList]::Synchronized((New-Object Collections.ArrayList))
     $server = [PowerShell]::Create().AddScript({
-        param($Listener, $Routes)
+        param($Listener, $Routes, $Headers)
         while ($true) {
           $client = $Listener.AcceptTcpClient()
           $reader = New-Object IO.StreamReader $client.GetStream()
           $status, $header, $body = $Routes[$reader.ReadLine().Split(' ')[1]]
-          while ($reader.ReadLine()) { }
+          while ($line = $reader.ReadLine()) { [void]$Headers.Add($line) }
           $bytes = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $status`r`n$header`r`nConnection: close`r`n`r`n$body")
           $client.GetStream().Write($bytes, 0, $bytes.Length)
           $client.Close()
         }
-      }).AddArgument($listener).AddArgument($routes)
+      }).AddArgument($listener).AddArgument($routes).AddArgument($headers)
     try {
       [void]$server.BeginInvoke()
       [void][Net.WebRequest]::RegisterPrefix('https://gos.test/', [LoopbackRequest]@{ Port = $port })
       $download = Join-Path $tmpRoot 'download'
-      Invoke-Download -Uri 'https://gos.test/relative' -OutFile $download
-      if ([IO.File]::ReadAllText($download) -cne 'payload') { Fail 'an HTTPS redirect was not followed' }
+      Invoke-Download -Uri 'https://gos.test/hop5' -OutFile $download
+      if ([IO.File]::ReadAllText($download) -cne 'payload') { Fail 'five HTTPS redirects were not followed' }
       $refused = [ordered]@{
         "http://127.0.0.1:$port/file" = 'Refusing a non-HTTPS download'
         'https://gos.test/downgrade'  = 'Refusing a non-HTTPS download'
-        'https://gos.test/loop'       = 'Too many redirects'
+        'https://gos.test/hop6'       = 'Too many redirects'
         'https://gos.test/cut'        = ''
       }
       foreach ($uri in $refused.Keys) {
@@ -142,7 +144,13 @@ try {
         try { Invoke-Download -Uri $uri -OutFile $download 3>$null } catch { $caught = $_.Exception.Message }
         if ($null -eq $caught -or -not $caught.Contains($refused[$uri])) { Fail "${uri}: expected '$($refused[$uri])', got '$caught'" }
       }
-      Pass 'downloads follow HTTPS redirects and refuse plain HTTP, redirect loops and cut transfers'
+      Pass 'downloads follow up to five HTTPS redirects and refuse plain HTTP and cut transfers'
+
+      $credential = New-Object PSCredential 'user', (New-Object Net.NetworkCredential '', 'pass').SecurePassword
+      $PSDefaultParameterValues = @{ '*:Proxy' = "http://127.0.0.1:$port"; 'Invoke-WebRequest:ProxyCredential' = $credential }
+      try { Invoke-Download -Uri 'https://proxied.test/file' -OutFile $download 3>$null } catch { $caught = $_.Exception.Message }
+      if ($headers -cnotcontains 'Proxy-Authorization: Basic dXNlcjpwYXNz') { Fail "the Invoke-WebRequest proxy defaults were ignored: $caught" }
+      Pass 'downloads use the proxy set for Invoke-WebRequest in PSDefaultParameterValues'
     } finally {
       $listener.Stop()
       $server.Dispose()

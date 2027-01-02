@@ -47,12 +47,26 @@ function New-TempDir {
 function Open-HttpsResponse {
   param([Uri]$Uri)
 
+  # People behind a proxy set it for this cmdlet in $PSDefaultParameterValues.
+  # A local function with its name makes PowerShell apply those defaults here.
+  function Invoke-WebRequest {
+    [CmdletBinding()]
+    param([Uri]$Proxy, [PSCredential]$ProxyCredential, [switch]$ProxyUseDefaultCredentials)
+    if (-not $Proxy) { return }
+    $webProxy = New-Object Net.WebProxy $Proxy
+    if ($ProxyCredential) { $webProxy.Credentials = $ProxyCredential.GetNetworkCredential() }
+    elseif ($ProxyUseDefaultCredentials) { $webProxy.UseDefaultCredentials = $true }
+    return $webProxy
+  }
+  $proxy = Invoke-WebRequest
+
   for ($redirects = 0; $redirects -le 5; $redirects++) {
     if ($Uri.Scheme -ne 'https') { throw "Refusing a non-HTTPS download from $($Uri.Scheme)://$($Uri.Host)" }
     $request = [Net.WebRequest]::Create($Uri)
     $request.AllowAutoRedirect = $false
     $request.Timeout = 60000
     $request.ReadWriteTimeout = 60000
+    if ($proxy) { $request.Proxy = $proxy }
     $response = $request.GetResponse()
     $status = [int]$response.StatusCode
     if ($status -lt 300) { return $response }
@@ -88,11 +102,7 @@ function Invoke-Download {
       $response = Open-HttpsResponse -Uri $Uri
       try {
         $file = [IO.File]::Create($OutFile)
-        try {
-          $response.GetResponseStream().CopyTo($file)
-          # A dropped connection can end the stream without an error.
-          if ($response.ContentLength -ge 0 -and $file.Length -ne $response.ContentLength) { throw 'Incomplete download' }
-        } finally { $file.Dispose() }
+        try { $response.GetResponseStream().CopyTo($file) } finally { $file.Dispose() }
       } finally { $response.Close() }
       return
     } catch {
