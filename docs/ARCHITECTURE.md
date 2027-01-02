@@ -514,8 +514,9 @@ and fails the run only under `--fail-on-partial`.
 failures, and kills gos between the two renames of a rollback, to prove the
 saga above. `tests/workflows.bash` asserts repository invariants (pinned
 actions, job timeouts, CI concurrency groups, generated surfaces, doc
-fragments). The nightly canary workflow is the only thing that talks to the
-real go.dev.
+fragments). Outside the suites, the nightly canary workflow checks the live
+go.dev, sum.golang.org, and proxy.golang.org endpoints, and the `action` job in
+CI installs a real Go from go.dev.
 
 `tests/windows-lifecycle.ps1`, invoked by the PowerShell installer suite, covers
 shared-directory ownership, legacy installs, invalid receipts, link refusal,
