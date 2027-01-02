@@ -688,6 +688,16 @@ GOS_TEST_VERSIONS_DIR="/" GOS_TEST_UNAME_M=arm64 GOS_TEST_HW_ARM64=1 \
 assert_status 1 "$status" "doctor --json with invalid GOS_VERSIONS_DIR=/ reports problem" "$output"
 assert_json "$output" "doctor --json invalid versions dir"
 assert_not_contains "$output" '"name":"go-arch"' "invalid GOS_VERSIONS_DIR=/ does not treat external amd64 go as managed"
+
+invalid_install_dir="${sbs_case_dir}/ext"
+mkdir -p "${invalid_install_dir}/bin"
+cp "${ext_amd64_bin}/go" "${invalid_install_dir}/bin/go"
+GOS_TEST_INSTALL_DIR="$invalid_install_dir" GOS_TEST_UNAME_M=arm64 GOS_TEST_HW_ARM64=1 \
+  run_gos "$sbs_case_dir" env PATH="${invalid_install_dir}/bin:${fake_bin}:${original_path}" \
+  bash "$script" doctor --json
+assert_status 1 "$status" "doctor --json with invalid GOS_INSTALL_DIR reports problem" "$output"
+assert_json "$output" "doctor --json invalid install dir"
+assert_not_contains "$output" '"name":"go-arch"' "invalid GOS_INSTALL_DIR does not probe ${invalid_install_dir}/bin/go for go-arch"
 pass "doctor reports Rosetta translation and warns on amd64 Go on Apple Silicon"
 # Support-window evaluation: Go supports the two newest stable major.minor
 # release lines (1.27 and 1.26 here; 1.28rc1 is a pre-release and does not

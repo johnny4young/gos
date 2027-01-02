@@ -9431,7 +9431,7 @@ cmd_doctor() {
     if [ "$hw_arm64" = "1" ]; then
       if _gos_path_is_managed "$go_path"; then
         [ "$go_valid" = "true" ] && managed_go_version="$go_version"
-      elif [ -x "${go_bin}/go" ]; then
+      elif [ -x "${go_bin}/go" ] && _gos_install_dir_is_valid; then
         managed_go_version=$(_gos_run_go_version "${go_bin}/go" 2>/dev/null) || managed_go_version=""
         managed_go_version="${managed_go_version%$'\r'}"
         _gos_go_version_output_is_valid "$managed_go_version" || managed_go_version=""
