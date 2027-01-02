@@ -590,7 +590,50 @@ GOS_TEST_MIRROR="https://mirror.test.invalid/dl/" run_gos "$case_dir" bash "$scr
 [ "$status" -eq 0 ] || fail "mirror install with trailing slash failed: ${output}"
 grep -q '^https://mirror.test.invalid/dl/go1.21.6.darwin-arm64.tar.gz$' "${case_dir}/urls.log" \
   || fail "mirror trailing slash was not normalized: $(cat "${case_dir}/urls.log")"
-pass "mirror URLs with trailing slashes are normalized"
+case_dir="${test_root}/mirror-trailing-slashes"
+GOS_TEST_MIRROR="https://mirror.test.invalid/dl///" run_gos "$case_dir" bash "$script" install 1.21.6
+[ "$status" -eq 0 ] || fail "mirror install with multiple trailing slashes failed: ${output}"
+grep -q '^https://mirror.test.invalid/dl/go1.21.6.darwin-arm64.tar.gz$' "${case_dir}/urls.log" \
+  || fail "mirror multiple trailing slashes were not normalized: $(cat "${case_dir}/urls.log")"
+mirror_lib="${test_root}/gos-mirror-lib.sh"
+sed '$d' "$script" >"$mirror_lib"
+host_base="$(bash -c '. "$1"; GOS_DOWNLOAD_MIRROR="https://mirror.test.invalid///"; _gos_validate_mirror && _gos_archive_base_url' bash "$mirror_lib")"
+[ "$host_base" = "https://mirror.test.invalid" ] \
+  || fail "host-only mirror multiple trailing slashes were not stripped: ${host_base}"
+for good_mirror in \
+  "https://corp.example/@team/go@v1" \
+  "https://corp.example:8443/dl" \
+  "https://[::1]:8443/dl" \
+  "https://ci-user:p%40ss,w@corp.example/dl" \
+  "https://espejo.compañía.example/dl" \
+  "https://corp.example/go,mirror/dl" \
+  "https://mirror.test.invalid/%C3%A9/dl"; do
+  bash -c '. "$1"; GOS_DOWNLOAD_MIRROR="$2"; _gos_validate_mirror' bash "$mirror_lib" "$good_mirror" \
+    || fail "valid mirror URL was rejected: ${good_mirror}"
+done
+pass "mirror URLs with trailing slashes, ports, IPv6, and path '@' are accepted and normalized"
+
+case_dir="${test_root}/mirror-credentials"
+GOS_TEST_MIRROR="https://ci-user:s3cr3t@mirror.test.invalid/dl" run_gos "$case_dir" bash "$script" install 1.21.6
+assert_status 0 "$status" "authenticated mirror install" "$output"
+grep -q '^https://ci-user:s3cr3t@mirror.test.invalid/dl/go1.21.6.darwin-arm64.tar.gz$' "${case_dir}/urls.log" \
+  || fail "authenticated mirror URL did not reach the downloader"
+assert_not_contains "$output" "s3cr3t" "authenticated mirror install must not echo secret"
+case_dir="${test_root}/mirror-credentials-glob"
+# The fake curl cannot glob, so the flag that stops curl echoing this URL is asserted.
+GOS_TEST_MIRROR='https://ci-user:s3{cr[t@mirror.test.invalid/dl' run_gos "$case_dir" bash "$script" install 1.21.6
+assert_status 0 "$status" "mirror password with braces" "$output"
+glob_args="$(grep 'mirror.test.invalid/dl/go1.21.6' "${case_dir}/curl-args.log" | tail -n 1 || true)"
+assert_contains "$glob_args" "--globoff" "archive download disables curl globbing"
+case_dir="${test_root}/mirror-credentials-down"
+GOS_TEST_MIRROR="https://ci-user:s3cr3t@mirror.test.invalid/dl" GOS_TEST_DOWNLOAD_MODE="fail-archives" \
+  run_gos "$case_dir" bash "$script" --json install 1.21.6
+assert_status 3 "$status" "unreachable authenticated mirror" "$output"
+grep -q '^https://ci-user:s3cr3t@mirror.test.invalid/dl/go1' "${case_dir}/urls.log" \
+  || fail "the failing download did not reach the mirror"
+assert_not_contains "$output" "s3cr3t" "failed mirror download must not echo secret"
+assert_not_contains "$output" "ci-user" "failed mirror download must not echo user"
+pass "authenticated mirrors keep working without echoing credentials"
 
 case_dir="${test_root}/mirror-unverified"
 GOS_TEST_MIRROR="https://mirror.test.invalid/dl" GOS_TEST_DOWNLOAD_MODE="fail-all" \
@@ -610,9 +653,67 @@ pass "mirror installs refuse to download unverifiable archives"
 
 case_dir="${test_root}/mirror-invalid"
 GOS_TEST_MIRROR="http://mirror.test.invalid/dl" run_gos "$case_dir" bash "$script" install 1.21.6
-[ "$status" -ne 0 ] || fail "plaintext mirror should fail"
-assert_contains "$output" "must be an https:// URL" "mirror https enforcement"
-pass "plaintext mirrors are rejected"
+assert_status 2 "$status" "plaintext mirror should fail with exit 2" "$output"
+assert_contains "$output" "GOS_DOWNLOAD_MIRROR must be an https:// base URL" "mirror https enforcement"
+assert_not_contains "$output" "mirror.test.invalid" "plaintext mirror URL must not be echoed"
+[ ! -s "${case_dir}/urls.log" ] || fail "plaintext mirror must fail before network access"
+
+for bad_mirror in \
+  "http://ci-user:s3cr3t@mirror.test.invalid/dl" \
+  "ci-user:s3cr3t@mirror.test.invalid/dl" \
+  "https://ci-user:s3cr3t/x@mirror.test.invalid" \
+  "https://ci-user:s3cr3t@" \
+  "https://" \
+  "https:///" \
+  "https://mirror.test.invalid:port/dl" \
+  "https://mirror.test.invalid/dl?token=s3cr3t" \
+  "https://mirror.test.invalid/dl#s3cr3t" \
+  "https://ci-user:s3@cr3t@mirror.test.invalid/dl" \
+  "https://mirror.test.invalid/dl evil" \
+  "https://ci-user:s3 cr3t@mirror.test.invalid/dl" \
+  $'https://mirror.test.invalid/dl\n' \
+  $'https://mirror.test.invalid/dl\033[31m' \
+  $'https://mirror.test.invalid/dl\177'; do
+  GOS_TEST_MIRROR="$bad_mirror" run_gos "$case_dir" bash "$script" install 1.21.6
+  assert_status 2 "$status" "malformed mirror URL" "$output"
+  assert_contains "$output" "GOS_DOWNLOAD_MIRROR must be an https:// base URL" "malformed mirror message"
+  for hidden in s3cr3t ci-user mirror.test.invalid; do
+    assert_not_contains "$output" "$hidden" "malformed mirror hides ${hidden}"
+  done
+  [ ! -s "${case_dir}/urls.log" ] || fail "malformed mirror must fail before network access"
+done
+
+pass "malformed mirrors fail fast with exit 2 without echoing"
+
+# The mirror only matters for a download, so what is on disk keeps working.
+case_dir="${test_root}/mirror-invalid-installed"
+versions="${case_dir}/versions"
+GOS_TEST_VERSIONS_DIR="$versions" GOS_TEST_GO_VERSION="1.21.6" run_gos "$case_dir" bash "$script" install 1.21.6
+assert_status 0 "$status" "seed install" "$output"
+mkdir -p "${case_dir}/project"
+printf '1.21.6\n' >"${case_dir}/project/.go-version"
+for mirror_cmd in \
+  "install 1.21.6" \
+  "use 1.21.6" \
+  "use --print ${case_dir}/project" \
+  "run 1.21.6 go version" \
+  "each 1.21.6 -- go version" \
+  "latest"; do
+  # shellcheck disable=SC2086 # mirror_cmd carries its own arguments
+  GOS_TEST_VERSIONS_DIR="$versions" GOS_TEST_GO_VERSION="1.21.6" GOS_TEST_MIRROR="https://mirror.test.invalid/dl?token=s3cr3t" \
+    run_gos "$case_dir" bash "$script" $mirror_cmd
+  assert_status 0 "$status" "${mirror_cmd} needs no download" "$output"
+done
+pass "an invalid mirror does not block commands that download nothing"
+
+case_dir="${test_root}/mirror-invalid-download"
+GOS_TEST_MIRROR="https://mirror.test.invalid/dl?token=s3cr3t" run_gos "$case_dir" bash "$script" --json install 1.20.0
+assert_status 2 "$status" "--json install with an invalid mirror" "$output"
+assert_contains "$output" '"code":"usage"' "invalid mirror is a usage error in JSON"
+assert_not_contains "$output" "s3cr3t" "JSON error must not echo the token"
+leftovers="$(find "$case_dir" -name '*.lock*' -o -name '*.partial*')"
+[ -z "$leftovers" ] || fail "an invalid mirror left a lock or partial behind: ${leftovers}"
+pass "an invalid mirror stops a download without leaving a lock or partial"
 
 case_dir="${test_root}/resolve-minor"
 run_gos "$case_dir" bash "$script" install 1.21
@@ -634,6 +735,69 @@ run_gos "$case_dir" bash "$script" install --pre 1.21.6
 assert_status 2 "$status" "install --pre rejects explicit version" "$output"
 assert_contains "$output" "--pre only applies" "install --pre explicit version error"
 pass "gos latest --pre and gos install --pre latest install the newest pre-release"
+
+# One feed with null and missing fields: the three parsers answer alike, never
+# with "null" or "None", and jq and python3 still do under Windows CRLF endings.
+null_feed="${test_root}/null-feed.json"
+cat >"$null_feed" <<'JSON'
+[
+  null,
+  {"version": null, "files": null},
+  {"version": 123, "files": "none"},
+  {"version": "go1.20.0"},
+  {"version": "go1.21.6", "files": [
+    null,
+    {"filename": null, "kind": "archive"},
+    {"filename": "go1.21.6.src.tar.gz", "os": null, "kind": "archive"},
+    {"filename": "go1.21.6.freebsd-386.tar.gz", "os": "freebsd", "arch": "386", "kind": "archive", "sha256": null},
+    {"filename": "go1.21.6.plan9-386.tar.gz", "os": "plan9", "arch": "386", "kind": "archive"},
+    {"filename": "go1.21.6.linux-amd64.tar.gz", "os": "linux", "arch": "amd64", "kind": "archive", "sha256": "linuxsha"}
+  ]}
+]
+JSON
+# feed_answers <parser> <PATH>: every feed query's output for the fixture.
+feed_answers() {
+  # shellcheck disable=SC2016 # Child shell owns these variables/functions.
+  PATH="$2" bash -c '
+    . "$1"
+    GOS_FEED_PARSER="$2"
+    _gos_feed_query versions <"$3"
+    for platform in freebsd-386 plan9-386 linux-amd64; do
+      _gos_feed_query checksum "go1.21.6.${platform}.tar.gz" <"$3"
+    done
+    _gos_feed_query platforms go1.21.6 <"$3"
+  ' bash "$sourceable_script" "$1" "$null_feed"
+}
+for parser in jq python3 grep; do
+  # The grep fallback never reads checksums.
+  expected=$'1.20.0\n1.21.6\nlinuxsha\nfreebsd/386\nlinux/amd64\nplan9/386'
+  [ "$parser" != grep ] || expected=$'1.20.0\n1.21.6\nfreebsd/386\nlinux/amd64\nplan9/386'
+  if [ "$parser" != grep ] && [ ! -x "${test_root}/parser-${parser}/${parser}" ]; then
+    skip_assertion "null and CRLF feed queries skipped for ${parser}: not installed"
+    continue
+  fi
+  answers="$(feed_answers "$parser" "$original_path")" || fail "null feed queries failed (${parser})"
+  [ "$answers" = "$expected" ] || fail "null feed answers (${parser}): ${answers}"
+  [ "$parser" != grep ] || continue
+  # Valid JSON that is not the release array fails; it is not an empty result.
+  for query in versions "checksum go1.21.6.linux-amd64.tar.gz" "platforms go1.21.6"; do
+    # shellcheck disable=SC2016 # Child shell owns these variables/functions.
+    if PATH="$original_path" bash -c '. "$1"; GOS_FEED_PARSER="$2"; echo "{\"error\":\"x\"}" | _gos_feed_query $3' \
+      bash "$sourceable_script" "$parser" "$query" >/dev/null 2>&1; then
+      fail "non-array feed accepted (${parser} ${query%% *})"
+    fi
+  done
+  mkdir -p "${test_root}/crlf-${parser}-bin"
+  cat >"${test_root}/crlf-${parser}-bin/${parser}" <<STUB
+#!/usr/bin/env bash
+"$(command -v "$parser")" "\$@" | awk '{ printf "%s\r\n", \$0 }'
+STUB
+  chmod +x "${test_root}/crlf-${parser}-bin/${parser}"
+  answers="$(feed_answers "$parser" "${test_root}/crlf-${parser}-bin:${original_path}")" \
+    || fail "CRLF feed queries failed (${parser})"
+  [ "$answers" = "$expected" ] || fail "CRLF feed answers (${parser}): $(printf '%q' "$answers")"
+done
+pass "feed queries agree on null fields, strip CRLF and reject a non-array feed"
 
 case_dir="${test_root}/list-supported"
 mkdir -p "${case_dir}/cache"

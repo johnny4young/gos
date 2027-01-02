@@ -1095,25 +1095,32 @@ _gos_version_dir_for() {
   printf '%s/go%s' "$GOS_VERSIONS_DIR" "$1"
 }
 
-# Validate the optional archive download mirror. HTTPS is required because the
-# download helpers refuse plaintext HTTP, and a malformed value should fail
-# fast instead of producing confusing 404s.
+# Validate the optional archive download mirror without echoing it: the value may
+# hold a secret. user:password@ stays accepted, unlike GOS_SUMDB_URL, because gos
+# does not turn ~/.netrc on for the mirror.
 _gos_validate_mirror() {
   [ -z "$GOS_DOWNLOAD_MIRROR" ] && return 0
+  local LC_ALL=C authority
   case "$GOS_DOWNLOAD_MIRROR" in
-    https://*[!/]*) ;;
-    *)
-      _gos_fail usage "GOS_DOWNLOAD_MIRROR='${GOS_DOWNLOAD_MIRROR}' must be an https:// URL."
-      return 1
+    *[[:space:][:cntrl:]?#]*) ;;
+    https://*)
+      authority="${GOS_DOWNLOAD_MIRROR#https://}"
+      authority="${authority%%/*}"
+      case "$authority" in
+        *@*@*) ;; # an unescaped '@' in the password; curl cuts at the first
+        *) _gos_is_valid_https_base_url "https://${authority##*@}" && return 0 ;;
+      esac
       ;;
   esac
+  _gos_fail usage "GOS_DOWNLOAD_MIRROR must be an https:// base URL without a query, a fragment, spaces, or control characters; percent-encode special characters in the password."
+  return 1
 }
 
 # Base URL that Go archives are downloaded from. The mirror only replaces the
 # archive source; the version feed and checksum metadata still come from go.dev.
 _gos_archive_base_url() {
   if [ -n "$GOS_DOWNLOAD_MIRROR" ]; then
-    printf '%s' "${GOS_DOWNLOAD_MIRROR%/}"
+    _gos_strip_trailing_slashes "$GOS_DOWNLOAD_MIRROR"
   else
     printf '%s' "https://go.dev/dl"
   fi
@@ -1163,7 +1170,8 @@ _gos_http_get() {
   local url="$1" output="${2:-}" mode="${3:-}"
   if command -v curl &>/dev/null; then
     local -a args
-    args=(--proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15)
+    # Unbalanced []{} would otherwise make curl print the URL, password included.
+    args=(--globoff --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15)
     [ "$mode" = "netrc" ] && args=("${args[@]}" --netrc-optional)
     if [ -n "$output" ]; then
       args=("${args[@]}" --speed-limit 1024 --speed-time 30 --compressed)
@@ -1292,9 +1300,9 @@ _gos_file_mtime() {
   stat -c %Y "$file" 2>/dev/null || stat -f %m "$file" 2>/dev/null
 }
 
+# GNU stat first for the same reason as _gos_file_mtime.
 _gos_path_uid() {
   local path="$1"
-  # GNU stat first for the same reason as _gos_file_mtime.
   stat -c %u "$path" 2>/dev/null || stat -f %u "$path" 2>/dev/null
 }
 
@@ -1410,17 +1418,25 @@ _gos_feed_parser() {
 _gos_feed_query() {
   local kind="$1" arg="${2:-}"
   _gos_feed_parser
+  # A body that is not the release array must fail; only bad entries are skipped.
+  local jq_entries='if type == "array" then .[] | objects else error("unexpected feed") end'
   case "${kind}:${GOS_FEED_PARSER}" in
     versions:jq)
-      jq -r '.[].version' | sed 's/^go//'
+      jq -r "$jq_entries"' | .version | strings | select(. != "")' | sed 's/^go//'
       ;;
     versions:python3)
       python3 -c '
 import json, sys
 
-for item in json.load(sys.stdin):
-    version = item.get("version", "")
-    print(version[2:] if version.startswith("go") else version)
+data = json.load(sys.stdin)
+if not isinstance(data, list):
+    sys.exit("unexpected feed")
+for item in data:
+    if not isinstance(item, dict):
+        continue
+    version = item.get("version")
+    if isinstance(version, str) and version:
+        print(version[2:] if version.startswith("go") else version)
 '
       ;;
     versions:grep)
@@ -1430,22 +1446,32 @@ for item in json.load(sys.stdin):
         | sed 's/^go//'
       ;;
     checksum:jq)
-      # (.files // []) tolerates entries without a files array (the feed has
-      # published such entries); a bare .files[] aborts jq on the first one
-      # and silently turns a present checksum into "not found".
-      jq -r --arg pkg "$arg" '.[] | (.files // [])[] | select(.filename == $pkg) | .sha256'
+      # objects/arrays/strings skip null and mistyped fields: jq would otherwise
+      # abort before a later valid entry, or print "null".
+      jq -r --arg pkg "$arg" \
+        "$jq_entries"' | .files | arrays[] | objects | select(.filename == $pkg) | .sha256 | strings | select(. != "")'
       ;;
     checksum:python3)
-      python3 -c "
+      python3 -c '
 import json, sys
+
 pkg = sys.argv[1]
 data = json.load(sys.stdin)
+if not isinstance(data, list):
+    sys.exit("unexpected feed")
 for v in data:
-    for f in v.get('files', []):
-        if f.get('filename') == pkg:
-            print(f.get('sha256', ''))
-            sys.exit(0)
-" "$arg"
+    if not isinstance(v, dict):
+        continue
+    files = v.get("files")
+    if not isinstance(files, list):
+        continue
+    for f in files:
+        if isinstance(f, dict) and f.get("filename") == pkg:
+            sha = f.get("sha256")
+            if isinstance(sha, str) and sha:
+                print(sha)
+                sys.exit(0)
+' "$arg"
       ;;
     checksum:grep)
       # The scrape does not read checksums; callers fall back to the .sha256
@@ -1454,7 +1480,7 @@ for v in data:
       ;;
     platforms:jq)
       jq -r --arg version "$arg" \
-        '.[] | select(.version == $version) | (.files // [])[] | select(.kind == "archive") | "\(.os)/\(.arch)"' \
+        "$jq_entries"' | select(.version == $version) | .files | arrays[] | objects | select(.kind == "archive") | "\(.os | strings | select(. != ""))/\(.arch | strings | select(. != ""))"' \
         | sort -u
       ;;
     platforms:python3)
@@ -1464,13 +1490,21 @@ import sys
 
 version = sys.argv[1]
 data = json.load(sys.stdin)
+if not isinstance(data, list):
+    sys.exit("unexpected feed")
 platforms = set()
 for item in data:
-    if item.get("version") != version:
+    if not isinstance(item, dict) or item.get("version") != version:
         continue
-    for file in item.get("files", []):
-        if file.get("kind") == "archive":
-            platforms.add("%s/%s" % (file.get("os"), file.get("arch")))
+    files = item.get("files")
+    if not isinstance(files, list):
+        continue
+    for file in files:
+        if isinstance(file, dict) and file.get("kind") == "archive":
+            os_name = file.get("os")
+            arch_name = file.get("arch")
+            if isinstance(os_name, str) and os_name and isinstance(arch_name, str) and arch_name:
+                platforms.add("%s/%s" % (os_name, arch_name))
 for platform in sorted(platforms):
     print(platform)
 ' "$arg"
@@ -1488,12 +1522,12 @@ for platform in sorted(platforms):
       _gos_error "internal: unknown feed query '${kind}' for parser '${GOS_FEED_PARSER}'."
       return 1
       ;;
-  esac
+  esac | LC_ALL=C tr -d '\r' # Windows jq and python3 end lines with CRLF.
 }
 
 # Print bare version numbers (no "go" prefix) from feed JSON in feed order.
 _gos_feed_versions() {
-  printf '%s\n' "$1" | _gos_feed_query versions | tr -d '\r'
+  printf '%s\n' "$1" | _gos_feed_query versions
 }
 
 _gos_latest_from_json() {
@@ -1887,6 +1921,24 @@ _gos_sumdb_base_url() {
 
 _gos_goproxy_base_url() {
   _gos_strip_trailing_slashes "$GOS_GOPROXY_URL"
+}
+
+# Host of a validated base URL, lowercased, without its port or trailing dot.
+_gos_url_host() {
+  local host="${1#https://}"
+  host="${host%%/*}"
+  host="${host%%:*}"
+  printf '%s' "${host%.}" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+}
+
+# curl expands globs and maps Unicode, which can spell a public host, so netrc is
+# only for a plainly written host that is not public.
+_gos_url_may_use_netrc() {
+  local LC_ALL=C re='^https://([0-9A-Za-z._-]+|\[[0-9A-Fa-f]*:[0-9A-Za-z:.%]*\])(:[0-9]+)?(/|$)'
+  [[ "$1" =~ $re ]] || return 1
+  case "$(_gos_url_host "$1")" in
+    sum.golang.org | sum.golang.google.cn | proxy.golang.org) return 1 ;;
+  esac
 }
 
 _gos_is_valid_https_base_url() {
@@ -3735,7 +3787,7 @@ _gos_verify_sumdb() {
   local extra_dirs="${6:-}" quiet="${7:-false}"
   local hash_tool sumdb_arch mod_path="golang.org/toolchain" mod_ver mod_prefix
   local sumdb_base goproxy_base lookup_url zip_url rc
-  local sumdb_netrc="netrc" goproxy_netrc="netrc"
+  local sumdb_netrc="no-netrc" goproxy_netrc="no-netrc"
   local expected_h1 actual_h1 zip_stage zip_root
   local ver_major ver_minor ver_rest LC_ALL=C digits_re='^[0-9]+$' python=""
   _GOS_SUMDB_ERROR=""
@@ -3780,15 +3832,15 @@ _gos_verify_sumdb() {
   sumdb_base=$(_gos_sumdb_base_url)
   goproxy_base=$(_gos_goproxy_base_url)
   # A netrc "default" entry matches any host, so keep it from the public ones.
-  [ "$sumdb_base" != "https://sum.golang.org" ] || sumdb_netrc="no-netrc"
-  [ "$goproxy_base" != "https://proxy.golang.org" ] || goproxy_netrc="no-netrc"
+  ! _gos_url_may_use_netrc "$sumdb_base" || sumdb_netrc="netrc"
+  ! _gos_url_may_use_netrc "$goproxy_base" || goproxy_netrc="netrc"
   if ! python=$(_gos_sumdb_python); then
     if [ "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" = "1" ]; then
       _gos_sumdb_fail "$quiet" "$_GOS_SUMDB_PYTHON_REQUIRED"
       return 1
     fi
     _GOS_SUMDB_SIGNATURE="unchecked"
-    if [ "$sumdb_base" = "https://sum.golang.org" ]; then
+    if [ "$(_gos_url_host "$sumdb_base")" = "sum.golang.org" ]; then
       _gos_progress "The sumdb signature will not be checked (no usable python3)."
     else
       _gos_warning "the hash from ${sumdb_base} is not authenticated: checking its sumdb signature needs a working python3. ${_GOS_SUMDB_PYTHON_HINT}"
@@ -4233,6 +4285,33 @@ _gos_root_only_dir() {
     parent=$(_gos_dirname "$parent")
   done
   return 1
+}
+
+# Set GOS_TMP_DIR to a new private directory. Root uses files in it by path, so it
+# works only where no other account can replace them. TMPDIR follows, because Bash
+# here-documents and child tools keep files there too.
+_gos_make_work_dir() {
+  local parent="/tmp"
+  GOS_TMP_DIR=""
+  if ! _gos_is_root; then
+    GOS_TMP_DIR=$(mktemp -d)
+    return
+  fi
+  if ! command -v stat &>/dev/null || ! command -v find &>/dev/null; then
+    [ "${TMPDIR:-/tmp}" = "/tmp" ] \
+      || _gos_warning "root needs stat and find to check TMPDIR (${TMPDIR}), so it uses /tmp."
+  elif ! parent=$(_gos_root_only_dir "${TMPDIR:-/tmp}"); then
+    parent="/tmp"
+    if ! _gos_root_only_dir /tmp >/dev/null; then
+      _gos_warning "root works in /tmp, which another account can change. Give /tmp to root with mode 1777, or set TMPDIR to a directory only root can change."
+    elif [ -d "$TMPDIR" ]; then
+      _gos_warning "another account can change TMPDIR (${TMPDIR}), so root uses /tmp. To use another place, set TMPDIR to a directory only root can change."
+    else
+      _gos_warning "TMPDIR (${TMPDIR}) is not a directory, so root uses /tmp."
+    fi
+  fi
+  [ -z "${TMPDIR:-}" ] || export TMPDIR="$parent"
+  GOS_TMP_DIR=$(mktemp -d "${parent}/tmp.XXXXXXXXXX")
 }
 
 # Usage: _gos_make_container <target> <container>.
@@ -4789,7 +4868,7 @@ _gos_install_version() {
   local version=$1
   local include_all_checksums="${2:-false}"
   local activate="${3:-true}"
-  local ext tmp_dir work_parent="/tmp" stage_dir staged_go_dir version_dir replacement_backup=""
+  local ext tmp_dir stage_dir staged_go_dir version_dir replacement_backup=""
 
   _gos_validate_version "$version" || return 1
   _gos_record_previous_version
@@ -4836,21 +4915,11 @@ _gos_install_version() {
 
   # Use a unique temp directory to prevent symlink/TOCTOU attacks.
   # The EXIT/INT/TERM trap removes it on every exit path.
-  if _gos_is_root; then
-    # Root changes owners and modes by path in there, so nobody may swap it.
-    if [ "${TMPDIR:-/tmp}" != "/tmp" ] && ! work_parent=$(_gos_root_only_dir "$TMPDIR"); then
-      _gos_warning "TMPDIR is missing, or another account can replace ${TMPDIR}, so root uses /tmp. To use another place, set TMPDIR to a directory only root can change."
-      work_parent="/tmp"
-    fi
-    tmp_dir=$(mktemp -d "${work_parent}/tmp.XXXXXXXXXX") || tmp_dir=""
-  else
-    tmp_dir=$(mktemp -d) || tmp_dir=""
-  fi
-  if [ -z "$tmp_dir" ]; then
+  _gos_make_work_dir || {
     _gos_error "failed to create temp directory."
     return 1
-  fi
-  GOS_TMP_DIR="$tmp_dir"
+  }
+  tmp_dir="$GOS_TMP_DIR"
   stage_dir="${tmp_dir}/stage"
   staged_go_dir="${stage_dir}/go"
 
@@ -7196,11 +7265,11 @@ cmd_verify() {
   fi
 
   _gos_progress "Verifying go${version} at ${target_dir}..."
-  tmp_dir=$(mktemp -d) || {
+  _gos_make_work_dir || {
     _gos_error "failed to create temp directory."
     return 1
   }
-  GOS_TMP_DIR="$tmp_dir"
+  tmp_dir="$GOS_TMP_DIR"
   stage_dir="${tmp_dir}/stage"
   staged_go_dir="${stage_dir}/go"
 
@@ -7458,6 +7527,17 @@ _gh_trust_root_hint() {
   echo "gh could not load Sigstore's trust root, so it checked nothing. Update gh, or allow access to tuf-repo-cdn.sigstore.dev and tuf-repo.github.com, then retry." >&2
 }
 
+# gh may not see the download, as when a sandbox gives it a /tmp of its own.
+_gh_download_hint() {
+  local who=""
+  if _gh_lacks_trust_root; then
+    _gh_trust_root_hint
+  elif [[ "$_GOS_ATTESTATION_DETAIL" == *"open local artifact"* ]]; then
+    ! _gos_is_root || who=" and only root can change"
+    echo "gh cannot open the downloaded file. Set TMPDIR to a directory gh can open${who}, then retry." >&2
+  fi
+}
+
 # Root must not write to the user's HOME, and without HOME gh writes to the shared
 # temp and current directories. Others fall back if their own cache fails.
 _gos_verify_release_attestation_isolating() {
@@ -7509,11 +7589,11 @@ cmd_self_verify() {
     return 1
   fi
 
-  tmp_dir=$(mktemp -d) || {
+  _gos_make_work_dir || {
     _gos_error "failed to create temp directory."
     return 1
   }
-  GOS_TMP_DIR="$tmp_dir"
+  tmp_dir="$GOS_TMP_DIR"
   checksums="${tmp_dir}/checksums.txt"
   release_url=$(_gos_release_asset_url "v${GOS_VERSION}" checksums.txt)
   _gos_json_enabled || echo "Fetching the checksums of gos v${GOS_VERSION}..."
@@ -8942,11 +9022,11 @@ cmd_self_update() {
   _gos_acquire_lock "${script_path}.gos-lock" || return 1
 
   echo "Checking for the latest gos release..."
-  tmp_dir=$(mktemp -d) || {
+  _gos_make_work_dir || {
     _gos_error "failed to create temp directory."
     return 1
   }
-  GOS_TMP_DIR="$tmp_dir"
+  tmp_dir="$GOS_TMP_DIR"
   new_script="${tmp_dir}/gos.sh"
   checksums="${tmp_dir}/checksums.txt"
 
@@ -9017,7 +9097,7 @@ cmd_self_update() {
       ;;
     failed)
       _gos_fail verification "release attestation verification failed for gos v${new_version}${_GOS_ATTESTATION_DETAIL:+ (${_GOS_ATTESTATION_DETAIL})}. Aborting."
-      ! _gh_lacks_trust_root || _gh_trust_root_hint
+      _gh_download_hint
       return 1
       ;;
     *)
@@ -9983,9 +10063,9 @@ cmd_doctor() {
 
   if [ -n "$GOS_DOWNLOAD_MIRROR" ]; then
     if mirror_error=$(_gos_validate_mirror 2>&1); then
-      _gos_doctor_check "ok" "mirror" "archive downloads use ${GOS_DOWNLOAD_MIRROR}"
+      _gos_doctor_check "ok" "mirror" "custom HTTPS mirror configured via GOS_DOWNLOAD_MIRROR (value hidden)"
     else
-      _gos_doctor_check "problem" "mirror" "$mirror_error" "Set GOS_DOWNLOAD_MIRROR to an https:// URL or unset it."
+      _gos_doctor_check "problem" "mirror" "$mirror_error" "Set GOS_DOWNLOAD_MIRROR to an https:// base URL without a query or fragment, or unset it."
     fi
   fi
 
@@ -10079,7 +10159,7 @@ cmd_doctor() {
       _gos_doctor_check "ok" "verify-policy" "GOS_VERIFY is valid"
     elif [ "${GOS_REQUIRE_SUMDB_SIGNATURE:-}" = "1" ]; then
       _gos_doctor_check "problem" "verify-policy" "GOS_REQUIRE_SUMDB_SIGNATURE=1 but python3 is missing or does not work" "$_GOS_SUMDB_PYTHON_HINT"
-    elif [ "$(_gos_sumdb_base_url)" != "https://sum.golang.org" ]; then
+    elif [ "$(_gos_url_host "$(_gos_sumdb_base_url)")" != "sum.golang.org" ]; then
       _gos_doctor_check "warn" "verify-policy" "GOS_SUMDB_URL is not authenticated: its signature cannot be checked without a working python3" "$_GOS_SUMDB_PYTHON_HINT"
     else
       _gos_doctor_check "ok" "verify-policy" "GOS_VERIFY is valid; the sumdb signature will not be checked without a working python3"
@@ -10106,16 +10186,13 @@ cmd_doctor() {
     _gos_doctor_check "problem" "attestation-policy" "$attestation_policy_error" "Unset GOS_REQUIRE_ATTESTATION or set it to 0 or 1."
   fi
 
-  # Actually hash a throwaway file (not "$0", which is "bash" under curl | bash),
-  # so a present-but-broken tool — a shasum missing a Perl module, a wrong-arch
-  # binary — is caught here instead of only when an install later fails.
-  local hash_probe hash_out hash_hex_pattern='^[0-9a-fA-F]{64}$'
-  hash_probe=$(mktemp -t gos.XXXXXX 2>/dev/null) || hash_probe=""
-  hash_out=""
-  if [ -n "$hash_probe" ]; then
-    printf 'gos' >"$hash_probe"
-    hash_out=$(_gos_sha256 "$hash_probe" 2>/dev/null) || hash_out=""
-    rm -f "$hash_probe"
+  # Actually hash something, so a present-but-broken tool — a shasum missing a
+  # Perl module, a wrong-arch binary — is caught here instead of only when an
+  # install later fails.
+  local hash_tool hash_out="" hash_hex_pattern='^[0-9a-fA-F]{64}$'
+  if hash_tool=$(_gos_sha256_tool); then
+    # shellcheck disable=SC2086
+    hash_out=$(printf 'gos' | $hash_tool 2>/dev/null | cut -d' ' -f1) || hash_out=""
   fi
   if [[ "$hash_out" =~ $hash_hex_pattern ]]; then
     _gos_doctor_check "ok" "checksum-hash" "SHA256 hash tool is available"
@@ -10896,7 +10973,7 @@ GOS_INSTALL_DIR|gos|/usr/local/go|Where Go gets installed. Override to install w
 GOS_VERSIONS_DIR|gos|unset|Opt-in side-by-side layout (e.g. $HOME/.gos/versions). Each version installs to $GOS_VERSIONS_DIR/go<version> and GOS_INSTALL_DIR becomes a symlink to the active one, so switching is instant. The versions root must not be /, equal to, or inside GOS_INSTALL_DIR. Requires symlink support (macOS, Linux, WSL).
 GOS_CACHE_DIR|gos|$XDG_CACHE_HOME/gos or $HOME/.cache/gos|Where verified Go archives, resumable partial downloads, and discovery-only feed metadata are cached. Must be an absolute path. Clear it with gos prune.
 GOS_ARCH|gos|auto-detected|Override the target Go architecture (amd64, arm64, 386, armv6l, ppc64le, ppc64, s390x, riscv64, loong64). By default gos detects the architecture from uname -m, and selects arm64 on macOS when running under Rosetta 2, or amd64 on Apple Silicon for Go releases before 1.16, which have no arm64 build. When set, gos install, gos use and gos latest replace an installed version of another architecture, while gos run, gos each and gos bisect refuse it with exit 2.
-GOS_DOWNLOAD_MIRROR|gos|unset|HTTPS base URL to download Go archives from (e.g. https://golang.google.cn/dl behind restrictive networks). Checksums are still resolved from go.dev, and mirror downloads fail closed when they cannot be verified.
+GOS_DOWNLOAD_MIRROR|gos|unset|HTTPS base URL to download Go archives from (e.g. https://golang.google.cn/dl behind restrictive networks). Checksums are still resolved from go.dev, and mirror downloads fail closed when they cannot be verified. Must not contain a query, fragment, or spaces; a user:password@ is visible to other local users in ps.
 GOS_REQUIRE_CHECKSUM|gos,install.sh,install.ps1|unset|Checksum verification is fail-closed by default in gos. Set to 1 to enforce strict verification explicitly (disallowing GOS_ALLOW_UNVERIFIED=1) and to make unpinned install.sh/install.ps1 runs fail closed. Set to feed to additionally require the digest to come from the go.dev downloads feed (cross-origin), rejecting the same-origin .sha256 fallback.
 GOS_ALLOW_UNVERIFIED|gos|unset|Set to 1 to allow installing an archive when checksum metadata or a local SHA256 tool is unavailable. Cannot be combined with GOS_REQUIRE_CHECKSUM; never applies to GOS_DOWNLOAD_MIRROR, gos verify, or gos self-update.
 GOS_VERIFY|gos|unset|Optional independent toolchain verification mode for Go 1.21+. Set to sumdb to fetch the h1: dirhash over HTTPS from sum.golang.org and verify the proxy.golang.org toolchain module zip and extracted files byte-for-byte before activation and during gos verify. With python3, also checks the Ed25519 signature of sum.golang.org and that the record is in the signed tree; without it, gos says that the signature was not checked. Fails closed with exit 4 on any mismatch or fetch error.

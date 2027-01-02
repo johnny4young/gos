@@ -127,6 +127,7 @@ set -euo pipefail
 if [ -n "${GOS_TEST_CURL_ARGS_LOG:-}" ]; then
   printf '%s\n' "$*" >>"$GOS_TEST_CURL_ARGS_LOG"
 fi
+[ -z "${GOS_TEST_TMPDIR_LOG:-}" ] || printf '%s\n' "${TMPDIR:-}" >"$GOS_TEST_TMPDIR_LOG"
 
 output=""
 url=""
@@ -161,7 +162,7 @@ if [ "${GOS_TEST_DOWNLOAD_MODE:-ok}" = "fail-all" ]; then
 fi
 
 case "$url" in
-  https://mirror.test.invalid/dl/go*)
+  https://mirror.test.invalid/dl/go* | https://ci-user:*@mirror.test.invalid/dl/go*)
     if [ "${GOS_TEST_DOWNLOAD_MODE:-ok}" = "fail-archives" ]; then
       echo "archive download disabled" >&2
       exit 1

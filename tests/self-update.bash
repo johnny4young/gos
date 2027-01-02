@@ -233,6 +233,43 @@ for command in self-update self-verify; do
 done
 pass "root self-update and self-verify keep gh's cache in a temporary directory"
 
+# The download path and the TMPDIR of child tools show where a run works.
+owner_bin="${test_root}/owner-bin"
+mkdir -p "$owner_bin"
+write_fake_owner_stat "$owner_bin"
+for command in self-update self-verify verify; do
+  for scenario in user root-only nonroot not-a-dir shared-tmp; do
+    name="${command} with a ${scenario} TMPDIR"
+    new_gh_cache_case "tmpdir-${command}-${scenario}"
+    if [ "$command" = "verify" ]; then
+      run_gos "$case_dir" bash "$script" install 1.21.6
+      assert_status 0 "$status" "${name} setup" "$output"
+    fi
+    set_tmpdir_scenario "$scenario" "$case_dir" || continue
+    sha=""
+    [ "$command" != "self-verify" ] || sha="$(printf 'a%.0s' {1..64})"
+    TMPDIR="$tmpdir" GOS_TEST_UID="$uid" GOS_TEST_USER_DIR="$user_dir" GOS_TEST_SHA256_VALUE="$sha" \
+      GOS_TEST_CACHE_DIR="${case_dir}/empty-cache" GOS_TEST_SELFUPDATE_SCRIPT="${case_dir}/release-gos.sh" \
+      run_gos "$case_dir" env PATH="${owner_bin}:${id_bin}:${gh_bin}:${fake_bin}:${original_path}" \
+      GOS_TEST_GH_LOG="${case_dir}/gh.log" GOS_TEST_TMPDIR_LOG="${case_dir}/tmpdir.log" \
+      bash "${case_dir}/app/gos" "$command"
+    assert_status 0 "$status" "$name" "$output"
+    assert_tmpdir_scenario "$output" "$(cat "${case_dir}/curl-args.log")" "$(cat "${case_dir}/tmpdir.log")" "$name"
+  done
+done
+pass "root self-update, self-verify and verify work only where root alone can change files"
+
+for uid in 0 1000; do
+  new_gh_cache_case "unreadable-${uid}"
+  root_note=""
+  [ "$uid" != "0" ] || root_note=" and only root can change"
+  GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID="$uid" \
+    run_self_update_with_gh "$case_dir" unreadable "" "${case_dir}/app/gos" "${case_dir}/release-gos.sh"
+  assert_status 4 "$status" "self-update as uid ${uid} whose gh cannot open the download" "$output"
+  assert_contains "$output" "Set TMPDIR to a directory gh can open${root_note}, then retry." "self-update TMPDIR hint as uid ${uid}"
+done
+pass "self-update says which TMPDIR helps a gh that cannot open the download"
+
 new_gh_cache_case "fallback"
 GOS_TEST_EXTRA_PATH="$id_bin" GOS_TEST_UID=1000 GOS_TEST_CALLER_CACHE="${case_dir}/caller-cache" \
   GOS_TEST_GH_ENV_LOG="${case_dir}/gh-env.log" \

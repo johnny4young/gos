@@ -16,11 +16,18 @@ run_gos "$case_dir" bash "$script" doctor --json
 [ "$status" -eq 0 ] || fail "doctor --json failed: ${output}"
 assert_json "$output" "doctor --json"
 assert_contains "$output" '"status":"ok"' "doctor json"
-assert_contains "$output" '"name":"checksum-hash"' "doctor json checks"
+assert_contains "$output" '"name":"checksum-hash","status":"ok"' "doctor json checks"
 assert_contains "$output" '"name":"residue","status":"ok"' "doctor json residue check"
 assert_contains "$output" '"name":"lock","status":"ok"' "doctor json lock check"
 assert_contains "$output" '"name":"gotoolchain","status":"ok"' "doctor gotoolchain ok without override"
 assert_not_contains "$output" '"name":"proxy"' "doctor omits the proxy check without proxy variables"
+mkdir -p "${case_dir}/no-mktemp"
+printf '#!/bin/sh\nexit 1\n' >"${case_dir}/no-mktemp/mktemp"
+chmod +x "${case_dir}/no-mktemp/mktemp"
+run_gos "$case_dir" env PATH="${case_dir}/no-mktemp:${fake_bin}:${original_path}" bash "$script" doctor --json
+assert_contains "$output" '"name":"checksum-hash","status":"ok"' "doctor checks the SHA256 tool without a temporary file"
+GOS_TEST_SHA256_FAIL=1 run_gos "$case_dir" bash "$script" doctor --json
+assert_contains "$output" '"name":"checksum-hash","status":"problem"' "doctor reports a SHA256 tool that fails"
 HTTPS_PROXY="http://proxy.corp.test:3128" run_gos "$case_dir" bash "$script" doctor --json
 [ "$status" -eq 0 ] || fail "doctor with HTTPS_PROXY set must not fail: ${output}"
 assert_contains "$output" '"name":"proxy","status":"ok"' "doctor proxy check"
@@ -528,6 +535,35 @@ assert_not_contains "$output" '"name":"proxy"' "wget ignores curl-only proxy var
 GOS_TEST_DOWNLOADER=wget https_proxy=http://lower.invalid run_gos "$case_dir" bash "$script" doctor --json
 assert_contains "$output" 'configured via https_proxy' "wget lowercase HTTPS proxy"
 pass "doctor hides proxy secrets and reports downloader-specific HTTPS configuration"
+
+for mode in text json; do
+  args=()
+  [ "$mode" != json ] || args=(--json)
+  GOS_TEST_MIRROR='https://ci-user:s3cr3t@mirror.corp.invalid/secret-path/dl' \
+    run_gos "$case_dir" bash "$script" doctor ${args[@]+"${args[@]}"}
+  for hidden in s3cr3t ci-user mirror.corp.invalid secret-path; do
+    assert_not_contains "$output" "$hidden" "${mode} valid mirror hides ${hidden}"
+  done
+  assert_contains "$output" 'custom HTTPS mirror configured via GOS_DOWNLOAD_MIRROR (value hidden)' "${mode} valid mirror message"
+  if [ "$mode" = json ]; then
+    assert_contains "$output" '"name":"mirror","status":"ok"' "json valid mirror status"
+  fi
+  for bad_mirror in \
+    'https://ci-user:s3cr3t@mirror.corp.invalid/dl?token=s3cr3t' \
+    $'https://mirror.corp.invalid/dl\033[31m'; do
+    GOS_TEST_MIRROR="$bad_mirror" \
+      run_gos "$case_dir" bash "$script" doctor ${args[@]+"${args[@]}"}
+    assert_status 1 "$status" "${mode} invalid mirror reports doctor problem" "$output"
+    for hidden in s3cr3t ci-user mirror.corp.invalid; do
+      assert_not_contains "$output" "$hidden" "${mode} invalid mirror hides ${hidden}"
+    done
+    assert_contains "$output" 'Set GOS_DOWNLOAD_MIRROR to an https:// base URL without a query or fragment, or unset it.' "${mode} invalid mirror fix hint"
+    if [ "$mode" = json ]; then
+      assert_contains "$output" '"name":"mirror","status":"problem"' "json invalid mirror status"
+    fi
+  done
+done
+pass "doctor hides valid and invalid GOS_DOWNLOAD_MIRROR values in text and JSON"
 
 case_dir="${test_root}/doctor-rosetta"
 mkdir -p "${case_dir}/go/bin" "${case_dir}/go/pkg/tool/darwin_amd64"
