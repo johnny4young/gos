@@ -137,11 +137,99 @@ done
 pass "sumdb lookup parser extracts exact h1: and rejects malformed responses"
 
 # '@' and ':' are legal in a path, and IPv6 hosts and ports stay valid.
-for good_url in "https://corp.example/@team/go@v1" "https://corp.example:8443/a:b" "https://[::1]:8443"; do
+for good_url in "https://corp.example/@team/go@v1" "https://corp.example:8443/a:b" "https://[::1]:8443" "https://[fe80::1%25en0]:8443"; do
   bash -c '. "$1"; _gos_validate_sumdb_endpoint GOS_GOPROXY_URL "$2"' bash "$sourceable_script" "$good_url" \
     || fail "valid endpoint URL was rejected: ${good_url}"
 done
 pass "sumdb endpoint validation accepts '@' in paths, ports, and IPv6 hosts"
+
+# Percent-encoded hosts, backslashes, and control bytes are rejected before any
+# host comparison, and public-host/endpoint helpers normalize case, default
+# ports (including leading zeros), and a single trailing DNS root dot.
+bash -c '
+  set -euo pipefail
+  . "$1"
+
+  for bad_url in \
+    "https://sum%2egolang.org" \
+    "https://sum.golang.org\\foo" \
+    "https://sum.golang.org/a"$'\''\033'\''"b"; do
+    out=$(_gos_validate_sumdb_endpoint GOS_SUMDB_URL "$bad_url" 2>&1) && {
+      echo "accepted invalid URL: ${bad_url}" >&2
+      exit 1
+    }
+    case "$out" in
+      *"$bad_url"*) echo "echoed rejected URL" >&2; exit 1 ;;
+    esac
+  done
+
+  # Non-C locale must still ASCII-fold I -> i (not dotless i).
+  folded=$(env -u LC_ALL LANG=tr_TR.UTF-8 bash -c '\''. "$1"; _gos_url_normalized_host "HTTPS://SUM.GOLANG.ORG.:0443/"'\'' bash "$1")
+  [ "$folded" = "sum.golang.org" ] || { echo "tr_TR host fold failed: ${folded}" >&2; exit 1; }
+  folded_i=$(env -u LC_ALL LANG=tr_TR.UTF-8 bash -c '\''. "$1"; _gos_url_normalized_host "https://API.EXAMPLE.COM:443"'\'' bash "$1")
+  [ "$folded_i" = "api.example.com" ] || { echo "tr_TR I fold failed: ${folded_i}" >&2; exit 1; }
+  [ "$(_gos_url_normalized_host "https://[::1]:443")" = "[::1]" ] || { echo "IPv6 host mismatch" >&2; exit 1; }
+  [ "$(_gos_url_normalized_host "https://[FE80::1%25EN0]:8443/p")" = "[fe80::1%25en0]" ] || { echo "IPv6 zone host mismatch" >&2; exit 1; }
+  ! _gos_url_normalized_host "https://user@sum.golang.org" >/dev/null || { echo "accepted userinfo" >&2; exit 1; }
+  ! _gos_url_normalized_host "https://[::1" >/dev/null || { echo "accepted unclosed IPv6" >&2; exit 1; }
+  ! _gos_url_normalized_host "https://sum.golang.org:port" >/dev/null || { echo "accepted non-numeric port" >&2; exit 1; }
+
+  for pub_url in \
+    "https://sum.golang.org" \
+    "https://SUM.GOLANG.ORG" \
+    "https://Sum.GoLang.Org/" \
+    "https://sum.golang.org:443" \
+    "https://sum.golang.org:0443" \
+    "https://sum.golang.org." \
+    "https://SUM.GOLANG.ORG.:443///" \
+    "https://sum.golang.org/prefix" \
+    "https://sum.golang.org:8443" \
+    "https://PROXY.GOLANG.ORG.:0443/" \
+    "https://proxy.golang.org/prefix"; do
+    _gos_is_public_host "$pub_url" sum.golang.org proxy.golang.org \
+      || { echo "expected public host: ${pub_url}" >&2; exit 1; }
+  done
+
+  for custom_url in \
+    "https://sumdb.corp.example" \
+    "https://sum.golang.org.corp.example" \
+    "https://evil-sum.golang.org" \
+    "https://sub.sum.golang.org" \
+    "https://sumdb.corp.example/@team/db" \
+    "https://[::1]:443" \
+    "https://[fe80::1%25en0]:8443" \
+    "https://sum.golang.org.."; do
+    ! _gos_is_public_host "$custom_url" sum.golang.org proxy.golang.org \
+      || { echo "unexpected public host: ${custom_url}" >&2; exit 1; }
+  done
+
+  for pub_ep in \
+    "https://sum.golang.org" \
+    "https://SUM.GOLANG.ORG" \
+    "https://Sum.GoLang.Org/" \
+    "https://sum.golang.org:443" \
+    "https://sum.golang.org:0443" \
+    "https://sum.golang.org." \
+    "https://SUM.GOLANG.ORG.:443///" \
+    "https://SUM.GOLANG.ORG.:0443/"; do
+    _gos_is_public_endpoint "$pub_ep" sum.golang.org \
+      || { echo "expected public endpoint: ${pub_ep}" >&2; exit 1; }
+  done
+
+  for non_ep in \
+    "https://sum.golang.org/prefix" \
+    "https://sum.golang.org:8443" \
+    "https://sum.golang.org:443/prefix" \
+    "https://proxy.golang.org" \
+    "https://sumdb.corp.example" \
+    "https://sum.golang.org.corp.example" \
+    "https://[::1]:443"; do
+    ! _gos_is_public_endpoint "$non_ep" sum.golang.org \
+      || { echo "unexpected public endpoint: ${non_ep}" >&2; exit 1; }
+  done
+' bash "$sourceable_script" \
+  || fail "sumdb host/endpoint normalization unit checks failed"
+pass "sumdb host/endpoint normalization handles case, default ports, trailing dots, IPv6, and rejects %/\\ and control bytes"
 
 # ---- Fixture builder for real tar.gz + module zip + sumdb lookup ------------
 
@@ -486,7 +574,24 @@ done
 printf '%s\n' "$url" >>"$GOS_TEST_URL_LOG"
 printf '%s%s\n' "$url" "$netrc" >>"${GOS_TEST_URL_LOG%.log}-netrc.log"
 
-case "$url" in
+dispatch_url="$url"
+case "$dispatch_url" in
+  https://*)
+    _rest="${dispatch_url#https://}"
+    _auth="${_rest%%/*}"
+    _path="${_rest#"$_auth"}"
+    _host="${_auth%%:*}"
+    _host="$(printf '%s' "$_host" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+    _host="${_host%.}"
+    case "$_host" in
+      sum.golang.org | proxy.golang.org)
+        dispatch_url="https://${_host}${_path}"
+        ;;
+    esac
+    ;;
+esac
+
+case "$dispatch_url" in
   'https://go.dev/dl/?mode=json' | 'https://go.dev/dl/?mode=json&include=all')
     cat "${GOS_TEST_FIXTURES}/feed.json"
     ;;
@@ -494,7 +599,7 @@ case "$url" in
     pkg="${url##*/}"
     cp "${GOS_TEST_FIXTURES}/${pkg}" "$output"
     ;;
-  https://sum.golang.org/lookup/golang.org/toolchain@* | https://sumdb.corp.example/lookup/golang.org/toolchain@* | https://sumdb.corp.example/@team/db/lookup/golang.org/toolchain@*)
+  https://sum.golang.org/lookup/golang.org/toolchain@* | https://sum.golang.org/prefix/lookup/golang.org/toolchain@* | https://proxy.golang.org/lookup/golang.org/toolchain@* | https://sumdb.corp.example/lookup/golang.org/toolchain@* | https://sumdb.corp.example/@team/db/lookup/golang.org/toolchain@* | https://sum.golang.org.corp.example/lookup/golang.org/toolchain@*)
     if [ "${GOS_TEST_SUMDB_MODE:-ok}" = "fail" ]; then
       echo "curl: (22) The requested URL returned error: 503" >&2
       exit 22
@@ -508,7 +613,7 @@ case "$url" in
       head -c 2000000 /dev/zero
     fi
     ;;
-  https://sum.golang.org/tile/8/* | https://sumdb.corp.example/tile/8/* | https://sumdb.corp.example/@team/db/tile/8/*)
+  https://sum.golang.org/tile/8/* | https://sum.golang.org/prefix/tile/8/* | https://proxy.golang.org/tile/8/* | https://sumdb.corp.example/tile/8/* | https://sumdb.corp.example/@team/db/tile/8/* | https://sum.golang.org.corp.example/tile/8/*)
     tile="${url##*/tile/8/}"
     tile_file="${GOS_TEST_FIXTURES}/tile-${tile//\//_}"
     case "${GOS_TEST_TILE_MODE:-ok}:${tile}" in
@@ -536,7 +641,7 @@ case "$url" in
       *) cat "$tile_file" ;;
     esac
     ;;
-  https://proxy.golang.org/golang.org/toolchain/@v/*.zip | https://proxy.corp.example/golang.org/toolchain/@v/*.zip | https://proxy.corp.example/@team/go/golang.org/toolchain/@v/*.zip)
+  https://proxy.golang.org/golang.org/toolchain/@v/*.zip | https://proxy.golang.org/prefix/golang.org/toolchain/@v/*.zip | https://sum.golang.org/golang.org/toolchain/@v/*.zip | https://proxy.corp.example/golang.org/toolchain/@v/*.zip | https://proxy.corp.example/@team/go/golang.org/toolchain/@v/*.zip | https://proxy.golang.org.corp.example/golang.org/toolchain/@v/*.zip)
     if [ "${GOS_TEST_GOPROXY_MODE:-ok}" = "fail" ]; then
       echo "curl: (22) The requested URL returned error: 503" >&2
       exit 22
@@ -628,9 +733,14 @@ for bad_url in \
   "https://sum.golang.org evil" \
   "https://sum.golang.org?foo=1" \
   "https://sum.golang.org#frag" \
-  "https://sum.golang.org:port"; do
+  "https://sum.golang.org:port" \
+  "https://sum%2egolang.org" \
+  'https://sum.golang.org\foo' \
+  "https://sum.golang.org/a"$'\033'"b"; do
   GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="$bad_url" run_sumdb_gos "$case_dir" install 1.24.0
   assert_status 2 "$status" "malformed GOS_SUMDB_URL (${bad_url})" "$output"
+  [ "$bad_url" = "https://" ] || assert_not_contains "$output" "$bad_url" "malformed GOS_SUMDB_URL must not echo input"
+  [ ! -s "${case_dir}/urls.log" ] || fail "malformed GOS_SUMDB_URL must fail before network access"
 done
 
 GOS_TEST_VERIFY="bogus" run_sumdb_gos "$case_dir" doctor --json
@@ -761,6 +871,39 @@ done
 grep -qx "https://mirror.example/dl/go1.24.0.darwin-arm64.tar.gz" "${case_dir}/urls-netrc.log" \
   || fail "mirror download must not read netrc: $(cat "${case_dir}/urls-netrc.log")"
 pass "custom endpoints accept '@' in the path and only they read netrc"
+
+# Normalized variants of the public hosts (case, default port, leading-zero
+# port, trailing dot, custom port/path, or swapped public hosts) must never
+# pass --netrc-optional, while custom hosts with a public prefix still do.
+while IFS='|' read -r variant_name sumdb_variant proxy_variant; do
+  case_dir="${test_root}/sumdb-public-${variant_name}"
+  GOS_TEST_VERIFY="sumdb" \
+    GOS_TEST_SUMDB_URL="$sumdb_variant" \
+    GOS_TEST_GOPROXY_URL="$proxy_variant" \
+    run_sumdb_gos "$case_dir" install 1.24.0
+  assert_status 0 "$status" "public variant (${variant_name})" "$output"
+  ! grep -q ' netrc$' "${case_dir}/urls-netrc.log" \
+    || fail "public variant (${variant_name}) must not read netrc: $(cat "${case_dir}/urls-netrc.log")"
+done <<'CASES'
+upper-dot-zero-port|https://SUM.GOLANG.ORG.:0443///|https://PROXY.GOLANG.ORG.:443/
+prefix-and-alt-port|https://sum.golang.org/prefix|https://proxy.golang.org:8443
+swapped-public|https://proxy.golang.org|https://sum.golang.org
+CASES
+
+case_dir="${test_root}/sumdb-custom-prefix"
+GOS_TEST_VERIFY="sumdb" \
+  GOS_TEST_SUMDB_URL="https://sum.golang.org.corp.example" \
+  GOS_TEST_GOPROXY_URL="https://proxy.golang.org.corp.example" \
+  run_sumdb_gos "$case_dir" install 1.24.0
+assert_status 0 "$status" "custom host with public prefix" "$output"
+for endpoint_url in \
+  "https://sum.golang.org.corp.example/lookup/golang.org/toolchain@v0.0.1-go1.24.0.darwin-arm64" \
+  "https://sum.golang.org.corp.example/tile/8/0/001.p/44" \
+  "https://proxy.golang.org.corp.example/golang.org/toolchain/@v/v0.0.1-go1.24.0.darwin-arm64.zip"; do
+  grep -Fqx "${endpoint_url} netrc" "${case_dir}/urls-netrc.log" \
+    || fail "custom host with public prefix must read netrc: $(cat "${case_dir}/urls-netrc.log")"
+done
+pass "normalized public host variants never read netrc while custom hosts still do"
 
 # wget reads netrc by default, so it must be told not to for the public hosts.
 wget_bin="${test_root}/wget-bin"
@@ -1136,6 +1279,32 @@ if command -v jq >/dev/null 2>&1; then
     GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="https://sumdb.corp.example" run_sumdb_gos "$case_dir" install 1.24.0
     assert_status 0 "$status" "custom URL with ${python_state} python3" "$output"
     assert_contains "$output" "Warning: the hash from https://sumdb.corp.example is not authenticated" "custom URL warning with ${python_state} python3"
+
+    if [ "$python_state" = "missing" ]; then
+      # Equivalent spellings of https://sum.golang.org stay ok without python3.
+      case_dir="${test_root}/python-missing-public-norm"
+      GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="https://SUM.GOLANG.ORG.:0443/" run_sumdb_gos "$case_dir" doctor --json
+      assert_contains "$output" '"name":"verify-policy","status":"ok","message":"GOS_VERIFY is valid; the sumdb signature will not be checked' "doctor treats normalized public endpoint as default"
+      GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="https://SUM.GOLANG.ORG.:0443/" run_sumdb_gos "$case_dir" install 1.24.0
+      assert_status 0 "$status" "normalized public endpoint with missing python3" "$output"
+      assert_contains "$output" "The sumdb signature will not be checked (no usable python3)." "normalized public endpoint uses default notice"
+      assert_not_contains "$output" "is not authenticated" "normalized public endpoint does not warn as custom"
+      ! grep -q ' netrc$' "${case_dir}/urls-netrc.log" \
+        || fail "normalized public endpoint must not read netrc: $(cat "${case_dir}/urls-netrc.log")"
+
+      # Non-default path or port on sum.golang.org still warns without python3,
+      # while never reading ~/.netrc.
+      for nondefault_url in "https://sum.golang.org/prefix" "https://sum.golang.org:8443"; do
+        case_dir="${test_root}/python-missing-${nondefault_url##*/}"
+        GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="$nondefault_url" run_sumdb_gos "$case_dir" doctor --json
+        assert_contains "$output" '"name":"verify-policy","status":"warn"' "doctor warns on non-default public endpoint (${nondefault_url})"
+        GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_URL="$nondefault_url" run_sumdb_gos "$case_dir" install 1.24.0
+        assert_status 0 "$status" "non-default public endpoint (${nondefault_url}) with missing python3" "$output"
+        assert_contains "$output" "Warning: the hash from ${nondefault_url} is not authenticated" "non-default public endpoint warns (${nondefault_url})"
+        ! grep -q ' netrc$' "${case_dir}/urls-netrc.log" \
+          || fail "non-default public endpoint (${nondefault_url}) must not read netrc: $(cat "${case_dir}/urls-netrc.log")"
+      done
+    fi
 
     case_dir="${test_root}/python-${python_state}-strict"
     GOS_TEST_VERIFY="sumdb" GOS_TEST_REQUIRE_SIGNATURE=1 run_sumdb_gos "$case_dir" install 1.24.0

@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **Security:** `GOS_SUMDB_URL` and `GOS_GOPROXY_URL` now normalize hostname case, port, path, and trailing DNS root dots (and reject percent-encoded or backslash hostnames and control bytes at preflight) so non-canonical spellings of `sum.golang.org` and `proxy.golang.org` never read `~/.netrc` or trigger false custom-endpoint warnings without `python3`.
 - **Security:** `scripts/update-homebrew-tap.sh` now keeps `StrictHostKeyChecking=yes` by falling back to GitHub's pinned SSH host keys when `api.github.com/meta` is unreachable (removing the `accept-new` fallback), and skips with a warning instead of downgrading the Homebrew tap when an older release is republished.
 
 ## [1.14.0] - 2026-12-25
