@@ -24,14 +24,350 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 0
 fi
 
-# Fixtures are signed with a test seed, so the scripts under test trust its key.
-# Only the known-answer test uses the production key.
+# Fixtures are signed with test seeds, so the scripts under test trust their
+# keys. Only the known-answer test uses the production keys.
 production_lib="${test_root}/gos-production-lib.sh"
 sed '$d' "$script" >"$production_lib"
 test_sumdb_key="sum.golang.org+1164c9b7+AYqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29c"
+signer_dir="${test_root}/signer"
+mkdir -p "$signer_dir"
+cat >"${signer_dir}/mldsa_signer.py" <<'MLDSA_SIGNER_PY'
+import base64
+import hashlib
+
+Q = 8380417
+K, L, D, ETA, TAU, BETA = 4, 4, 13, 2, 39, 78
+GAMMA1, GAMMA2, OMEGA = 1 << 17, (Q - 1) // 88, 80
+INV256 = pow(256, Q - 2, Q)
+
+# Direct inverse NTT basis and Kronecker-substitution polynomial multiplication
+# in Z_q[X]/(X^256 + 1), sharing no NTT/INTT code with the verifier in gos.sh.
+_ZETA_POW = [1] * 512
+for _i in range(1, 512):
+    _ZETA_POW[_i] = (_ZETA_POW[_i - 1] * 1753) % Q
+_EXPS = [(2 * int(f"{i:08b}"[::-1], 2) + 1) for i in range(256)]
+_BITS = 64
+_MASK = (1 << _BITS) - 1
+
+
+def _direct_intt(f_hat):
+    out = [0] * 256
+    for j in range(256):
+        acc = 0
+        for i in range(256):
+            acc += f_hat[i] * _ZETA_POW[(-j * _EXPS[i]) & 511]
+        out[j] = (acc % Q) * INV256 % Q
+    return out
+
+
+def _poly_mul(a, b):
+    pa = 0
+    pb = 0
+    for i in range(255, -1, -1):
+        pa = (pa << _BITS) | (a[i] % Q)
+        pb = (pb << _BITS) | (b[i] % Q)
+    prod = pa * pb
+    res = [0] * 256
+    for i in range(256):
+        lo = (prod >> (_BITS * i)) & _MASK
+        hi = (prod >> (_BITS * (i + 256))) & _MASK
+        res[i] = (lo - hi) % Q
+    return res
+
+
+def _poly_add(a, b):
+    return [(x + y) % Q for x, y in zip(a, b)]
+
+
+def _poly_sub(a, b):
+    return [(x - y) % Q for x, y in zip(a, b)]
+
+
+def _center(x):
+    x %= Q
+    return x - Q if x > Q // 2 else x
+
+
+def _inf_norm(vec):
+    return max(abs(_center(c)) for poly in vec for c in poly)
+
+
+def _expand_a_coeff(rho):
+    mat = []
+    for r in range(K):
+        row = []
+        for s in range(L):
+            xof = hashlib.shake_128(rho + bytes([s, r]))
+            buf_len = 1024
+            buf = xof.digest(buf_len)
+            poly = []
+            pos = 0
+            while len(poly) < 256:
+                if pos + 3 > buf_len:
+                    buf_len *= 2
+                    buf = xof.digest(buf_len)
+                v = buf[pos] | (buf[pos + 1] << 8) | ((buf[pos + 2] & 0x7F) << 16)
+                pos += 3
+                if v < Q:
+                    poly.append(v)
+            row.append(_direct_intt(poly))
+        mat.append(row)
+    return mat
+
+
+def _expand_s(rho_prime):
+    polys = []
+    for nonce in range(L + K):
+        xof = hashlib.shake_256(rho_prime + nonce.to_bytes(2, "little"))
+        buf_len = 256
+        buf = xof.digest(buf_len)
+        poly = []
+        pos = 0
+        while len(poly) < 256:
+            if pos >= buf_len:
+                buf_len *= 2
+                buf = xof.digest(buf_len)
+            b = buf[pos]
+            pos += 1
+            for nib in (b & 0x0F, b >> 4):
+                if nib < 15 and len(poly) < 256:
+                    poly.append((ETA - (nib % 5)) % Q)
+        polys.append(poly)
+    return polys[:L], polys[L:]
+
+
+def _power2round(poly):
+    r1, r0 = [], []
+    half = 1 << (D - 1)
+    mod = 1 << D
+    for x in poly:
+        x %= Q
+        lo = x & (mod - 1)
+        if lo > half:
+            lo -= mod
+        r1.append((x - lo) >> D)
+        r0.append(lo % Q)
+    return r1, r0
+
+
+def _decompose_coeff(r):
+    rp = r % Q
+    r0 = rp % (2 * GAMMA2)
+    if r0 > GAMMA2:
+        r0 -= 2 * GAMMA2
+    if rp - r0 == Q - 1:
+        return 0, r0 - 1
+    return (rp - r0) // (2 * GAMMA2), r0
+
+
+def _make_hint_coeff(z, r):
+    r1, _ = _decompose_coeff(r)
+    v1, _ = _decompose_coeff(r + z)
+    return 1 if r1 != v1 else 0
+
+
+def _pack_t1(t1):
+    out = bytearray()
+    for poly in t1:
+        for i in range(0, 256, 4):
+            a, b, c, d = poly[i], poly[i + 1], poly[i + 2], poly[i + 3]
+            out.append(a & 0xFF)
+            out.append(((a >> 8) | (b << 2)) & 0xFF)
+            out.append(((b >> 6) | (c << 4)) & 0xFF)
+            out.append(((c >> 4) | (d << 6)) & 0xFF)
+            out.append((d >> 2) & 0xFF)
+    return bytes(out)
+
+
+def _pack_w1(w1):
+    out = bytearray()
+    for poly in w1:
+        for i in range(0, 256, 4):
+            a, b, c, d = poly[i], poly[i + 1], poly[i + 2], poly[i + 3]
+            out.append(a | ((b & 0x03) << 6))
+            out.append((b >> 2) | ((c & 0x0F) << 4))
+            out.append((c >> 4) | (d << 2))
+    return bytes(out)
+
+
+def _pack_z(z):
+    out = bytearray()
+    for poly in z:
+        vals = [GAMMA1 - _center(x) for x in poly]
+        for i in range(0, 256, 4):
+            a, b, c, d = vals[i], vals[i + 1], vals[i + 2], vals[i + 3]
+            out.append(a & 0xFF)
+            out.append((a >> 8) & 0xFF)
+            out.append(((a >> 16) | ((b & 0x3F) << 2)) & 0xFF)
+            out.append((b >> 6) & 0xFF)
+            out.append(((b >> 14) | ((c & 0x0F) << 4)) & 0xFF)
+            out.append((c >> 4) & 0xFF)
+            out.append(((c >> 12) | ((d & 0x03) << 6)) & 0xFF)
+            out.append((d >> 2) & 0xFF)
+            out.append((d >> 10) & 0xFF)
+    return bytes(out)
+
+
+def _pack_hints(h):
+    out = bytearray(OMEGA + K)
+    idx = 0
+    for i in range(K):
+        for j in range(256):
+            if h[i][j]:
+                out[idx] = j
+                idx += 1
+        out[OMEGA + i] = idx
+    return bytes(out)
+
+
+def _expand_mask(rho_pp, kappa):
+    vec = []
+    for r in range(L):
+        buf = hashlib.shake_256(rho_pp + (kappa + r).to_bytes(2, "little")).digest(576)
+        poly = []
+        off = 0
+        for _ in range(64):
+            b0, b1, b2, b3, b4, b5, b6, b7, b8 = buf[off : off + 9]
+            off += 9
+            vals = (
+                b0 | (b1 << 8) | ((b2 & 0x03) << 16),
+                (b2 >> 2) | (b3 << 6) | ((b4 & 0x0F) << 14),
+                (b4 >> 4) | (b5 << 4) | ((b6 & 0x3F) << 12),
+                (b6 >> 6) | (b7 << 2) | (b8 << 10),
+            )
+            for v in vals:
+                poly.append((GAMMA1 - v) % Q)
+        vec.append(poly)
+    return vec
+
+
+def _sample_in_ball(c_tilde):
+    xof = hashlib.shake_256(c_tilde)
+    buf_len = 256
+    buf = xof.digest(buf_len)
+    signs = int.from_bytes(buf[:8], "little")
+    c = [0] * 256
+    pos = 8
+    for i in range(256 - TAU, 256):
+        while True:
+            if pos >= buf_len:
+                buf_len *= 2
+                buf = xof.digest(buf_len)
+            j = buf[pos]
+            pos += 1
+            if j <= i:
+                break
+        c[i] = c[j]
+        c[j] = Q - 1 if (signs & 1) else 1
+        signs >>= 1
+    return c
+
+
+class MLDSA44Key:
+    def __init__(self, seed, name="sum.golang.org"):
+        self.name = name
+        h = hashlib.shake_256(seed + bytes([K, L])).digest(128)
+        self.rho, rho_prime, self.k_key = h[:32], h[32:96], h[96:128]
+        self.a_mat = _expand_a_coeff(self.rho)
+        self.s1, self.s2 = _expand_s(rho_prime)
+        t = []
+        for r in range(K):
+            acc = list(self.s2[r])
+            for s in range(L):
+                acc = _poly_add(acc, _poly_mul(self.a_mat[r][s], self.s1[s]))
+            t.append(acc)
+        self.t1, self.t0 = [], []
+        for poly in t:
+            r1, r0 = _power2round(poly)
+            self.t1.append(r1)
+            self.t0.append(r0)
+        self.pub = self.rho + _pack_t1(self.t1)
+        self.tr = hashlib.shake_256(self.pub).digest(64)
+        self.id = hashlib.sha256(name.encode("utf-8") + b"\n\x06" + self.pub).digest()[:4]
+        self.verifier = f"{name}+{self.id.hex()}+{base64.b64encode(bytes([6]) + self.pub).decode()}"
+
+    def sign(self, msg, skip_z_bound=False):
+        mu = hashlib.shake_256(self.tr + b"\x00\x00" + msg).digest(64)
+        rho_pp = hashlib.shake_256(self.k_key + b"\x00" * 32 + mu).digest(64)
+        kappa = 0
+        while True:
+            y = _expand_mask(rho_pp, kappa)
+            kappa += L
+            w = []
+            for r in range(K):
+                acc = [0] * 256
+                for s in range(L):
+                    acc = _poly_add(acc, _poly_mul(self.a_mat[r][s], y[s]))
+                w.append(acc)
+            w1 = [[_decompose_coeff(x)[0] for x in poly] for poly in w]
+            c_tilde = hashlib.shake_256(mu + _pack_w1(w1)).digest(32)
+            c = _sample_in_ball(c_tilde)
+            z = [_poly_add(y[s], _poly_mul(c, self.s1[s])) for s in range(L)]
+            z_centered = [[_center(x) for x in poly] for poly in z]
+            z_max = max(abs(x) for poly in z_centered for x in poly)
+            z_min = min(x for poly in z_centered for x in poly)
+            if skip_z_bound:
+                if not (GAMMA1 - BETA <= z_max <= GAMMA1 and z_min >= -GAMMA1 + 1):
+                    continue
+            else:
+                if z_max >= GAMMA1 - BETA:
+                    continue
+            w_cs2 = [_poly_sub(w[r], _poly_mul(c, self.s2[r])) for r in range(K)]
+            r0_max = max(abs(_decompose_coeff(x)[1]) for poly in w_cs2 for x in poly)
+            if r0_max >= GAMMA2 - BETA:
+                continue
+            ct0 = [_poly_mul(c, self.t0[r]) for r in range(K)]
+            if _inf_norm(ct0) >= GAMMA2:
+                continue
+            h = []
+            h_count = 0
+            for r in range(K):
+                hr = [
+                    _make_hint_coeff((-ct0[r][j]) % Q, (w_cs2[r][j] + ct0[r][j]) % Q)
+                    for j in range(256)
+                ]
+                h_count += sum(hr)
+                h.append(hr)
+            if h_count > OMEGA:
+                continue
+            return c_tilde + _pack_z(z) + _pack_hints(h)
+
+    def sign_subtree(self, origin, size, root, ts=1770000000, skip_z_bound=False):
+        name_b = self.name.encode("utf-8")
+        msg = (
+            b"subtree/v1\n\x00"
+            + bytes([len(name_b)])
+            + name_b
+            + ts.to_bytes(8, "big")
+            + bytes([len(origin)])
+            + origin
+            + (0).to_bytes(8, "big")
+            + size.to_bytes(8, "big")
+            + root
+        )
+        return ts.to_bytes(8, "big") + self.sign(msg, skip_z_bound=skip_z_bound)
+MLDSA_SIGNER_PY
 script="${test_root}/gos.sh"
-sed "s|^_GOS_SUMDB_KEY=.*|_GOS_SUMDB_KEY='${test_sumdb_key}'|" "${repo_root}/gos.sh" >"$script"
-[ "$(grep -cF "$test_sumdb_key" "$script")" -eq 1 ] || fail "could not replace the sumdb verifier key"
+test_sumdb_mldsa_key="$(
+  python3 - "$signer_dir" "${repo_root}/gos.sh" "$script" "$test_sumdb_key" <<'PY'
+import re
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from mldsa_signer import MLDSA44Key
+
+mldsa_key = MLDSA44Key(b"\x01" * 32)
+assert mldsa_key.id.hex() == "6707c34d", mldsa_key.id.hex()
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    src = fh.read()
+src, n1 = re.subn(r"^_GOS_SUMDB_KEY=.*$", f"_GOS_SUMDB_KEY='{sys.argv[4]}'", src, flags=re.M)
+src, n2 = re.subn(r"^_GOS_SUMDB_MLDSA_KEY=.*$", f"_GOS_SUMDB_MLDSA_KEY='{mldsa_key.verifier}'", src, flags=re.M)
+assert n1 == 1 and n2 == 1, (n1, n2)
+with open(sys.argv[3], "w", encoding="utf-8") as fh:
+    fh.write(src)
+print(mldsa_key.verifier)
+PY
+)" || fail "could not replace the sumdb verifier keys"
 
 # Strip main "$@" so pure helpers can be unit-tested directly under Bash.
 sourceable_script="${test_root}/gos-lib.sh"
@@ -155,11 +491,11 @@ tile/8/3/000.p/4
 tile/8/2/002
 tile/8/1/760
 tile/8/0/x194/811
-tile/8/2/004.p/116
-tile/8/1/x001/140.p/249
-tile/8/0/x292/089.p/214
+tile/8/2/004.p/128
+tile/8/1/x001/152.p/251
+tile/8/0/x295/163.p/9
 TILES
-python3 - "$fixtures_dir" "$test_sumdb_key" "$deep_tiles" <<'PY'
+python3 - "$fixtures_dir" "$test_sumdb_key" "$deep_tiles" "$signer_dir" "$test_sumdb_mldsa_key" <<'PY'
 import base64
 import hashlib
 import io
@@ -316,6 +652,20 @@ key, other_key = Key(b"\x01" * 32), Key(b"\x02" * 32)
 verifier = f"sum.golang.org+{key.id.hex()}+{base64.b64encode(bytes([1]) + key.pub).decode()}"
 assert verifier == sys.argv[2], verifier
 
+sys.path.insert(0, sys.argv[4])
+from mldsa_signer import MLDSA44Key
+
+mldsa_key, other_mldsa_key = MLDSA44Key(b"\x01" * 32), MLDSA44Key(b"\x02" * 32)
+assert mldsa_key.verifier == sys.argv[5], mldsa_key.verifier
+_mldsa_cache = {}
+
+
+def mldsa_sig(signer, origin, size, root, ts=1770000000, skip_z_bound=False):
+    cache_key = (signer.id, ts, skip_z_bound, origin, size, root)
+    if cache_key not in _mldsa_cache:
+        _mldsa_cache[cache_key] = signer.sign_subtree(origin, size, root, ts=ts, skip_z_bound=skip_z_bound)
+    return _mldsa_cache[cache_key]
+
 
 # A tree of 300 records: a full and a partial tile at level 0, one at level 1.
 def node(a, b):
@@ -365,24 +715,42 @@ def write_lookup(name, record, record_id, note, sigs):
 note = tree_note()
 sig = key.sign(note)
 good = sig_line(key.id, sig)
-# The real database also signs with ML-DSA-44, under the same name.
-unknown = sig_line(b"\xc9\x87\x40\x7f", b"\x05" * 2420)
+mldsa_raw = mldsa_sig(mldsa_key, b"go.sum database tree", SIZE, root)
+mldsa_good = sig_line(mldsa_key.id, mldsa_raw)
+other_mldsa_raw = mldsa_sig(other_mldsa_key, b"go.sum database tree", SIZE, root)
+# Future or third-party cosigners under the same name are ignored.
+unknown = sig_line(b"\xaa\xbb\xcc\xdd", b"\x05" * 64)
 for mod_ver, record in records.items():
-    write_lookup(mod_ver, record, b"%d" % index[mod_ver], note, good + unknown)
+    write_lookup(mod_ver, record, b"%d" % index[mod_ver], note, good + mldsa_good + unknown)
 
 record, record_id = records[target], b"%d" % index[target]
 
 
+def default_sigs(note_bytes):
+    ed = sig_line(key.id, key.sign(note_bytes))
+    parts = note_bytes.split(b"\n")
+    if len(parts) == 4 and parts[3] == b"" and parts[0] == b"go.sum database tree":
+        if parts[1].isdigit() and len(parts[1]) <= 18 and str(int(parts[1])).encode() == parts[1]:
+            try:
+                decoded = base64.b64decode(parts[2], validate=True)
+            except Exception:
+                decoded = b""
+            if len(decoded) == 32 and base64.b64encode(decoded) == parts[2]:
+                ml = sig_line(mldsa_key.id, mldsa_sig(mldsa_key, parts[0], int(parts[1]), decoded))
+                return ed + ml
+    return ed
+
+
 def case(name, record=record, record_id=record_id, note=note, sigs=None):
-    write_lookup(f"{target}.{name}", record, record_id, note, sig_line(key.id, key.sign(note)) if sigs is None else sigs)
+    write_lookup(f"{target}.{name}", record, record_id, note, default_sigs(note) if sigs is None else sigs)
 
 
 extra_note = tree_note(extra=b"extra line\n\nanother\n")
-case("extra-line", note=extra_note)
+case("extra-line", note=extra_note, sigs=sig_line(key.id, key.sign(extra_note)) + mldsa_good)
 
 # A tree as large as the recorded one, with tiles at levels 0 to 3. Every hash
 # outside the path to the record is made up when a tile or the root needs it.
-DEEP_ID, DEEP_SIZE = 49871717, 74774998
+DEEP_ID, DEEP_SIZE = 49871717, 75561737
 
 
 def deep(lo, hi):
@@ -399,23 +767,27 @@ for path in open(sys.argv[3]).read().split():
     with open(os.path.join(out, "tile-" + path[len("tile/8/"):].replace("/", "_")), "wb") as tf:
         tf.write(b"".join(deep(i * unit, (i + 1) * unit) for i in range(start, start + width)))
 case("deep-tree", record_id=b"%d" % DEEP_ID, note=tree_note(b"%d" % DEEP_SIZE, deep(0, DEEP_SIZE)))
-# Only the first signature of a known key counts, as in Go's note package.
-case("repeated-signature", sigs=unknown + good + sig_line(key.id, other_key.sign(note)))
+# Only the first signature of each known key counts, as in Go's note package.
+case(
+    "repeated-signature",
+    sigs=unknown + good + sig_line(key.id, other_key.sign(note)) + mldsa_good + sig_line(mldsa_key.id, other_mldsa_raw),
+)
+case("mldsa-first", sigs=mldsa_good + unknown + good)
 
 forged = record.replace(record.split()[2], b"h1:" + base64.b64encode(b"\x07" * 32), 1)
 case("forged-hash", record=forged)
 case("other-id", record_id=b"289")
-case("other-root", note=tree_note(root=b"\x07" * 32), sigs=good)
-case("other-size", note=tree_note(size=b"301"), sigs=good)
-case("altered-signature", sigs=sig_line(key.id, sig[:40] + bytes([sig[40] ^ 1]) + sig[41:]))
+case("other-root", note=tree_note(root=b"\x07" * 32), sigs=good + mldsa_good)
+case("other-size", note=tree_note(size=b"301"), sigs=good + mldsa_good)
+case("altered-signature", sigs=sig_line(key.id, sig[:40] + bytes([sig[40] ^ 1]) + sig[41:]) + mldsa_good)
 case("no-signature", sigs=b"")
 case("unknown-signature", sigs=unknown)
 case("other-key", sigs=sig_line(other_key.id, other_key.sign(note)))
-case("other-key-forged-id", sigs=sig_line(key.id, other_key.sign(note)))
+case("other-key-forged-id", sigs=sig_line(key.id, other_key.sign(note)) + mldsa_good)
 case("other-name", sigs=sig_line(key.id, sig, "sum.example.com"))
-case("invalid-then-valid", sigs=sig_line(key.id, other_key.sign(note)) + good)
-case("malformed-line", sigs=good + b"- not a signature\n")
-case("cut-signatures", sigs=(good + unknown)[:-1])
+case("invalid-then-valid", sigs=sig_line(key.id, other_key.sign(note)) + good + mldsa_good)
+case("malformed-line", sigs=good + mldsa_good + b"- not a signature\n")
+case("cut-signatures", sigs=(good + mldsa_good + unknown)[:-1])
 case("control-byte", note=tree_note(extra=b"extra\x01line\n"))
 case("bad-utf8", note=tree_note(extra=b"extra\xffline\n"))
 case("padded-id", record_id=b"0" + record_id)
@@ -429,10 +801,92 @@ with open(os.path.join(out, f"{target}.no-note.lookup"), "wb") as lf:
 
 # These satisfy the verification equation, but are not its only valid encoding.
 high_s = (int.from_bytes(sig[32:], "little") + L).to_bytes(32, "little")
-case("high-s", sigs=sig_line(key.id, sig[:32] + high_s))
-case("trailing-byte", sigs=sig_line(key.id, sig + b"\x00"))
-case("point-above-p", sigs=sig_line(key.id, key.sign(note, (P + 1).to_bytes(32, "little"))))
-case("point-negative-zero", sigs=sig_line(key.id, key.sign(note, (1 | 1 << 255).to_bytes(32, "little"))))
+case("high-s", sigs=sig_line(key.id, sig[:32] + high_s) + mldsa_good)
+case("trailing-byte", sigs=sig_line(key.id, sig + b"\x00") + mldsa_good)
+case("point-above-p", sigs=sig_line(key.id, key.sign(note, (P + 1).to_bytes(32, "little"))) + mldsa_good)
+case("point-negative-zero", sigs=sig_line(key.id, key.sign(note, (1 | 1 << 255).to_bytes(32, "little"))) + mldsa_good)
+
+# ML-DSA-44 threat-model, protocol, and FIPS 204 non-malleability cases.
+alt_root_note = tree_note(root=b"\x07" * 32)
+case("mldsa-other-root", note=alt_root_note, sigs=sig_line(key.id, key.sign(alt_root_note)) + mldsa_good)
+alt_size_note = tree_note(size=b"301")
+case("mldsa-other-size", note=alt_size_note, sigs=sig_line(key.id, key.sign(alt_size_note)) + mldsa_good)
+case("missing-mldsa", sigs=good)
+case("missing-ed25519", sigs=mldsa_good)
+case("altered-mldsa", sigs=good + sig_line(mldsa_key.id, mldsa_raw[:50] + bytes([mldsa_raw[50] ^ 1]) + mldsa_raw[51:]))
+case("altered-mldsa-ts", sigs=good + sig_line(mldsa_key.id, mldsa_raw[:7] + bytes([mldsa_raw[7] ^ 1]) + mldsa_raw[8:]))
+high_ts_raw = mldsa_sig(mldsa_key, b"go.sum database tree", SIZE, root, ts=1 << 63)
+case("mldsa-high-ts", sigs=good + sig_line(mldsa_key.id, high_ts_raw))
+case("mldsa-short-sig", sigs=good + sig_line(mldsa_key.id, mldsa_raw[8:]))
+case("mldsa-trailing-byte", sigs=good + sig_line(mldsa_key.id, mldsa_raw + b"\x00"))
+case("mldsa-other-key", sigs=good + sig_line(other_mldsa_key.id, other_mldsa_raw))
+case("mldsa-forged-id", sigs=good + sig_line(mldsa_key.id, other_mldsa_raw))
+case("mldsa-invalid-then-valid", sigs=good + sig_line(mldsa_key.id, other_mldsa_raw) + mldsa_good)
+z_bound_raw = mldsa_sig(mldsa_key, b"go.sum database tree", SIZE, root, skip_z_bound=True)
+case("mldsa-z-bound", sigs=good + sig_line(mldsa_key.id, z_bound_raw))
+
+# Hint-encoding non-malleability mutations built from the valid signature.
+hint_off = 8 + 2336
+hint_bytes = bytearray(mldsa_raw[hint_off:])
+total_hints = hint_bytes[83]
+assert 0 < total_hints < 80, total_hints
+lim_bad = bytearray(mldsa_raw)
+lim_bad[hint_off + 83] = 81
+case("mldsa-hint-limit", sigs=good + sig_line(mldsa_key.id, bytes(lim_bad)))
+
+dec_lim = bytearray(mldsa_raw)
+assert hint_bytes[80] > 0, hint_bytes[80:84]
+dec_lim[hint_off + 81] = hint_bytes[80] - 1
+case("mldsa-hint-decreasing-limit", sigs=good + sig_line(mldsa_key.id, bytes(dec_lim)))
+
+order_poly = None
+prev_lim = 0
+for p_idx in range(4):
+    cur_lim = hint_bytes[80 + p_idx]
+    if cur_lim - prev_lim >= 2:
+        order_poly = (prev_lim, cur_lim)
+        break
+    prev_lim = cur_lim
+assert order_poly is not None, list(hint_bytes[80:84])
+order_bad = bytearray(mldsa_raw)
+order_bad[hint_off + order_poly[0]], order_bad[hint_off + order_poly[0] + 1] = (
+    order_bad[hint_off + order_poly[0] + 1],
+    order_bad[hint_off + order_poly[0]],
+)
+case("mldsa-hint-order", sigs=good + sig_line(mldsa_key.id, bytes(order_bad)))
+
+dup_poly = None
+prev_lim = 0
+for p_idx in range(4):
+    cur_lim = hint_bytes[80 + p_idx]
+    if cur_lim - prev_lim >= 1:
+        dup_poly = (p_idx, prev_lim)
+        break
+    prev_lim = cur_lim
+assert dup_poly is not None, list(hint_bytes[80:84])
+dup_hints = bytearray(hint_bytes)
+ins_pos = dup_poly[1] + 1
+dup_hints[ins_pos + 1 : 80] = dup_hints[ins_pos:79]
+dup_hints[ins_pos] = dup_hints[dup_poly[1]]
+for p_idx in range(dup_poly[0], 4):
+    dup_hints[80 + p_idx] += 1
+case("mldsa-hint-duplicate", sigs=good + sig_line(mldsa_key.id, mldsa_raw[:hint_off] + bytes(dup_hints)))
+
+pad_bad = bytearray(mldsa_raw)
+pad_bad[hint_off + total_hints] = 1
+case("mldsa-hint-padding", sigs=good + sig_line(mldsa_key.id, bytes(pad_bad)))
+
+b64_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+root_b64 = base64.b64encode(root).decode("ascii")
+assert root_b64.endswith("="), root_b64
+noncanon_char = b64_chars[b64_chars.index(root_b64[-2]) ^ 1]
+noncanon_b64 = (root_b64[:-2] + noncanon_char + "=").encode("ascii")
+assert base64.b64decode(noncanon_b64, validate=True) == root and noncanon_b64 != root_b64.encode("ascii")
+noncanon_note = b"go.sum database tree\n%d\n%s\n" % (SIZE, noncanon_b64)
+case("mldsa-noncanonical-root-b64", note=noncanon_note, sigs=sig_line(key.id, key.sign(noncanon_note)) + mldsa_good)
+
+case("too-many-sigs", sigs=good + mldsa_good + unknown * 99)
+case("short-sig-line", sigs=good + mldsa_good + sig_line(b"\xaa\xbb\xcc\xdd", b""))
 PY
 
 # Fake bin: fake uname + fake curl; real tar, unzip, shasum/sha256sum, base64, awk, sort.
@@ -1011,12 +1465,34 @@ high-s|${not_signed} (signature).
 trailing-byte|${not_signed} (signature).
 point-above-p|${not_signed} (point).
 point-negative-zero|${not_signed} (point).
+extra-line|${not_signed} (signature).
+mldsa-other-root|${not_signed} (signature).
+mldsa-other-size|${not_signed} (signature).
+missing-mldsa|${not_signed} (missing ML-DSA-44 signature).
+missing-ed25519|${not_signed} (missing Ed25519 signature).
+altered-mldsa|${not_signed} (signature).
+altered-mldsa-ts|${not_signed} (signature).
+mldsa-high-ts|${not_signed} (signature).
+mldsa-short-sig|${not_signed} (signature).
+mldsa-trailing-byte|${not_signed} (signature).
+mldsa-other-key|${not_signed} (missing ML-DSA-44 signature).
+mldsa-forged-id|${not_signed} (signature).
+mldsa-invalid-then-valid|${not_signed} (signature).
+mldsa-z-bound|${not_signed} (signature).
+mldsa-hint-limit|${not_signed} (signature).
+mldsa-hint-decreasing-limit|${not_signed} (signature).
+mldsa-hint-order|${not_signed} (signature).
+mldsa-hint-duplicate|${not_signed} (signature).
+mldsa-hint-padding|${not_signed} (signature).
+mldsa-noncanonical-root-b64|${not_signed} (signature).
 unknown-signature|${not_signed} (no known signature).
 other-key|${not_signed} (no known signature).
 other-name|${not_signed} (no known signature).
 no-signature|${not_signed} (signatures).
 cut-signatures|${not_signed} (signatures).
+too-many-sigs|${not_signed} (signatures).
 malformed-line|${not_signed} (signature line).
+short-sig-line|${not_signed} (signature line).
 no-note|${not_signed} (note).
 other-note|${not_signed} (note).
 short-note|${not_signed} (note).
@@ -1029,14 +1505,14 @@ short-root|${not_signed} (root).
 CASES
 pass "lookups with an altered, foreign, missing, malformed or non-canonical signature fail with exit 4"
 
-for lookup_case in extra-line repeated-signature deep-tree; do
+for lookup_case in repeated-signature mldsa-first deep-tree; do
   case_dir="${test_root}/lookup-${lookup_case}"
   GOS_TEST_VERIFY="sumdb" GOS_TEST_SUMDB_MODE="case:${lookup_case}" run_sumdb_gos "$case_dir" install 1.24.0
   assert_status 0 "$status" "sumdb lookup ${lookup_case}" "$output"
 done
 [ "$(sed -n 's|^https://sum.golang.org/tile/|tile/|p' "${case_dir}/urls.log")" = "$(cat "$deep_tiles")" ] \
   || fail "tiles of a deep tree: $(cat "${case_dir}/urls.log")"
-pass "extra signed note lines, repeated signatures and deep trees are accepted, as Go does"
+pass "repeated signatures, reversed signature order, and deep trees are accepted, as Go does"
 
 for sumdb_url in "" "https://sumdb.corp.example"; do
   while IFS='|' read -r tile_mode message; do
@@ -1065,8 +1541,8 @@ assert_status 0 "$status" "proof tile connection cut twice" "$output"
 [ "$(cat "${case_dir}/urls-sleep.log" 2>&1)" = $'1\n2' ] || fail "a proof tile must be fetched again after 1 s, then 2 s"
 pass "a proof tile whose connection is cut is fetched again from the start"
 
-# A response recorded from sum.golang.org (without its ML-DSA-44 signature),
-# checked with the production key.
+# A dual-signed response recorded from sum.golang.org, checked with the
+# production Ed25519 and ML-DSA-44 keys.
 known_dir="${test_root}/known-answer"
 mkdir -p "$known_dir"
 cat >"${known_dir}/recorded" <<'LOOKUP'
@@ -1075,10 +1551,11 @@ golang.org/toolchain v0.0.1-go1.26.0.linux-amd64 h1:1p2G5COR51f8Q3EQ4HLJQDDL2ytL
 golang.org/toolchain v0.0.1-go1.26.0.linux-amd64/go.mod h1:8wlg68NqwW7eMnI1aABk/C2pDYXj8mrMY4TyRfiLeS0=
 
 go.sum database tree
-74774998
-/0QxR7I4JhZOnUJttoJPC3NFFZ0w1zy+rTfjp3xR7j0=
+75561737
+A8mmsuQY6+6Y9tj++fZka2vH5qQWrOkkntFox+Lm2vQ=
 
-— sum.golang.org Az3grkYv27ZNgRhzZOf7NfWUIT0VAVX7bkOyoRMjousPMzcRMIv/i5J/lw20FTQCAWvVNle5dS6u8H8R5MoL8xrIigw=
+— sum.golang.org Az3grnOeAuaP4o0gUIhHUHmgg3REiIonW3YIkizwphhuVzsRGwNHvpSBfhk3gKUN/4M5CRIiW+sVMHPLIWY4cMmQCAo=
+— sum.golang.org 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
 LOOKUP
 known_answer() {
   # shellcheck disable=SC2016
@@ -1087,10 +1564,22 @@ known_answer() {
 cp "${known_dir}/recorded" "${known_dir}/sumdb-lookup"
 known_out="$(known_answer)" || fail "a real sum.golang.org response must verify: ${known_out}"
 [ "$known_out" = "$(cat "$deep_tiles")"$'\n'"ok" ] || fail "tiles of a real response: ${known_out}"
-sed 's/^74774998$/74774999/' "${known_dir}/recorded" >"${known_dir}/sumdb-lookup"
+sed 's/^75561737$/75561738/' "${known_dir}/recorded" >"${known_dir}/sumdb-lookup"
 ! known_out="$(known_answer)" || fail "an altered sum.golang.org response must not verify"
 [ "$known_out" = "signature" ] || fail "altered sum.golang.org response reason: ${known_out}"
-pass "the production key verifies a recorded sum.golang.org response"
+sed '/yYdAfw/d' "${known_dir}/recorded" >"${known_dir}/sumdb-lookup"
+! known_out="$(known_answer)" || fail "a sum.golang.org response without ML-DSA-44 must not verify"
+[ "$known_out" = "missing ML-DSA-44 signature" ] || fail "stripped ML-DSA-44 reason: ${known_out}"
+sed '/Az3grn/d' "${known_dir}/recorded" >"${known_dir}/sumdb-lookup"
+! known_out="$(known_answer)" || fail "a sum.golang.org response without Ed25519 must not verify"
+[ "$known_out" = "missing Ed25519 signature" ] || fail "stripped Ed25519 reason: ${known_out}"
+sed 's/yYdAfwAAAABrOFzkHlRl/yYdAfwAAAABrOFzkHlRm/' "${known_dir}/recorded" >"${known_dir}/sumdb-lookup"
+! known_out="$(known_answer)" || fail "a sum.golang.org response with tampered ML-DSA-44 must not verify"
+[ "$known_out" = "signature" ] || fail "tampered ML-DSA-44 reason: ${known_out}"
+sed 's/yYdAfwAAAABrOFzk/yYdAfwAAAABrOFzl/' "${known_dir}/recorded" >"${known_dir}/sumdb-lookup"
+! known_out="$(known_answer)" || fail "a sum.golang.org response with tampered ML-DSA-44 timestamp must not verify"
+[ "$known_out" = "signature" ] || fail "tampered ML-DSA-44 timestamp reason: ${known_out}"
+pass "the production keys verify a recorded dual-signed sum.golang.org response"
 
 # ---- 7c. Without a usable python3, gos says that the signature is unchecked -
 
@@ -1248,6 +1737,34 @@ silent-check|${python_failed}
 crlf|
 CASES
 pass "a python3 that fails or prints nothing during the check fails with exit 4"
+
+# A python3 whose hashlib lacks SHAKE-128/256 fails the probe cleanly, falling
+# back to unchecked by default and failing with exit 4 in strict mode.
+noshake_bin="${test_root}/noshake-bin"
+mkdir -p "$noshake_bin"
+cat >"${noshake_bin}/python3" <<FAKE_PYTHON
+#!/usr/bin/env bash
+case "\${3:-}" in
+  *sys.executable*) exec echo "\$0" ;;
+  *shake_*) exit 1 ;;
+esac
+exec "${real_python}" "\$@"
+FAKE_PYTHON
+chmod +x "${noshake_bin}/python3"
+case_dir="${test_root}/python-noshake"
+GOS_TEST_VERIFY="sumdb" GOS_TEST_PATH_OVERRIDE="${fake_bin}:${noshake_bin}:${original_path}" \
+  run_sumdb_gos "$case_dir" install 1.24.0
+assert_status 0 "$status" "install with python3 lacking SHAKE" "$output"
+assert_contains "$output" "The sumdb signature will not be checked (no usable python3)." "noshake python3 notice"
+GOS_TEST_VERIFY="sumdb" GOS_TEST_PATH_OVERRIDE="${fake_bin}:${noshake_bin}:${original_path}" \
+  GOS_TEST_STDERR_FILE="${case_dir}/verify.err" run_sumdb_gos "$case_dir" verify --json
+assert_contains "$output" '"sumdb":"verified","sumdb_signature":"unchecked","ok":true}' "noshake verify --json"
+case_dir="${test_root}/python-noshake-strict"
+GOS_TEST_VERIFY="sumdb" GOS_TEST_REQUIRE_SIGNATURE=1 \
+  GOS_TEST_PATH_OVERRIDE="${fake_bin}:${noshake_bin}:${original_path}" run_sumdb_gos "$case_dir" install 1.24.0
+assert_sumdb_rejected "strict mode with python3 lacking SHAKE" "GOS_REQUIRE_SUMDB_SIGNATURE=1 requires a working python3"
+[ ! -s "${case_dir}/urls.log" ] || fail "strict mode without SHAKE must fail before any download"
+pass "a python3 without SHAKE fails the probe cleanly and degrades or aborts in strict mode"
 
 # Python on Windows writes text to a pipe in the ANSI code page, and its path
 # has to be converted for Git Bash.

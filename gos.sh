@@ -3141,9 +3141,10 @@ _gos_parse_sumdb_h1() {
   printf '%s\n' "$matched"
 }
 
-# Verifier key of sum.golang.org, as in Go's cmd/go/internal/modfetch/key.go.
-# Never read it from the environment: it is what the signature is checked against.
+# Verifier keys of sum.golang.org, as in Go's cmd/go/internal/modfetch/key.go.
+# Never read them from the environment: they are what the signatures are checked against.
 _GOS_SUMDB_KEY='sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8'
+_GOS_SUMDB_MLDSA_KEY='sum.golang.org+c987407f+BjyK38Wvx91l/CPqPVRHgDgf+rabx7zGT36P7NdCmNXM6+rCZk6v9WdNxHntHWHwZAB5lDBTv3uxgOl8mpeDbKX/VXY991yo62slcnoNhfjIR6gT5oxK2KxOwZMDeLPhvh+G0Ny8ehSKrRvZYZ2XNZUvEUmN/jU++vV+/Ts035az2yRTt4s0Io1LKK+tvfQ22T6734wPEDrV1ZcPwQv9kADPjQn/FxUowpn3OMdmQP0IG0rfhZEXCoG84/xd0ayEOl8nldLxfLsPxXbN2QbRKRiDj4A44F+BuaoxAd8WHtt51U7ilFG5QMn23Vgmx2DBnG47TWo2RRCdpWax88SQEmMYJHP1t7n7ktqBNWstR3G90hYoVYuX9cxOcjy+p2aUHTtCAvQ+MKGJX3q5eOnHipOfI7sLCI8IC3QeTwVld5nXqXe/6OH+txkT1OASnZuHQHI81J8HresXzyszoINLcRDPFRUpan9Q1hZFpn0luDhA1x2jmby5Y7Gl7wHM/xACBy3GRI2XRwJQhnaEOLJS6cuAp4SYyjyK835rlHMqfJOx6qm/Qy2TBhaDiyS9r+JH3nKb+xVVn6rGL+38XN7uNVPnjQMKcwv3d5uNuRtuozRUTeEQ1DvVJn18iT6tq8pae6CIQCbu2aIinDD5WaKylu7hy4DZDzZEhZwzzliTsNL2tIdApwTwF/k2D6/Q1KvV/xdxBkMn+Q8vTbX9ls30vdDrqnGDpdlxVY3dNJBNsVzA5PrpSlaSnNBlxS8ZXM1xJA+HYzqHXxY6rVxL3Sd4A83htY3vAPF00JdFqvI7NUMmAyoIE0Bpa0rWlcoW/6+AO30z0B3GGnAMiz/j99ZdfD6bOktFDs+ARSqI22hFe7kUR7lpjYe7dGV/0LlOBODY6d+8zQ/4c1PujCsngXPteB2iyxWiBzcpFIXl+MRSPUC4QWLMuiyz6+6h5ldC0Ojkfoi+Xrrdnywjmfc3IxWVxIioOl6EepIJ8Eu/y4YL2Bw4VlFiJCMeMOboBEQbkf2VI90K+u8CC6KHwg4QPIa3HSChFtvQJemiT9RyiR6bXJLNtY15HhSLsxLCxwgvtcUP5U7i5xiM+f4SrXykb7fCbCKOu9BidtYHsiDKfu6xKnopDSpCP4qv+eo38lfyJx1hqXhwH3Wlp+GAX2tTkFlhcIkhRSwrMN86OFuRMsMhPLVGuVNJM8knVMmIDKrneM5J05H4gCzzFGKg9ybW+3sZGLHw4bCphv4qI+QxE3OqQ7jhtmor4mZi2RVerllNHbGkqeBXUuEYry+ibkhyGT6+VnF11+EIiFq0KJK7JuDQOC/916vHbLQrSAQOG5eci5sb+tUodS3ISLnKCYMVzPbjRYfU2f1N0XrWZGsxb4UXeAm7YVBQMvXiJQY7krMXFURBc+6KuN4/VBNjgjZIj+XhG78EjKni4wLiAn1SGV0AQQyhSrjjkSRu8C3tLmxRKmsqyepm/GAQdAGO6+M43eER2JwDgGQLXGUdF3WZ/ziBkIaTGE2mp84yXdeFjqArBQ8TPtdwwCHyvpx7MuFd2IZRx1K/oFX9JwWOkcE1N7V3tXpKZKwcar715OdvGYKDQlcqz7uZRgjU+LRv4FqEjTmRccsYX52nkhYNXHOYyAdODq1SkFErCYwIpf+HxaJRWDG/ovO8nUnYB6umC/vnJ4KUoFRxFtflXquGP6EwsEQAamWlWXsgvd3vsEkpT7UB+N4TGfL9Z7yLydgU2LaKunwRAtA='
 
 _GOS_SUMDB_PYTHON_HINT="Install a python3 that works in any directory (on macOS: xcode-select --install)."
 _GOS_SUMDB_PYTHON_REQUIRED="GOS_REQUIRE_SUMDB_SIGNATURE=1 requires a working python3 to check the sumdb signature. ${_GOS_SUMDB_PYTHON_HINT}"
@@ -3163,23 +3164,30 @@ _gos_sumdb_python() (
   if command -v cygpath >/dev/null 2>&1; then
     python=$(cygpath -u "$python" 2>/dev/null) || exit 1
   fi
-  "$python" -I -c 'import base64, hashlib; hashlib.sha512()' >/dev/null 2>&1 </dev/null || exit 1
+  "$python" -I -c 'import base64, hashlib; hashlib.sha512(); hashlib.shake_128(); hashlib.shake_256()' >/dev/null 2>&1 </dev/null || exit 1
   printf '%s\n' "$python"
 )
 
-# Read ./sumdb-lookup and check its Ed25519 signature. "tiles" then prints the
-# tiles the inclusion proof needs and "ok"; "check" recomputes the tree root from
-# them and prints "verified". A failure prints a fixed reason and exits 1.
+# Read ./sumdb-lookup and check its Ed25519 and ML-DSA-44 signatures. "tiles"
+# then prints the tiles the inclusion proof needs and "ok"; "check" recomputes
+# the tree root from them and prints "verified". A failure prints a fixed reason
+# and exits 1.
 _gos_sumdb_note_helper() {
   local python="$1" mode="$2"
-  "$python" -I - "$mode" "$_GOS_SUMDB_KEY" <<'GOS_SUMDB_PY'
+  MSYS2_ARG_CONV_EXCL='*' "$python" -I - "$mode" "$_GOS_SUMDB_KEY" "$_GOS_SUMDB_MLDSA_KEY" <<'GOS_SUMDB_PY'
 import base64, hashlib, sys
 
-KEY = sys.argv[2]
+ED_KEY, MLDSA_KEY = sys.argv[2], sys.argv[3]
 P = 2**255 - 19
 L = 2**252 + 27742317777372353535851937790883648493
 D = -121665 * pow(121666, P - 2, P) % P
 SQRT_M1 = pow(2, (P - 1) // 4, P)
+
+Q = 8380417
+ML_K, ML_L, ML_D, ML_TAU, ML_BETA = 4, 4, 13, 39, 78
+ML_GAMMA1, ML_GAMMA2, ML_OMEGA = 1 << 17, (Q - 1) // 88, 80
+INV256 = pow(256, Q - 2, Q)
+ZETAS = [pow(1753, int(f"{i:08b}"[::-1], 2), Q) for i in range(256)]
 
 
 class Bad(Exception):
@@ -3239,8 +3247,221 @@ def ed25519(pub, msg, sig):
     return (x[0] * y[2] - y[0] * x[2]) % P == 0 and (x[1] * y[2] - y[1] * x[2]) % P == 0
 
 
+# ML-DSA-44 (FIPS 204) and Go's subtree/v1 note format. All inputs are public.
+def ntt(a):
+    w = list(a)
+    m, step = 0, 128
+    while step >= 1:
+        start = 0
+        while start < 256:
+            m += 1
+            zeta = ZETAS[m]
+            for j in range(start, start + step):
+                t = zeta * w[j + step] % Q
+                w[j + step] = (w[j] - t) % Q
+                w[j] = (w[j] + t) % Q
+            start += 2 * step
+        step >>= 1
+    return w
+
+
+def intt(a):
+    w = list(a)
+    m, step = 256, 1
+    while step < 256:
+        start = 0
+        while start < 256:
+            m -= 1
+            zeta = (Q - ZETAS[m]) % Q
+            for j in range(start, start + step):
+                t = w[j]
+                w[j] = (t + w[j + step]) % Q
+                w[j + step] = zeta * (t - w[j + step]) % Q
+            start += 2 * step
+        step <<= 1
+    return [x * INV256 % Q for x in w]
+
+
+def sample_in_ball(c_tilde):
+    xof = hashlib.shake_256(c_tilde)
+    buf_len = 256
+    buf = xof.digest(buf_len)
+    signs = int.from_bytes(buf[:8], "little")
+    c = [0] * 256
+    pos = 8
+    for i in range(256 - ML_TAU, 256):
+        while True:
+            if pos >= buf_len:
+                buf_len *= 2
+                buf = xof.digest(buf_len)
+            j = buf[pos]
+            pos += 1
+            if j <= i:
+                break
+        c[i] = c[j]
+        c[j] = Q - 1 if (signs & 1) else 1
+        signs >>= 1
+    return c
+
+
+def expand_a(rho):
+    mat = []
+    for r in range(ML_K):
+        row = []
+        for s in range(ML_L):
+            xof = hashlib.shake_128(rho + bytes([s, r]))
+            buf_len = 1024
+            buf = xof.digest(buf_len)
+            poly = []
+            pos = 0
+            while len(poly) < 256:
+                if pos + 3 > buf_len:
+                    buf_len *= 2
+                    buf = xof.digest(buf_len)
+                v = buf[pos] | (buf[pos + 1] << 8) | ((buf[pos + 2] & 0x7F) << 16)
+                pos += 3
+                if v < Q:
+                    poly.append(v)
+            row.append(poly)
+        mat.append(row)
+    return mat
+
+
+def mldsa44_verify(pub, msg, sig):
+    if len(pub) != 1312 or len(sig) != 2420:
+        return False
+    rho = pub[:32]
+    t1 = []
+    off = 32
+    for _ in range(ML_K):
+        poly = []
+        for _ in range(64):
+            b0, b1, b2, b3, b4 = pub[off : off + 5]
+            off += 5
+            poly.append((b0 | (b1 << 8)) & 0x3FF)
+            poly.append(((b1 >> 2) | (b2 << 6)) & 0x3FF)
+            poly.append(((b2 >> 4) | (b3 << 4)) & 0x3FF)
+            poly.append(((b3 >> 6) | (b4 << 2)) & 0x3FF)
+        t1.append(poly)
+
+    c_tilde = sig[:32]
+    z = []
+    off = 32
+    for _ in range(ML_L):
+        poly = []
+        for _ in range(64):
+            b0, b1, b2, b3, b4, b5, b6, b7, b8 = sig[off : off + 9]
+            off += 9
+            vals = (
+                b0 | (b1 << 8) | ((b2 & 0x03) << 16),
+                (b2 >> 2) | (b3 << 6) | ((b4 & 0x0F) << 14),
+                (b4 >> 4) | (b5 << 4) | ((b6 & 0x3F) << 12),
+                (b6 >> 6) | (b7 << 2) | (b8 << 10),
+            )
+            for v in vals:
+                c = ML_GAMMA1 - v
+                if abs(c) >= ML_GAMMA1 - ML_BETA:
+                    return False
+                poly.append(c % Q)
+        z.append(poly)
+
+    y = sig[2336:]
+    h = []
+    idx = 0
+    for i in range(ML_K):
+        lim = y[ML_OMEGA + i]
+        if lim < idx or lim > ML_OMEGA:
+            return False
+        first = idx
+        hi = [0] * 256
+        while idx < lim:
+            if idx > first and y[idx - 1] >= y[idx]:
+                return False
+            hi[y[idx]] = 1
+            idx += 1
+        h.append(hi)
+    if any(y[idx:ML_OMEGA]):
+        return False
+
+    tr = hashlib.shake_256(pub).digest(64)
+    mu = hashlib.shake_256(tr + b"\x00\x00" + msg).digest(64)
+    c_hat = ntt(sample_in_ball(c_tilde))
+    a_hat = expand_a(rho)
+    z_hat = [ntt(zi) for zi in z]
+    w1_enc = bytearray()
+    for r in range(ML_K):
+        t1_hat = ntt([x << ML_D for x in t1[r]])
+        acc = [
+            (sum(a_hat[r][s][j] * z_hat[s][j] for s in range(ML_L)) - c_hat[j] * t1_hat[j]) % Q
+            for j in range(256)
+        ]
+        wr = intt(acc)
+        hr = h[r]
+        w1r = []
+        for j in range(256):
+            rp = wr[j] % Q
+            r0 = rp % (2 * ML_GAMMA2)
+            if r0 > ML_GAMMA2:
+                r0 -= 2 * ML_GAMMA2
+            if rp - r0 == Q - 1:
+                r1, r0 = 0, r0 - 1
+            else:
+                r1 = (rp - r0) // (2 * ML_GAMMA2)
+            if hr[j]:
+                r1 = (r1 + 1) % 44 if r0 > 0 else (r1 - 1) % 44
+            w1r.append(r1)
+        for j in range(0, 256, 4):
+            a, b, c, d = w1r[j], w1r[j + 1], w1r[j + 2], w1r[j + 3]
+            w1_enc.append(a | ((b & 0x03) << 6))
+            w1_enc.append((b >> 2) | ((c & 0x0F) << 4))
+            w1_enc.append((c >> 4) | (d << 2))
+    return hashlib.shake_256(mu + bytes(w1_enc)).digest(32) == c_tilde
+
+
+def mldsa44_note(pub, name, note, origin, size_b, size, root, payload):
+    if len(payload) != 8 + 2420:
+        return False
+    ts = int.from_bytes(payload[:8], "big")
+    if ts >= (1 << 63):
+        return False
+    canonical = origin + b"\n" + size_b + b"\n" + base64.b64encode(root) + b"\n"
+    if note != canonical:
+        return False
+    if size == 0 and root != hashlib.sha256(b"").digest():
+        return False
+    name_b = name.encode("utf-8")
+    if not (1 <= len(name_b) <= 255 and 1 <= len(origin) <= 255):
+        return False
+    msg = (
+        b"subtree/v1\n\x00"
+        + bytes([len(name_b)])
+        + name_b
+        + ts.to_bytes(8, "big")
+        + bytes([len(origin)])
+        + origin
+        + (0).to_bytes(8, "big")
+        + size.to_bytes(8, "big")
+        + root
+    )
+    return mldsa44_verify(pub, msg, payload[8:])
+
+
+def parse_key(spec, alg, pub_len):
+    name, key_id_hex, b64 = spec.split("+", 2)
+    key_id = bytes.fromhex(key_id_hex)
+    raw = base64.b64decode(b64, validate=True)
+    if (
+        len(key_id) != 4
+        or len(raw) != 1 + pub_len
+        or raw[0] != alg
+        or hashlib.sha256(name.encode("utf-8") + b"\n" + raw).digest()[:4] != key_id
+    ):
+        raise Bad("key")
+    return name, key_id, raw[1:]
+
+
 # <id>\n<record>\n\n<tree note>\n\n<signatures>, split as Go's note package does.
-# Other signers and extra note lines are allowed, as Go does.
+# Other signers are allowed; extension lines are rejected by subtree/v1.
 def parse(raw):
     for c in raw.decode("utf-8"):
         if (c < " " and c != "\n") or "\x7f" <= c <= "\x9f":
@@ -3252,30 +3473,44 @@ def parse(raw):
     f = note.split(b"\n")
     if f[0] != b"go.sum database tree" or len(f) < 4:
         raise Bad("note")
-    for n in (num, f[1]):
-        if not n.isdigit() or len(n) > 18 or str(int(n)).encode() != n:
+    for n_b in (num, f[1]):
+        if not n_b.isdigit() or len(n_b) > 18 or str(int(n_b)).encode() != n_b:
             raise Bad("number")
     root = base64.b64decode(f[2], validate=True)
     if len(root) != 32:
         raise Bad("root")
-    # The first key byte is the algorithm; 1 is Ed25519.
-    name, key_id, key = KEY.split("+", 2)
-    key_id, key = bytes.fromhex(key_id), base64.b64decode(key)[1:]
+    n, size = int(num), int(f[1])
+    # The first key byte is the algorithm: 1 is Ed25519, 6 is ML-DSA-44.
+    ed_name, ed_id, ed_pub = parse_key(ED_KEY, 1, 32)
+    ml_name, ml_id, ml_pub = parse_key(MLDSA_KEY, 6, 1312)
     if not sigs.endswith(b"\n"):
         raise Bad("signatures")
-    signed = False
-    for line in sigs.decode("utf-8")[:-1].split("\n"):
+    sig_lines = sigs.decode("utf-8")[:-1].split("\n")
+    if len(sig_lines) > 100:
+        raise Bad("signatures")
+    ed_ok = False
+    ml_ok = False
+    for line in sig_lines:
         p = line.split(" ")
         if len(p) != 3 or p[0] != "\u2014":
             raise Bad("signature line")
         sig = base64.b64decode(p[2], validate=True)
-        if p[1] == name and sig[:4] == key_id and not signed:
-            if not ed25519(key, note, sig[4:]):
+        if len(sig) < 5:
+            raise Bad("signature line")
+        if p[1] == ed_name and sig[:4] == ed_id and not ed_ok:
+            if not ed25519(ed_pub, note, sig[4:]):
                 raise Bad("signature")
-            signed = True
-    if not signed:
+            ed_ok = True
+        elif p[1] == ml_name and sig[:4] == ml_id and not ml_ok:
+            if not mldsa44_note(ml_pub, ml_name, note, f[0], f[1], size, root, sig[4:]):
+                raise Bad("signature")
+            ml_ok = True
+    if not ed_ok and not ml_ok:
         raise Bad("no known signature")
-    n, size = int(num), int(f[1])
+    if not ed_ok:
+        raise Bad("missing Ed25519 signature")
+    if not ml_ok:
+        raise Bad("missing ML-DSA-44 signature")
     if n >= size:
         raise Bad("record outside tree")
     return n, size, record, root
@@ -10397,9 +10632,9 @@ GOS_ARCH|gos|auto-detected|Override the target Go architecture (amd64, arm64, 38
 GOS_DOWNLOAD_MIRROR|gos|unset|HTTPS base URL to download Go archives from (e.g. https://golang.google.cn/dl behind restrictive networks). Checksums are still resolved from go.dev, and mirror downloads fail closed when they cannot be verified.
 GOS_REQUIRE_CHECKSUM|gos,install.sh,install.ps1|unset|Checksum verification is fail-closed by default in gos. Set to 1 to enforce strict verification explicitly (disallowing GOS_ALLOW_UNVERIFIED=1) and to make unpinned install.sh/install.ps1 runs fail closed. Set to feed to additionally require the digest to come from the go.dev downloads feed (cross-origin), rejecting the same-origin .sha256 fallback.
 GOS_ALLOW_UNVERIFIED|gos|unset|Set to 1 to allow installing an archive when checksum metadata or a local SHA256 tool is unavailable. Cannot be combined with GOS_REQUIRE_CHECKSUM; never applies to GOS_DOWNLOAD_MIRROR, gos verify, or gos self-update.
-GOS_VERIFY|gos|unset|Optional independent toolchain verification mode for Go 1.21+. Set to sumdb to fetch the h1: dirhash over HTTPS from sum.golang.org and verify the proxy.golang.org toolchain module zip and extracted files byte-for-byte before activation and during gos verify. With python3, also checks the Ed25519 signature of sum.golang.org and that the record is in the signed tree; without it, gos says that the signature was not checked. Fails closed with exit 4 on any mismatch or fetch error.
+GOS_VERIFY|gos|unset|Optional independent toolchain verification mode for Go 1.21+. Set to sumdb to fetch the h1: dirhash over HTTPS from sum.golang.org and verify the proxy.golang.org toolchain module zip and extracted files byte-for-byte before activation and during gos verify. With python3, also checks the Ed25519 and ML-DSA-44 signatures of sum.golang.org and that the record is in the signed tree; without it, gos says that the signature was not checked. Fails closed with exit 4 on any mismatch or fetch error.
 GOS_REQUIRE_SUMDB_SIGNATURE|gos|unset|Set to 1 to fail with exit 4 when GOS_VERIFY=sumdb cannot check the sumdb signature because python3 is missing or does not work. Exits 2 when GOS_VERIFY is not sumdb. Unset or 0 continues without that check.
-GOS_SUMDB_URL|gos|https://sum.golang.org|HTTPS base URL for the Go checksum database, or a mirror of sum.golang.org that also serves /tile/, queried when GOS_VERIFY=sumdb. Must not contain credentials; put them in ~/.netrc.
+GOS_SUMDB_URL|gos|https://sum.golang.org|HTTPS base URL for the Go checksum database, or a mirror of sum.golang.org that relays both its Ed25519 and ML-DSA-44 signatures and serves /tile/, queried when GOS_VERIFY=sumdb. Must not contain credentials; put them in ~/.netrc.
 GOS_GOPROXY_URL|gos|https://proxy.golang.org|HTTPS base URL for the Go module proxy used to download golang.org/toolchain module zips when GOS_VERIFY=sumdb (unaffected by GOS_DOWNLOAD_MIRROR). Must not contain credentials; put them in ~/.netrc.
 GOS_ALLOW_UNSUPPORTED_OS|gos|unset|Set to 1 to bypass macOS minimum-version checks when resolving latest or installing Go releases that require a newer macOS version. Set to 0 or leave unset to enforce them.
 GOS_REQUIRE_ATTESTATION|gos,install.sh,install.ps1|unset|Set to 1 to require GitHub release build attestation verification (via gh attestation verify pinned to johnny4young/gos/.github/workflows/release.yml) during gos self-update, gos self-verify, and installs with install.sh or install.ps1. When unset or 0, unavailable attestation verification warns during self-update and installs and reports unavailable in self-verify. An explicit verification failure always aborts: gos exits 4, install.sh exits 1, and install.ps1 stops with an error. Setting 1 also makes unpinned installers from main fail, and checks a local install.ps1 package, which is otherwise not checked.
