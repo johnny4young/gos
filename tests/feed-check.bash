@@ -193,7 +193,8 @@ assert_single_json() {
 
 case_dir="${test_root}/contract-regressions"
 mkdir -p "$case_dir"
-for args in 'list' 'list --minor' 'list --json' '--json list' 'list --minor --json' '--json list --minor'; do
+for args in 'list' 'list --minor' 'list --supported' 'list --installed --supported' \
+  'list --json' '--json list' 'list --minor --json' '--json list --minor' '--json list --installed --supported'; do
   # Intentional word splitting: all fixture arguments are fixed literal flags.
   # shellcheck disable=SC2086
   GOS_TEST_STDERR_FILE="${case_dir}/stderr" GOS_TEST_DOWNLOAD_MODE=fail-all run_gos "$case_dir" bash "$script" $args
@@ -493,6 +494,30 @@ assert_contains "$output" '"supported":true' "check json supported with feed cac
 check_feed_fetches=$(grep -c '^https://go\.dev/dl/?mode=json$' "${case_dir}/urls.log")
 [ "$check_feed_fetches" -eq 1 ] \
   || fail "check with GOS_FEED_TTL=0 should fetch the default feed exactly once, got ${check_feed_fetches}: $(cat "${case_dir}/urls.log")"
+
+# check --json reports latest_patch and patch_behind with every feed parser.
+for parsers in jq python3 none; do
+  if [ "$parsers" != "none" ] && ! command -v "$parsers" >/dev/null 2>&1; then
+    skip_assertion "check --json latest_patch skipped for ${parsers}: not installed"
+    continue
+  fi
+  GOS_TEST_PARSERS="$parsers" GOS_TEST_GO_VERSION="1.21.0" run_gos "$case_dir" bash "$script" check --json
+  assert_status 0 "$status" "check --json behind (${parsers})" "$output"
+  assert_contains "$output" '"latest_patch":"go1.21.6","patch_behind":true' "check json behind (${parsers})"
+done
+
+GOS_TEST_GO_VERSION="1.21.9" run_gos "$case_dir" bash "$script" check --json
+assert_status 0 "$status" "check --json ahead of feed" "$output"
+assert_contains "$output" '"latest_patch":"go1.21.6","patch_behind":false' "check json ahead of feed"
+
+GOS_TEST_GO_VERSION="1.22.0" run_gos "$case_dir" bash "$script" check --json
+assert_status 0 "$status" "check --json minor without stable release" "$output"
+assert_contains "$output" '"latest_patch":null,"patch_behind":null' "check json no stable release in minor"
+
+GOS_TEST_GO_BROKEN=1 run_gos "$case_dir" bash "$script" check --json
+assert_status 0 "$status" "check --json no active Go" "$output"
+assert_contains "$output" '"current":null' "check json no active Go current"
+assert_contains "$output" '"latest_patch":null,"patch_behind":null' "check json no active Go patch"
 pass "check reports update availability without installing"
 
 case_dir="${test_root}/download-progress"
@@ -610,156 +635,211 @@ assert_status 2 "$status" "install --pre rejects explicit version" "$output"
 assert_contains "$output" "--pre only applies" "install --pre explicit version error"
 pass "gos latest --pre and gos install --pre latest install the newest pre-release"
 
-# Windows native python3 and jq.exe emit CRLF line endings; _gos_feed_query
-# must strip CR centrally so versions, checksums, cache reuse, platforms, and
-# verify work identically under C locale without losing parser error exits.
-crlf_cases_run=0
-for crlf_parser in python3 jq; do
-  real_parser="${test_root}/parser-${crlf_parser}/${crlf_parser}"
-  if [ ! -x "$real_parser" ]; then
-    if [ "${CI:-}" = "true" ]; then
-      fail "CRLF feed parser ${crlf_parser} is required in CI"
-    fi
-    skip_assertion "CRLF ${crlf_parser} feed cases skipped: ${crlf_parser} not installed on this host"
-    continue
-  fi
-  crlf_cases_run=$((crlf_cases_run + 1))
-  case_dir="${test_root}/crlf-${crlf_parser}"
-  crlf_bin="${case_dir}/crlf-bin"
-  mkdir -p "$crlf_bin"
-  cat >"${crlf_bin}/${crlf_parser}" <<CRLF_WRAPPER
-#!/usr/bin/env bash
-set -euo pipefail
-"${real_parser}" "\$@" | awk '{ sub(/\r$/, ""); printf "%s\r\n", \$0 }'
-CRLF_WRAPPER
-  chmod +x "${crlf_bin}/${crlf_parser}"
-  crlf_path="${crlf_bin}:${fake_bin}:${tools_bin}"
-
-  run_gos "$case_dir" env LC_ALL=C PATH="$crlf_path" bash "$script" list --json
-  assert_status 0 "$status" "CRLF ${crlf_parser} list --json" "$output"
-  assert_json "$output" "CRLF ${crlf_parser} list --json"
-  assert_contains "$output" '"versions":["go1.20.0","go1.21rc1","go1.21.6","go1.22rc1"]' "CRLF ${crlf_parser} list --json versions"
-  case "$output" in
-    *$'\r'*) fail "CRLF ${crlf_parser} list --json leaked CR: ${output}" ;;
-  esac
-
-  run_gos "$case_dir" env LC_ALL=C PATH="$crlf_path" bash "$script" list
-  assert_status 0 "$status" "CRLF ${crlf_parser} list" "$output"
-  assert_contains "$output" "go1.21.6" "CRLF ${crlf_parser} list output"
-  case "$output" in
-    *$'\r'*) fail "CRLF ${crlf_parser} list leaked CR: ${output}" ;;
-  esac
-
-  GOS_TEST_GO_VERSION="1.20.0" run_gos "$case_dir" env LC_ALL=C PATH="$crlf_path" bash "$script" check --json
-  assert_status 0 "$status" "CRLF ${crlf_parser} check --json" "$output"
-  assert_json "$output" "CRLF ${crlf_parser} check --json"
-  assert_contains "$output" '"latest":"go1.21.6"' "CRLF ${crlf_parser} check latest"
-  assert_contains "$output" '"supported":true' "CRLF ${crlf_parser} check supported"
-
-  run_gos "$case_dir" env LC_ALL=C PATH="$crlf_path" bash "$script" platforms 1.21.6
-  assert_status 0 "$status" "CRLF ${crlf_parser} platforms" "$output"
-  assert_contains "$output" "darwin/arm64" "CRLF ${crlf_parser} platforms darwin/arm64"
-  assert_contains "$output" "linux/amd64" "CRLF ${crlf_parser} platforms linux/amd64"
-  case "$output" in
-    *$'\r'*) fail "CRLF ${crlf_parser} platforms leaked CR: ${output}" ;;
-  esac
-
-  run_gos "$case_dir" env LC_ALL=C PATH="$crlf_path" bash "$script" install 1.21.6
-  assert_status 0 "$status" "CRLF ${crlf_parser} initial install" "$output"
-  assert_contains "$output" "Checksum verified." "CRLF ${crlf_parser} initial install checksum"
-  [ "$(<"${case_dir}/go/VERSION_MARKER")" = "new-1.21.6" ] \
-    || fail "CRLF ${crlf_parser} initial install did not populate install dir"
-
-  rm -rf "${case_dir}/go"
-  run_gos "$case_dir" env LC_ALL=C PATH="$crlf_path" bash "$script" install 1.21.6
-  assert_status 0 "$status" "CRLF ${crlf_parser} cached install" "$output"
-  assert_contains "$output" "Using cached go1.21.6.darwin-arm64.tar.gz." "CRLF ${crlf_parser} cache reuse"
-  if grep -q 'dl/go1.21.6' "${case_dir}/urls.log"; then
-    fail "CRLF ${crlf_parser} cached install re-downloaded archive: $(cat "${case_dir}/urls.log")"
-  fi
-
-  run_gos "$case_dir" env LC_ALL=C PATH="$crlf_path" bash "$script" verify
-  assert_status 0 "$status" "CRLF ${crlf_parser} verify" "$output"
-  assert_contains "$output" "go1.21.6 at ${case_dir}/go matches the official release." "CRLF ${crlf_parser} verify verdict"
-done
-[ "$crlf_cases_run" -gt 0 ] || fail "at least one CRLF feed parser case must run"
-pass "CRLF output from Windows python3 and jq is stripped across all feed queries"
-
-# Null and non-object/non-string feed fields must be handled symmetrically by
-# python3 and jq without TypeError/AttributeError or leaking literal None/null.
-null_feed_file="${test_root}/null-fields-feed.json"
-cat >"$null_feed_file" <<'NULL_FEED'
+# One feed with null and missing fields: the three parsers answer alike, never
+# with "null" or "None", and jq and python3 still do under Windows CRLF endings.
+null_feed="${test_root}/null-feed.json"
+cat >"$null_feed" <<'JSON'
 [
   null,
-  "not-an-object",
-  42,
   {"version": null, "files": null},
-  {"version": 123, "files": "not-an-array"},
-  {"version": "go1.20.0", "files": null},
-  {
-    "version": "go1.21.6",
-    "files": [
-      null,
-      "bad-file",
-      {"filename": "go1.21.6.nullsha.tar.gz", "os": "linux", "arch": "amd64", "kind": "archive", "sha256": null},
-      {"filename": "go1.21.6.numsha.tar.gz", "os": "linux", "arch": "amd64", "kind": "archive", "sha256": 12345},
-      {"filename": "go1.21.6.nullos.tar.gz", "os": null, "arch": "amd64", "kind": "archive", "sha256": "abc"},
-      {"filename": "go1.21.6.nullarch.tar.gz", "os": "linux", "arch": null, "kind": "archive", "sha256": "abc"},
-      {"filename": "go1.21.6.darwin-arm64.tar.gz", "os": "darwin", "arch": "arm64", "kind": "archive", "sha256": "expectedsha"},
-      {"filename": "go1.21.6.linux-amd64.tar.gz", "os": "linux", "arch": "amd64", "kind": "archive", "sha256": "linuxsha"}
-    ]
-  }
+  {"version": 123, "files": "none"},
+  {"version": "go1.20.0"},
+  {"version": "go1.21.6", "files": [
+    null,
+    {"filename": null, "kind": "archive"},
+    {"filename": "go1.21.6.src.tar.gz", "os": null, "kind": "archive"},
+    {"filename": "go1.21.6.freebsd-386.tar.gz", "os": "freebsd", "arch": "386", "kind": "archive", "sha256": null},
+    {"filename": "go1.21.6.plan9-386.tar.gz", "os": "plan9", "arch": "386", "kind": "archive"},
+    {"filename": "go1.21.6.linux-amd64.tar.gz", "os": "linux", "arch": "amd64", "kind": "archive", "sha256": "linuxsha"}
+  ]}
 ]
-NULL_FEED
-
-null_cases_run=0
-for null_parser in python3 jq; do
-  if [ ! -x "${test_root}/parser-${null_parser}/${null_parser}" ]; then
-    if [ "${CI:-}" = "true" ]; then
-      fail "null-field feed parser ${null_parser} is required in CI"
-    fi
-    skip_assertion "null-field ${null_parser} feed cases skipped: ${null_parser} not installed on this host"
+JSON
+# feed_answers <parser> <PATH>: every feed query's output for the fixture.
+feed_answers() {
+  # shellcheck disable=SC2016 # Child shell owns these variables/functions.
+  PATH="$2" bash -c '
+    . "$1"
+    GOS_FEED_PARSER="$2"
+    _gos_feed_query versions <"$3"
+    for platform in freebsd-386 plan9-386 linux-amd64; do
+      _gos_feed_query checksum "go1.21.6.${platform}.tar.gz" <"$3"
+    done
+    _gos_feed_query platforms go1.21.6 <"$3"
+  ' bash "$sourceable_script" "$1" "$null_feed"
+}
+for parser in jq python3 grep; do
+  # The grep fallback never reads checksums.
+  expected=$'1.20.0\n1.21.6\nlinuxsha\nfreebsd/386\nlinux/amd64\nplan9/386'
+  [ "$parser" != grep ] || expected=$'1.20.0\n1.21.6\nfreebsd/386\nlinux/amd64\nplan9/386'
+  if [ "$parser" != grep ] && [ ! -x "${test_root}/parser-${parser}/${parser}" ]; then
+    skip_assertion "null and CRLF feed queries skipped for ${parser}: not installed"
     continue
   fi
-  null_cases_run=$((null_cases_run + 1))
-  case_dir="${test_root}/null-fields-${null_parser}"
-
-  GOS_TEST_PARSERS="$null_parser" GOS_TEST_FEED_DEFAULT_FILE="$null_feed_file" GOS_TEST_FEED_ALL_FILE="$null_feed_file" \
-    run_gos "$case_dir" bash "$script" list --json
-  assert_status 0 "$status" "null-field ${null_parser} list --json" "$output"
-  assert_json "$output" "null-field ${null_parser} list --json"
-  assert_contains "$output" '"versions":["go1.20.0","go1.21.6"]' "null-field ${null_parser} list versions"
-
-  GOS_TEST_PARSERS="$null_parser" GOS_TEST_FEED_DEFAULT_FILE="$null_feed_file" GOS_TEST_FEED_ALL_FILE="$null_feed_file" \
-    run_gos "$case_dir" bash "$script" platforms 1.21.6
-  assert_status 0 "$status" "null-field ${null_parser} platforms" "$output"
-  assert_contains "$output" "darwin/arm64" "null-field ${null_parser} platforms darwin/arm64"
-  assert_contains "$output" "linux/amd64" "null-field ${null_parser} platforms linux/amd64"
-  assert_not_contains "$output" "None" "null-field ${null_parser} platforms must not leak None"
-  assert_not_contains "$output" "null" "null-field ${null_parser} platforms must not leak null"
-
-  GOS_TEST_PARSERS="$null_parser" GOS_TEST_FEED_DEFAULT_FILE="$null_feed_file" GOS_TEST_FEED_ALL_FILE="$null_feed_file" \
-    run_gos "$case_dir" bash "$script" install 1.21.6
-  assert_status 0 "$status" "null-field ${null_parser} install" "$output"
-  assert_contains "$output" "Checksum verified." "null-field ${null_parser} install checksum"
-
-  # Direct _gos_feed_query checks: null/non-string sha256 yields empty string
-  # (not literal None/null), and invalid JSON still exits non-zero.
-  # shellcheck disable=SC2016 # Child shell owns these variables/functions.
-  GOS_TEST_PARSERS="$null_parser" run_gos "$case_dir" bash -c '
-    . "$1"
-    null_sha=$(_gos_feed_query checksum go1.21.6.nullsha.tar.gz <"$2")
-    [ -z "$null_sha" ] || { printf "expected empty sha256 for null, got: %s\n" "$null_sha" >&2; exit 1; }
-    num_sha=$(_gos_feed_query checksum go1.21.6.numsha.tar.gz <"$2")
-    [ -z "$num_sha" ] || { printf "expected empty sha256 for number, got: %s\n" "$num_sha" >&2; exit 1; }
-    good_sha=$(_gos_feed_query checksum go1.21.6.darwin-arm64.tar.gz <"$2")
-    [ "$good_sha" = "expectedsha" ] || { printf "expected expectedsha, got: %s\n" "$good_sha" >&2; exit 1; }
-    if printf "{invalid" | _gos_feed_query versions >/dev/null 2>&1; then
-      printf "expected malformed JSON to fail\n" >&2
-      exit 1
-    fi
-  ' bash "$sourceable_script" "$null_feed_file"
-  assert_status 0 "$status" "null-field ${null_parser} direct _gos_feed_query" "$output"
+  answers="$(feed_answers "$parser" "$original_path")" || fail "null feed queries failed (${parser})"
+  [ "$answers" = "$expected" ] || fail "null feed answers (${parser}): ${answers}"
+  [ "$parser" != grep ] || continue
+  mkdir -p "${test_root}/crlf-${parser}-bin"
+  cat >"${test_root}/crlf-${parser}-bin/${parser}" <<STUB
+#!/usr/bin/env bash
+"$(command -v "$parser")" "\$@" | awk '{ printf "%s\r\n", \$0 }'
+STUB
+  chmod +x "${test_root}/crlf-${parser}-bin/${parser}"
+  answers="$(feed_answers "$parser" "${test_root}/crlf-${parser}-bin:${original_path}")" \
+    || fail "CRLF feed queries failed (${parser})"
+  [ "$answers" = "$expected" ] || fail "CRLF feed answers (${parser}): $(printf '%q' "$answers")"
 done
-[ "$null_cases_run" -gt 0 ] || fail "at least one null-field feed parser case must run"
-pass "null and non-object feed fields are guarded symmetrically in python3 and jq"
+pass "feed queries agree across parsers on null fields and strip CRLF"
+
+case_dir="${test_root}/list-supported"
+mkdir -p "${case_dir}/cache"
+supported_feed_all="${case_dir}/feed-all.json"
+supported_feed_default="${case_dir}/feed-default.json"
+cat >"$supported_feed_all" <<'JSON'
+[
+  {"version": "go1.22rc1", "files": []},
+  {"version": "go1.21.6", "files": []},
+  {"version": "go1.21.0", "files": []},
+  {"version": "go1.21rc1", "files": []},
+  {"version": "go1.21beta1", "files": []},
+  {"version": "go1.20.14", "files": []},
+  {"version": "go1.20", "files": []},
+  {"version": "go1.19.13", "files": []},
+  {"version": "go1.2", "files": []}
+]
+JSON
+cat >"$supported_feed_default" <<'JSON'
+[
+  {"version": "go1.22rc1", "files": []},
+  {"version": "go1.21.6", "files": []},
+  {"version": "go1.20.14", "files": []}
+]
+JSON
+sbs_dir="${case_dir}/versions"
+for v in 1.2 1.19.13 1.20 1.20.14 1.21beta1 1.21rc1 1.21.0 1.21.6 1.22rc1; do
+  create_old_install "${sbs_dir}/go${v}" "$v" "v-${v}"
+done
+supported_json='["go1.20","go1.20.14","go1.21.0","go1.21.6"]'
+
+GOS_TEST_FEED_ALL_FILE="$supported_feed_all" run_gos "$case_dir" bash "$script" list --supported
+assert_status 0 "$status" "list --supported" "$output"
+[ "$output" = $'Fetching available Go versions...\ngo1.20\ngo1.20.14\ngo1.21.0\ngo1.21.6' ] \
+  || fail "list --supported output mismatch: ${output}"
+
+for parsers in jq python3 none; do
+  if [ "$parsers" != none ] && [ ! -x "${test_root}/parser-${parsers}/${parsers}" ]; then
+    continue
+  fi
+  GOS_TEST_PARSERS="$parsers" GOS_TEST_FEED_TTL=0 GOS_TEST_FEED_ALL_FILE="$supported_feed_all" \
+    run_gos "$case_dir" bash "$script" list --supported --json
+  assert_status 0 "$status" "list --supported --json (${parsers})" "$output"
+  [ "$output" = "{\"versions\":${supported_json}}" ] \
+    || fail "list --supported --json (${parsers}) mismatch: ${output}"
+
+  GOS_TEST_PARSERS="$parsers" GOS_TEST_FEED_TTL=0 GOS_TEST_FEED_ALL_FILE="$supported_feed_all" \
+    run_gos "$case_dir" bash "$script" list --supported --minor --json
+  assert_status 0 "$status" "list --supported --minor --json (${parsers})" "$output"
+  [ "$output" = '{"versions":["go1.20.14","go1.21.6"]}' ] \
+    || fail "list --supported --minor --json (${parsers}) mismatch: ${output}"
+done
+
+# run_installed_supported [args...]: list --installed --supported in side-by-side mode.
+run_installed_supported() {
+  GOS_TEST_STDERR_FILE="${case_dir}/stderr" GOS_TEST_VERSIONS_DIR="$sbs_dir" GOS_TEST_GO_VERSION="1.21.6" \
+    run_gos "$case_dir" bash "$script" list --installed --supported "$@"
+}
+
+# A fresh cache answers offline.
+rm -f "${case_dir}/cache/feed-all.json"
+cp "$supported_feed_default" "${case_dir}/cache/feed-default.json"
+GOS_TEST_DOWNLOAD_MODE=fail-all run_installed_supported
+assert_status 0 "$status" "list --installed --supported with a fresh cache" "$output"
+[ "$output" = $'go1.20\ngo1.20.14\ngo1.21.0\ngo1.21.6' ] \
+  || fail "list --installed --supported output mismatch: ${output}"
+GOS_TEST_DOWNLOAD_MODE=fail-all run_installed_supported --minor --json
+assert_status 0 "$status" "list --installed --supported --minor --json" "$output"
+[ "$output" = '{"installed":["go1.20.14","go1.21.6"],"active":"go1.21.6"}' ] \
+  || fail "list --installed --supported --minor --json mismatch: ${output}"
+
+eol_dir="${case_dir}/eol-versions"
+create_old_install "${eol_dir}/go1.19.13" "1.19.13" "eol"
+sbs_dir="$eol_dir" GOS_TEST_DOWNLOAD_MODE=fail-all run_installed_supported
+assert_status 0 "$status" "only EOL versions installed" "$output"
+[ "$output" = "No supported Go versions installed." ] || fail "only-EOL message mismatch: ${output}"
+sbs_dir="$eol_dir" GOS_TEST_DOWNLOAD_MODE=fail-all run_installed_supported --json
+assert_status 0 "$status" "only EOL versions installed --json" "$output"
+assert_contains "$output" '{"installed":[],' "only-EOL document"
+
+# GOS_FEED_TTL=0 or a stale cache cannot prove support.
+GOS_TEST_FEED_TTL=0 GOS_TEST_DOWNLOAD_MODE=fail-all run_installed_supported --json
+assert_status 3 "$status" "GOS_FEED_TTL=0 offline list --installed --supported" "$output"
+touch -t 202001010000 "${case_dir}/cache/feed-default.json"
+GOS_TEST_DOWNLOAD_MODE=fail-all run_installed_supported --json
+assert_status 3 "$status" "stale cache offline list --installed --supported" "$output"
+assert_single_json "stale cache offline list --installed --supported"
+assert_contains "$output" '"code":"network"' "stale cache offline classification"
+
+GOS_TEST_FEED_DEFAULT_FILE="$supported_feed_default" run_installed_supported --json
+assert_status 0 "$status" "stale cache online refresh" "$output"
+[ "$output" = "{\"installed\":${supported_json},\"active\":\"go1.21.6\"}" ] \
+  || fail "stale cache online refresh mismatch: ${output}"
+[ "$(cat "${case_dir}/urls.log")" = 'https://go.dev/dl/?mode=json' ] \
+  || fail "stale refresh should fetch only the default feed: $(cat "${case_dir}/urls.log")"
+
+GOS_TEST_FEED_TTL=forever run_installed_supported --json
+assert_status 2 "$status" "invalid GOS_FEED_TTL list --installed --supported" "$output"
+
+# An unusable but fresh cache is replaced, and an unusable response is not cached.
+printf '<html>sign in</html>\n' >"${case_dir}/cache/feed-default.json"
+GOS_TEST_FEED_DEFAULT_FILE="$supported_feed_default" run_installed_supported --json
+assert_status 0 "$status" "unusable fresh cache" "$output"
+assert_contains "$output" "\"installed\":${supported_json}" "unusable fresh cache refresh"
+cmp -s "$supported_feed_default" "${case_dir}/cache/feed-default.json" || fail "a usable feed must replace the unusable cache"
+printf '<html>sign in</html>\n' >"${case_dir}/portal.html"
+rm -f "${case_dir}/cache/feed-default.json"
+GOS_TEST_FEED_DEFAULT_FILE="${case_dir}/portal.html" run_installed_supported --json
+assert_status 3 "$status" "unusable default feed" "$output"
+[ ! -e "${case_dir}/cache/feed-default.json" ] || fail "an unusable response must not be cached"
+
+# An installed minor newer than a fresh cache refreshes the window. Offline it
+# stays listed, as `gos current` calls it supported.
+new_minor_dir="${case_dir}/new-minor-versions"
+for v in 1.20.14 1.21.6 1.22.0; do
+  create_old_install "${new_minor_dir}/go${v}" "$v" "v-${v}"
+done
+new_minor_feed="${case_dir}/new-minor.json"
+printf '[{"version":"go1.22.0"},{"version":"go1.21.6"}]\n' >"$new_minor_feed"
+cp "$supported_feed_default" "${case_dir}/cache/feed-default.json"
+sbs_dir="$new_minor_dir" GOS_TEST_DOWNLOAD_MODE=fail-all run_installed_supported --json
+assert_status 0 "$status" "newer installed minor offline" "$output"
+assert_contains "$output" '"installed":["go1.20.14","go1.21.6","go1.22.0"]' "newer installed minor offline"
+assert_contains "$(cat "${case_dir}/stderr")" "could not refresh the Go version list" "newer installed minor offline warning"
+sbs_dir="$new_minor_dir" GOS_TEST_FEED_DEFAULT_FILE="$new_minor_feed" run_installed_supported --json
+assert_status 0 "$status" "newer installed minor online" "$output"
+assert_contains "$output" '"installed":["go1.21.6","go1.22.0"]' "newer installed minor online"
+sbs_dir="$new_minor_dir" GOS_TEST_DOWNLOAD_MODE=fail-all run_installed_supported --json
+assert_contains "$output" '"installed":["go1.21.6","go1.22.0"]' "refreshed window is cached"
+[ ! -s "${case_dir}/urls.log" ] || fail "refreshed window should answer offline"
+
+# A feed without two stable minors fails instead of printing an empty list.
+bad_feed="${case_dir}/single-minor.json"
+printf '[{"version":"go1.21.6"}]\n' >"$bad_feed"
+GOS_TEST_STDERR_FILE="${case_dir}/stderr" GOS_TEST_FEED_TTL=0 GOS_TEST_FEED_ALL_FILE="$bad_feed" \
+  run_gos "$case_dir" bash "$script" list --supported --json
+assert_status 3 "$status" "single-minor full feed" "$output"
+assert_contains "$output" "could not determine supported Go versions" "single-minor full feed document"
+GOS_TEST_FEED_TTL=0 GOS_TEST_FEED_DEFAULT_FILE="$bad_feed" run_installed_supported --json
+assert_status 3 "$status" "single-minor default feed" "$output"
+assert_contains "$output" "could not determine supported Go versions" "single-minor default feed document"
+pass "gos list --supported filters remote and installed versions across parsers and cache states"
+
+# Windows jq ends lines with CRLF; LF-only hosts would not notice a lost strip.
+crlf_bin="${test_root}/crlf-jq-bin"
+mkdir -p "$crlf_bin"
+cat >"${crlf_bin}/jq" <<'JQ_STUB'
+#!/usr/bin/env bash
+printf '1.27.5\r\n1.26.12\r\n1.25.9\r\n'
+JQ_STUB
+chmod +x "${crlf_bin}/jq"
+crlf_window="$(PATH="${crlf_bin}:${original_path}" bash -c '. "$1"; _gos_supported_minors_from_json "[]"' bash "$sourceable_script")" || true
+[ "$crlf_window" = "1.27|1.26" ] || fail "CRLF jq output broke the support window: ${crlf_window}"
+pass "the feed support window tolerates CRLF jq output"

@@ -36,7 +36,7 @@ tools_bin="${test_root}/tools-bin"
 parser_jq_bin="${test_root}/parser-jq"
 parser_python3_bin="${test_root}/parser-python3"
 mkdir -p "$tools_bin" "$parser_jq_bin" "$parser_python3_bin"
-for tool in bash sh env uname grep sed awk sort cut tr head tail wc mktemp tar mkdir rm mv cp ln readlink dirname basename date stat cat du uniq realpath chmod chown touch id find cmp xargs paste cksum sleep; do
+for tool in bash sh env uname grep sed awk sort cut tr head tail wc mktemp tar mkdir rmdir rm mv cp ln readlink dirname basename date stat cat du uniq realpath chmod chown touch id find cmp xargs paste cksum sleep; do
   tool_path="$(command -v "$tool" 2>/dev/null)" || continue
   case "$tool_path" in /*) ln -s "$tool_path" "${tools_bin}/${tool}" ;; esac
 done
@@ -606,6 +606,8 @@ run_gos() {
       GOS_REQUIRE_ATTESTATION="${GOS_TEST_REQUIRE_ATTESTATION:-}" \
       GOS_FEED_TTL="${GOS_TEST_FEED_TTL:-}" \
       GOS_AUTO_BIN="${GOS_TEST_AUTO_BIN:-}" \
+      GOS_DIRENV_BIN="${GOS_TEST_DIRENV_BIN:-}" \
+      GOS_AUTO_SWITCH="${GOS_TEST_AUTO_SWITCH:-}" \
       GITHUB_ACTIONS="${GOS_TEST_GITHUB_ACTIONS:-}" \
       SUDO_USER="${GOS_TEST_SUDO_USER:-}" \
       SHELL="${GOS_TEST_SHELL:-/bin/bash}" \
